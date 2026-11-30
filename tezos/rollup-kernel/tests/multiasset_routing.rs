@@ -12,6 +12,10 @@
 //! Test fixtures use the `test-fa2-bridges` feature on tzel-core to
 //! register synthetic FA2 ticketers via the thread-local override.
 //! Production builds do NOT enable this feature.
+//!
+//! Tests that deliver a bridge config sign it with the dev admin key,
+//! which release-built kernels deliberately refuse, so they are ignored
+//! under `cargo test --release`. CI runs this suite in debug.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -403,6 +407,10 @@ fn deposit_balance_path_layout_is_prefix_asset_slash_pubkey() {
 // ─── Tests: deposit routing by ticketer ────────────────────────────
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn deposit_from_unregistered_ticketer_is_rejected() {
     // A KT1 that isn't in the bridge registry must be rejected with
     // a specific "unexpected ticketer" message. Without this, anyone
@@ -440,6 +448,10 @@ fn deposit_from_unregistered_ticketer_is_rejected() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn deposit_from_tez_ticketer_credits_tez_pool() {
     let _g = ClearFa2Override;
     let mut host = TestHost::default();
@@ -458,6 +470,10 @@ fn deposit_from_tez_ticketer_credits_tez_pool() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn deposit_from_registered_fa2_ticketer_credits_fa2_pool_in_isolation() {
     // Register a synthetic FA2 ticketer via the test override and
     // verify a deposit from that ticketer lands in the FA2 pool —
@@ -492,6 +508,10 @@ fn deposit_from_registered_fa2_ticketer_credits_fa2_pool_in_isolation() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn deposits_from_two_distinct_fa2_ticketers_land_in_distinct_pools() {
     let _g = ClearFa2Override;
     test_fa2_bridges::set(&[fa2_ticketer_a(), fa2_ticketer_b()]);
@@ -519,6 +539,10 @@ fn deposits_from_two_distinct_fa2_ticketers_land_in_distinct_pools() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn fa2_deposit_to_pubkey_does_not_credit_tez_pool() {
     // Same pubkey, two assets — confirm the FA2 deposit cannot leak
     // into the tez pool. This is the core "asset isolation"
@@ -549,6 +573,10 @@ fn fa2_deposit_to_pubkey_does_not_credit_tez_pool() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn deposit_from_previously_registered_fa2_after_override_clear_is_rejected() {
     // If the operator un-registers a ticketer (kernel upgrade
     // removes it from COMPILE_TIME_FA2_BRIDGES), further deposits
@@ -587,6 +615,10 @@ fn deposit_from_previously_registered_fa2_after_override_clear_is_rejected() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn deposit_amounts_aggregate_per_asset() {
     // Multiple deposits from the same FA2 ticketer to the same
     // pubkey add up in the FA2 pool. Same invariant the tez bridge
@@ -613,6 +645,10 @@ fn deposit_amounts_aggregate_per_asset() {
 // ─── Tests: bridge config storage and read-back ────────────────────
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn bridge_config_persists_only_tez_ticketer_no_fa2_state_in_durable_storage() {
     // The durable storage carries ONLY the tez ticketer; the FA2
     // list is part of the kernel binary's compile-time const. We
@@ -957,6 +993,10 @@ fn derive_asset_id_handles_unicode_input() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn shield_path_rejects_unregistered_asset_id() {
     // We can exercise the kernel's pre-shield asset-registry check
     // by submitting an FA2 deposit-keyed shield without the

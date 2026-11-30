@@ -1,3 +1,11 @@
+//! Kernel bridge / verified-proof flow tests.
+//!
+//! Tests that configure the bridge or verifier sign those config messages
+//! with the well-known dev admin key. Kernels built without
+//! `debug_assertions` deliberately refuse that key (see
+//! `USES_DEV_ADMIN_FALLBACK` in src/lib.rs), so those tests are ignored
+//! under `cargo test --release`. CI runs this suite in debug.
+
 use std::collections::{HashMap, VecDeque};
 
 #[cfg(feature = "proof-verifier")]
@@ -191,6 +199,10 @@ fn default_verifier_config() -> KernelVerifierConfig {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn bridge_configuration_can_be_delivered_via_dal_pointer() {
     let mut host = TestHost::default();
     let payload = encode_kernel_inbox_message(&signed_bridge_message(KernelBridgeConfig {
@@ -225,6 +237,10 @@ fn bridge_configuration_can_be_delivered_via_dal_pointer() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn bridge_deposit_requires_configuration_and_recovers_after_external_configuration() {
     let mut host = TestHost::default();
     // Synthetic pubkey_hash stand-in. The real pubkey_hash is derived
@@ -284,6 +300,10 @@ fn bridge_deposit_requires_configuration_and_recovers_after_external_configurati
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn bridge_deposit_rejects_non_pubkey_hash_receiver() {
     let mut host = TestHost::default();
     host.push_input(
@@ -314,6 +334,10 @@ fn bridge_deposit_rejects_non_pubkey_hash_receiver() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn bridge_deposit_rejects_non_canonical_pubkey_hash_receiver() {
     let mut host = TestHost::default();
     let deposit_key = deposit_recipient_string(&pubkey_hash_from_label("alice"));
@@ -357,6 +381,10 @@ fn bridge_deposit_rejects_non_canonical_pubkey_hash_receiver() {
 // refactor needed to emit a real cm_4 / cm_change_2.
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_bridge_roundtrip_uses_checked_in_real_proofs() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -471,6 +499,10 @@ fn verified_bridge_roundtrip_uses_checked_in_real_proofs() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_unshield_survives_restart_and_persists_withdrawal_record() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -500,6 +532,10 @@ fn verified_unshield_survives_restart_and_persists_withdrawal_record() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_bridge_can_be_configured_via_dal_pointers() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -530,6 +566,10 @@ fn verified_bridge_can_be_configured_via_dal_pointers() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_bridge_rejects_transfer_when_program_hashes_do_not_match_fixture() {
     let fixture = verified_bridge_fixture();
     let mut bad_hashes = fixture.program_hashes.clone();
@@ -592,6 +632,10 @@ fn verified_bridge_rejects_transfer_when_program_hashes_do_not_match_fixture() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_shield_rejects_tampered_client_note_without_mutating_pool() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -631,6 +675,10 @@ fn verified_shield_rejects_tampered_client_note_without_mutating_pool() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_transfer_rejects_tampered_output_note_without_mutating_state() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -663,6 +711,10 @@ fn verified_transfer_rejects_tampered_output_note_without_mutating_state() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_transfer_consumes_one_note_and_creates_change_and_recipient_notes() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -712,6 +764,10 @@ fn verified_transfer_consumes_one_note_and_creates_change_and_recipient_notes() 
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_unshield_rejects_tampered_recipient_without_mutating_state() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -745,6 +801,10 @@ fn verified_unshield_rejects_tampered_recipient_without_mutating_state() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_shield_rejects_replay_after_pool_topup() {
     // Replay attack: an attacker observes a valid shield proof, waits
     // for the pool to be topped up by anyone (mirror deposits are
