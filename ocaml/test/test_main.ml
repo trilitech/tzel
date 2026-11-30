@@ -3,6 +3,8 @@ let hex_of_bytes b =
   Bytes.iter (fun c -> Buffer.add_string buf (Printf.sprintf "%02x" (Char.code c))) b;
   Buffer.contents buf
 
+let bytes_of_hex h = Bytes.of_string (Hex.to_string (`Hex h))
+
 let withdrawal_list =
   Alcotest.(list (pair string int64))
 
@@ -148,10 +150,8 @@ let test_felt_tag_constants () =
   check "view"     "7765697600000000000000000000000000000000000000000000000000000000";
   check "detect"   "7463657465640000000000000000000000000000000000000000000000000000";
   check "rcm"      "6d63720000000000000000000000000000000000000000000000000000000000";
-  check "mlkem-v"  "762d6d656b6c6d00000000000000000000000000000000000000000000000000";
-  check "mlkem-v2" "32762d6d656b6c6d000000000000000000000000000000000000000000000000";
-  check "mlkem-d"  "642d6d656b6c6d00000000000000000000000000000000000000000000000000";
-  check "mlkem-d2" "32642d6d656b6c6d000000000000000000000000000000000000000000000000";
+  check "frodo-v"  "762d6f646f726600000000000000000000000000000000000000000000000000";
+  check "frodo-d"  "642d6f646f726600000000000000000000000000000000000000000000000000";
   check "xmss-sk"  "6b732d73736d7800000000000000000000000000000000000000000000000000";
   check "xmss-ps"  "73702d73736d7800000000000000000000000000000000000000000000000000";
   check "xmss-ch"  "68632d73736d7800000000000000000000000000000000000000000000000000";
@@ -667,8 +667,8 @@ let derive_test_address keys j =
   let nk_spend = Tzel.Keys.derive_nk_spend keys d_j in
   let nk_tag = Tzel.Keys.derive_nk_tag nk_spend in
   let auth_root = test_auth_root d_j auth_pub_seed in
-  let (ek_v, dk_v) = Tzel.Mlkem.derive_view_keypair keys.view_root j in
-  let (ek_d, dk_d) = Tzel.Mlkem.derive_detect_keypair keys.detect_root j in
+  let (ek_v, dk_v) = Tzel.Kem.derive_view_keypair keys.view_root j in
+  let (ek_d, dk_d) = Tzel.Kem.derive_detect_keypair keys.detect_root j in
   { Tzel.Keys.index = j; d_j; auth_root; auth_pub_seed; nk_tag; nk_spend; ask_j;
     ek_v; dk_v; ek_d; dk_d }
 
@@ -1302,62 +1302,108 @@ let test_text_memo_padding () =
   Alcotest.(check int) "byte 1" (Char.code 'i') (Bytes.get_uint8 m 1);
   Alcotest.(check int) "byte 2 zero" 0 (Bytes.get_uint8 m 2)
 
-let test_mlkem_seed_derivation () =
+let test_kem_seed_derivation () =
   let view_root = Tzel.Hash.hash_tag "test-view-root" in
   let detect_root = Tzel.Hash.hash_tag "test-detect-root" in
-  let vs = Tzel.Mlkem.derive_view_seed view_root 0 in
-  let ds = Tzel.Mlkem.derive_detect_seed detect_root 0 in
-  Alcotest.(check int) "view seed length" 64 (Bytes.length vs);
-  Alcotest.(check int) "detect seed length" 64 (Bytes.length ds);
-  let vs2 = Tzel.Mlkem.derive_view_seed view_root 1 in
+  let vs = Tzel.Kem.derive_view_seed view_root 0 in
+  let ds = Tzel.Kem.derive_detect_seed detect_root 0 in
+  Alcotest.(check int) "view seed length" 88 (Bytes.length vs);
+  Alcotest.(check int) "detect seed length" 88 (Bytes.length ds);
+  let vs2 = Tzel.Kem.derive_view_seed view_root 1 in
   Alcotest.(check bool) "different index -> different seed" true
     (not (Bytes.equal vs vs2))
 
-let test_mlkem_keygen_deterministic () =
-  let seed = Bytes.make 64 '\x42' in
-  let (ek1, dk1) = Tzel.Mlkem.keygen_det seed in
-  let (ek2, dk2) = Tzel.Mlkem.keygen_det seed in
-  Alcotest.(check int) "ek size" 1184 (Bytes.length ek1);
-  Alcotest.(check int) "dk size" 2400 (Bytes.length dk1);
+let test_kem_keygen_deterministic () =
+  let seed = Bytes.make 88 '\x42' in
+  let (ek1, dk1) = Tzel.Kem.keygen_det seed in
+  let (ek2, dk2) = Tzel.Kem.keygen_det seed in
+  Alcotest.(check int) "ek size" 15632 (Bytes.length ek1);
+  Alcotest.(check int) "dk size" 31296 (Bytes.length dk1);
   Alcotest.(check bool) "ek deterministic" true (Bytes.equal ek1 ek2);
   Alcotest.(check bool) "dk deterministic" true (Bytes.equal dk1 dk2);
-  let seed2 = Bytes.make 64 '\x43' in
-  let (ek3, _) = Tzel.Mlkem.keygen_det seed2 in
+  let seed2 = Bytes.make 88 '\x43' in
+  let (ek3, _) = Tzel.Kem.keygen_det seed2 in
   Alcotest.(check bool) "different seed -> different ek" true
     (not (Bytes.equal ek1 ek3))
 
-let test_mlkem_encaps_decaps () =
-  let seed = Bytes.make 64 '\x99' in
-  let (ek, dk) = Tzel.Mlkem.keygen_det seed in
-  let (ss1, ct) = Tzel.Mlkem.encaps ek in
-  let ss2 = Tzel.Mlkem.decaps dk ct in
-  Alcotest.(check int) "ss size" 32 (Bytes.length ss1);
-  Alcotest.(check int) "ct size" 1088 (Bytes.length ct);
+let test_kem_encaps_decaps () =
+  let seed = Bytes.make 88 '\x99' in
+  let (ek, dk) = Tzel.Kem.keygen_det seed in
+  let (ss1, ct) = Tzel.Kem.encaps ek in
+  let ss2 = Tzel.Kem.decaps dk ct in
+  Alcotest.(check int) "ss size" 24 (Bytes.length ss1);
+  Alcotest.(check int) "ct size" 15792 (Bytes.length ct);
   Alcotest.(check bool) "encaps/decaps roundtrip" true (Bytes.equal ss1 ss2)
 
-let test_mlkem_encaps_derand () =
-  let seed = Bytes.make 64 '\xAA' in
-  let (ek, dk) = Tzel.Mlkem.keygen_det seed in
+let test_kem_encaps_derand () =
+  let seed = Bytes.make 88 '\xAA' in
+  let (ek, dk) = Tzel.Kem.keygen_det seed in
   let coins = Bytes.make 32 '\xBB' in
-  let (ss1, ct1) = Tzel.Mlkem.encaps_derand ek coins in
-  let (ss2, ct2) = Tzel.Mlkem.encaps_derand ek coins in
+  let (ss1, ct1) = Tzel.Kem.encaps_derand ek coins in
+  let (ss2, ct2) = Tzel.Kem.encaps_derand ek coins in
   Alcotest.(check bool) "derand ss deterministic" true (Bytes.equal ss1 ss2);
   Alcotest.(check bool) "derand ct deterministic" true (Bytes.equal ct1 ct2);
-  let ss3 = Tzel.Mlkem.decaps dk ct1 in
+  let ss3 = Tzel.Kem.decaps dk ct1 in
   Alcotest.(check bool) "derand decaps" true (Bytes.equal ss1 ss3)
 
-let test_mlkem_derive_keypairs () =
+let test_kem_implicit_rejection () =
+  let (ek, dk) = Tzel.Kem.keygen_det (Bytes.make 88 '\x05') in
+  let (ss, ct) = Tzel.Kem.encaps_derand ek (Bytes.make 32 '\x02') in
+  let bad = Bytes.copy ct in
+  Bytes.set_uint8 bad 100 (Bytes.get_uint8 bad 100 lxor 1);
+  let ss_bad = Tzel.Kem.decaps dk bad in
+  Alcotest.(check int) "rejected ss size" 24 (Bytes.length ss_bad);
+  Alcotest.(check bool) "tampered ct -> unrelated ss" true (not (Bytes.equal ss ss_bad))
+
+(* First three entries of the official FrodoKEM-976-SHAKE KAT file
+   (PQCkemKAT_31296_shake.rsp, microsoft/PQCrypto-LWEKE). [keygen] and
+   [coins] are the KAT DRBG outputs for each entry's seed; pk/sk/ct are
+   pinned by unkeyed BLAKE2s-256. Same vectors as core/src/kem.rs. *)
+let test_kem_official_kat () =
+  let kats = [
+    ("7c9935a0b07694aa0c6d10e4db6b1add2fd81a25ccb148032dcd739936737f2db505d7cfad1b497499323c8686325e4792f267aafa3f87ca60d01cb54f29202a3e784ccb7ebcdcfd45542b7f6af778742e0f4479175084aa",
+     "ee716762c15e3b72aa7650a63b9a510040b03c0fe70475c0463bbc45a0ba5b7980dd46eef82fb062035077d042f306bb6391040e0dd965f1fda9d183ca9fccb48fc010b184ab0033",
+     "acc7ceb38b651bad0006b605255a10441a52c94fd0db9e0e6a595e0067ff829c",
+     "f0a9ded6219b4846b3b023e6327a86f83008e806bf0a6e2966c0c247a8c049cc",
+     "dee7835d1023f72b8825070723129c9dc2e8c1c075477b4208c2ed41e906834a",
+     "5b6e5a69a3d5f8e75eea3a6e95595ed0278da55b8b373142");
+    ("d60b93492a1d8c1c7ba6fc0b733137f3406cee8110a93f170e7a78658af326d9588522d326e7f105f11c4e8d97e119e193af42dc28409f4f7572ada538b52c1f3d5002e4ee109bf1180b888e06209ca3d0117516617f46b3",
+     "1b173c1d5cd430851e4e35b198537f51b3fd7ae44ebea860f024d6ad7d4cd4ccfd202fe068b9326f0cff10230dd79662547f323ecd60b0bd38719903747a73609652a98ce7e84973",
+     "e0eead29036f53d1a560cea1b2a89fc1d2c2b4c7781bda4df131fd07a1870a4b",
+     "c7b0db9557e4409d86e4075424fe7ae133289cdaae2ac828bf7f797ab0ab04d3",
+     "cf6dc7ac288e20d30269205ec49b5841bbb703b3236230defaaa715b6b3cce13",
+     "42955e28b1a8b344bb274b50f579724f18d343c77254e5c1");
+    ("4b622de1350119c45a9f2e2ef3dc5df50a759d138cdfbd64c81cc7cc2f513345d5a45a4ced06403c5557e87113cb30ea3dc2f39481734de9e18bcbfbecc6719f137746e7455652af6fb764833242f064faaadd993b49fe63",
+     "f083b6f2b057e36504c6281ee1a2c283819fb30d2d375ce73127d82fbdde795a88b19fdf32452f88979c1d9350c56fd4a36ec665d29fa6fc191b9f98cf3a65fd6a93acb8088c9d07",
+     "2780b1c80e69231ef1b8dfe164c0ba8545ef5a37afa307fd8a9c0e49ce64444c",
+     "d25323f8e22d3d71e809e652fec33182c425ca726990aa24e0de94a87fdf0d51",
+     "bc57885a463993eecb24cbe86cdb663a1b9000f2a7995127a2b896d4b370131f",
+     "51c991e2a4a25b9b6cfc14ee318c2c83acc74121764254f0");
+  ] in
+  let b2s b = hex_of_bytes (Tzel.Blake2s.hash b) in
+  List.iteri (fun i (keygen, coins, pk_h, sk_h, ct_h, ss_hex) ->
+      let name s = Printf.sprintf "kat[%d] %s" i s in
+      let (ek, dk) = Tzel.Kem.keygen_det (bytes_of_hex keygen) in
+      let (ss, ct) = Tzel.Kem.encaps_with_coins ek (bytes_of_hex coins) in
+      Alcotest.(check string) (name "pk") pk_h (b2s ek);
+      Alcotest.(check string) (name "sk") sk_h (b2s dk);
+      Alcotest.(check string) (name "ct") ct_h (b2s ct);
+      Alcotest.(check string) (name "ss") ss_hex (hex_of_bytes ss);
+      Alcotest.(check string) (name "decaps") ss_hex (hex_of_bytes (Tzel.Kem.decaps dk ct)))
+    kats
+
+let test_kem_derive_keypairs () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 42) in
-  let (ek_v, dk_v) = Tzel.Mlkem.derive_view_keypair keys.view_root 0 in
-  let (ek_d, dk_d) = Tzel.Mlkem.derive_detect_keypair keys.detect_root 0 in
-  Alcotest.(check int) "view ek size" 1184 (Bytes.length ek_v);
-  Alcotest.(check int) "detect ek size" 1184 (Bytes.length ek_d);
-  let (ss_v, ct_v) = Tzel.Mlkem.encaps ek_v in
+  let (ek_v, dk_v) = Tzel.Kem.derive_view_keypair keys.view_root 0 in
+  let (ek_d, dk_d) = Tzel.Kem.derive_detect_keypair keys.detect_root 0 in
+  Alcotest.(check int) "view ek size" 15632 (Bytes.length ek_v);
+  Alcotest.(check int) "detect ek size" 15632 (Bytes.length ek_d);
+  let (ss_v, ct_v) = Tzel.Kem.encaps ek_v in
   Alcotest.(check bool) "view roundtrip" true
-    (Bytes.equal ss_v (Tzel.Mlkem.decaps dk_v ct_v));
-  let (ss_d, ct_d) = Tzel.Mlkem.encaps ek_d in
+    (Bytes.equal ss_v (Tzel.Kem.decaps dk_v ct_v));
+  let (ss_d, ct_d) = Tzel.Kem.encaps ek_d in
   Alcotest.(check bool) "detect roundtrip" true
-    (Bytes.equal ss_d (Tzel.Mlkem.decaps dk_d ct_d))
+    (Bytes.equal ss_d (Tzel.Kem.decaps dk_d ct_d))
 
 let test_full_note_encrypt_decrypt () =
   let bob_keys = Tzel.Keys.derive (Tzel.Felt.of_u64 200) in
@@ -1416,9 +1462,9 @@ let test_decrypt_wrong_key () =
 
 let test_encoding_encrypted_note () =
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\x01';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\x01';
     tag = 42;
-    ct_v = Bytes.make 1088 '\x02';
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\x02';
     nonce = Bytes.make 12 '\x04';
     encrypted_data = Bytes.make 1080 '\x03';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x05';
@@ -1436,8 +1482,8 @@ let test_encoding_encrypted_note () =
 let test_encoding_published_note () =
   let cm = Tzel.Hash.hash_tag "test-cm" in
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\xAA'; tag = 1023;
-    ct_v = Bytes.make 1088 '\xBB'; nonce = Bytes.make 12 '\xDD';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\xAA'; tag = 1023;
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\xBB'; nonce = Bytes.make 12 '\xDD';
     encrypted_data = Bytes.make 1080 '\xCC';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\xEE';
   } in
@@ -1451,8 +1497,8 @@ let test_encoding_published_note () =
 let test_encoding_note_memo () =
   let cm = Tzel.Hash.hash_tag "test-cm" in
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\x00'; tag = 7;
-    ct_v = Bytes.make 1088 '\x00'; nonce = Bytes.make 12 '\x00';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\x00'; tag = 7;
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\x00'; nonce = Bytes.make 12 '\x00';
     encrypted_data = Bytes.make 1080 '\x00';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x00';
   } in
@@ -1510,8 +1556,8 @@ let test_payment_address_wire () =
 
 let test_memo_ct_hash_deterministic () =
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\x11'; tag = 42;
-    ct_v = Bytes.make 1088 '\x22'; nonce = Bytes.make 12 '\x44';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\x11'; tag = 42;
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\x22'; nonce = Bytes.make 12 '\x44';
     encrypted_data = Bytes.make 1080 '\x33';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x55';
   } in
@@ -1521,8 +1567,8 @@ let test_memo_ct_hash_deterministic () =
 
 let test_encoding_json_encrypted_note () =
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\x01'; tag = 42;
-    ct_v = Bytes.make 1088 '\x02'; nonce = Bytes.make 12 '\x04';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\x01'; tag = 42;
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\x02'; nonce = Bytes.make 12 '\x04';
     encrypted_data = Bytes.make 1080 '\x03';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x05';
   } in
@@ -1537,8 +1583,8 @@ let test_encoding_json_encrypted_note () =
 let test_encoding_json_published_note () =
   let cm = Tzel.Hash.hash_tag "cm" in
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\x00'; tag = 0;
-    ct_v = Bytes.make 1088 '\x00'; nonce = Bytes.make 12 '\x00';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\x00'; tag = 0;
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\x00'; nonce = Bytes.make 12 '\x00';
     encrypted_data = Bytes.make 1080 '\x00';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x00';
   } in
@@ -1554,7 +1600,7 @@ let test_encoding_json_payment_address () =
     d_j = Tzel.Felt.of_u64 1; auth_root = Tzel.Felt.of_u64 2;
     auth_pub_seed = Tzel.Felt.of_u64 3;
     nk_tag = Tzel.Felt.of_u64 3;
-    ek_v = Bytes.make 1184 '\x00'; ek_d = Bytes.make 1184 '\x00';
+    ek_v = Bytes.make Tzel.Encoding.kem_ek_size '\x00'; ek_d = Bytes.make Tzel.Encoding.kem_ek_size '\x00';
   } in
   let json = Tzel.Encoding.payment_address_to_json addr in
   match json with
@@ -2660,11 +2706,13 @@ let () =
       Alcotest.test_case "text_memo padding" `Quick test_text_memo_padding;
       Alcotest.test_case "encrypt/decrypt memo" `Quick test_encrypt_memo_decrypt_memo;
       Alcotest.test_case "decrypt wrong key" `Quick test_decrypt_wrong_key;
-      Alcotest.test_case "mlkem seed derivation" `Quick test_mlkem_seed_derivation;
-      Alcotest.test_case "mlkem keygen det" `Quick test_mlkem_keygen_deterministic;
-      Alcotest.test_case "mlkem encaps/decaps" `Quick test_mlkem_encaps_decaps;
-      Alcotest.test_case "mlkem encaps derand" `Quick test_mlkem_encaps_derand;
-      Alcotest.test_case "mlkem derive keypairs" `Quick test_mlkem_derive_keypairs;
+      Alcotest.test_case "kem seed derivation" `Quick test_kem_seed_derivation;
+      Alcotest.test_case "kem keygen det" `Quick test_kem_keygen_deterministic;
+      Alcotest.test_case "kem encaps/decaps" `Quick test_kem_encaps_decaps;
+      Alcotest.test_case "kem encaps derand" `Quick test_kem_encaps_derand;
+      Alcotest.test_case "kem implicit rejection" `Quick test_kem_implicit_rejection;
+      Alcotest.test_case "kem official KAT" `Quick test_kem_official_kat;
+      Alcotest.test_case "kem derive keypairs" `Quick test_kem_derive_keypairs;
       Alcotest.test_case "full note encrypt/decrypt" `Quick test_full_note_encrypt_decrypt;
       Alcotest.test_case "detection check" `Quick test_detection_check;
     ];

@@ -1,5 +1,4 @@
 use crate::*;
-use ml_kem::{ml_kem_768, KeyExport};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -188,10 +187,8 @@ fn deterministic_note_asset(
     view_seed: u8,
     asset: &F,
 ) -> (F, EncryptedNote, F) {
-    let ek_v = ml_kem_768::EncapsulationKey::new(address.ek_v.as_slice().try_into().unwrap())
-        .expect("valid ek_v");
-    let ek_d = ml_kem_768::EncapsulationKey::new(address.ek_d.as_slice().try_into().unwrap())
-        .expect("valid ek_d");
+    let ek_v = Ek::from_bytes(&address.ek_v).expect("valid ek_v");
+    let ek_d = Ek::from_bytes(&address.ek_d).expect("valid ek_d");
     let enc = encrypt_note_deterministic(
         v,
         rseed,

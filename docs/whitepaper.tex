@@ -39,7 +39,7 @@ data is public and durable, so encrypted note payloads may be archived long
 before anyone knows whether the cryptography protecting them will survive
 future attacks. \TzEL{} adapts the note/commitment/nullifier architecture of
 shielded payments to that threat by making the shielded path post-quantum end
-to end: incoming notes are delivered with ML-KEM, spends are authorized with
+to end: incoming notes are delivered with FrodoKEM, spends are authorized with
 one-time hash-based signatures inside an XMSS-style tree, and validity is
 proved with recursive STARKs. The protocol also separates spend authority from
 proof generation, allowing wallets to authorize exact transaction effects
@@ -176,8 +176,8 @@ producer fee price different resources and are therefore modeled separately.
 Role & Instantiation & Purpose \\
 \midrule
 Commitments and nullifiers & BLAKE2s-derived field hashes & bind notes and prevent double spends \\
-Incoming-note delivery & ML-KEM-768 + ChaCha20-Poly1305 & encrypt note payloads and memos \\
-Detection & ML-KEM-768 clue + short tag & watch-only candidate filtering \\
+Incoming-note delivery & FrodoKEM-976 + ChaCha20-Poly1305 & encrypt note payloads and memos \\
+Detection & FrodoKEM-976 clue + short tag & watch-only candidate filtering \\
 Outgoing recovery & BLAKE2s-derived key + ChaCha20-Poly1305 & sender-side accounting for created outputs \\
 Spend authorization & hash-based one-time signatures in an XMSS-style tree & authorize each spent note once \\
 Zero knowledge & Cairo AIR + recursive STARKs & prove validity without exposing witness data \\
@@ -191,16 +191,21 @@ and one-time-signature chains are all built from BLAKE2s
 \cite{blake2-rfc,blake2}. That leaves one place where hashing alone is not
 enough. A sender must take a public payment address and, without interaction,
 produce note ciphertext that only the recipient can open. That is a public-key
-delivery problem, so \TzEL{} uses ML-KEM for the incoming-note path
-\cite{nist-fips203,kyber}.
+delivery problem, so \TzEL{} uses FrodoKEM for the incoming-note path
+\cite{frodokem,frodo-ccs16}.
 
 This is why the system is not purely hash-based. If there were a practical,
 standardized hash-based KEM with the right ergonomics for per-address note
-delivery and watch-only detection, the protocol could have used it. In the
-current ecosystem, the pragmatic post-quantum choice for that role is ML-KEM.
+delivery and watch-only detection, the protocol could have used it. In its
+absence, \TzEL{} picks the most conservative lattice option: FrodoKEM-976 rests
+on plain (unstructured) learning with errors, so it does not depend on the
+additional ring or module structure that ML-KEM exploits for compactness. The
+price is size: FrodoKEM ciphertexts and public keys are roughly fourteen times
+larger than ML-KEM-768's. Because note ciphertexts are durable public data
+exposed to harvest-now-decrypt-later attacks, \TzEL{} accepts that cost.
 Everywhere else, the design stays with hashes.
 
-That still leaves a design choice. One could adopt ML-KEM for note encryption
+That still leaves a design choice. One could adopt a post-quantum KEM for note encryption
 and stop there, while keeping spend authorization or proof verification on
 classical assumptions. \TzEL{} takes the stronger route: the shielded path as a
 whole is meant to survive without elliptic-curve or pairing-based cryptography.
@@ -243,7 +248,7 @@ Detection, incoming view, full view, and spend form a nested receiver-side
 chain. Outgoing view is orthogonal: it tracks outputs created by the sender but
 does not detect arbitrary incoming notes, compute nullifiers, or authorize
 spends. The detection capability is related to fuzzy message detection, but
-\TzEL{} uses an ML-KEM-based clue and short tag rather than directly adopting
+\TzEL{} uses a FrodoKEM-based clue and short tag rather than directly adopting
 the FMD constructions \cite{fmd}.
 
 That separation is reflected in the wallet derivation tree. From a master
@@ -271,7 +276,7 @@ The incoming and nullifier branches alone do not reconstruct that public address
 metadata.
 
 The outgoing branch is sender-scoped. It is not part of payment addresses and
-does not require an additional ML-KEM public key on chain. Instead, when a wallet
+does not require an additional KEM public key on chain. Instead, when a wallet
 creates an output, it encrypts a compact recovery record under a symmetric key
 derived from \(outgoing\_seed\) and the output commitment \(\cm\). This lets the
 sender later recognize and account for notes it created while preserving the
@@ -287,8 +292,8 @@ For address index \(j\), the wallet derives:
         learning the nullifier secret;
   \item \((auth\_root_j, pub\_seed_j)\), the public root and seed of that
         address's one-time authorization tree;
-  \item \((ek^v_j, dk^v_j)\), the ML-KEM viewing keypair;
-  \item \((ek^d_j, dk^d_j)\), the ML-KEM detection keypair.
+  \item \((ek^v_j, dk^v_j)\), the FrodoKEM viewing keypair;
+  \item \((ek^d_j, dk^d_j)\), the FrodoKEM detection keypair.
 \end{itemize}
 
 The payment address is therefore
@@ -748,11 +753,11 @@ Each output note carries
   \item an outgoing recovery ciphertext \(ct_o\).
 \end{itemize}
 
-For recipient address \((ek^d_j, ek^v_j)\), the sender creates two ML-KEM
+For recipient address \((ek^d_j, ek^v_j)\), the sender creates two FrodoKEM
 encapsulations. The viewing path is the strong one: encapsulate to \(ek^v_j\),
 derive a symmetric key from the shared secret, and encrypt
 \((v \parallel rseed \parallel memo)\) with ChaCha20-Poly1305
-\cite{nist-fips203,kyber,chacha-rfc}. The detection path is weaker on purpose.
+\cite{frodokem,chacha-rfc}. The detection path is weaker on purpose.
 It gives a watch-only service just enough material to flag candidate incoming
 notes, while leaving note contents encrypted and spend authority untouched.
 
@@ -955,29 +960,29 @@ protocol guarantee.
 
 \section{Size and Data Path}
 
-Each encrypted output note is roughly 3487 bytes on chain:
+Each encrypted output note is roughly 32,895 bytes on chain:
 
 \begin{itemize}
   \item 32 bytes for the commitment;
-  \item 1088 bytes for the detection ciphertext;
+  \item 15,792 bytes for the FrodoKEM-976 detection ciphertext;
   \item 2 bytes for the detection tag;
-  \item 1088 bytes for the viewing ciphertext;
+  \item 15,792 bytes for the FrodoKEM-976 viewing ciphertext;
   \item 12 bytes for the AEAD nonce;
   \item 1080 bytes for the encrypted \((v, rseed, memo)\) payload;
   \item 185 bytes for the outgoing recovery ciphertext.
 \end{itemize}
 
-Typical transaction sizes are therefore dominated by the recursive proof rather
-than by authorization artifacts:
+The recursive proof (about 290 KB) remains the largest component, but the two
+KEM ciphertexts per note now account for roughly a third of a typical transfer:
 
 \begin{center}
 \begin{tabular}{>{\raggedright\arraybackslash}p{0.20\linewidth} >{\raggedright\arraybackslash}p{0.22\linewidth} >{\raggedright\arraybackslash}p{0.36\linewidth}}
 \toprule
 Transaction & Output note data & Approximate total \\
 \midrule
-Shield & 2 notes & about 302 KB \\
-Transfer & up to 4 notes (recipient + up to two change notes + producer fee) & about 305 KB plus 32 bytes per input nullifier \\
-Unshield & 1--3 notes (public credit + up to two change notes; producer fee is published separately) & about 299--302 KB plus 32 bytes per input nullifier \\
+Shield & 2 notes & about 361 KB \\
+Transfer & up to 4 notes (recipient + up to two change notes + producer fee) & about 423 KB plus 32 bytes per input nullifier \\
+Unshield & 1--3 notes (public credit + up to two change notes; producer fee is published separately) & about 328--390 KB plus 32 bytes per input nullifier \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -992,7 +997,7 @@ data path, not only a small inbox.
 nullifiers, and Merkle-root-anchored spends, but retools the privacy layer for
 a post-quantum setting and a rollup execution model. Hash-based constructions
 cover commitments, nullifiers, and one-time spend authorization wherever they
-can. ML-KEM is used where the protocol genuinely needs public-key delivery of
+can. FrodoKEM is used where the protocol genuinely needs public-key delivery of
 incoming notes and watch-only detection. Recursive STARKs replace pairing-based
 proof systems while keeping spend authorization inside the proof itself.
 
@@ -1051,19 +1056,20 @@ Lior Goldberg, Shahar Papini, and Michael Riabzev.
 \newblock IACR Cryptology ePrint Archive, Report 2021/1063.
 \newblock \url{https://eprint.iacr.org/2021/1063}.
 
-\bibitem{nist-fips203}
-National Institute of Standards and Technology.
-\newblock FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard.
-\newblock 2024.
-\newblock \url{https://nvlpubs.nist.gov/nistpubs/fips/nist.fips.203.pdf}.
+\bibitem{frodokem}
+Erdem Alkim, Joppe W. Bos, L\'eo Ducas, Patrick Longa, Ilya Mironov,
+Michael Naehrig, Valeria Nikolaenko, Chris Peikert, Ananth Raghunathan,
+and Douglas Stebila.
+\newblock FrodoKEM: Learning With Errors Key Encapsulation.
+\newblock Preliminary standardization proposal submitted to ISO, 2023.
+\newblock \url{https://frodokem.org/}.
 
-\bibitem{kyber}
-Joppe W. Bos, L\'eo Ducas, Eike Kiltz, Tancr\`ede Lepoint,
-Vadim Lyubashevsky, John M. Schanck, Peter Schwabe, Gregor Seiler,
-and Damien Stehl\'e.
-\newblock CRYSTALS--Kyber: a CCA-secure module-lattice-based KEM.
-\newblock IACR Cryptology ePrint Archive, Report 2017/634.
-\newblock \url{https://eprint.iacr.org/2017/634}.
+\bibitem{frodo-ccs16}
+Joppe Bos, Craig Costello, L\'eo Ducas, Ilya Mironov, Michael Naehrig,
+Valeria Nikolaenko, Ananth Raghunathan, and Douglas Stebila.
+\newblock Frodo: Take off the Ring! Practical, Quantum-Secure Key Exchange
+from LWE.
+\newblock In \emph{ACM CCS}, 2016.
 
 \bibitem{rfc8391}
 Andreas H\"ulsing, Denis Butin, Stefan-Lukas Gazdag, Joost Rijneveld,

@@ -1,12 +1,12 @@
 (* Fuzzy Message Detection and memo encryption.
 
    Detection (FMD):
-     (ss_d, ct_d) = ML-KEM.Encaps(ek_d_j)
+     (ss_d, ct_d) = FrodoKEM.Encaps(ek_d_j)
      tag_u16      = LE16(H(ss_d)[0], H(ss_d)[1]) & ((1 << k) - 1)
      tag          = LE16(tag_u16)
 
    Memo encryption:
-     (ss_v, ct_v) = ML-KEM.Encaps(ek_v_j)
+     (ss_v, ct_v) = FrodoKEM.Encaps(ek_v_j)
      nonce        = H_mnon(H(ss_v) || plaintext)[0..12)
      encrypted_data = ChaCha20-Poly1305(key=H(ss_v), nonce, plaintext=(v:8 || rseed:32 || memo:1024))
 *)
@@ -34,7 +34,7 @@ let equal_u16_ct a b =
 
 (* Check a detection tag (server-side with dk_d) *)
 let check_tag ~dk_d ~ct_d ~expected_tag =
-  let ss_d = Mlkem.decaps dk_d ct_d in
+  let ss_d = Kem.decaps dk_d ct_d in
   let computed = compute_tag ss_d in
   equal_u16_ct computed expected_tag
 
@@ -103,19 +103,18 @@ let text_memo s =
   Bytes.blit_string s 0 m 0 len;
   m
 
-(* Full note encryption: create detection ciphertext, tag, and encrypted memo.
-   Requires ML-KEM encapsulation (currently stubbed). *)
-let encrypt_note ~(ek_v : Mlkem.encapsulation_key) ~(ek_d : Mlkem.encapsulation_key)
+(* Full note encryption: create detection ciphertext, tag, and encrypted memo. *)
+let encrypt_note ~(ek_v : Kem.encapsulation_key) ~(ek_d : Kem.encapsulation_key)
     ~(v : int64) ~(rseed : Felt.t) ~(memo : bytes) =
-  let (ss_d, ct_d) = Mlkem.encaps ek_d in
+  let (ss_d, ct_d) = Kem.encaps ek_d in
   let tag = compute_tag ss_d in
-  let (ss_v, ct_v) = Mlkem.encaps ek_v in
+  let (ss_v, ct_v) = Kem.encaps ek_v in
   let (nonce, encrypted_data) = encrypt_memo ~ss_v ~v ~rseed ~memo in
   let outgoing_ct = Bytes.make Encoding.outgoing_recovery_ct_size '\x00' in
   let enc : Encoding.encrypted_note = { ct_d; tag; ct_v; nonce; encrypted_data; outgoing_ct } in
   enc
 
 (* Decrypt a note (recipient with dk_v) *)
-let decrypt_note ~(dk_v : Mlkem.decapsulation_key) (enc : Encoding.encrypted_note) =
-  let ss_v = Mlkem.decaps dk_v enc.ct_v in
+let decrypt_note ~(dk_v : Kem.decapsulation_key) (enc : Encoding.encrypted_note) =
+  let ss_v = Kem.decaps dk_v enc.ct_v in
   decrypt_memo ~ss_v ~nonce:enc.nonce ~encrypted_data:enc.encrypted_data

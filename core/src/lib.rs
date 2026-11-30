@@ -1,13 +1,16 @@
 //! TzEL core protocol/state library.
 
 pub mod canonical_wire;
+pub mod kem;
 pub mod kernel_wire;
 pub mod operator_api;
 
 use blake2s_simd::Params;
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
-use ml_kem::kem::TryDecapsulate;
-use ml_kem::ml_kem_768;
+pub use kem::{
+    kem_keygen_from_seed, Dk, Ek, KEM_CIPHERTEXT_BYTES, KEM_ENCAPSULATION_KEY_BYTES,
+    KEM_KEYGEN_SEED_BYTES,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
@@ -290,10 +293,10 @@ pub fn asset_for_ticketer<'a>(
         .map(|entry| &entry.asset_id)
 }
 /// Number of bits used in the cheap-detection tag attached to every
-/// note. A watcher's `detect(enc, dk_d)` performs a full ML-KEM-768
+/// note. A watcher's `detect(enc, dk_d)` performs a full FrodoKEM-976
 /// decapsulation, hashes the resulting shared secret, takes
 /// `DETECT_K` bits, and constant-time-compares against the on-chain
-/// tag. ML-KEM has implicit rejection, so an invalid `ct_d` yields a
+/// tag. FrodoKEM has implicit rejection, so an invalid `ct_d` yields a
 /// deterministic pseudo-random secret rather than failing — meaning
 /// the detect tag is information-theoretically a `DETECT_K`-bit
 /// filter, not a MAC.
@@ -303,7 +306,7 @@ pub fn asset_for_ticketer<'a>(
 ///     (~0.1%). A malicious operator feeding ~1024 garbage notes
 ///     per scan can statistically guarantee one false positive,
 ///     which forces the downstream view watcher into a full memo
-///     decryption attempt (one ML-KEM decap + one ChaCha20Poly1305
+///     decryption attempt (one FrodoKEM decap + one ChaCha20Poly1305
 ///     verify). This is bounded paid noise, not a vulnerability.
 ///   - False-negative rate = 0: a correctly-encrypted note's tag
 ///     is recomputed identically and always matches.
@@ -315,7 +318,6 @@ pub fn asset_for_ticketer<'a>(
 /// signal of feed-poisoning attempts; this constant is the
 /// expected baseline noise floor.
 pub const DETECT_K: usize = 10;
-pub const ML_KEM768_CIPHERTEXT_BYTES: usize = 1088;
 pub const NOTE_AEAD_NONCE_BYTES: usize = 12;
 pub const ENCRYPTED_NOTE_BYTES: usize = 8 + 32 + MEMO_SIZE + 16;
 pub const OUTGOING_RECOVERY_PLAINTEXT_BYTES: usize = 1 + 8 + (5 * 32);
@@ -1266,11 +1268,8 @@ fn assert_full_xmss_rebuild_allowed(op: &str) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// ML-KEM-768 encryption + detection
+// FrodoKEM-976 encryption + detection
 // ═══════════════════════════════════════════════════════════════════════
-
-pub type Ek = ml_kem_768::EncapsulationKey;
-pub type Dk = ml_kem_768::DecapsulationKey;
 
 fn ct_eq_u16(a: u16, b: u16) -> bool {
     let x = a ^ b;
@@ -1278,13 +1277,6 @@ fn ct_eq_u16(a: u16, b: u16) -> bool {
     diff |= x as u8;
     diff |= (x >> 8) as u8;
     diff == 0
-}
-
-pub fn kem_keygen_from_seed(seed: &[u8; 64]) -> (Ek, Dk) {
-    let seed_arr = ml_kem::array::Array::from(*seed);
-    let dk = ml_kem_768::DecapsulationKey::from_seed(seed_arr);
-    let ek = dk.encapsulation_key().clone();
-    (ek, dk)
 }
 
 /// Derive the incoming viewing root from incoming_seed.
@@ -1299,57 +1291,52 @@ pub fn derive_detect_root(incoming_seed: &F) -> F {
     hash_two(&felt_tag(b"detect"), &view_root)
 }
 
-/// Derive per-address ML-KEM viewing keypair from incoming_seed and address index j.
+fn address_index_felt(j: u32) -> F {
+    let mut idx = ZERO;
+    idx[..4].copy_from_slice(&j.to_le_bytes());
+    idx
+}
+
+/// Per-address FrodoKEM viewing keygen seed (`s || seedSE || z`, 88 bytes):
+///   base = H(H(tag "frodo-v", view_root), j)
+///   seed = H(tag "frodo-v1", base)[..24] || ... || H(tag "frodo-v4", base)[..16]
 /// Each address gets unique ek_v_j / dk_v_j so that addresses are unlinkable.
-pub fn derive_kem_view_seed(incoming_seed: &F, j: u32) -> [u8; 64] {
-    let view_seed = derive_view_root(incoming_seed);
-    let mut idx = ZERO;
-    idx[..4].copy_from_slice(&j.to_le_bytes());
-    let h1 = hash_two(&felt_tag(b"mlkem-v"), &view_seed);
-    let h2 = hash_two(&h1, &idx);
-    let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&h2);
-    // Second half: hash again with different domain for full 64 bytes
-    let h3 = hash_two(&felt_tag(b"mlkem-v2"), &h2);
-    out[32..].copy_from_slice(&h3);
-    out
+pub fn derive_kem_view_seed_from_root(view_root: &F, j: u32) -> [u8; KEM_KEYGEN_SEED_BYTES] {
+    let base = hash_two(
+        &hash_two(&felt_tag(b"frodo-v"), view_root),
+        &address_index_felt(j),
+    );
+    kem::expand_keygen_seed(b"frodo-v", &base)
 }
 
-/// Derive per-address ML-KEM detection keypair from incoming_seed and address index j.
-/// Each address gets unique ek_d_j / dk_d_j so that addresses are unlinkable.
-pub fn derive_kem_detect_seed(incoming_seed: &F, j: u32) -> [u8; 64] {
-    let det_seed = derive_detect_root(incoming_seed);
-    let mut idx = ZERO;
-    idx[..4].copy_from_slice(&j.to_le_bytes());
-    let h1 = hash_two(&felt_tag(b"mlkem-d"), &det_seed);
-    let h2 = hash_two(&h1, &idx);
-    let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&h2);
-    let h3 = hash_two(&felt_tag(b"mlkem-d2"), &h2);
-    out[32..].copy_from_slice(&h3);
-    out
+/// Per-address FrodoKEM detection keygen seed; same construction as the
+/// viewing seed with the "frodo-d" tag family and the detection root.
+pub fn derive_kem_detect_seed_from_root(detect_root: &F, j: u32) -> [u8; KEM_KEYGEN_SEED_BYTES] {
+    let base = hash_two(
+        &hash_two(&felt_tag(b"frodo-d"), detect_root),
+        &address_index_felt(j),
+    );
+    kem::expand_keygen_seed(b"frodo-d", &base)
 }
 
-/// Derive per-address ML-KEM key pairs (view + detect) from incoming_seed and address index.
+pub fn derive_kem_view_seed(incoming_seed: &F, j: u32) -> [u8; KEM_KEYGEN_SEED_BYTES] {
+    derive_kem_view_seed_from_root(&derive_view_root(incoming_seed), j)
+}
+
+pub fn derive_kem_detect_seed(incoming_seed: &F, j: u32) -> [u8; KEM_KEYGEN_SEED_BYTES] {
+    derive_kem_detect_seed_from_root(&derive_detect_root(incoming_seed), j)
+}
+
+/// Derive per-address FrodoKEM key pairs (view + detect) from incoming_seed and address index.
 pub fn derive_kem_keys(incoming_seed: &F, j: u32) -> (Ek, Dk, Ek, Dk) {
-    let sv = derive_kem_view_seed(incoming_seed, j);
-    let sd = derive_kem_detect_seed(incoming_seed, j);
-    let (ek_v, dk_v) = kem_keygen_from_seed(&sv);
-    let (ek_d, dk_d) = kem_keygen_from_seed(&sd);
+    let (ek_v, dk_v) = kem_keygen_from_seed(&derive_kem_view_seed(incoming_seed, j));
+    let (ek_d, dk_d) = kem_keygen_from_seed(&derive_kem_detect_seed(incoming_seed, j));
     (ek_v, dk_v, ek_d, dk_d)
 }
 
-/// Derive detection-only ML-KEM keypair from a detection root and address index.
+/// Derive detection-only FrodoKEM keypair from a detection root and address index.
 pub fn derive_kem_detect_keys_from_root(detect_root: &F, j: u32) -> (Ek, Dk) {
-    let mut idx = ZERO;
-    idx[..4].copy_from_slice(&j.to_le_bytes());
-    let h1 = hash_two(&felt_tag(b"mlkem-d"), detect_root);
-    let h2 = hash_two(&h1, &idx);
-    let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&h2);
-    let h3 = hash_two(&felt_tag(b"mlkem-d2"), &h2);
-    out[32..].copy_from_slice(&h3);
-    kem_keygen_from_seed(&out)
+    kem_keygen_from_seed(&derive_kem_detect_seed_from_root(detect_root, j))
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1517,18 +1504,18 @@ pub struct EncryptedNote {
 
 impl EncryptedNote {
     pub fn validate(&self) -> Result<(), String> {
-        if self.ct_d.len() != ML_KEM768_CIPHERTEXT_BYTES {
+        if self.ct_d.len() != KEM_CIPHERTEXT_BYTES {
             return Err(format!(
                 "bad ct_d length: got {} bytes, expected {}",
                 self.ct_d.len(),
-                ML_KEM768_CIPHERTEXT_BYTES
+                KEM_CIPHERTEXT_BYTES
             ));
         }
-        if self.ct_v.len() != ML_KEM768_CIPHERTEXT_BYTES {
+        if self.ct_v.len() != KEM_CIPHERTEXT_BYTES {
             return Err(format!(
                 "bad ct_v length: got {} bytes, expected {}",
                 self.ct_v.len(),
-                ML_KEM768_CIPHERTEXT_BYTES
+                KEM_CIPHERTEXT_BYTES
             ));
         }
         if self.nonce.len() != NOTE_AEAD_NONCE_BYTES {
@@ -1579,44 +1566,21 @@ pub fn encrypt_note(
     {
         let detect_ephemeral: [u8; 32] = rand::rng().random();
         let view_ephemeral: [u8; 32] = rand::rng().random();
-        let detect_m = ml_kem::array::Array::from(detect_ephemeral);
-        let view_m = ml_kem::array::Array::from(view_ephemeral);
-        let (ct_d, ss_d): (ml_kem_768::Ciphertext, _) = ek_d.encapsulate_deterministic(&detect_m);
-        let tag_hash = hash(ss_d.as_slice());
-        let tag = u16::from_le_bytes([tag_hash[0], tag_hash[1]]) & ((1 << DETECT_K) - 1);
-
-        let mut plaintext = Vec::with_capacity(8 + 32 + MEMO_SIZE);
-        plaintext.extend_from_slice(&v.to_le_bytes());
-        plaintext.extend_from_slice(rseed);
-        let mut memo_padded = vec![0u8; MEMO_SIZE];
-        match user_memo {
-            Some(m) => {
-                let len = m.len().min(MEMO_SIZE);
-                memo_padded[..len].copy_from_slice(&m[..len]);
-            }
-            None => {
-                memo_padded[0] = 0xF6;
-            }
-        }
-        plaintext.extend_from_slice(&memo_padded);
-
-        let (ct_v, ss_v): (ml_kem_768::Ciphertext, _) = ek_v.encapsulate_deterministic(&view_m);
-        let key = hash(ss_v.as_slice());
-        let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
-        let nonce = derive_note_aead_nonce(&key, &plaintext);
-        let encrypted_data = cipher
-            .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
-            .unwrap();
-
-        EncryptedNote {
-            ct_d: ct_d.to_vec(),
-            tag,
-            ct_v: ct_v.to_vec(),
-            nonce: nonce.to_vec(),
-            encrypted_data,
-            outgoing_ct: empty_outgoing_recovery_ct(),
-        }
+        encrypt_note_deterministic(
+            v,
+            rseed,
+            user_memo,
+            ek_v,
+            ek_d,
+            &detect_ephemeral,
+            &view_ephemeral,
+        )
     }
+}
+
+fn detect_tag_from_secret(ss_d: &[u8]) -> u16 {
+    let tag_hash = hash(ss_d);
+    u16::from_le_bytes([tag_hash[0], tag_hash[1]]) & ((1 << DETECT_K) - 1)
 }
 
 pub fn encrypt_note_deterministic(
@@ -1628,11 +1592,8 @@ pub fn encrypt_note_deterministic(
     detect_ephemeral: &[u8; 32],
     view_ephemeral: &[u8; 32],
 ) -> EncryptedNote {
-    let detect_m = ml_kem::array::Array::from(*detect_ephemeral);
-    let view_m = ml_kem::array::Array::from(*view_ephemeral);
-    let (ct_d, ss_d): (ml_kem_768::Ciphertext, _) = ek_d.encapsulate_deterministic(&detect_m);
-    let tag_hash = hash(ss_d.as_slice());
-    let tag = u16::from_le_bytes([tag_hash[0], tag_hash[1]]) & ((1 << DETECT_K) - 1);
+    let (ct_d, ss_d) = ek_d.encapsulate_deterministic(detect_ephemeral);
+    let tag = detect_tag_from_secret(&ss_d);
 
     let mut plaintext = Vec::with_capacity(8 + 32 + MEMO_SIZE);
     plaintext.extend_from_slice(&v.to_le_bytes());
@@ -1649,8 +1610,8 @@ pub fn encrypt_note_deterministic(
     }
     plaintext.extend_from_slice(&memo_padded);
 
-    let (ct_v, ss_v): (ml_kem_768::Ciphertext, _) = ek_v.encapsulate_deterministic(&view_m);
-    let key = hash(ss_v.as_slice());
+    let (ct_v, ss_v) = ek_v.encapsulate_deterministic(view_ephemeral);
+    let key = hash(&ss_v);
     let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
     let nonce = derive_note_aead_nonce(&key, &plaintext);
     let encrypted_data = cipher
@@ -1658,9 +1619,9 @@ pub fn encrypt_note_deterministic(
         .unwrap();
 
     EncryptedNote {
-        ct_d: ct_d.to_vec(),
+        ct_d,
         tag,
-        ct_v: ct_v.to_vec(),
+        ct_v,
         nonce: nonce.to_vec(),
         encrypted_data,
         outgoing_ct: empty_outgoing_recovery_ct(),
@@ -1668,20 +1629,17 @@ pub fn encrypt_note_deterministic(
 }
 
 pub fn detect(enc: &EncryptedNote, dk_d: &Dk) -> bool {
-    let Ok(ct) = ml_kem_768::Ciphertext::try_from(enc.ct_d.as_slice()) else {
+    // FrodoKEM uses implicit rejection: every correctly sized ciphertext
+    // decapsulates, so only a length mismatch fails here.
+    let Some(ss) = dk_d.decapsulate(&enc.ct_d) else {
         return false;
     };
-    // For correctly-sized ciphertexts the ml-kem API's decapsulation path is infallible.
-    let ss = dk_d.try_decapsulate(&ct).unwrap();
-    let tag_hash = hash(ss.as_slice());
-    let computed = u16::from_le_bytes([tag_hash[0], tag_hash[1]]) & ((1 << DETECT_K) - 1);
-    ct_eq_u16(computed, enc.tag)
+    ct_eq_u16(detect_tag_from_secret(&ss), enc.tag)
 }
 
 pub fn decrypt_memo(enc: &EncryptedNote, dk_v: &Dk) -> Option<(u64, F, Vec<u8>)> {
-    let ct = ml_kem_768::Ciphertext::try_from(enc.ct_v.as_slice()).ok()?;
-    let ss = dk_v.try_decapsulate(&ct).ok()?;
-    let key = hash(ss.as_slice());
+    let ss = dk_v.decapsulate(&enc.ct_v)?;
+    let key = hash(&ss);
     let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
     let pt = cipher
         .decrypt(
@@ -3279,7 +3237,6 @@ pub fn apply_unshield<S: LedgerState>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ml_kem::KeyExport;
     use proptest::prelude::*;
     use serde::{Deserialize, Serialize};
     use std::sync::OnceLock;
@@ -3419,12 +3376,7 @@ mod tests {
     }
 
     fn load_ek(bytes: &[u8]) -> Ek {
-        Ek::new(
-            bytes
-                .try_into()
-                .expect("fixed-size encapsulation key bytes"),
-        )
-        .expect("valid ML-KEM encapsulation key")
+        Ek::from_bytes(bytes).expect("valid FrodoKEM encapsulation key")
     }
 
     fn deterministic_note(
@@ -7611,9 +7563,9 @@ mod tests {
     #[test]
     fn test_prepared_shield_pool_debits_for_tez_and_fa2() {
         let dummy_enc = EncryptedNote {
-            ct_d: vec![0; ML_KEM768_CIPHERTEXT_BYTES],
+            ct_d: vec![0; KEM_CIPHERTEXT_BYTES],
             tag: 0,
-            ct_v: vec![0; ML_KEM768_CIPHERTEXT_BYTES],
+            ct_v: vec![0; KEM_CIPHERTEXT_BYTES],
             nonce: vec![0; NOTE_AEAD_NONCE_BYTES],
             encrypted_data: vec![0; ENCRYPTED_NOTE_BYTES],
             outgoing_ct: vec![0; OUTGOING_RECOVERY_CT_BYTES],

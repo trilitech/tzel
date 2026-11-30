@@ -2256,7 +2256,6 @@ mod wasm_host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ml_kem::{ml_kem_768, KeyExport};
     use std::collections::{HashMap, VecDeque};
     use tezos_data_encoding_05::nom::NomReader as _;
     use tezos_smart_rollup_encoding::{
@@ -2765,7 +2764,7 @@ mod tests {
         let pointer = KernelDalPayloadPointer {
             kind: KernelDalPayloadKind::Shield,
             chunks: vec![install_mock_dal_payload(
-                &mut host, 101, 4, 64, 8192, &payload,
+                &mut host, 101, 4, 4096, 131072, &payload,
             )],
             payload_len: payload.len() as u64,
             payload_hash: bad_hash,
@@ -4665,14 +4664,8 @@ mod tests {
         rseed: F,
         memo: &[u8],
     ) -> EncryptedNote {
-        let ek_v = ml_kem_768::EncapsulationKey::new(
-            address.ek_v.as_slice().try_into().expect("ek_v size"),
-        )
-        .expect("valid ek_v");
-        let ek_d = ml_kem_768::EncapsulationKey::new(
-            address.ek_d.as_slice().try_into().expect("ek_d size"),
-        )
-        .expect("valid ek_d");
+        let ek_v = tzel_core::Ek::from_bytes(&address.ek_v).expect("valid ek_v");
+        let ek_d = tzel_core::Ek::from_bytes(&address.ek_d).expect("valid ek_d");
         encrypt_note_deterministic(
             value,
             &rseed,

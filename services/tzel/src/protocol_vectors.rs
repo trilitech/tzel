@@ -7,12 +7,11 @@ use crate::{
     derive_nk_spend, derive_nk_tag, derive_note_aead_nonce, derive_rcm, hash, hash_merkle,
     hash_two, kem_keygen_from_seed, memo_ct_hash, nullifier, owner_tag, sighash_fold, wots_pk,
     wots_pk_to_leaf, wots_sign, Account, EncryptedNote, NoteMemo, PaymentAddress, ASSET_TEZ,
-    DETECT_K, ENCRYPTED_NOTE_BYTES, F, ML_KEM768_CIPHERTEXT_BYTES, NOTE_AEAD_NONCE_BYTES,
+    DETECT_K, ENCRYPTED_NOTE_BYTES, F, KEM_CIPHERTEXT_BYTES, NOTE_AEAD_NONCE_BYTES,
     OUTGOING_RECOVERY_CT_BYTES, ZERO,
 };
 use blake2s_simd::Params;
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
-use ml_kem::{kem::TryDecapsulate, KeyExport};
 use serde_json::{json, Value};
 
 const MASTER_SK_INT: u64 = 12_345;
@@ -58,7 +57,7 @@ fn memo_text(s: &str) -> Vec<u8> {
 }
 
 fn encrypt_with_shared_secret(
-    ss_v_raw: &[u8; 32],
+    ss_v_raw: &[u8],
     v: u64,
     rseed: &F,
     memo: &[u8],
@@ -173,16 +172,14 @@ fn wire_fixture_payment_address() -> PaymentAddress {
         auth_root: felt_of_u64(2),
         auth_pub_seed: felt_of_u64(3),
         nk_tag: felt_of_u64(4),
-        ek_v: vec![0xA5; crate::canonical_wire::ML_KEM768_ENCAPSULATION_KEY_BYTES],
-        ek_d: vec![0x5A; crate::canonical_wire::ML_KEM768_ENCAPSULATION_KEY_BYTES],
+        ek_v: vec![0xA5; crate::canonical_wire::KEM_ENCAPSULATION_KEY_BYTES],
+        ek_d: vec![0x5A; crate::canonical_wire::KEM_ENCAPSULATION_KEY_BYTES],
     }
 }
 
 fn deterministic_wire_note() -> EncryptedNote {
-    let ct_d: Vec<u8> = (0..ML_KEM768_CIPHERTEXT_BYTES)
-        .map(|i| (i % 256) as u8)
-        .collect();
-    let ct_v: Vec<u8> = (0..ML_KEM768_CIPHERTEXT_BYTES)
+    let ct_d: Vec<u8> = (0..KEM_CIPHERTEXT_BYTES).map(|i| (i % 256) as u8).collect();
+    let ct_v: Vec<u8> = (0..KEM_CIPHERTEXT_BYTES)
         .map(|i| ((i + 50) % 256) as u8)
         .collect();
     let encrypted_data: Vec<u8> = (0..ENCRYPTED_NOTE_BYTES)
@@ -271,7 +268,7 @@ pub fn generate_protocol_v1_value() -> Value {
             .collect(),
     );
 
-    let mlkem_seeds = Value::Array(
+    let kem_seeds = Value::Array(
         [0u32, 1]
             .into_iter()
             .flat_map(|j| {
@@ -295,7 +292,7 @@ pub fn generate_protocol_v1_value() -> Value {
             .collect(),
     );
 
-    let mlkem_keygen = Value::Array(
+    let kem_keygen = Value::Array(
         [0u32, 1]
             .into_iter()
             .map(|j| {
@@ -319,17 +316,16 @@ pub fn generate_protocol_v1_value() -> Value {
     let (ek_v_j0, dk_v_j0) = kem_keygen_from_seed(&view_seed_j0);
     let (ek_d_j0, _dk_d_j0) = kem_keygen_from_seed(&detect_seed_j0);
 
-    let mlkem_encaps_derand = {
+    let kem_encaps_derand = {
         let cases: [[u8; 32]; 3] = [[0u8; 32], [0xffu8; 32], raw_blake2s(b"encaps-coins", None)];
         Value::Array(
             cases
                 .into_iter()
                 .enumerate()
                 .map(|(case, coins)| {
-                    let coins_arr = ml_kem::array::Array::from(coins);
-                    let (ct, ss) = ek_v_j0.encapsulate_deterministic(&coins_arr);
-                    let ss_check = dk_v_j0.try_decapsulate(&ct).unwrap();
-                    assert_eq!(ss.as_slice(), ss_check.as_slice());
+                    let (ct, ss) = ek_v_j0.encapsulate_deterministic(&coins);
+                    let ss_check = dk_v_j0.decapsulate(&ct).unwrap();
+                    assert_eq!(ss, ss_check);
                     json!({
                         "case": case,
                         "ek": hex_bytes(ek_v_j0.to_bytes()),
@@ -398,10 +394,8 @@ pub fn generate_protocol_v1_value() -> Value {
     };
 
     let memo_ct_hash_value = {
-        let ct_d: Vec<u8> = (0..ML_KEM768_CIPHERTEXT_BYTES)
-            .map(|i| (i % 256) as u8)
-            .collect();
-        let ct_v: Vec<u8> = (0..ML_KEM768_CIPHERTEXT_BYTES)
+        let ct_d: Vec<u8> = (0..KEM_CIPHERTEXT_BYTES).map(|i| (i % 256) as u8).collect();
+        let ct_v: Vec<u8> = (0..KEM_CIPHERTEXT_BYTES)
             .map(|i| ((i + 100) % 256) as u8)
             .collect();
         let encrypted_data: Vec<u8> = (0..ENCRYPTED_NOTE_BYTES)
@@ -429,13 +423,12 @@ pub fn generate_protocol_v1_value() -> Value {
     let cross_impl_encrypt = {
         let coins_v = raw_blake2s(b"view-encaps-coins", None);
         let coins_d = raw_blake2s(b"detect-encaps-coins", None);
-        let (ct_v, ss_v) = ek_v_j0.encapsulate_deterministic(&ml_kem::array::Array::from(coins_v));
-        let (ct_d, ss_d) = ek_d_j0.encapsulate_deterministic(&ml_kem::array::Array::from(coins_d));
+        let (ct_v, ss_v) = ek_v_j0.encapsulate_deterministic(&coins_v);
+        let (ct_d, ss_d) = ek_d_j0.encapsulate_deterministic(&coins_d);
         let v = 42_000u64;
         let rseed = felt_of_u64(777);
         let memo = memo_text("cross-impl test");
-        let (nonce, encrypted_data) =
-            encrypt_with_shared_secret(ss_v.as_slice().try_into().unwrap(), v, &rseed, &memo);
+        let (nonce, encrypted_data) = encrypt_with_shared_secret(&ss_v, v, &rseed, &memo);
         let enc = EncryptedNote {
             ct_d: ct_d.to_vec(),
             tag: detection_tag_from_ss(ss_d.as_slice()),
@@ -623,9 +616,9 @@ pub fn generate_protocol_v1_value() -> Value {
         "blake2s": blake2s,
         "key_hierarchy": key_hierarchy,
         "addresses": addresses,
-        "mlkem_seeds": mlkem_seeds,
-        "mlkem_keygen": mlkem_keygen,
-        "mlkem_encaps_derand": mlkem_encaps_derand,
+        "kem_seeds": kem_seeds,
+        "kem_keygen": kem_keygen,
+        "kem_encaps_derand": kem_encaps_derand,
         "chacha20": chacha20,
         "detection_tags": detection_tags,
         "memo_ct_hash": memo_ct_hash_value,
@@ -662,9 +655,9 @@ mod tests {
             "blake2s",
             "key_hierarchy",
             "addresses",
-            "mlkem_seeds",
-            "mlkem_keygen",
-            "mlkem_encaps_derand",
+            "kem_seeds",
+            "kem_keygen",
+            "kem_encaps_derand",
             "chacha20",
             "detection_tags",
             "memo_ct_hash",
@@ -685,37 +678,34 @@ mod tests {
             Value::String(hex_felt(&felt_of_u64(MASTER_SK_INT)))
         );
         assert_eq!(generated["addresses"].as_array().unwrap().len(), 3);
-        assert_eq!(generated["mlkem_seeds"].as_array().unwrap().len(), 4);
-        assert_eq!(generated["mlkem_keygen"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            generated["mlkem_encaps_derand"].as_array().unwrap().len(),
-            3
-        );
+        assert_eq!(generated["kem_seeds"].as_array().unwrap().len(), 4);
+        assert_eq!(generated["kem_keygen"].as_array().unwrap().len(), 2);
+        assert_eq!(generated["kem_encaps_derand"].as_array().unwrap().len(), 3);
         assert_eq!(generated["wots"].as_array().unwrap().len(), 3);
 
         assert_eq!(
-            generated["mlkem_keygen"][0]["view_seed"],
-            generated["mlkem_seeds"][0]["seed"]
+            generated["kem_keygen"][0]["view_seed"],
+            generated["kem_seeds"][0]["seed"]
         );
         assert_eq!(
-            generated["mlkem_keygen"][0]["detect_seed"],
-            generated["mlkem_seeds"][1]["seed"]
+            generated["kem_keygen"][0]["detect_seed"],
+            generated["kem_seeds"][1]["seed"]
         );
         assert_eq!(
             generated["cross_impl_encrypt"]["view_seed"],
-            generated["mlkem_keygen"][0]["view_seed"]
+            generated["kem_keygen"][0]["view_seed"]
         );
         assert_eq!(
             generated["cross_impl_encrypt"]["detect_seed"],
-            generated["mlkem_keygen"][0]["detect_seed"]
+            generated["kem_keygen"][0]["detect_seed"]
         );
         assert_eq!(
             generated["cross_impl_encrypt"]["ek_v"],
-            generated["mlkem_keygen"][0]["ek_v"]
+            generated["kem_keygen"][0]["ek_v"]
         );
         assert_eq!(
             generated["cross_impl_encrypt"]["ek_d"],
-            generated["mlkem_keygen"][0]["ek_d"]
+            generated["kem_keygen"][0]["ek_d"]
         );
     }
 

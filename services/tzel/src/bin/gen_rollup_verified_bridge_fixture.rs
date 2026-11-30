@@ -21,7 +21,6 @@
 //! The binary builds the `reprove` prover via the `apps/prover` workspace if
 //! it isn't already present, then writes the fixture JSON in place.
 
-use ml_kem::{ml_kem_768, KeyExport};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -839,10 +838,8 @@ fn deterministic_note(
     detect_seed: u8,
     view_seed: u8,
 ) -> Result<EncryptedNote, String> {
-    let ek_v = ml_kem_768::EncapsulationKey::new(address.ek_v.as_slice().try_into().unwrap())
-        .map_err(|_| "invalid ek_v".to_string())?;
-    let ek_d = ml_kem_768::EncapsulationKey::new(address.ek_d.as_slice().try_into().unwrap())
-        .map_err(|_| "invalid ek_d".to_string())?;
+    let ek_v = Ek::from_bytes(&address.ek_v).map_err(|e| format!("invalid ek_v: {e}"))?;
+    let ek_d = Ek::from_bytes(&address.ek_d).map_err(|e| format!("invalid ek_d: {e}"))?;
     Ok(encrypt_note_deterministic(
         value,
         rseed,

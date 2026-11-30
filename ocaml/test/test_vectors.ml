@@ -7,9 +7,9 @@
    - BLAKE2s with the active protocol personalizations
    - Full key hierarchy from master_sk
    - Per-address: d_j, nk_spend, nk_tag, auth_root/auth_pub_seed (depth-16 XMSS tree), owner_tag
-   - ML-KEM 64-byte seed derivation
-   - ML-KEM keygen_det: ek and dk bytes from seed (FIPS 203 deterministic)
-   - ML-KEM encaps_derand: ss and ct from (ek, coins) (deterministic given coins)
+   - KEM 64-byte seed derivation
+   - KEM keygen_det: ek and dk bytes from seed (FIPS 203 deterministic)
+   - KEM encaps_derand: ss and ct from (ek, coins) (deterministic given coins)
    - ChaCha20-Poly1305 encryption (deterministic given key/nonce/plaintext)
    - Detection tag computation
    - memo_ct_hash (H_memo over encrypted note fields)
@@ -22,7 +22,7 @@
    - Cross-implementation encrypt: full pipeline with derand encaps
 
    NOT testable via static vectors (malleable/randomized):
-   - ML-KEM randomized encaps (different each run by design)
+   - KEM randomized encaps (different each run by design)
    - STARK proofs (verified via verify_proof, not byte comparison)
    - Any operation that uses /dev/urandom internally
 
@@ -109,45 +109,45 @@ let test_address_vectors json =
     check_hex (prefix ^ ".owner_tag") (json_string (json_field "owner_tag" v)) owner_tag
   ) addrs
 
-(* ── ML-KEM seed derivation ── *)
+(* ── KEM seed derivation ── *)
 
-let test_mlkem_seed_vectors json =
-  let seeds = json_list (json_field "mlkem_seeds" json) in
+let test_kem_seed_vectors json =
+  let seeds = json_list (json_field "kem_seeds" json) in
   List.iteri (fun i v ->
     let kind = json_string (json_field "kind" v) in
     let root = felt_of_hex (json_string (json_field "root" v)) in
     let j = json_int (json_field "j" v) in
     let expected = json_string (json_field "seed" v) in
     let actual = match kind with
-      | "view" -> Tzel.Mlkem.derive_view_seed root j
-      | "detect" -> Tzel.Mlkem.derive_detect_seed root j
-      | _ -> failwith ("unknown mlkem seed kind: " ^ kind) in
-    check_hex (Printf.sprintf "mlkem_seed[%d]" i) expected actual
+      | "view" -> Tzel.Kem.derive_view_seed root j
+      | "detect" -> Tzel.Kem.derive_detect_seed root j
+      | _ -> failwith ("unknown kem seed kind: " ^ kind) in
+    check_hex (Printf.sprintf "kem_seed[%d]" i) expected actual
   ) seeds
 
-(* ── ML-KEM deterministic keygen ── *)
+(* ── KEM deterministic keygen ── *)
 
-let test_mlkem_keygen_vectors json =
-  let vectors = json_list (json_field "mlkem_keygen" json) in
+let test_kem_keygen_vectors json =
+  let vectors = json_list (json_field "kem_keygen" json) in
   List.iteri (fun i v ->
-    let prefix = Printf.sprintf "mlkem_keygen[%d]" i in
+    let prefix = Printf.sprintf "kem_keygen[%d]" i in
     let view_seed = bytes_of_hex (json_string (json_field "view_seed" v)) in
-    let (ek_v, _dk_v) = Tzel.Mlkem.keygen_det view_seed in
+    let (ek_v, _dk_v) = Tzel.Kem.keygen_det view_seed in
     check_hex (prefix ^ ".ek_v") (json_string (json_field "ek_v" v)) ek_v;
     let detect_seed = bytes_of_hex (json_string (json_field "detect_seed" v)) in
-    let (ek_d, _dk_d) = Tzel.Mlkem.keygen_det detect_seed in
+    let (ek_d, _dk_d) = Tzel.Kem.keygen_det detect_seed in
     check_hex (prefix ^ ".ek_d") (json_string (json_field "ek_d" v)) ek_d
   ) vectors
 
-(* ── ML-KEM deterministic encaps ── *)
+(* ── KEM deterministic encaps ── *)
 
-let test_mlkem_encaps_derand_vectors json =
-  let vectors = json_list (json_field "mlkem_encaps_derand" json) in
+let test_kem_encaps_derand_vectors json =
+  let vectors = json_list (json_field "kem_encaps_derand" json) in
   List.iteri (fun i v ->
-    let prefix = Printf.sprintf "mlkem_encaps[%d]" i in
+    let prefix = Printf.sprintf "kem_encaps[%d]" i in
     let ek = bytes_of_hex (json_string (json_field "ek" v)) in
     let coins = bytes_of_hex (json_string (json_field "coins" v)) in
-    let (ss, ct) = Tzel.Mlkem.encaps_derand ek coins in
+    let (ss, ct) = Tzel.Kem.encaps_derand ek coins in
     check_hex (prefix ^ ".ss") (json_string (json_field "ss" v)) ss;
     check_hex (prefix ^ ".ct") (json_string (json_field "ct" v)) ct
   ) vectors
@@ -202,10 +202,10 @@ let test_cross_impl_encrypt_vectors json =
   let ek_d = bytes_of_hex (json_string (json_field "ek_d" v)) in
   let coins_v = bytes_of_hex (json_string (json_field "coins_v" v)) in
   let coins_d = bytes_of_hex (json_string (json_field "coins_d" v)) in
-  let (ss_v, ct_v) = Tzel.Mlkem.encaps_derand ek_v coins_v in
+  let (ss_v, ct_v) = Tzel.Kem.encaps_derand ek_v coins_v in
   check_hex "ss_v" (json_string (json_field "ss_v" v)) ss_v;
   check_hex "ct_v" (json_string (json_field "ct_v" v)) ct_v;
-  let (ss_d, ct_d) = Tzel.Mlkem.encaps_derand ek_d coins_d in
+  let (ss_d, ct_d) = Tzel.Kem.encaps_derand ek_d coins_d in
   check_hex "ss_d" (json_string (json_field "ss_d" v)) ss_d;
   check_hex "ct_d" (json_string (json_field "ct_d" v)) ct_d;
   let value = Int64.of_string (json_string (json_field "v" v)) in
@@ -329,9 +329,9 @@ let test_wire_encoding_vectors json =
   check_hex "payment_address" expected_pa (Tzel.Encoding.encode_payment_address pa_wire);
   (* For enc/pn/nm, use the same deterministic pattern *)
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.init 1088 (fun i -> Char.chr (i mod 256));
+    ct_d = Bytes.init Tzel.Encoding.kem_ct_size (fun i -> Char.chr (i mod 256));
     tag = 42;
-    ct_v = Bytes.init 1088 (fun i -> Char.chr ((i + 50) mod 256));
+    ct_v = Bytes.init Tzel.Encoding.kem_ct_size (fun i -> Char.chr ((i + 50) mod 256));
     nonce = Bytes.make 12 '\xAA';
     encrypted_data = Bytes.init 1080 (fun i -> Char.chr ((i + 100) mod 256));
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\xBB';
@@ -370,9 +370,9 @@ let () =
     "blake2s",          [ run "vectors" test_blake2s_vectors ];
     "key_hierarchy",    [ run "vectors" test_key_hierarchy_vectors ];
     "addresses",        [ run "vectors" test_address_vectors ];
-    "mlkem_seeds",      [ run "vectors" test_mlkem_seed_vectors ];
-    "mlkem_keygen",     [ run "vectors" test_mlkem_keygen_vectors ];
-    "mlkem_encaps",     [ run "vectors" test_mlkem_encaps_derand_vectors ];
+    "kem_seeds",      [ run "vectors" test_kem_seed_vectors ];
+    "kem_keygen",     [ run "vectors" test_kem_keygen_vectors ];
+    "kem_encaps",     [ run "vectors" test_kem_encaps_derand_vectors ];
     "chacha20",         [ run "vectors" test_chacha20_vectors ];
     "detection_tags",   [ run "vectors" test_detection_tag_vectors ];
     "memo_ct_hash",     [ run "vectors" test_memo_ct_hash_vectors ];

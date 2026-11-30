@@ -19,13 +19,6 @@ cd ocaml
 opam exec -- dune exec test/test_vectors.exe
 ```
 
-If you need to rebuild the checked-in `vendor/mlkem-native/test/build/libmlkem768.a`
-archive locally, run:
-
-```
-make -C vendor/mlkem-native test/build/libmlkem768.a
-```
-
 ## What's covered
 
 Each vector uses deterministic inputs (fixed master_sk, rseed, etc.) so both
@@ -36,7 +29,7 @@ implementations must produce byte-identical outputs.
 | blake2s               | raw bytes, personalization           | 32-byte hash               |
 | key hierarchy         | master_sk                            | nk, ask_base, dsk, view/detect roots |
 | per-address keys      | master_sk, j                         | d_j, nk_spend, nk_tag, auth_root, auth_pub_seed, owner_tag |
-| ML-KEM seeds          | view_root/detect_root, j             | 64-byte seeds              |
+| KEM seeds             | view_root/detect_root, j             | 88-byte FrodoKEM keygen seeds |
 | XMSS/WOTS+ keygen     | ask_j, auth_pub_seed, key_idx        | per-key seed, leaf         |
 | XMSS/WOTS+ sign/verify| ask_j, auth_pub_seed, key_idx, sighash | signature values         |
 | Merkle tree           | leaf list                            | root                       |

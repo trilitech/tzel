@@ -105,7 +105,7 @@ jobs:
           build-args: |
             TZEL_REVISION=${{ github.sha }}
             TZEL_BUILD_TIMESTAMP=${{ steps.tags.outputs.timestamp }}
-          # GHA cache keeps the leanVM + ML-KEM + WOTS+ dep graph hot
+          # GHA cache keeps the leanVM + FrodoKEM + WOTS+ dep graph hot
           # across runs — cold build is ~5-10 min; warm builds reuse
           # ~everything.
           cache-from: type=gha,scope=tzel-binaries

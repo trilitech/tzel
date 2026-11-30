@@ -5,7 +5,6 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
-use ml_kem::KeyExport;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::Write;
@@ -2324,24 +2323,8 @@ mod tests {
     }
 
     fn sample_fee_note(policy: &OperatorDalFeePolicy, rseed: F) -> (EncryptedNote, F) {
-        let ek_v = tzel_core::Ek::new(
-            policy
-                .address
-                .ek_v
-                .as_slice()
-                .try_into()
-                .expect("fixed ek_v length"),
-        )
-        .expect("valid ek_v");
-        let ek_d = tzel_core::Ek::new(
-            policy
-                .address
-                .ek_d
-                .as_slice()
-                .try_into()
-                .expect("fixed ek_d length"),
-        )
-        .expect("valid ek_d");
+        let ek_v = tzel_core::Ek::from_bytes(&policy.address.ek_v).expect("valid ek_v");
+        let ek_d = tzel_core::Ek::from_bytes(&policy.address.ek_d).expect("valid ek_d");
         let enc = tzel_core::encrypt_note_deterministic(
             policy.amount,
             &rseed,
@@ -2609,9 +2592,38 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming().take(routes.len().max(32)) {
                 let mut stream = stream.unwrap();
+                // Drain the whole request (headers + Content-Length body)
+                // before replying: closing early on a large POST (e.g. a
+                // multi-KB DAL slot) makes the client see a connection reset.
+                let mut raw = Vec::new();
                 let mut buffer = [0u8; 4096];
-                let read = stream.read(&mut buffer).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buffer[..read]);
+                let mut expected_total = None;
+                loop {
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buffer[..read]);
+                    if expected_total.is_none() {
+                        if let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&raw[..header_end]);
+                            let content_length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(header_end + 4 + content_length);
+                        }
+                    }
+                    if expected_total.is_some_and(|total| raw.len() >= total) {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&raw);
                 let path = request
                     .lines()
                     .next()
@@ -2711,7 +2723,8 @@ mod tests {
                 "/protocol_parameters".into(),
                 (
                     200,
-                    "{\"number_of_slots\":32,\"cryptobox_parameters\":{\"slot_size\":8192}}".into(),
+                    "{\"number_of_slots\":32,\"cryptobox_parameters\":{\"slot_size\":131072}}"
+                        .into(),
                 ),
             ),
             (

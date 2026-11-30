@@ -1,5 +1,4 @@
 use clap::{Parser, Subcommand};
-use ml_kem::KeyExport;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -3595,14 +3594,8 @@ fn build_output_note_inner(
 ) -> Result<PreparedOutputNote, String> {
     let rseed = random_felt();
     let rcm = derive_rcm(&rseed);
-    let ek_v = ml_kem::ml_kem_768::EncapsulationKey::new(
-        address.ek_v.as_slice().try_into().map_err(|_| "bad ek_v")?,
-    )
-    .map_err(|_| "invalid ek_v")?;
-    let ek_d = ml_kem::ml_kem_768::EncapsulationKey::new(
-        address.ek_d.as_slice().try_into().map_err(|_| "bad ek_d")?,
-    )
-    .map_err(|_| "invalid ek_d")?;
+    let ek_v = Ek::from_bytes(&address.ek_v).map_err(|e| format!("invalid ek_v: {e}"))?;
+    let ek_d = Ek::from_bytes(&address.ek_d).map_err(|e| format!("invalid ek_d: {e}"))?;
     let otag = owner_tag(&address.auth_root, &address.auth_pub_seed, &address.nk_tag);
     let cm = commit(&address.d_j, value, asset_id, &rcm, &otag);
     let mut enc = encrypt_note(value, &rseed, memo, &ek_v, &ek_d);
@@ -5940,7 +5933,7 @@ fn apply_scan_feed(
     let mut known_notes: std::collections::HashSet<(usize, F)> =
         w.notes.iter().map(|n| (n.index, n.cm)).collect();
 
-    // ML-KEM-768 trial-decrypt is ~125 µs per attempt × |addresses| per memo,
+    // FrodoKEM-976 trial-decrypt is ~5-6 ms per attempt × |addresses| per memo,
     // and the loop is embarrassingly parallel: `try_recover_note` only reads
     // `&self`, the `master_sk` and address list don't change inside this
     // call, and recovered `Note` values are independent. We hand the
@@ -6046,7 +6039,7 @@ fn apply_scan_feed_recover_batch(
     // audit — see the cumulative-known-cm rationale in `apply_scan_feed`.
     seen_cms.extend(feed.notes.iter().map(|nm| nm.cm));
 
-    // ML-KEM-768 trial-decrypt is ~125 µs per attempt × |addresses| per
+    // FrodoKEM-976 trial-decrypt is ~5-6 ms per attempt × |addresses| per
     // memo. `try_recover_note` only reads `&self` on the wallet; the
     // master_sk and address list don't change inside this call; recovered
     // notes are independent. Hand the per-memo recovery off to rayon's
@@ -8177,8 +8170,8 @@ mod tests {
 
         let new_rseed = felt_tag(b"wallet-scan-new");
         let new_nm = note_memo_for_wallet_address(&w, 0, 25, new_rseed, Some(b"fresh"));
-        let (alien_ek_v, _) = kem_keygen_from_seed(&[0x55; 64]);
-        let (alien_ek_d, _) = kem_keygen_from_seed(&[0x77; 64]);
+        let (alien_ek_v, _) = kem_keygen_from_seed(&[0x55; KEM_KEYGEN_SEED_BYTES]);
+        let (alien_ek_d, _) = kem_keygen_from_seed(&[0x77; KEM_KEYGEN_SEED_BYTES]);
         let alien_nm = NoteMemo {
             index: 0,
             cm: felt_tag(b"wallet-scan-alien-cm"),
@@ -8299,8 +8292,8 @@ mod tests {
                 100_000,
                 &felt_tag(b"prune-alien-rseed"),
                 None,
-                &kem_keygen_from_seed(&[0xAA; 64]).0,
-                &kem_keygen_from_seed(&[0xBB; 64]).0,
+                &kem_keygen_from_seed(&[0xAA; KEM_KEYGEN_SEED_BYTES]).0,
+                &kem_keygen_from_seed(&[0xBB; KEM_KEYGEN_SEED_BYTES]).0,
             ),
         };
         let summary = apply_scan_feed(
@@ -8542,8 +8535,8 @@ mod tests {
                 100,
                 &felt_tag(b"keep-alien-rseed"),
                 None,
-                &kem_keygen_from_seed(&[0xAA; 64]).0,
-                &kem_keygen_from_seed(&[0xBB; 64]).0,
+                &kem_keygen_from_seed(&[0xAA; KEM_KEYGEN_SEED_BYTES]).0,
+                &kem_keygen_from_seed(&[0xBB; KEM_KEYGEN_SEED_BYTES]).0,
             ),
         };
         let summary = apply_scan_feed(
@@ -8602,8 +8595,8 @@ mod tests {
                 100_000,
                 &felt_tag(b"multi-stage-rseed1"),
                 None,
-                &kem_keygen_from_seed(&[0xAA; 64]).0,
-                &kem_keygen_from_seed(&[0xBB; 64]).0,
+                &kem_keygen_from_seed(&[0xAA; KEM_KEYGEN_SEED_BYTES]).0,
+                &kem_keygen_from_seed(&[0xBB; KEM_KEYGEN_SEED_BYTES]).0,
             ),
         };
         let summary = apply_scan_feed(
@@ -8642,8 +8635,8 @@ mod tests {
                 80_000,
                 &felt_tag(b"multi-stage-rseed2"),
                 None,
-                &kem_keygen_from_seed(&[0xCC; 64]).0,
-                &kem_keygen_from_seed(&[0xDD; 64]).0,
+                &kem_keygen_from_seed(&[0xCC; KEM_KEYGEN_SEED_BYTES]).0,
+                &kem_keygen_from_seed(&[0xDD; KEM_KEYGEN_SEED_BYTES]).0,
             ),
         };
         let summary = apply_scan_feed(
@@ -10103,7 +10096,7 @@ fn cmd_bridge_deposit(
 /// after a full drain (best-effort delete) and the wallet treats
 /// that as absent. That's fine — funds in a drained pool are
 /// already in the recipient note, recoverable through `sync` via
-/// the ML-KEM detection key. Only currently-funded pools matter
+/// the FrodoKEM detection key. Only currently-funded pools matter
 /// here.
 fn cmd_recover_deposits(
     path: &str,

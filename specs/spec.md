@@ -11,7 +11,7 @@ A UTXO-based private transaction system with:
 - **Merkle commitment tree** for note storage
 - **Nullifiers** for double-spend prevention
 - **Two-level recursive STARKs** (Cairo AIR + Stwo circuit reprover) with ZK blinding
-- **Post-quantum cryptography**: BLAKE2s hashing, ML-KEM-768 for memos/detection, WOTS+ (w=4) for spend authorization verified inside the STARK, STARKs for proofs. No elliptic curves.
+- **Post-quantum cryptography**: BLAKE2s hashing, FrodoKEM-976-SHAKE for memos/detection, WOTS+ (w=4) for spend authorization verified inside the STARK, STARKs for proofs. No elliptic curves.
 - **Delegated proving**: untrusted provers generate the STARK proof; the WOTS+ signature is included in the witness and verified inside the STARK, so the proof itself proves spend authorization
 - **Unlinkable spend authorization**: each spend uses a fresh one-time WOTS+ key from a Merkle tree of WOTS+ public keys. The tree root stays private inside the STARK, so on-chain outputs cannot be linked back to the spender's address.
 - **Penumbra-inspired key hierarchy**: spending and address material in separate branches
@@ -42,12 +42,12 @@ master_sk
 ├── incoming_seed = H(TAG_INCOMING, master_sk)
 │   ├── dsk         = H(TAG_DSK, incoming_seed)     — diversifier derivation key
 │   │   └── d_j     = H(dsk, j)                   — diversified address index
-│   ├── view_root   = H(TAG_VIEW, incoming_seed)    — root for per-address ML-KEM viewing keys
+│   ├── view_root   = H(TAG_VIEW, incoming_seed)    — root for per-address FrodoKEM viewing keys
 │   │   └── seed_v_j = KDF_view(view_root, j)     — exact KDF defined below
-│   │       └── (ek_v_j, dk_v_j) = ML-KEM-768.KeyGenDet(seed_v_j)
+│   │       └── (ek_v_j, dk_v_j) = FrodoKEM-976.KeyGen(randomness = seed_v_j)
 │   └── detect_root = H(TAG_DETECT, view_root)      — root for per-address detection keys
 │       └── seed_d_j = KDF_detect(detect_root, j) — exact KDF defined below
-│           └── (ek_d_j, dk_d_j) = ML-KEM-768.KeyGenDet(seed_d_j)
+│           └── (ek_d_j, dk_d_j) = FrodoKEM-976.KeyGen(randomness = seed_d_j)
 │
 └── outgoing_seed = H(TAG_OUTGOING, master_sk)       — sender-side recovery key for created outputs
 ```
@@ -56,18 +56,23 @@ master_sk
 
 Outgoing viewing is sender-side only: each output note carries an `outgoing_ct` encrypted to the creator's `outgoing_seed`. This ciphertext recovers enough note metadata for sender accounting and audit of sent outputs, but it does not give incoming viewing capability or spending authority.
 
-Exact deterministic ML-KEM derivation for interoperability:
+Exact deterministic FrodoKEM derivation for interoperability:
+
+The KEM is FrodoKEM-976-SHAKE in its salted (non-ephemeral, ISO) form: encapsulation key 15,632 bytes, decapsulation key 31,296 bytes, ciphertext 15,792 bytes, shared secret 24 bytes. FrodoKEM key generation draws a single 88-byte random string `s (24) || seedSE (48) || z (16)` and encapsulation draws a single 72-byte random string `mu (24) || salt (48)`; TzEL supplies both explicitly.
+
+Let `Expand(prefix, x, n)` be the first `n` bytes of `H(felt_tag(prefix || "1"), x)[0..24) || H(felt_tag(prefix || "2"), x)[0..24) || ...`. Only the first 24 bytes of each hash are used, so every output byte is uniform (the top byte of `H` is masked to 3 bits).
 
 1. Encode address index `j` as `j_felt`: a 32-byte little-endian felt with the low 4 bytes set to `u32_le(j)` and the remaining 28 bytes zero.
 2. `view_root = H(TAG_VIEW, incoming_seed)`
-3. `view_h1 = H(TAG_MLKEM_V, view_root)`
-4. `view_h2 = H(view_h1, j_felt)`
-5. `seed_v_j = view_h2 || H(TAG_MLKEM_V2, view_h2)` (64 bytes total)
-6. `detect_root = H(TAG_DETECT, view_root)`
-7. `detect_h1 = H(TAG_MLKEM_D, detect_root)`
-8. `detect_h2 = H(detect_h1, j_felt)`
-9. `seed_d_j = detect_h2 || H(TAG_MLKEM_D2, detect_h2)` (64 bytes total)
-10. `(ek_v_j, dk_v_j)` and `(ek_d_j, dk_d_j)` are derived deterministically from those 64-byte seeds. Interoperable implementations MUST match the shared vectors in `specs/ocaml_vectors/protocol_v1.json`.
+3. `view_base_j = H(H(TAG_FRODO_V, view_root), j_felt)`
+4. `seed_v_j = Expand("frodo-v", view_base_j, 88)` (tags `TAG_FRODO_V1` … `TAG_FRODO_V4`)
+5. `detect_root = H(TAG_DETECT, view_root)`
+6. `detect_base_j = H(H(TAG_FRODO_D, detect_root), j_felt)`
+7. `seed_d_j = Expand("frodo-d", detect_base_j, 88)` (tags `TAG_FRODO_D1` … `TAG_FRODO_D4`)
+8. `(ek_v_j, dk_v_j)` and `(ek_d_j, dk_d_j)` are FrodoKEM-976-SHAKE key generation with `seed_v_j` / `seed_d_j` as the 88-byte randomness `s || seedSE || z`.
+9. Encapsulation from a 32-byte ephemeral `e` uses `mu || salt = Expand("frodo-e", e, 72)` (tags `TAG_FRODO_E1` … `TAG_FRODO_E3`).
+
+Interoperable implementations MUST match the shared vectors in `specs/ocaml_vectors/protocol_v1.json`.
 
 ### Auth Key Tree
 
@@ -177,12 +182,12 @@ address_j = (d_j, auth_root_j, pub_seed_j, nk_tag_j, ek_v_j, ek_d_j)
 - `auth_root_j` — auth key tree root (32 bytes): bound into the commitment; stays private on-chain
 - `pub_seed_j` — XMSS public seed (32 bytes): part of the address's public spend-auth key, bound into the commitment
 - `nk_tag_j` — nullifier binding tag (32 bytes): binds the commitment to the owner's nullifier key
-- `ek_v_j` — ML-KEM encapsulation key (~1184 bytes): sender encrypts memos with this
-- `ek_d_j` — ML-KEM encapsulation key (~1184 bytes): sender creates detection clues with this
+- `ek_v_j` — FrodoKEM-976 encapsulation key (15,632 bytes): sender encrypts memos with this
+- `ek_d_j` — FrodoKEM-976 encapsulation key (15,632 bytes): sender creates detection clues with this
 
-Multiple addresses can be generated from one account (varying j). Each address has unrelated `d_j` values. ML-KEM ciphertexts are randomized per encapsulation, so there is no deterministic ciphertext linkage between two notes sent to the same address. Stronger recipient unlinkability should be treated as relying on additional key-anonymity assumptions of the chosen KEM.
+Multiple addresses can be generated from one account (varying j). Each address has unrelated `d_j` values. FrodoKEM ciphertexts are randomized per encapsulation, so there is no deterministic ciphertext linkage between two notes sent to the same address. Stronger recipient unlinkability should be treated as relying on additional key-anonymity assumptions of the chosen KEM.
 
-For circuit purposes, `d_j`, `auth_root_j`, and `nk_tag_j` matter. The ML-KEM keys are application-layer.
+For circuit purposes, `d_j`, `auth_root_j`, and `nk_tag_j` matter. The FrodoKEM keys are application-layer.
 
 ## Note Structure
 
@@ -519,16 +524,16 @@ The contract appends commitments to the tree in sequential order (each new commi
 Detection precision `k` is a protocol constant (e.g., k=10). Per note on-chain:
 
 ```
-(ss_d, ct_d)     = ML-KEM.Encaps(ek_d_j)     — encapsulate under detection key
+(ss_d, ct_d)     = FrodoKEM.Encaps(ek_d_j)   — encapsulate under detection key
 tag_u16          = LE16(H(ss_d)[0], H(ss_d)[1]) & ((1 << k) - 1)
 tag              = LE16(tag_u16)             — 2-byte little-endian field on chain
-(ss_v, ct_v)     = ML-KEM.Encaps(ek_v_j)     — encapsulate under viewing key
+(ss_v, ct_v)     = FrodoKEM.Encaps(ek_v_j)   — encapsulate under viewing key
 plaintext        = (v || rseed || memo)
 nonce            = H_mnon(H(ss_v) || plaintext)[0..12)
 encrypted_data   = ChaCha20-Poly1305(key=H(ss_v), nonce, plaintext)
 ```
 
-The detection server (with `dk_d_j`) decapsulates `ct_d`, recomputes `tag_u16`, and compares it to the posted little-endian `tag` field. True matches always succeed. Non-matches succeed with probability 2^(-k) (false positives from ML-KEM's implicit rejection).
+The detection server (with `dk_d_j`) decapsulates `ct_d`, recomputes `tag_u16`, and compares it to the posted little-endian `tag` field. True matches always succeed. Non-matches succeed with probability 2^(-k) (false positives from FrodoKEM's implicit rejection).
 
 ## Outgoing Viewing
 
@@ -541,7 +546,7 @@ outgoing_nonce     = H_ovn(outgoing_key, cm)[0..12)
 outgoing_ct        = ChaCha20-Poly1305(outgoing_key, outgoing_nonce, outgoing_plaintext)
 ```
 
-`role` distinguishes recipient, change, shield, unshield-change, and producer-fee outputs. The ciphertext is bound to `cm`, so copying it to another note does not decrypt under the same outgoing key. It intentionally stores the cryptographic note metadata needed for sender recovery, not the full 1024-byte user memo. Payment addresses are unchanged; recipients still use the incoming ML-KEM viewing path above.
+`role` distinguishes recipient, change, shield, unshield-change, and producer-fee outputs. The ciphertext is bound to `cm`, so copying it to another note does not decrypt under the same outgoing key. It intentionally stores the cryptographic note metadata needed for sender recovery, not the full 1024-byte user memo. Payment addresses are unchanged; recipients still use the incoming FrodoKEM viewing path above.
 
 ## Wallet Note Acceptance
 
@@ -580,14 +585,14 @@ Each output note in a transaction carries the following on-chain data:
 
 ```
 cm              —    32 bytes   note commitment
-ct_d            — 1,088 bytes   ML-KEM-768 detection ciphertext
+ct_d            — 15,792 bytes  FrodoKEM-976 detection ciphertext
 tag             —     2 bytes   little-endian `u16`; low k bits are the detection tag, high bits are zero
-ct_v            — 1,088 bytes   ML-KEM-768 memo ciphertext
+ct_v            — 15,792 bytes  FrodoKEM-976 memo ciphertext
 nonce           —    12 bytes   derived AEAD nonce `H_mnon(H(ss_v) || plaintext)[0..12)`
 encrypted_data  — 1,080 bytes   ChaCha20-Poly1305(v:8 || rseed:32 || memo:1024) + 16 auth tag
 outgoing_ct     —   185 bytes   ChaCha20-Poly1305(role:1 || v:8 || rseed:32 || d_j:32 || auth_root:32 || pub_seed:32 || nk_tag:32) + 16 auth tag
                 ---------
-                 3,487 bytes per output note (~3.4 KB)
+                32,895 bytes per output note (~32 KB)
 ```
 
 ## Transaction Format
@@ -661,7 +666,7 @@ All hash outputs are BLAKE2s-256 (32 bytes) with the top 5 bits cleared (`output
 
 ### Domain Tag Constants
 
-Quoted labels such as `"spend"` or `"mlkem-v"` are shorthand for fixed felt252 constants. They are **not** UTF-8 strings hashed into felts.
+Quoted labels such as `"spend"` or `"frodo-v"` are shorthand for fixed felt252 constants. They are **not** UTF-8 strings hashed into felts.
 
 The encoding matches the reference Rust implementation's `felt_tag` helper:
 
@@ -684,9 +689,6 @@ Examples:
 | `TAG_VIEW` | `"view"` | `7765697600000000000000000000000000000000000000000000000000000000` |
 | `TAG_DETECT` | `"detect"` | `7463657465640000000000000000000000000000000000000000000000000000` |
 | `TAG_RCM` | `"rcm"` | `6d63720000000000000000000000000000000000000000000000000000000000` |
-| `TAG_MLKEM_V2` | `"mlkem-v2"` | `32762d6d656b6c6d000000000000000000000000000000000000000000000000` |
-| `TAG_MLKEM_D` | `"mlkem-d"` | `642d6d656b6c6d00000000000000000000000000000000000000000000000000` |
-| `TAG_MLKEM_D2` | `"mlkem-d2"` | `32642d6d656b6c6d000000000000000000000000000000000000000000000000` |
 | `TAG_XMSS_SK` | `"xmss-sk"` | `6b732d73736d7800000000000000000000000000000000000000000000000000` |
 | `TAG_XMSS_PS` | `"xmss-ps"` | `73702d73736d7800000000000000000000000000000000000000000000000000` |
 | `TAG_XMSS_CHAIN` | `"xmss-ch"` | `68632d73736d7800000000000000000000000000000000000000000000000000` |
@@ -724,14 +726,14 @@ PaymentAddress := record {
   auth_root: felt252,
   pub_seed:  felt252,
   nk_tag:    felt252,
-  ek_v:      bytes[1184],   // ML-KEM-768 encapsulation key
-  ek_d:      bytes[1184]    // ML-KEM-768 encapsulation key
+  ek_v:      bytes[15632],  // FrodoKEM-976-SHAKE encapsulation key
+  ek_d:      bytes[15632]   // FrodoKEM-976-SHAKE encapsulation key
 }
 
 EncryptedNote := record {
-  ct_d:           bytes[1088],   // ML-KEM-768 ciphertext
+  ct_d:           bytes[15792],  // FrodoKEM-976-SHAKE ciphertext
   tag:            u16le,         // detection tag, little-endian on the wire
-  ct_v:           bytes[1088],   // ML-KEM-768 ciphertext
+  ct_v:           bytes[15792],  // FrodoKEM-976-SHAKE ciphertext
   nonce:          bytes[12],     // derived AEAD nonce
   encrypted_data: bytes[1080],   // ChaCha20-Poly1305 ciphertext+tag
   outgoing_ct:    bytes[185]     // sender-recovery ciphertext+tag
@@ -854,9 +856,9 @@ memo_ct_hash = H_memo(ct_d || tag_le || ct_v || nonce || encrypted_data || outgo
 
 where:
 
-- `ct_d` is the ML-KEM-768 detection ciphertext (1088 bytes)
+- `ct_d` is the FrodoKEM-976 detection ciphertext (15792 bytes)
 - `tag_le` is the 2-byte little-endian encoding of `tag_u16 = LE16(H(ss_d)[0], H(ss_d)[1]) & ((1 << k) - 1)`
-- `ct_v` is the ML-KEM-768 viewing ciphertext (1088 bytes)
+- `ct_v` is the FrodoKEM-976 viewing ciphertext (15792 bytes)
 - `nonce` is the 12-byte derived AEAD nonce
 - `encrypted_data` is the ChaCha20-Poly1305 ciphertext (1080 bytes)
 - `outgoing_ct` is the ChaCha20-Poly1305 sender-recovery ciphertext (185 bytes)

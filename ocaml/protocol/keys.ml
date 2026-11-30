@@ -24,10 +24,10 @@ type address = {
   nk_tag : Felt.t;
   nk_spend : Felt.t;
   ask_j : Felt.t;
-  ek_v : Mlkem.encapsulation_key;
-  dk_v : Mlkem.decapsulation_key;
-  ek_d : Mlkem.encapsulation_key;
-  dk_d : Mlkem.decapsulation_key;
+  ek_v : Kem.encapsulation_key;
+  dk_v : Kem.decapsulation_key;
+  ek_d : Kem.encapsulation_key;
+  dk_d : Kem.decapsulation_key;
 }
 
 type payment_address = {
@@ -35,8 +35,8 @@ type payment_address = {
   pa_auth_root : Felt.t;
   pa_auth_pub_seed : Felt.t;
   pa_nk_tag : Felt.t;
-  pa_ek_v : Mlkem.encapsulation_key;
-  pa_ek_d : Mlkem.encapsulation_key;
+  pa_ek_v : Kem.encapsulation_key;
+  pa_ek_d : Kem.encapsulation_key;
 }
 
 let derive master_sk =
@@ -164,8 +164,8 @@ let derive_address keys j =
   let nk_spend = derive_nk_spend keys d_j in
   let nk_tag = derive_nk_tag nk_spend in
   let auth_root = build_auth_tree ask_j in
-  let (ek_v, dk_v) = Mlkem.derive_view_keypair keys.view_root j in
-  let (ek_d, dk_d) = Mlkem.derive_detect_keypair keys.detect_root j in
+  let (ek_v, dk_v) = Kem.derive_view_keypair keys.view_root j in
+  let (ek_d, dk_d) = Kem.derive_detect_keypair keys.detect_root j in
   { index = j; d_j; auth_root; auth_pub_seed; nk_tag; nk_spend; ask_j;
     ek_v; dk_v; ek_d; dk_d }
 

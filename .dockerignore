@@ -3,7 +3,6 @@ target/
 third_party/leanvm/target/
 third_party/leanvm/programs/tzel/guest/target/
 ocaml/_build/
-ocaml/vendor/mlkem-native/test/build/
 fuzz/target/
 tools/wasm-opscan/target/
 

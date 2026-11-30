@@ -126,7 +126,7 @@ in dev container). What you *can* do:
 
 - **The OCaml workspace builds locally** if you have all opam deps
   (`dune alcotest cstruct ctypes ctypes-foreign hex mirage-crypto
-  yojson digestif`) plus mlkem-native. This is the same setup as
+  yojson digestif`). This is the same setup as
   CI's `unit-tests.yml` ocaml job.
 
 ### CI build (`.github/workflows/coq.yml`)
@@ -136,7 +136,7 @@ in dev container). What you *can* do:
                 Cairo files and compares to coq/MANIFEST.toml.
                 Fails when Cairo changes invalidate a modeled file.
 2. build     — slow (~5–6 min). Sets up OCaml 5.2.0, opam-installs
-                all the things, builds mlkem-native, builds Rocq
+                all the things, builds Rocq
                 theory (which writes tzel_wots.{ml,mli} into
                 coq/Impl/), runs coq/Extracted/build.sh which
                 copies the extraction into ocaml/coq_driver/ and

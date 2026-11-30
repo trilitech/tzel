@@ -712,7 +712,7 @@
       <div class="hero-content">
         <h1>Tezos Encrypted Ledger.<br><span class="gradient-text">Private. Post-quantum. Now.</span></h1>
         <p class="hero-sub">
-          TzEL is an experimental Tezos smart rollup for private, post-quantum transactions. It replaces elliptic-curve cryptography with hashes, ML-KEM, and STARK proofs.
+          TzEL is an experimental Tezos smart rollup for private, post-quantum transactions. It replaces elliptic-curve cryptography with hashes, FrodoKEM, and STARK proofs.
         </p>
         <div class="hero-actions">
           <a href="wallet.html" class="btn btn-primary">Try the wallet</a>
@@ -788,7 +788,7 @@
             </svg>
           </div>
           <div class="stat-value">No elliptic curves</div>
-          <div class="stat-label">The privacy stack uses hashes, ML-KEM, and STARK proofs instead of elliptic-curve cryptography.</div>
+          <div class="stat-label">The privacy stack uses hashes, FrodoKEM, and STARK proofs instead of elliptic-curve cryptography.</div>
         </div>
         <div class="stat">
           <div class="stat-icon" aria-hidden="true">
@@ -857,13 +857,13 @@
       <div class="feature">
         <div>
           <h3>No elliptic curves.<br>Anywhere.</h3>
-          <p>TzEL does not add a post-quantum wrapper around a curve-based privacy system. It removes elliptic curves from the privacy stack entirely: BLAKE2s for hashing, ML-KEM-768 for encryption, hash-based one-time signatures for spend authorization, and STARKs for proofs.</p>
-          <p>Fund safety relies on hash collision resistance and STARK soundness. Note confidentiality relies on ML-KEM (NIST FIPS 203) and authenticated encryption. No component depends on the hardness of discrete log or factoring.</p>
+          <p>TzEL does not add a post-quantum wrapper around a curve-based privacy system. It removes elliptic curves from the privacy stack entirely: BLAKE2s for hashing, FrodoKEM-976 for encryption, hash-based one-time signatures for spend authorization, and STARKs for proofs.</p>
+          <p>Fund safety relies on hash collision resistance and STARK soundness. Note confidentiality relies on FrodoKEM (plain learning with errors) and authenticated encryption. No component depends on the hardness of discrete log or factoring.</p>
         </div>
         <div class="feature-visual">
           <span class="dim">commitment</span>&nbsp; = <span class="hl">BLAKE2s</span>(d, v, rcm, tag)<br>
           <span class="dim">nullifier</span>&nbsp;&nbsp; = <span class="hl">BLAKE2s</span>(nk, cm, pos)<br>
-          <span class="dim">memo</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = <span class="hl">ML-KEM-768</span> + ChaCha20<br>
+          <span class="dim">memo</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = <span class="hl">FrodoKEM-976</span> + ChaCha20<br>
           <span class="dim">spend auth</span> = <span class="hl">hash-based OTS</span> verified in-STARK<br>
           <span class="dim">proof</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = <span class="hl">recursive STARK</span> (Cairo + Stwo)
         </div>

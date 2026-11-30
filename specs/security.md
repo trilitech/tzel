@@ -10,7 +10,7 @@ This document is informative, not normative. The canonical protocol rules and en
 - **Spend authority:** the STARK proves both knowledge of `nk_spend` and a valid WOTS+ signature over the sighash. No external signature verification is required.
 - **On-chain spend unlinkability:** auth leaves, public keys, and spend signatures do not appear in public outputs.
 - **Commitment privacy:** commitments are hiding through `rcm`; nullifiers use separate domains and do not reveal commitments directly.
-- **Post-quantum profile:** the design uses BLAKE2s, ML-KEM-768, a hash-based one-time signature, and STARK proofs. It does not rely on elliptic curves or lattice signatures.
+- **Post-quantum profile:** the design uses BLAKE2s, FrodoKEM-976 (plain LWE), a hash-based one-time signature, and STARK proofs. It does not rely on elliptic curves or lattice signatures.
 - **Zero-knowledge:** the intended deployment profile is the recursive proof path with ZK blinding. Single-level proving is a debug mode, not the privacy target.
 
 ## Privacy and Leakage
@@ -72,6 +72,6 @@ The multiasset upgrade introduced several asset-specific invariants. Three CRITI
 
 ## Additional Cryptographic Assumptions and Review Burden
 
-- **ML-KEM failure is primarily a privacy failure:** memo confidentiality, recipient privacy, and detection degrade if ML-KEM breaks; spend authority does not directly derive from ML-KEM.
+- **KEM failure is primarily a privacy failure:** memo confidentiality, recipient privacy, and detection degrade if FrodoKEM breaks; spend authority does not directly derive from the KEM. FrodoKEM was chosen over ML-KEM because it relies on unstructured LWE rather than module lattices, at roughly 14× the ciphertext and key size.
 - **The hash-based spend-authority construction is custom:** it is straightforward and WOTS-like, but it is not the exact standardized XMSS/WOTS+ instantiation, so it carries more direct review burden.
-- **ML-KEM key anonymity should be treated as an explicit assumption:** the protocol benefits from recipient-key anonymity properties beyond plain IND-CCA2 confidentiality.
+- **KEM key anonymity should be treated as an explicit assumption:** the protocol benefits from recipient-key anonymity properties beyond plain IND-CCA2 confidentiality.

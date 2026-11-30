@@ -117,8 +117,8 @@ fn transfer_req(step: &InteropTransferStep, auth_domain: &F) -> TransferReq {
     output_preimage.push(ZERO); // mh_3 = 0 for zero-value change_2
     output_preimage.push(step.memo_ct_hash_4); // mh_4 = producer memo
     let dummy_empty_enc = EncryptedNote {
-        ct_d: vec![0; tzel_core::ML_KEM768_CIPHERTEXT_BYTES],
-        ct_v: vec![0; tzel_core::ML_KEM768_CIPHERTEXT_BYTES],
+        ct_d: vec![0; tzel_core::KEM_CIPHERTEXT_BYTES],
+        ct_v: vec![0; tzel_core::KEM_CIPHERTEXT_BYTES],
         nonce: vec![0; tzel_core::NOTE_AEAD_NONCE_BYTES],
         encrypted_data: vec![0; 1080],
         outgoing_ct: vec![0; tzel_core::OUTGOING_RECOVERY_CT_BYTES],

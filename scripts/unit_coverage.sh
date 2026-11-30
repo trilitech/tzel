@@ -207,31 +207,24 @@ mkdir -p "$OCAML_COVERAGE_DIR" "$OCAML_REPO_DIR/specs"
 cp -a "$ROOT/ocaml" "$OCAML_SRC_DIR"
 cp -a "$ROOT/specs/test_vectors" "$OCAML_REPO_DIR/specs/test_vectors"
 rm -rf "$OCAML_SRC_DIR/_build"
-python3 - "$OCAML_SRC_DIR/dune" "$OCAML_SRC_DIR/test/dune" "$ROOT/ocaml/vendor/mlkem-native/test/build" <<'PY'
+python3 - "$OCAML_SRC_DIR/dune" "$OCAML_SRC_DIR/test/dune" <<'PY'
 from pathlib import Path
 import sys
 
 root_dune = Path(sys.argv[1])
 test_dune = Path(sys.argv[2])
-mlkem_lib_dir = sys.argv[3]
 
 root_old = """(library
  (name tzel)
- (foreign_stubs (language c) (names blake2s_stubs mlkem_stubs))
- (c_library_flags
-  -Lvendor/mlkem-native/test/build
-  -lmlkem768)
- (libraries mirage-crypto hex cstruct yojson))
+ (foreign_stubs (language c) (names blake2s_stubs))
+ (libraries mirage-crypto hex cstruct yojson digestif))
 """
 root_new = """(library
  (name tzel)
- (foreign_stubs (language c) (names blake2s_stubs mlkem_stubs))
- (c_library_flags
-  -L{mlkem_lib_dir}
-  -lmlkem768)
- (libraries mirage-crypto hex cstruct yojson)
+ (foreign_stubs (language c) (names blake2s_stubs))
+ (libraries mirage-crypto hex cstruct yojson digestif)
  (preprocess (pps bisect_ppx)))
-""".format(mlkem_lib_dir=mlkem_lib_dir)
+"""
 
 test_old = """(test
  (name test_main)

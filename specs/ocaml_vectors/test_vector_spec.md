@@ -14,7 +14,7 @@ master_sk = felt252_le(12345)
 
 (32-byte little-endian encoding of the integer 12345.)
 
-Every operation below is fully deterministic given the inputs specified. There is no randomness. For operations that are normally randomized (ML-KEM encaps), we use the deterministic variant (`encaps_derand`) with fixed coins.
+Every operation below is fully deterministic given the inputs specified. There is no randomness. For operations that are normally randomized (KEM encaps), we use the deterministic variant (`encaps_derand`) with fixed coins.
 
 ## Conventions
 
@@ -22,7 +22,7 @@ Every operation below is fully deterministic given the inputs specified. There i
 - **hex**: lowercase, no `0x` prefix, representing raw bytes. A felt is always 64 hex chars.
 - **felt_of_int(n)**: 32 bytes LE with `n` in the low bytes, upper bytes zero, then truncate.
 - **H(a, b)**: `felt252(BLAKE2s-256(a || b))` where `a`, `b` are 32-byte felts concatenated.
-- **Domain tags are fixed felt constants**, not hashed UTF-8 strings. When this document writes `TAG_SPEND`, `TAG_DSK`, `TAG_MLKEM_V`, etc., it refers to the exact felt constants defined in [`specs/spec.md`](../spec.md) under `Domain Tag Constants`.
+- **Domain tags are fixed felt constants**, not hashed UTF-8 strings. When this document writes `TAG_SPEND`, `TAG_DSK`, `TAG_FRODO_V`, etc., it refers to the exact felt constants defined in [`specs/spec.md`](../spec.md) under `Domain Tag Constants`.
 - All domain-separated hashes use the personalizations from the protocol spec (§ Domain Separation).
 
 ## JSON Schema
@@ -34,9 +34,9 @@ The output file is a single JSON object. Each section is a key at the top level.
   "blake2s": [...],
   "key_hierarchy": {...},
   "addresses": [...],
-  "mlkem_seeds": [...],
-  "mlkem_keygen": [...],
-  "mlkem_encaps_derand": [...],
+  "kem_seeds": [...],
+  "kem_keygen": [...],
+  "kem_encaps_derand": [...],
   "chacha20": [...],
   "detection_tags": [...],
   "memo_ct_hash": {...},
@@ -123,9 +123,9 @@ Tests per-address derivation for address indices `j = 0, 1, 2`.
 
 ---
 
-## Section: `mlkem_seeds`
+## Section: `kem_seeds`
 
-Tests ML-KEM 64-byte seed derivation for address indices `j = 0, 1`.
+Tests FrodoKEM-976 keygen-seed derivation for address indices `j = 0, 1`.
 
 **Array of objects (4 total: view×{0,1} + detect×{0,1}):**
 
@@ -134,57 +134,57 @@ Tests ML-KEM 64-byte seed derivation for address indices `j = 0, 1`.
 | `kind` | string | `"view"` or `"detect"` |
 | `root` | hex felt | `view_root` or `detect_root` from `key_hierarchy` |
 | `j` | int | Address index |
-| `seed` | hex (128 chars) | 64-byte seed (see spec § ML-KEM derivation steps 2-9) |
+| `seed` | hex (176 chars) | 88-byte FrodoKEM keygen randomness `s ‖ seedSE ‖ z` (see spec § FrodoKEM derivation) |
+
+`Expand(prefix, x, n)` is the first `n` bytes of `H(felt_tag(prefix‖"1"), x)[0..24) ‖ H(felt_tag(prefix‖"2"), x)[0..24) ‖ …`.
 
 **View seed derivation (kind="view"):**
 ```
-h1 = H(TAG_MLKEM_V, root)
-h2 = H(h1, felt_of_int(j))
-seed = h2 || H(TAG_MLKEM_V2, h2)
+base = H(H(TAG_FRODO_V, root), felt_of_int(j))
+seed = Expand("frodo-v", base, 88)
 ```
 
 **Detect seed derivation (kind="detect"):**
 ```
-h1 = H(TAG_MLKEM_D, root)
-h2 = H(h1, felt_of_int(j))
-seed = h2 || H(TAG_MLKEM_D2, h2)
+base = H(H(TAG_FRODO_D, root), felt_of_int(j))
+seed = Expand("frodo-d", base, 88)
 ```
 
 ---
 
-## Section: `mlkem_keygen`
+## Section: `kem_keygen`
 
-Tests ML-KEM-768 deterministic key generation. This is the critical interoperability check — `keygen_det(seed)` must produce byte-identical encapsulation keys across implementations, and the decapsulation key reconstructed from the same seed must successfully decapsulate the deterministic test ciphertexts below.
+Tests FrodoKEM-976-SHAKE deterministic key generation. This is the critical interoperability check — `keygen_det(seed)` must produce byte-identical encapsulation keys across implementations, and the decapsulation key from the same seed must successfully decapsulate the deterministic test ciphertexts below.
 
 **Array of objects for j = 0, 1:**
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `j` | int | Address index |
-| `view_seed` | hex (128 chars) | 64-byte view seed from `mlkem_seeds` |
-| `ek_v` | hex (2368 chars) | 1184-byte ML-KEM-768 encapsulation key |
-| `detect_seed` | hex (128 chars) | 64-byte detect seed from `mlkem_seeds` |
-| `ek_d` | hex (2368 chars) | 1184-byte ML-KEM-768 encapsulation key |
+| `view_seed` | hex (176 chars) | 88-byte view seed from `kem_seeds` |
+| `ek_v` | hex (31264 chars) | 15632-byte FrodoKEM-976 encapsulation key |
+| `detect_seed` | hex (176 chars) | 88-byte detect seed from `kem_seeds` |
+| `ek_d` | hex (31264 chars) | 15632-byte FrodoKEM-976 encapsulation key |
 
-The keygen function is FIPS 203 `ML-KEM.KeyGen_internal(d, z)` where `seed[0..32] = d` and `seed[32..64] = z`. In RustCrypto this is `DecapsulationKey::from_seed`. In mlkem-native this is `keypair_derand(pk, sk, coins)` where `coins` is the 64-byte seed.
-
-The vectors intentionally standardize only the 64-byte seed and the 1184-byte encapsulation key. Different libraries may expose the decapsulation key in different serialized forms (for example, seed form vs. deprecated expanded form), but they MUST reconstruct equivalent decapsulation behavior from the same seed.
+The keygen function is FrodoKEM-976-SHAKE key generation (salted/ISO variant) with the 88-byte seed used verbatim as its single random draw `s (24) ‖ seedSE (48) ‖ z (16)`, exactly as in the reference implementation's `crypto_kem_keypair`. Official KAT vectors therefore apply directly; both implementations pin the first three entries of `PQCkemKAT_31296_shake.rsp`.
 
 ---
 
-## Section: `mlkem_encaps_derand`
+## Section: `kem_encaps_derand`
 
-Tests ML-KEM-768 deterministic encapsulation using the j=0 view key.
+Tests FrodoKEM-976 deterministic encapsulation using the j=0 view key.
 
 **Array of 3 objects:**
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `case` | int | 0, 1, or 2 |
-| `ek` | hex (2368 chars) | `ek_v` from `mlkem_keygen[j=0]` |
-| `coins` | hex (64 chars) | 32-byte deterministic coins (see below) |
-| `ss` | hex (64 chars) | 32-byte shared secret |
-| `ct` | hex (2176 chars) | 1088-byte ciphertext |
+| `ek` | hex (31264 chars) | `ek_v` from `kem_keygen[j=0]` |
+| `coins` | hex (64 chars) | 32-byte deterministic ephemeral (see below) |
+| `ss` | hex (48 chars) | 24-byte shared secret |
+| `ct` | hex (31584 chars) | 15792-byte ciphertext |
+
+The 32-byte ephemeral is expanded to the FrodoKEM encapsulation randomness `mu (24) ‖ salt (48) = Expand("frodo-e", coins, 72)`.
 
 **Fixed coins per case:**
 
@@ -476,7 +476,7 @@ Load the JSON, recompute every value from the specified inputs, and compare byte
 
 | Thing | Why not | How to test instead |
 |-------|---------|--------------------|
-| Randomized ML-KEM encaps | Non-deterministic by design | Property test: `decaps(dk, encaps(ek).ct) == encaps(ek).ss` |
+| Randomized KEM encaps | Non-deterministic by design | Property test: `decaps(dk, encaps(ek).ct) == encaps(ek).ss` |
 | STARK proofs | Different provers produce different proofs | Verify-only: `tzel-verify --proof <file>` must accept |
 | Proof malleability | Proofs are not unique | Verify the public outputs and program hash, not proof bytes |
 | Network transport | Out of scope | Test the canonical wire encoding (covered above) |

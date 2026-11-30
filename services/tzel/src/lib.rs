@@ -206,7 +206,6 @@ fn validate_stark_circuit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ml_kem::KeyExport;
 
     const TEST_FEE: u64 = MIN_TX_FEE;
     const TEST_L1_RECIPIENT: &str = "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx";
@@ -261,8 +260,8 @@ mod tests {
     }
 
     fn test_encrypted_note(seed_byte: u8) -> EncryptedNote {
-        let seed_v = [seed_byte; 64];
-        let seed_d = [seed_byte.wrapping_add(1); 64];
+        let seed_v = [seed_byte; KEM_KEYGEN_SEED_BYTES];
+        let seed_d = [seed_byte.wrapping_add(1); KEM_KEYGEN_SEED_BYTES];
         let (ek_v, _) = kem_keygen_from_seed(&seed_v);
         let (ek_d, _) = kem_keygen_from_seed(&seed_d);
         encrypt_note(
@@ -442,8 +441,8 @@ mod tests {
         let nk_sp = derive_nk_spend(&acc.nk, &d_j);
         let nk_tg = derive_nk_tag(&nk_sp);
 
-        let seed_v: [u8; 64] = [11u8; 64];
-        let seed_d: [u8; 64] = [22u8; 64];
+        let seed_v: [u8; KEM_KEYGEN_SEED_BYTES] = [11u8; KEM_KEYGEN_SEED_BYTES];
+        let seed_d: [u8; KEM_KEYGEN_SEED_BYTES] = [22u8; KEM_KEYGEN_SEED_BYTES];
         let (ek_v, _, ek_d, _) = {
             let (ekv, dkv) = kem_keygen_from_seed(&seed_v);
             let (ekd, dkd) = kem_keygen_from_seed(&seed_d);
@@ -551,7 +550,7 @@ mod tests {
         let (cm_3, enc_3, mh_3) = test_output_note(0x11);
 
         // Create a DIFFERENT encrypted note (attacker's garbage)
-        let seed_atk: [u8; 64] = [0xBB; 64];
+        let seed_atk: [u8; KEM_KEYGEN_SEED_BYTES] = [0xBB; KEM_KEYGEN_SEED_BYTES];
         let (ek_atk, _) = kem_keygen_from_seed(&seed_atk);
         let fake_enc = encrypt_note(999, &random_felt(), None, &ek_atk, &ek_atk);
         // Output_preimage commits to mh_1 (real note's hash)
@@ -1412,7 +1411,7 @@ mod tests {
     /// server without invalidating the proof, because memo_ct_hash didn't cover them.
     #[test]
     fn test_regression_memo_ct_hash_covers_detection_data() {
-        let seed: [u8; 64] = [0x44; 64];
+        let seed: [u8; KEM_KEYGEN_SEED_BYTES] = [0x44; KEM_KEYGEN_SEED_BYTES];
         let (ek, _) = kem_keygen_from_seed(&seed);
         let enc = encrypt_note(100, &random_felt(), None, &ek, &ek);
         let original_hash = memo_ct_hash(&enc);
@@ -1496,8 +1495,8 @@ mod tests {
             auth_root: random_felt(),
             auth_pub_seed: random_felt(),
             nk_tag: random_felt(),
-            ek_v: vec![0xAB; 1184],
-            ek_d: vec![0xCD; 1184],
+            ek_v: vec![0xAB; KEM_ENCAPSULATION_KEY_BYTES],
+            ek_d: vec![0xCD; KEM_ENCAPSULATION_KEY_BYTES],
         };
         let json = serde_json::to_string(&addr).unwrap();
         let back: PaymentAddress = serde_json::from_str(&json).unwrap();
@@ -1514,33 +1513,33 @@ mod tests {
             cm_3: random_felt(),
             cm_4: ZERO,
             enc_1: EncryptedNote {
-                ct_d: vec![0; 1088],
+                ct_d: vec![0; KEM_CIPHERTEXT_BYTES],
                 tag: 42,
-                ct_v: vec![0; 1088],
+                ct_v: vec![0; KEM_CIPHERTEXT_BYTES],
                 nonce: vec![0; NOTE_AEAD_NONCE_BYTES],
                 encrypted_data: vec![0; 1080],
                 outgoing_ct: empty_outgoing_recovery_ct(),
             },
             enc_2: EncryptedNote {
-                ct_d: vec![0; 1088],
+                ct_d: vec![0; KEM_CIPHERTEXT_BYTES],
                 tag: 99,
-                ct_v: vec![0; 1088],
+                ct_v: vec![0; KEM_CIPHERTEXT_BYTES],
                 nonce: vec![0; NOTE_AEAD_NONCE_BYTES],
                 encrypted_data: vec![0; 1080],
                 outgoing_ct: empty_outgoing_recovery_ct(),
             },
             enc_3: EncryptedNote {
-                ct_d: vec![0; 1088],
+                ct_d: vec![0; KEM_CIPHERTEXT_BYTES],
                 tag: 7,
-                ct_v: vec![0; 1088],
+                ct_v: vec![0; KEM_CIPHERTEXT_BYTES],
                 nonce: vec![0; NOTE_AEAD_NONCE_BYTES],
                 encrypted_data: vec![0; 1080],
                 outgoing_ct: empty_outgoing_recovery_ct(),
             },
             enc_4: EncryptedNote {
-                ct_d: vec![0; 1088],
+                ct_d: vec![0; KEM_CIPHERTEXT_BYTES],
                 tag: 0,
-                ct_v: vec![0; 1088],
+                ct_v: vec![0; KEM_CIPHERTEXT_BYTES],
                 nonce: vec![0; NOTE_AEAD_NONCE_BYTES],
                 encrypted_data: vec![0; 1080],
                 outgoing_ct: empty_outgoing_recovery_ct(),
@@ -1609,7 +1608,7 @@ mod tests {
     /// Covers the early-return false path in detect().
     #[test]
     fn test_detect_malformed_ciphertext() {
-        let seed: [u8; 64] = [0x55; 64];
+        let seed: [u8; KEM_KEYGEN_SEED_BYTES] = [0x55; KEM_KEYGEN_SEED_BYTES];
         let (_, _, _, dk_d) = {
             let (ekv, dkv) = kem_keygen_from_seed(&seed);
             let (ekd, dkd) = kem_keygen_from_seed(&seed);
@@ -1617,9 +1616,9 @@ mod tests {
         };
         // Too short ct_d
         let bad_enc = EncryptedNote {
-            ct_d: vec![0; 10], // wrong length — should be 1088
+            ct_d: vec![0; 10], // wrong length — should be KEM_CIPHERTEXT_BYTES
             tag: 0,
-            ct_v: vec![0; 1088],
+            ct_v: vec![0; KEM_CIPHERTEXT_BYTES],
             nonce: vec![0; NOTE_AEAD_NONCE_BYTES],
             encrypted_data: vec![0; 1080],
             outgoing_ct: empty_outgoing_recovery_ct(),
@@ -1633,7 +1632,7 @@ mod tests {
     /// decrypt_memo with malformed ciphertext returns None (not panic).
     #[test]
     fn test_decrypt_memo_malformed() {
-        let seed: [u8; 64] = [0x66; 64];
+        let seed: [u8; KEM_KEYGEN_SEED_BYTES] = [0x66; KEM_KEYGEN_SEED_BYTES];
         let (_, dk_v, _, _) = {
             let (ekv, dkv) = kem_keygen_from_seed(&seed);
             let (ekd, dkd) = kem_keygen_from_seed(&seed);
@@ -1641,7 +1640,7 @@ mod tests {
         };
         // Too short ct_v
         let bad_enc = EncryptedNote {
-            ct_d: vec![0; 1088],
+            ct_d: vec![0; KEM_CIPHERTEXT_BYTES],
             tag: 0,
             ct_v: vec![0; 10], // wrong length
             nonce: vec![0; NOTE_AEAD_NONCE_BYTES],
@@ -1656,7 +1655,7 @@ mod tests {
 
     #[test]
     fn test_encrypted_note_validate_accepts_canonical_sizes() {
-        let seed: [u8; 64] = [0x33; 64];
+        let seed: [u8; KEM_KEYGEN_SEED_BYTES] = [0x33; KEM_KEYGEN_SEED_BYTES];
         let (ek_v, _, ek_d, _) = {
             let (ekv, dkv) = kem_keygen_from_seed(&seed);
             let (ekd, dkd) = kem_keygen_from_seed(&seed);
@@ -1674,7 +1673,7 @@ mod tests {
         let bad_enc = EncryptedNote {
             ct_d: vec![0; 10],
             tag: 0,
-            ct_v: vec![0; ML_KEM768_CIPHERTEXT_BYTES],
+            ct_v: vec![0; KEM_CIPHERTEXT_BYTES],
             nonce: vec![0; NOTE_AEAD_NONCE_BYTES],
             encrypted_data: vec![0; ENCRYPTED_NOTE_BYTES],
             outgoing_ct: empty_outgoing_recovery_ct(),
@@ -1759,7 +1758,7 @@ mod tests {
         let real_mh_2 = memo_ct_hash(&enc);
 
         // Create a different encrypted note for enc_2
-        let seed: [u8; 64] = [0x77; 64];
+        let seed: [u8; KEM_KEYGEN_SEED_BYTES] = [0x77; KEM_KEYGEN_SEED_BYTES];
         let (ek, _) = kem_keygen_from_seed(&seed);
         let fake_enc_2 = encrypt_note(100, &random_felt(), None, &ek, &ek);
 
@@ -2384,11 +2383,11 @@ mod tests {
         let (_, _, _, dk_d) = derive_kem_keys(&acc.incoming_seed, 0);
 
         // Create a correctly-sized but garbage ciphertext
-        let ct_d = vec![0xAA; 1088]; // ML-KEM-768 ciphertext size
+        let ct_d = vec![0xAA; KEM_CIPHERTEXT_BYTES]; // FrodoKEM-976 ciphertext size
         let enc = EncryptedNote {
             ct_d,
             tag: 42,
-            ct_v: vec![0xBB; 1088],
+            ct_v: vec![0xBB; KEM_CIPHERTEXT_BYTES],
             nonce: vec![0xDD; NOTE_AEAD_NONCE_BYTES],
             encrypted_data: vec![0xCC; 100],
             outgoing_ct: empty_outgoing_recovery_ct(),
@@ -2649,7 +2648,7 @@ exit 2
         let tree_size_before = ledger.tree.leaves.len();
         let memo_count_before = ledger.memos.len();
 
-        let seed: [u8; 64] = [0xAB; 64];
+        let seed: [u8; KEM_KEYGEN_SEED_BYTES] = [0xAB; KEM_KEYGEN_SEED_BYTES];
         let (ek_v, _, ek_d, _) = {
             let (ekv, dkv) = kem_keygen_from_seed(&seed);
             let (ekd, dkd) = kem_keygen_from_seed(&seed);

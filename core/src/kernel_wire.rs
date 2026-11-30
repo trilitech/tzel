@@ -4,7 +4,7 @@ use crate::canonical_wire::{
 };
 use crate::{
     hash, wots_sign, EncryptedNote, ProgramHashes, Proof, ShieldReq, ShieldResp, TransferReq,
-    TransferResp, UnshieldReq, UnshieldResp, ENCRYPTED_NOTE_BYTES, F, ML_KEM768_CIPHERTEXT_BYTES,
+    TransferResp, UnshieldReq, UnshieldResp, ENCRYPTED_NOTE_BYTES, F, KEM_CIPHERTEXT_BYTES,
     NOTE_AEAD_NONCE_BYTES, OUTGOING_RECOVERY_CT_BYTES,
 };
 use tezos_data_encoding::enc::BinWriter;
@@ -32,7 +32,7 @@ const MAX_OUTPUT_PREIMAGE_ITEMS: usize = 1024;
 const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
 const MAX_DAL_CHUNK_POINTERS: usize = 256;
 const MAX_DAL_CHUNK_LIST_BYTES: usize = 64 * 1024;
-const MAX_ENCODED_NOTE_WIRE_BYTES: usize = (ML_KEM768_CIPHERTEXT_BYTES * 2)
+const MAX_ENCODED_NOTE_WIRE_BYTES: usize = (KEM_CIPHERTEXT_BYTES * 2)
     + NOTE_AEAD_NONCE_BYTES
     + ENCRYPTED_NOTE_BYTES
     + OUTGOING_RECOVERY_CT_BYTES
@@ -1235,9 +1235,9 @@ mod tests {
 
     fn arb_encrypted_note() -> impl Strategy<Value = EncryptedNote> {
         (
-            prop::collection::vec(any::<u8>(), ML_KEM768_CIPHERTEXT_BYTES),
+            prop::collection::vec(any::<u8>(), KEM_CIPHERTEXT_BYTES),
             0u16..((1u16) << DETECT_K),
-            prop::collection::vec(any::<u8>(), ML_KEM768_CIPHERTEXT_BYTES),
+            prop::collection::vec(any::<u8>(), KEM_CIPHERTEXT_BYTES),
             prop::collection::vec(any::<u8>(), NOTE_AEAD_NONCE_BYTES),
             prop::collection::vec(any::<u8>(), ENCRYPTED_NOTE_BYTES),
             prop::collection::vec(any::<u8>(), OUTGOING_RECOVERY_CT_BYTES),
@@ -1693,9 +1693,9 @@ mod tests {
 
     fn sample_encrypted_note(fill: u8) -> EncryptedNote {
         EncryptedNote {
-            ct_d: vec![fill; crate::ML_KEM768_CIPHERTEXT_BYTES],
+            ct_d: vec![fill; crate::KEM_CIPHERTEXT_BYTES],
             tag: 17,
-            ct_v: vec![fill ^ 0x5a; crate::ML_KEM768_CIPHERTEXT_BYTES],
+            ct_v: vec![fill ^ 0x5a; crate::KEM_CIPHERTEXT_BYTES],
             nonce: vec![fill.wrapping_add(2); crate::NOTE_AEAD_NONCE_BYTES],
             encrypted_data: vec![fill.wrapping_add(1); crate::ENCRYPTED_NOTE_BYTES],
             outgoing_ct: vec![fill.wrapping_add(3); crate::OUTGOING_RECOVERY_CT_BYTES],
@@ -2293,9 +2293,9 @@ mod tests {
     #[test]
     fn encoded_note_to_wire_rejects_invalid_note() {
         let err = encoded_note_to_wire(&EncryptedNote {
-            ct_d: vec![0; ML_KEM768_CIPHERTEXT_BYTES - 1],
+            ct_d: vec![0; KEM_CIPHERTEXT_BYTES - 1],
             tag: 0,
-            ct_v: vec![0; ML_KEM768_CIPHERTEXT_BYTES],
+            ct_v: vec![0; KEM_CIPHERTEXT_BYTES],
             nonce: vec![0; NOTE_AEAD_NONCE_BYTES],
             encrypted_data: vec![0; ENCRYPTED_NOTE_BYTES],
             outgoing_ct: vec![0; OUTGOING_RECOVERY_CT_BYTES],

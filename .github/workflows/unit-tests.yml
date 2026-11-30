@@ -75,8 +75,6 @@ jobs:
 
   ocaml:
     runs-on: ubuntu-latest
-    env:
-      LIBRARY_PATH: ${{ github.workspace }}/ocaml/vendor/mlkem-native/test/build
     steps:
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
@@ -94,9 +92,6 @@ jobs:
       - name: Install OCaml dependencies
         run: |
           opam install -y dune alcotest cstruct ctypes ctypes-foreign hex mirage-crypto yojson digestif
-
-      - name: Build ML-KEM native library
-        run: make -C ocaml/vendor/mlkem-native lib
 
       - name: Set up Rust stable
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable @ 2026-04-30
