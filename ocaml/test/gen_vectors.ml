@@ -38,7 +38,7 @@ let gen_blake2s () =
     ("test", "nkspSP__");
     ("test", "nktgSP__");
     ("test", "ownrSP__");
-    ("test", "wotsSP__");
+    ("test", "lmsCSP__");
     ("test", "sighSP__");
     ("test", "memoSP__");
     (* Multi-block input: crosses the 64-byte block boundary *)
@@ -268,28 +268,37 @@ let gen_cross_impl_encrypt () =
     "memo_ct_hash", jhex mch;
   ]
 
-(* ── WOTS+ ── *)
+(* ── LMS / LM-OTS ── *)
 
-let gen_wots () =
-  let asks = [Tzel.Felt.of_u64 42; Tzel.Felt.of_u64 100; Tzel.Felt.of_u64 999] in
-  `List (List.map (fun ask_j ->
-    let key_idx = 0 in
-    let seed = Tzel.Keys.derive_auth_key_seed ask_j key_idx in
-    let pub_seed = Tzel.Keys.derive_auth_pub_seed ask_j in
-    let pk = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx in
-    let leaf = Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx pk in
-    let sighash = Tzel.Hash.hash_tag "test-sighash" in
-    let sig_vals = Tzel.Wots.sign ~seed ~pub_seed ~key_idx sighash in
+let gen_lms () =
+  let sighash = Tzel.Hash.hash_tag "test-sighash" in
+  let left = Tzel.Hash.hash_tag "lms-left" in
+  let right = Tzel.Hash.hash_tag "lms-right" in
+  `List (List.map (fun (ask_value, key_idx) ->
+    let ask_j = Tzel.Felt.of_u64 ask_value in
+    let auth_pub_seed = Tzel.Lms.derive_auth_pub_seed ask_j in
+    let ots_pk_hash = Tzel.Lms.auth_ots_public_key_hash ask_j key_idx in
+    let signature = Tzel.Lms.auth_sign ask_j key_idx sighash in
+    let level = 3 in
+    let parent_idx = key_idx lsr 4 in
     `Assoc [
       "ask_j", jhex ask_j;
       "key_idx", jint key_idx;
-      "seed", jhex seed;
-      "auth_pub_seed", jhex pub_seed;
-      "leaf", jhex leaf;
+      "secret_seed", jhex (Tzel.Lms.derive_auth_secret_seed ask_j);
+      "auth_pub_seed", jhex auth_pub_seed;
+      "ots_pk_hash", jhex ots_pk_hash;
+      "leaf", jhex (Tzel.Lms.auth_leaf_hash ask_j key_idx);
       "sighash", jhex sighash;
-      "signature", `List (Array.to_list (Array.map jhex sig_vals));
+      "signature", `List (Array.to_list (Array.map jhex signature));
+      "interior", `Assoc [
+        "level", jint level;
+        "parent_idx", jint parent_idx;
+        "left", jhex left;
+        "right", jhex right;
+        "node", jhex (Tzel.Lms.auth_tree_node_hash auth_pub_seed level parent_idx left right);
+      ];
     ]
-  ) asks)
+  ) [(42, 0); (100, 5); (999, Tzel.Lms.auth_tree_size - 1)])
 
 (* ── Merkle ── *)
 
@@ -419,7 +428,7 @@ let () =
     "detection_tags", gen_detection_tags ();
     "memo_ct_hash", gen_memo_ct_hash ();
     "cross_impl_encrypt", gen_cross_impl_encrypt ();
-    "wots", gen_wots ();
+    "lms", gen_lms ();
     "merkle", gen_merkle ();
     "notes", gen_notes ();
     "sighash", gen_sighash ();

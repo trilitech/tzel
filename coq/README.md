@@ -51,25 +51,25 @@ some witness." Either alone is incomplete.
 ```
 coq/
   _CoqProject              # Rocq build config, lists the three -Q paths
-  MANIFEST.toml            # cairo↔coq/Impl mirror table with SHA-256 pins
+  MANIFEST.toml            # guest-source↔coq/Impl mirror table with SHA-256 pins
   README.md                # this file
   Common/Felt.v            # shared field-element type, used by Spec & Impl
   Spec/                    # whitepaper-derived abstract spec
     Hashes.v               # opaque hash families + cryptographic axioms
     Merkle.v               # Merkle path verification
-    Wots.v                 # WOTS+ chain step + properties
-    Xmss.v                 # XMSS verifier + soundness statement
+    Lmots.v                # LM-OTS chain step, digits/checksum, no-dominance
+    Lms.v                  # LMS verifier (RFC 8554 + TzEL target sum) + binding
     Transfer.v             # transfer relation + Phi_transfer + soundness
     Shield.v               # ditto
     Unshield.v             # ditto
   Impl/                    # extractable refinement; Cairo-shaped
     Common.v               # implementation-side shared declarations
     Hashes.v               # concrete hash parameters (realized at extraction)
-    Merkle.v / Wots.v / Xmss.v / Transfer.v / Shield.v / Unshield.v
+    Merkle.v / Lmots.v / Lms.v / Transfer.v / Shield.v / Unshield.v
                            # 1-to-1 with Spec, plus refinement theorems
-  Drift/check.sh           # CI: re-hash Cairo files, fail on mismatch
-  Extracted/               # (planned) Coq → OCaml extraction outputs +
-                           # QCheck2 conformance driver
+    Extraction.v           # extracts lmots_chain_step -> tzel_lms.ml
+  Drift/check.sh           # CI: re-hash guest source, fail on mismatch
+  Extracted/build.sh       # copy extraction into ocaml/coq_driver/, dune build
 ```
 
 ## Why three layers
@@ -115,11 +115,16 @@ once the first piece of Spec ↔ Impl refinement is proven.
 
 ## Status
 
-- Restructure: ✓ Three-layer layout in place
-- Drift detection: ✓ Manifest + CI script working
-- First piece of Spec: `Spec/Wots.v` has the abstract chain step;
-  proofs and Impl refinement land in the next commit
-- Other Spec modules: stubs with intent docs
-- Impl modules: structural mirrors of Cairo, mostly stub bodies
-  with the chain step in `Impl/Wots.v` already defined
-- Extraction + conformance: not yet built
+- Spend authorization is modeled as LMS / LM-OTS (RFC 8554 structure,
+  BLAKE2s-256, `w = 2`, 133 chains, height 15, identifier in
+  `auth_pub_seed = I || 0^16`, target-sum 180). The previous
+  WOTS+/XMSS model (L-tree, `pack_adrs` tweaks, depth 16) is gone.
+- `Spec/Lmots.v`, `Spec/Lms.v`: chain lemmas, checksum and target-sum
+  no-dominance, completeness, leaf/chain-end binding, "TzEL-accepted ⇒
+  RFC-valid", no-forward-forgery. No `Admitted`, no axioms beyond the
+  opaque `Felt` / hash `Parameter`s.
+- `Impl/Lmots.v`, `Impl/Lms.v`: guest-shaped `lms_verify` (bool) with
+  `lms_verify_refines_spec` (iff `Spec.Lms.tzel_lms_verify`).
+- Extraction: `lmots_chain_step` → OCaml, realized by
+  `Tzel.Lms.chain_step`; differential test in `ocaml/coq_driver/test/`.
+- See `STATUS.md` for details.

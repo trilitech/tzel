@@ -42,8 +42,8 @@ use tzel_core::{
         KERNEL_VERIFIER_CONFIG_KEY_INDEX,
     },
     prepare_shield, prepare_unshield, required_tx_fee_for_private_tx_count,
-    verify_wots_signature_against_leaf, EncryptedNote, Ledger, LedgerState,
-    ShieldResp, UnshieldResp, WithdrawalRecord, DEPTH, F, ZERO,
+    verify_auth_signature_against_leaf, EncryptedNote, Ledger, LedgerState, ShieldResp,
+    UnshieldResp, WithdrawalRecord, DEPTH, F, ZERO,
 };
 #[cfg(any(test, debug_assertions))]
 use tzel_core::{auth_leaf_hash, derive_auth_pub_seed};
@@ -431,22 +431,14 @@ impl<H: Host> LedgerState for DurableLedgerState<'_, H> {
             Some(bytes) if bytes.is_empty() => Ok(None),
             Some(bytes) => {
                 if bytes.len() != 8 {
-                    return Err(format!(
-                        "bad u64 at {}",
-                        String::from_utf8_lossy(&path)
-                    ));
+                    return Err(format!("bad u64 at {}", String::from_utf8_lossy(&path)));
                 }
                 Ok(Some(u64::from_le_bytes(bytes.try_into().unwrap())))
             }
         }
     }
 
-    fn credit_deposit(
-        &mut self,
-        asset_id: &F,
-        pubkey_hash: &F,
-        amount: u64,
-    ) -> Result<(), String> {
+    fn credit_deposit(&mut self, asset_id: &F, pubkey_hash: &F, amount: u64) -> Result<(), String> {
         let path = deposit_balance_path(asset_id, pubkey_hash);
         // Empty bytes indicate a previously fully-drained pool (the WASM
         // PVM has no native delete; `apply_durable_shield_commit` writes
@@ -459,10 +451,7 @@ impl<H: Host> LedgerState for DurableLedgerState<'_, H> {
             Some(bytes) if bytes.is_empty() => 0u64,
             Some(bytes) => {
                 if bytes.len() != 8 {
-                    return Err(format!(
-                        "bad u64 at {}",
-                        String::from_utf8_lossy(&path)
-                    ));
+                    return Err(format!("bad u64 at {}", String::from_utf8_lossy(&path)));
                 }
                 u64::from_le_bytes(bytes.try_into().unwrap())
             }
@@ -474,12 +463,7 @@ impl<H: Host> LedgerState for DurableLedgerState<'_, H> {
         Ok(())
     }
 
-    fn debit_deposit(
-        &mut self,
-        asset_id: &F,
-        pubkey_hash: &F,
-        amount: u64,
-    ) -> Result<(), String> {
+    fn debit_deposit(&mut self, asset_id: &F, pubkey_hash: &F, amount: u64) -> Result<(), String> {
         let path = deposit_balance_path(asset_id, pubkey_hash);
         let raw = self.host.read_store(&path, 8).ok_or_else(|| {
             format!(
@@ -619,7 +603,6 @@ fn applied_shield_path(client_cm: &F) -> Vec<u8> {
     path
 }
 
-
 /// Durable layout: 32-byte asset_id || 8-byte LE amount || 4-byte LE
 /// recipient length || recipient utf-8 bytes. Pre-multiasset records
 /// had no asset_id field; they cannot be decoded with this function
@@ -708,8 +691,9 @@ fn decode_rollup_message(
     bytes: &[u8],
     current_rollup: &[u8],
 ) -> Result<ParsedRollupMessage, String> {
-    let (rest, inbox) = TezosInboxMessage::<BridgeDepositPayload>::parse(bytes)
-        .map_err(|_| "invalid rollup inbox message: failed to parse TezosInboxMessage frame".to_string())?;
+    let (rest, inbox) = TezosInboxMessage::<BridgeDepositPayload>::parse(bytes).map_err(|_| {
+        "invalid rollup inbox message: failed to parse TezosInboxMessage frame".to_string()
+    })?;
     if !rest.is_empty() {
         return Err(
             "invalid rollup inbox message: trailing bytes after TezosInboxMessage frame".into(),
@@ -732,8 +716,7 @@ fn decode_rollup_message(
                     if address.hash().as_ref().as_slice() != current_rollup {
                         Ok(ParsedRollupMessage::Ignore)
                     } else {
-                        decode_kernel_inbox_message(contents)
-                            .map(ParsedRollupMessage::Kernel)
+                        decode_kernel_inbox_message(contents).map(ParsedRollupMessage::Kernel)
                     }
                 }
                 // Malformed external frame: surface as an Error
@@ -807,9 +790,7 @@ fn validate_bridge_deposit<H: Host>(
     // anchor the pool key; reject so the depositor doesn't burn an L1
     // ticket against a key the kernel can't recompute.
     if read_verifier_config(ledger.host)?.is_none() {
-        return Err(
-            "bridge deposits not accepted before verifier configuration".into(),
-        );
+        return Err("bridge deposits not accepted before verifier configuration".into());
     }
     Ok(())
 }
@@ -1518,7 +1499,10 @@ fn prepare_durable_shield_commit<H: Host>(
     let (client_cm, client_enc) = prepared.client_note();
     let client_index_u64 = tree_size;
     let mut encoded_notes = Vec::with_capacity(2);
-    encoded_notes.push((client_index_u64, encode_published_note(client_cm, client_enc)?));
+    encoded_notes.push((
+        client_index_u64,
+        encode_published_note(client_cm, client_enc)?,
+    ));
     let _ = simulate_frontier_append(
         &ledger.zero_hashes,
         &mut branches,
@@ -1823,7 +1807,7 @@ fn authenticate_verifier_config(config: &KernelSignedVerifierConfig) -> Result<(
     let pub_seed = compiled_config_admin_pub_seed()?;
     let expected_leaf = compiled_verifier_config_leaf()?;
     let sighash = kernel_verifier_config_sighash(&config.config)?;
-    verify_wots_signature_against_leaf(
+    verify_auth_signature_against_leaf(
         &sighash,
         &pub_seed,
         KERNEL_VERIFIER_CONFIG_KEY_INDEX,
@@ -1836,7 +1820,7 @@ fn authenticate_bridge_config(config: &KernelSignedBridgeConfig) -> Result<(), S
     let pub_seed = compiled_config_admin_pub_seed()?;
     let expected_leaf = compiled_bridge_config_leaf()?;
     let sighash = kernel_bridge_config_sighash(&config.config)?;
-    verify_wots_signature_against_leaf(
+    verify_auth_signature_against_leaf(
         &sighash,
         &pub_seed,
         KERNEL_BRIDGE_CONFIG_KEY_INDEX,
@@ -2275,16 +2259,15 @@ mod tests {
     use tzel_core::kernel_wire::KernelDalChunkPointer;
     use tzel_core::{
         commit, default_auth_domain, deposit_recipient_string, derive_account, derive_address,
-        derive_asset_id, ASSET_TEZ,
-        derive_ask, derive_auth_pub_seed, derive_kem_keys, derive_nk_spend, derive_nk_tag,
-        derive_rcm, encrypt_note_deterministic, felt_tag, hash, hash_two, memo_ct_hash,
+        derive_ask, derive_asset_id, derive_auth_pub_seed, derive_kem_keys, derive_nk_spend,
+        derive_nk_tag, derive_rcm, encrypt_note_deterministic, felt_tag, hash, hash_two,
         kernel_wire::{
             encode_kernel_inbox_message, sign_kernel_bridge_config, sign_kernel_verifier_config,
             KernelBridgeConfig, KernelInboxMessage, KernelShieldReq, KernelStarkProof,
             KernelTransferReq, KernelUnshieldReq, KernelVerifierConfig,
         },
-        owner_tag, PaymentAddress, ProgramHashes, ShieldResp,
-        TransferResp, UnshieldResp, MIN_TX_FEE, ZERO,
+        memo_ct_hash, owner_tag, PaymentAddress, ProgramHashes, ShieldResp, TransferResp,
+        UnshieldResp, ASSET_TEZ, MIN_TX_FEE, ZERO,
     };
 
     /// Test-only deterministic pubkey_hash derived from a label. The
@@ -2747,18 +2730,19 @@ mod tests {
         let client_rseed = sample_felt(0x35);
         let client_enc = sample_encrypted_note(&address, 50, client_rseed, b"shield");
         let client_cm = sample_commitment(&address, 50, client_rseed);
-        let payload = encode_external_kernel_message(&KernelInboxMessage::Shield(KernelShieldReq {
-            asset_id: ASSET_TEZ,
-            pubkey_hash: pubkey_hash_from_label("alice"),
-            fee: MIN_TX_FEE,
-            producer_fee,
-            v: 50,
-            proof: sample_kernel_test_proof(),
-            client_cm,
-            client_enc,
-            producer_cm,
-            producer_enc,
-        }));
+        let payload =
+            encode_external_kernel_message(&KernelInboxMessage::Shield(KernelShieldReq {
+                asset_id: ASSET_TEZ,
+                pubkey_hash: pubkey_hash_from_label("alice"),
+                fee: MIN_TX_FEE,
+                producer_fee,
+                v: 50,
+                proof: sample_kernel_test_proof(),
+                client_cm,
+                client_enc,
+                producer_cm,
+                producer_enc,
+            }));
         let mut bad_hash = hash(&payload);
         bad_hash[0] ^= 0xFF;
         let pointer = KernelDalPayloadPointer {
@@ -2779,8 +2763,7 @@ mod tests {
 
         let _ = producer_fee;
         // DAL hash mismatch: kernel rejects, no balance entry mutated.
-        let balance_path =
-            deposit_balance_path(&ASSET_TEZ, &pubkey_hash_from_label("alice"));
+        let balance_path = deposit_balance_path(&ASSET_TEZ, &pubkey_hash_from_label("alice"));
         assert!(host.read_store(&balance_path, 8).is_none());
         let ledger = read_ledger(&host).unwrap();
         assert!(ledger.tree.leaves.is_empty());
@@ -3093,8 +3076,8 @@ mod tests {
         let cm_fee = sample_commitment(&address, 1, [0x53; 32]);
         let nf = sample_felt(0xAB);
         let root = read_ledger(&host).unwrap().tree.root();
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3104,8 +3087,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee
-            )));
+                enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 25,
@@ -3152,8 +3136,8 @@ mod tests {
         let nf = sample_felt(0xA5);
         let root = read_ledger(&host).unwrap().tree.root();
 
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3163,8 +3147,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee.clone()
-            )));
+                enc_fee.clone(),
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 2,
@@ -3225,8 +3210,8 @@ mod tests {
         let cm_fee = sample_commitment(&address, 1, [0x31; 32]);
         let nf = sample_felt(0xA6);
         let root = read_ledger(&host).unwrap().tree.root();
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3236,8 +3221,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee
-            )));
+                enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 3,
@@ -3269,8 +3255,8 @@ mod tests {
         let nf = sample_felt(0xA8);
         let root = read_ledger(&host).unwrap().tree.root();
         host.write_store(PATH_WITHDRAWAL_COUNT, &[0x01]);
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3280,8 +3266,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee
-            )));
+                enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 30,
@@ -3316,8 +3303,8 @@ mod tests {
         let cm_fee = sample_commitment(&address, 1, [0x32; 32]);
         let nf = sample_felt(0xA7);
         let root = read_ledger(&host).unwrap().tree.root();
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3327,8 +3314,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee
-            )));
+                enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 4,
@@ -3360,8 +3348,8 @@ mod tests {
         let first_enc_fee = sample_encrypted_note(&address, 1, [0x35; 32], b"dal-1");
         let first_cm_fee = sample_commitment(&address, 1, [0x35; 32]);
         let first_nf = sample_felt(0xA9);
-        let first_message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let first_message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 read_ledger(&host).unwrap().tree.root(),
                 vec![first_nf],
                 33,
@@ -3371,8 +3359,9 @@ mod tests {
                 ZERO,
                 None,
                 first_cm_fee,
-                first_enc_fee
-            )));
+                first_enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 31,
@@ -3386,8 +3375,8 @@ mod tests {
         let second_enc_fee = sample_encrypted_note(&address, 1, [0x36; 32], b"dal-2");
         let second_cm_fee = sample_commitment(&address, 1, [0x36; 32]);
         let second_nf = sample_felt(0xAA);
-        let second_message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let second_message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 second_root,
                 vec![second_nf],
                 34,
@@ -3397,8 +3386,9 @@ mod tests {
                 ZERO,
                 None,
                 second_cm_fee,
-                second_enc_fee
-            )));
+                second_enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 32,
@@ -3424,8 +3414,7 @@ mod tests {
         assert_eq!(host.outputs.len(), 1);
         match read_last_result(&host).unwrap() {
             KernelResult::Error { message } => assert!(
-                message.contains("corrupted Merkle frontier")
-                    && message.contains("level 0"),
+                message.contains("corrupted Merkle frontier") && message.contains("level 0"),
                 "unexpected error message: {message}"
             ),
             other => panic!("unexpected rollup result: {:?}", other),
@@ -3442,8 +3431,8 @@ mod tests {
         let cm_fee = sample_commitment(&address, 1, [0x33; 32]);
         let nf = sample_felt(0xA8);
         let root = read_ledger(&host).unwrap().tree.root();
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3453,8 +3442,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee
-            )));
+                enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 5,
@@ -3705,8 +3695,7 @@ mod tests {
 
         let ledger = read_ledger(&host).unwrap();
         assert_eq!(ledger.auth_domain, config.auth_domain);
-        let balance_path =
-            deposit_balance_path(&ASSET_TEZ, &pubkey_hash_from_label("alice"));
+        let balance_path = deposit_balance_path(&ASSET_TEZ, &pubkey_hash_from_label("alice"));
         let bytes = host.read_store(&balance_path, 8).expect("balance entry");
         assert_eq!(u64::from_le_bytes(bytes.try_into().unwrap()), 12);
         assert!(matches!(
@@ -4104,11 +4093,10 @@ mod tests {
         install_test_bridge(&mut host);
 
         for ticketer in [sample_ticketer(), sample_other_ticketer()] {
-            let message = encode_external_kernel_message(&signed_bridge_message(
-                KernelBridgeConfig {
+            let message =
+                encode_external_kernel_message(&signed_bridge_message(KernelBridgeConfig {
                     ticketer: ticketer.into(),
-                },
-            ));
+                }));
             host.inputs.push_back(InputMessage {
                 level: 12,
                 id: 0,
@@ -4773,7 +4761,10 @@ mod tests {
         install_test_verifier(&mut host);
 
         let fa2_asset = derive_asset_id(sample_fa2_ticketer());
-        assert_ne!(fa2_asset, ASSET_TEZ, "FA2 asset_id must be distinct from tez");
+        assert_ne!(
+            fa2_asset, ASSET_TEZ,
+            "FA2 asset_id must be distinct from tez"
+        );
 
         let producer_fee = 1u64;
         let v = 500u64;
@@ -4782,7 +4773,8 @@ mod tests {
         // Producer-fee note STAYS tez even for FA2 shields — the
         // liquidity argument (DAL slot publisher) doesn't care which
         // asset the user moved.
-        let producer_enc = sample_encrypted_note(&recipient_address, producer_fee, producer_rseed, b"dal");
+        let producer_enc =
+            sample_encrypted_note(&recipient_address, producer_fee, producer_rseed, b"dal");
         let producer_cm = sample_commitment(&recipient_address, producer_fee, producer_rseed);
         let client_rseed = sample_felt(0xA2);
         // Client (recipient) note is an FA2 note: commit must use
@@ -4868,7 +4860,10 @@ mod tests {
             KernelResult::Shield(resp) => {
                 assert_eq!(resp.cm, client_cm);
             }
-            other => panic!("FA2 shield must succeed against registered FA2 pool, got {:?}", other),
+            other => panic!(
+                "FA2 shield must succeed against registered FA2 pool, got {:?}",
+                other
+            ),
         }
         // FA2 pool fully drained, best-effort-deleted (empty value
         // sits in the store).
@@ -5021,8 +5016,10 @@ mod tests {
         // the ticket creator, and v_pub as the burn amount.
         let outbox_bytes = &host.outputs[outputs_after - 1];
         let (rest, decoded) =
-            TezosOutboxMessage::<MichelsonPair<MichelsonContract, FA2_1Ticket>>::nom_read(outbox_bytes)
-                .expect("FA2 outbox must decode under the same FA2_1Ticket schema as tez");
+            TezosOutboxMessage::<MichelsonPair<MichelsonContract, FA2_1Ticket>>::nom_read(
+                outbox_bytes,
+            )
+            .expect("FA2 outbox must decode under the same FA2_1Ticket schema as tez");
         assert!(rest.is_empty());
         let batch = match decoded {
             TezosOutboxMessage::AtomicTransactionBatch(b) => b,
@@ -5047,5 +5044,4 @@ mod tests {
         );
         assert_eq!(tx.parameters.1.amount_as::<u64, _>().unwrap(), exit_amount);
     }
-
 }

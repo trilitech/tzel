@@ -2924,6 +2924,7 @@ dependencies = [
  "rand_core 0.10.0",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tezos-smart-rollup-encoding",
  "tezos_data_encoding 0.6.0",
  "zeroize",

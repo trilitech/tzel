@@ -4,8 +4,6 @@ target/
 ocaml/_build/
 # Extracted Rocq sources copied into the dune driver dir by
 # coq/Extracted/build.sh; the canonical copy lives in coq/Impl/.
-ocaml/coq_driver/tzel_wots.ml
-ocaml/coq_driver/tzel_wots.mli
 alice.json
 bob.json
 mutants.out*/

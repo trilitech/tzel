@@ -5,7 +5,7 @@ and a small HTTP detection service in `tzel-detect`.
 
 The intended separation is:
 
-- the spending wallet keeps `master_sk`, XMSS state, and spend authority
+- the spending wallet keeps `master_sk`, LMS auth-tree state, and spend authority
 - exported watch material feeds a separate watch wallet file
 - `tzel-detect` owns only that watch wallet file and exposes sanitized status
 

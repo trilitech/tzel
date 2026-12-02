@@ -1,10 +1,9 @@
 (* Key hierarchy for TzEL v2.
-   Spend authorization uses an XMSS-style depth-16 WOTS+ tree with explicit
-   auth_pub_seed and L-tree leaf compression. *)
+   Spend authorization uses an LMS tree of height 15 with LM-OTS (w = 2)
+   one-time keys (RFC 8554 with BLAKE2s-256, see Lms). *)
 
-let auth_depth = 16
-let auth_tree_size = 1 lsl auth_depth
-let tag_xmss_tree = 0x0072742d73736d78L
+let auth_depth = Lms.auth_depth
+let auth_tree_size = Lms.auth_tree_size
 
 type account_keys = {
   nk : Felt.t;
@@ -62,102 +61,16 @@ let derive_nk_spend keys d_j =
 let derive_nk_tag nk_spend =
   Hash.hash_nk_tag nk_spend
 
-let derive_auth_key_seed ask_j i =
-  Hash.hash3 Hash.tag_xmss_sk ask_j (Felt.of_u32 i)
+(* LMS identifier field I || 0^16 (see Lms). *)
+let derive_auth_pub_seed = Lms.derive_auth_pub_seed
 
-let derive_wots_seed ask_j i =
-  derive_auth_key_seed ask_j i
-
-let derive_auth_pub_seed ask_j =
-  Hash.hash2 Hash.tag_xmss_ps ask_j
-
-let xmss_node_hash pub_seed key_idx level node_idx left right =
-  let adrs = Wots.pack_adrs tag_xmss_tree key_idx level node_idx 0 in
-  Hash.hash4 pub_seed adrs left right
-
-let wots_pk ask_j key_idx =
-  let pub_seed = derive_auth_pub_seed ask_j in
-  let seed = derive_auth_key_seed ask_j key_idx in
-  Wots.keygen ~seed ~pub_seed ~key_idx
-
-let auth_leaf_hash ask_j key_idx =
-  let pub_seed = derive_auth_pub_seed ask_j in
-  let pk = wots_pk ask_j key_idx in
-  Wots.pk_to_leaf ~pub_seed ~key_idx pk
-
-let assert_full_xmss_rebuild_allowed op height =
-  if
-    height = auth_depth
-    && Option.is_some (Sys.getenv_opt "TZEL_TRAP_FULL_XMSS_REBUILDS")
-    && Option.is_none (Sys.getenv_opt "TZEL_ALLOW_FULL_XMSS_REBUILD")
-  then
-    failwith
-      (Printf.sprintf
-         "unexpected full depth-%d XMSS rebuild via %s — default tests must use \
-          fixed fixtures or small-depth helpers"
-         auth_depth op)
-
-let rec xmss_subtree_root ask_j pub_seed start height =
-  if start = 0 then assert_full_xmss_rebuild_allowed "xmss_subtree_root" height;
-  if height = 0 then
-    let pk = wots_pk ask_j start in
-    Wots.pk_to_leaf ~pub_seed ~key_idx:start pk
-  else
-    let split = 1 lsl (height - 1) in
-    let left = xmss_subtree_root ask_j pub_seed start (height - 1) in
-    let right = xmss_subtree_root ask_j pub_seed (start + split) (height - 1) in
-    xmss_node_hash pub_seed 0 (height - 1) (start lsr height) left right
-
-let rec xmss_root_and_path_inner ask_j pub_seed start height target =
-  if start = 0 then
-    assert_full_xmss_rebuild_allowed "xmss_root_and_path_inner" height;
-  if height = 0 then
-    let leaf = auth_leaf_hash ask_j start in
-    let path = if start = target then Some [] else None in
-    (leaf, path)
-  else
-    let split = 1 lsl (height - 1) in
-    let mid = start + split in
-    let (left, left_path) =
-      if target < mid then
-        xmss_root_and_path_inner ask_j pub_seed start (height - 1) target
-      else
-        (xmss_subtree_root ask_j pub_seed start (height - 1), None)
-    in
-    let (right, right_path) =
-      if target >= mid then
-        xmss_root_and_path_inner ask_j pub_seed mid (height - 1) target
-      else
-        (xmss_subtree_root ask_j pub_seed mid (height - 1), None)
-    in
-    let root = xmss_node_hash pub_seed 0 (height - 1) (start lsr height) left right in
-    let path =
-      match left_path, right_path with
-      | Some p, _ -> Some (p @ [right])
-      | None, Some p -> Some (p @ [left])
-      | None, None -> None
-    in
-    (root, path)
-
-let build_auth_tree ask_j =
-  assert_full_xmss_rebuild_allowed "build_auth_tree" auth_depth;
-  let pub_seed = derive_auth_pub_seed ask_j in
-  xmss_subtree_root ask_j pub_seed 0 auth_depth
-
-let auth_tree_path ask_j index =
-  assert_full_xmss_rebuild_allowed "auth_tree_path" auth_depth;
-  let pub_seed = derive_auth_pub_seed ask_j in
-  let (_root, path) = xmss_root_and_path_inner ask_j pub_seed 0 auth_depth index in
-  Array.of_list (Option.get path)
-
-let auth_root_and_path ask_j index =
-  assert_full_xmss_rebuild_allowed "auth_root_and_path" auth_depth;
-  let pub_seed = derive_auth_pub_seed ask_j in
-  let (root, path) = xmss_root_and_path_inner ask_j pub_seed 0 auth_depth index in
-  (root, Array.of_list (Option.get path))
+let auth_leaf_hash = Lms.auth_leaf_hash
+let build_auth_tree = Lms.build_auth_tree
+let auth_tree_path = Lms.auth_tree_path
+let auth_root_and_path = Lms.auth_root_and_path
 
 let derive_address keys j =
-  assert_full_xmss_rebuild_allowed "derive_address" auth_depth;
+  Lms.assert_full_auth_rebuild_allowed "derive_address" auth_depth;
   let d_j = derive_diversifier keys j in
   let ask_j = derive_ask keys j in
   let auth_pub_seed = derive_auth_pub_seed ask_j in

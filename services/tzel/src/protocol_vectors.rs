@@ -2,12 +2,13 @@ use crate::canonical_wire::{
     encode_encrypted_note, encode_note_memo, encode_payment_address, encode_published_note,
 };
 use crate::{
-    auth_key_seed, build_auth_tree, commit, derive_account, derive_address, derive_ask,
-    derive_auth_pub_seed, derive_kem_detect_seed, derive_kem_keys, derive_kem_view_seed,
+    auth_leaf_hash, auth_ots_public_key_hash, auth_sign, auth_tree_node_hash, build_auth_tree,
+    commit, derive_account, derive_address, derive_ask, derive_auth_pub_seed,
+    derive_auth_secret_seed, derive_kem_detect_seed, derive_kem_keys, derive_kem_view_seed,
     derive_nk_spend, derive_nk_tag, derive_note_aead_nonce, derive_rcm, hash, hash_merkle,
-    hash_two, kem_keygen_from_seed, memo_ct_hash, nullifier, owner_tag, sighash_fold, wots_pk,
-    wots_pk_to_leaf, wots_sign, Account, EncryptedNote, NoteMemo, PaymentAddress, ASSET_TEZ,
-    DETECT_K, ENCRYPTED_NOTE_BYTES, F, KEM_CIPHERTEXT_BYTES, NOTE_AEAD_NONCE_BYTES,
+    hash_two, kem_keygen_from_seed, memo_ct_hash, nullifier, owner_tag, sighash_fold, Account,
+    EncryptedNote, NoteMemo, PaymentAddress, ASSET_TEZ, AUTH_TREE_SIZE, DETECT_K,
+    ENCRYPTED_NOTE_BYTES, F, KEM_CIPHERTEXT_BYTES, NOTE_AEAD_NONCE_BYTES,
     OUTGOING_RECOVERY_CT_BYTES, ZERO,
 };
 use blake2s_simd::Params;
@@ -219,7 +220,7 @@ pub fn generate_protocol_v1_value() -> Value {
             (b"test".to_vec(), Some(*b"nkspSP__")),
             (b"test".to_vec(), Some(*b"nktgSP__")),
             (b"test".to_vec(), Some(*b"ownrSP__")),
-            (b"test".to_vec(), Some(*b"wotsSP__")),
+            (b"test".to_vec(), Some(*b"lmsCSP__")),
             (b"test".to_vec(), Some(*b"sighSP__")),
             (b"test".to_vec(), Some(*b"memoSP__")),
             (long_input.clone(), None),
@@ -460,26 +461,34 @@ pub fn generate_protocol_v1_value() -> Value {
         })
     };
 
-    let wots = {
+    let lms = {
         let sighash = hash(b"test-sighash");
         Value::Array(
-            [42u64, 100, 999]
+            [(42u64, 0u32), (100, 5), (999, (AUTH_TREE_SIZE - 1) as u32)]
                 .into_iter()
-                .map(|ask_value| {
+                .map(|(ask_value, key_idx)| {
                     let ask_j = felt_of_u64(ask_value);
-                    let key_idx = 0u32;
                     let auth_pub_seed = derive_auth_pub_seed(&ask_j);
-                    let seed = auth_key_seed(&ask_j, key_idx);
-                    let pk = wots_pk(&ask_j, key_idx);
-                    let signature = wots_sign(&ask_j, key_idx, &sighash).0;
+                    let ots_pk_hash = auth_ots_public_key_hash(&ask_j, key_idx);
+                    let signature = auth_sign(&ask_j, key_idx, &sighash);
+                    let left = hash(b"lms-left");
+                    let right = hash(b"lms-right");
                     json!({
                         "ask_j": hex_felt(&ask_j),
                         "key_idx": key_idx,
-                        "seed": hex_felt(&seed),
+                        "secret_seed": hex_felt(&derive_auth_secret_seed(&ask_j)),
                         "auth_pub_seed": hex_felt(&auth_pub_seed),
-                        "leaf": hex_felt(&wots_pk_to_leaf(&auth_pub_seed, key_idx, &pk)),
+                        "ots_pk_hash": hex_felt(&ots_pk_hash),
+                        "leaf": hex_felt(&auth_leaf_hash(&ask_j, key_idx)),
                         "sighash": hex_felt(&sighash),
                         "signature": signature.iter().map(hex_felt).collect::<Vec<_>>(),
+                        "interior": {
+                            "level": 3,
+                            "parent_idx": key_idx >> 4,
+                            "left": hex_felt(&left),
+                            "right": hex_felt(&right),
+                            "node": hex_felt(&auth_tree_node_hash(&auth_pub_seed, 3, key_idx >> 4, &left, &right)),
+                        },
                     })
                 })
                 .collect(),
@@ -623,7 +632,7 @@ pub fn generate_protocol_v1_value() -> Value {
         "detection_tags": detection_tags,
         "memo_ct_hash": memo_ct_hash_value,
         "cross_impl_encrypt": cross_impl_encrypt,
-        "wots": wots,
+        "lms": lms,
         "merkle": merkle,
         "notes": notes,
         "sighash": sighash,
@@ -662,7 +671,7 @@ mod tests {
             "detection_tags",
             "memo_ct_hash",
             "cross_impl_encrypt",
-            "wots",
+            "lms",
             "merkle",
             "notes",
             "sighash",
@@ -681,7 +690,7 @@ mod tests {
         assert_eq!(generated["kem_seeds"].as_array().unwrap().len(), 4);
         assert_eq!(generated["kem_keygen"].as_array().unwrap().len(), 2);
         assert_eq!(generated["kem_encaps_derand"].as_array().unwrap().len(), 3);
-        assert_eq!(generated["wots"].as_array().unwrap().len(), 3);
+        assert_eq!(generated["lms"].as_array().unwrap().len(), 3);
 
         assert_eq!(
             generated["kem_keygen"][0]["view_seed"],

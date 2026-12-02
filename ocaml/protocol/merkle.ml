@@ -1,5 +1,5 @@
 (* Binary Merkle tree with mrklSP__ personalization.
-   Used for both the commitment tree (depth 48) and auth key tree (depth 10).
+   Used for the note commitment tree (depth 48).
 
    The append-only tree uses an incremental algorithm that stores only
    O(depth) nodes, not the full 2^depth leaf array. *)

@@ -17,7 +17,7 @@
       [asset = tez].
 
     Input side mirrors transfer: per-input Merkle inclusion,
-    nullifier derivation, XMSS signature verification, and each
+    nullifier derivation, LMS signature verification, and each
     input carries a private asset tag.
 
     ** Per-asset balance.  For every asset [α]:

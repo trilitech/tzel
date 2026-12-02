@@ -8,7 +8,7 @@ flow against the deployed TzEL rollup using the public Shadownet host.
 > by `deposit:<hex(pubkey_hash)>`, where `pubkey_hash` commits to the
 > deployment's auth_domain plus the recipient's auth tree plus a
 > per-deposit blind. Multiple L1 tickets to the same pool aggregate
-> (top-ups). The shield circuit verifies an in-circuit WOTS+ signature
+> (top-ups). The shield circuit verifies an in-circuit LMS signature
 > from the recipient's auth tree, binding the entire shield request, so
 > only the wallet that holds the auth tree's signing material can drain
 > the pool. The rollup wallet flow below: `deposit` allocates a fresh
@@ -348,7 +348,7 @@ Notes:
   fee note to this address — see the callout above. `--dal-fee-address`
   reads the file once and inlines the JSON into the saved profile;
   editing the file later does not re-read it.
-- each `deposit` derives a fresh `pubkey_hash = H_pubkey(auth_domain, auth_root, auth_pub_seed, blind)` for a wallet-controlled auth tree, then L1-tickets the deposit amount to `deposit:<hex(pubkey_hash)>`. Multiple deposits to the same `pubkey_hash` aggregate (top-ups). The shield circuit verifies an in-circuit WOTS+ signature under the recipient's auth tree, binding the entire shield request — only the wallet that holds the auth tree's signing material can drain the pool.
+- each `deposit` derives a fresh `pubkey_hash = H_pubkey(auth_domain, auth_root, auth_pub_seed, blind)` for a wallet-controlled auth tree, then L1-tickets the deposit amount to `deposit:<hex(pubkey_hash)>`. Multiple deposits to the same `pubkey_hash` aggregate (top-ups). The shield circuit verifies an in-circuit LMS signature under the recipient's auth tree, binding the entire shield request — only the wallet that holds the auth tree's signing material can drain the pool.
 - `public_account` in the profile is vestigial wallet metadata — unshield now emits an L1 outbox transfer directly to a tz/KT1 recipient supplied at unshield time.
 - keep Alice and Bob distinct
 - **Pool-bound shields are flexible:** the wallet picks `(v, fee, producer_fee)` at shield time, not deposit time. Pool overfunding is fine — the surplus stays available for future shields. Dust attackers depositing to a victim's `pubkey_hash` just add to the victim's pool balance (they're donating mutez they can't drain themselves).
@@ -401,7 +401,7 @@ Shield into a self-address first:
   --amount 200000
 ```
 
-The wallet picks `fee = required_tx_fee_now` and `producer_fee` from the profile, signs the shield sighash with the next available WOTS+ key index in Alice's auth tree, generates the proof, and submits.
+The wallet picks `fee = required_tx_fee_now` and `producer_fee` from the profile, signs the shield sighash with the next available LM-OTS key index in Alice's auth tree, generates the proof, and submits.
 
 Expected output includes:
 

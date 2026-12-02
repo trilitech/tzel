@@ -6,11 +6,11 @@
 
 > **WARNING: This project is under active development. Neither the cryptographic scheme nor the implementation should be assumed secure. Do not use for real value. See `specs/spec.md` for the protocol definition used by the code in this repository.**
 
-Privacy on blockchains today relies on elliptic curve cryptography that quantum computers will break. TzEL replaces every elliptic curve with post-quantum alternatives — BLAKE2s hashing, FrodoKEM-976 unstructured-lattice encryption, Winternitz-style one-time spend authorization verified inside the STARK, and recursive STARK proofs — with reference proofs around 300 KB and verification around 32--34 ms on an AWS `c8g.16xlarge`.
+Privacy on blockchains today relies on elliptic curve cryptography that quantum computers will break. TzEL replaces every elliptic curve with post-quantum alternatives — BLAKE2s hashing, FrodoKEM-976 unstructured-lattice encryption, LMS hash-based one-time spend authorization (RFC 8554 structure over BLAKE2s) verified inside the STARK, and recursive STARK proofs — with reference proofs around 300 KB and verification around 32--34 ms on an AWS `c8g.16xlarge`.
 
 ### Features
 
-- **Post-quantum end-to-end.** No elliptic curves anywhere. BLAKE2s for commitments and nullifiers, FrodoKEM-976 for encrypted memos, Winternitz-style one-time signatures for spend authorization (verified inside the STARK), and recursive STARKs for proofs.
+- **Post-quantum end-to-end.** No elliptic curves anywhere. BLAKE2s for commitments and nullifiers, FrodoKEM-976 for encrypted memos, LMS / LM-OTS one-time signatures (RFC 8554 structure over BLAKE2s) for spend authorization (verified inside the STARK), and recursive STARKs for proofs.
 - **~300 KB recursive zero-knowledge proofs.** Two-level recursive STARKs (Cairo AIR -> Stwo circuit reprover) with ZK blinding.
 - **Delegated proving with spend-bound authorization.** Outsource proof generation to an untrusted server. Each spend uses a fresh one-time hash-signature key from a Merkle tree, and the signature is verified inside the STARK, so the prover cannot redirect funds by changing outputs. On an AWS `c8g.16xlarge`, the depth-48 recursive prover measured `4.856s` for shield, `5.235s` for transfer `N=2`, `7.746s` for transfer `N=7`, `5.259s` for unshield `N=2`, and `7.632s` for unshield `N=7`.
 - **Fuzzy message detection.** FrodoKEM-based detection keys let a lightweight indexer flag likely-incoming transactions without being able to read them.
@@ -22,12 +22,12 @@ Privacy on blockchains today relies on elliptic curve cryptography that quantum 
 ### How it works
 
 A UTXO-based private transaction system where:
-- **Deposits** credit an aggregated rollup pool keyed by `(asset_id, pubkey_hash)` where `pubkey_hash = H(auth_domain, auth_root, auth_pub_seed, blind)` and `asset_id` is determined by the L1 ticketer that emitted the deposit (tez or any registered FA2). Multiple L1 tickets from the same ticketer to `deposit:<hex(pubkey_hash)>` add to the same balance. `shield` debits the asset pool by `v + fee` (or `v + fee + producer_fee` for tez shields) and mints recipient + producer-fee notes (the producer fee is always tez; for FA2 shields the kernel separately debits `producer_fee` from the user's tez pool at the same `pubkey_hash`). The proof's in-circuit WOTS+ signature, verified under the recipient's auth tree, binds the entire request payload — including the chosen asset — so a delegated prover cannot redirect funds.
+- **Deposits** credit an aggregated rollup pool keyed by `(asset_id, pubkey_hash)` where `pubkey_hash = H(auth_domain, auth_root, auth_pub_seed, blind)` and `asset_id` is determined by the L1 ticketer that emitted the deposit (tez or any registered FA2). Multiple L1 tickets from the same ticketer to `deposit:<hex(pubkey_hash)>` add to the same balance. `shield` debits the asset pool by `v + fee` (or `v + fee + producer_fee` for tez shields) and mints recipient + producer-fee notes (the producer fee is always tez; for FA2 shields the kernel separately debits `producer_fee` from the user's tez pool at the same `pubkey_hash`). The proof's in-circuit LMS signature, verified under the recipient's auth tree, binds the entire request payload — including the chosen asset — so a delegated prover cannot redirect funds.
 - **Transfers** spend 1-7 private notes and create a recipient, up to two change notes, and a DAL-producer fee note (always tez)
 - **Withdrawals** (unshield) destroy private notes, emit an L1 outbox transfer through the bridge ticketer registered for the unshielded asset (`tz1/tz2/tz3` or `KT1` recipient), and create a DAL-producer fee note plus optional change notes
 - **Every shield / transfer / unshield burns at least 100000 mutez (0.1 tez)**, with a simple per-level stepped fee under congestion in the current rollup deployment
 - **Every shield / transfer / unshield also creates a separate private DAL-producer fee note** (permanently tez, regardless of the transaction's primary asset)
-- Every spend is proven with a **zero-knowledge STARK** that verifies the **WOTS+ signature inside the circuit** — the proof itself proves spend authorization
+- Every spend is proven with a **zero-knowledge STARK** that verifies the **LMS signature inside the circuit** — the proof itself proves spend authorization
 
 ## Quick start
 
@@ -76,16 +76,16 @@ For local testing and fast integration loops, `--trust-me-bro` is useful: `sp-cl
 | User Wallet                                             |
 |                                                         |
 | master_sk --> Key Derivation --> Build Transaction      |
-|              + WOTS+ sign sighash      |                |
+|              + LMS sign sighash        |                |
 |                     +------------------+--------------+ |
 |                     | Delegated Prover (untrusted)    | |
 | witness data:       |                                 | |
 | nk_spend, d_j, --> | Cairo AIR proof                 | |
 | v, rseed, paths,    |      |                          | |
-| wots_sig            | Stwo circuit reprover           | |
+| auth_sig            | Stwo circuit reprover           | |
 |                     |      |                          | |
 |                     | ZK proof (~300 KB)             | |
-|                     | (WOTS+ sig verified in-circuit) | |
+|                     | (LMS sig verified in-circuit)   | |
 |                     +------+--------------------------+ |
 |                            |                            |
 |                      proof | (public outputs: auth      |
@@ -119,7 +119,7 @@ master_sk
 |   +-- ask_base
 |       +-- ask_j       -- per-address auth secret (never leaves wallet)
 |           +-- auth_pub_seed_j
-|           +-- auth_root_j -- Merkle root of 65536 one-time WOTS+ keys
+|           +-- auth_root_j -- LMS root of 32768 one-time LM-OTS keys
 |
 +-- incoming_seed
 |   +-- dsk
@@ -133,7 +133,7 @@ master_sk
 ```
 
 - **nk_spend** given to the prover (can generate proof but not sign)
-- **ask** never leaves the wallet (derives one-time WOTS+ signing keys)
+- **ask** never leaves the wallet (derives one-time LM-OTS signing keys)
 - **auth_root** and **auth_pub_seed** are bound into the commitment, stay private on-chain
 - **d_j** identifies which address a note was sent to
 - **outgoing_seed** decrypts sender-recovery ciphertexts only for outputs this wallet created
@@ -213,8 +213,8 @@ See `specs/security.md` for the full security notes and operational caveats. Key
 - **Active development** -- protocol and implementation are not audited for production use
 - **Reference ledger is localhost-only** -- `sp-ledger` is a demo/reference verifier for the protocol checks, not a real authenticated server
 - **`sp-client` is a developer/test harness** -- it is useful for local testing and fixtures, not as a hardened end-user wallet
-- **WOTS+ key reuse compromises funds** -- unlike multi-use signature schemes, reusing a WOTS+ key lets an attacker forge signatures and steal funds
-- **One-time key exhaustion** -- each address has 65536 signing keys; rotate addresses before exhaustion
+- **One-time key reuse compromises funds** -- unlike multi-use signature schemes, reusing an LM-OTS key lets an attacker forge signatures and steal funds
+- **One-time key exhaustion** -- each address has 32768 signing keys; rotate addresses before exhaustion
 - **N is not private** -- nullifier count reveals input count
 - **Detection is honest-sender** -- malicious sender can bypass detection
 

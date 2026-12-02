@@ -41,7 +41,7 @@ The output file is a single JSON object. Each section is a key at the top level.
   "detection_tags": [...],
   "memo_ct_hash": {...},
   "cross_impl_encrypt": {...},
-  "wots": [...],
+  "lms": [...],
   "merkle": [...],
   "notes": [...],
   "sighash": [...],
@@ -76,7 +76,7 @@ Tests raw BLAKE2s-256 with and without personalization.
 | 5 | `"test"` | `"nkspSP__"` | nk_spend personalization |
 | 6 | `"test"` | `"nktgSP__"` | nk_tag personalization |
 | 7 | `"test"` | `"ownrSP__"` | Owner tag personalization |
-| 8 | `"test"` | `"wotsSP__"` | WOTS chain personalization |
+| 8 | `"test"` | `"lmsCSP__"` | LM-OTS signer randomizer personalization |
 | 9 | `"test"` | `"sighSP__"` | Sighash personalization |
 | 10 | `"test"` | `"memoSP__"` | Memo hash personalization |
 | 11 | `"x" * 200` | `""` | Multi-block (>64 bytes) |
@@ -117,8 +117,8 @@ Tests per-address derivation for address indices `j = 0, 1, 2`.
 | `d_j` | hex felt | `H(dsk, felt_of_int(j))` |
 | `nk_spend` | hex felt | `H_nksp(nk, d_j)` |
 | `nk_tag` | hex felt | `H_nktg(nk_spend)` |
-| `auth_root` | hex felt | Merkle root of `2^AUTH_DEPTH = 65536` XMSS-style auth leaves |
-| `auth_pub_seed` | hex felt | `H(TAG_XMSS_PS, ask_j)` |
+| `auth_root` | hex felt | LMS root `T[1]` over `2^AUTH_DEPTH = 32768` one-time keys |
+| `auth_pub_seed` | hex felt | `I \|\| 0^16`, `I = BLAKE2s(TAG_LMS_I \|\| ask_j)[0..16]` |
 | `owner_tag` | hex felt | `H_owner(auth_root, auth_pub_seed, nk_tag)` |
 
 ---
@@ -303,42 +303,39 @@ If any step fails, the intermediate values pinpoint the first divergence.
 
 ---
 
-## Section: `wots`
+## Section: `lms`
 
-Tests the XMSS-style WOTS+ spend-auth path for `w=4` (133 chains), including the per-key seed derivation, addressed chain steps, and L-tree leaf compression.
+Tests the LMS / LM-OTS spend-auth scheme (RFC 8554 structure, BLAKE2s-256 in place of SHA-256, full 256-bit outputs; see [`specs/spec.md`](../spec.md#auth-key-tree)): key derivation, the one-time public key hash, the leaf, the signer (including target-sum randomizer grinding), and one interior node.
 
-**Array of 3 objects with `ask_j` in `{felt_of_int(42), felt_of_int(100), felt_of_int(999)}` and `key_idx = 0`:**
+**Array of 3 objects, `(ask_j, key_idx)` in `{(felt_of_int(42), 0), (felt_of_int(100), 5), (felt_of_int(999), 32767)}`:**
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `ask_j` | hex felt | Address auth secret input |
-| `auth_pub_seed` | hex felt | `H(TAG_XMSS_PS, ask_j)` |
-| `key_idx` | int | XMSS leaf index |
-| `seed` | hex felt | `H(TAG_XMSS_SK, ask_j, felt_of_int(key_idx))` |
-| `leaf` | hex felt | XMSS L-tree root of the recovered WOTS endpoints |
+| `key_idx` | int | One-time key index `q` |
+| `secret_seed` | hex felt | `SEED = BLAKE2s(TAG_LMS_SEED \|\| ask_j)` |
+| `auth_pub_seed` | hex felt | `I \|\| 0^16` with `I = BLAKE2s(TAG_LMS_I \|\| ask_j)[0..16]` |
+| `ots_pk_hash` | hex felt | `K = H(I \|\| u32str(q) \|\| D_PBLC \|\| z_0 \|\| ... \|\| z_132)` |
+| `leaf` | hex felt | `H(I \|\| u32str(2^15 + q) \|\| D_LEAF \|\| K)` |
 | `sighash` | hex felt | `H(UTF8("test-sighash"))` — same for all three |
-| `signature` | array of 133 hex felts | `sign(seed, sighash)` output |
+| `signature` | array of 134 hex felts | `C` followed by `y[0..132]` |
+| `interior` | object | `{level: 3, parent_idx: q >> 4, left, right, node}` with `node = H(I \|\| u32str(2^(15-4) + parent_idx) \|\| D_INTR \|\| left \|\| right)`, `left = H("lms-left")`, `right = H("lms-right")` |
 
-**XMSS-style WOTS+ keygen:**
+**Keygen:**
 ```
-auth_pub_seed = H(TAG_XMSS_PS, ask_j)
-seed          = H(TAG_XMSS_SK, ask_j, felt_of_int(key_idx))
-
-for chain in 0..132:
-    sk_chain = H(seed, felt_of_int(chain))
-    pk_chain = H_chain^(w-1)(auth_pub_seed, ADRS(chain, step), sk_chain)
-
-leaf = XMSS_LTree(auth_pub_seed, key_idx, pk_0..pk_132)
+x_i  = H(I || u32str(q) || u16str(i) || 0xff || SEED)            // RFC 8554 Appendix A
+z_i  = chain_i(x_i, 0 .. 3)
+chain step: tmp = H(I || u32str(q) || u16str(i) || u8str(j) || tmp)
 ```
 
-`ADRS(chain, step)` is the packed XMSS address described in [`specs/spec.md`](../spec.md), using the chain role for WOTS chain steps and the L-tree role for the leaf compression.
-
-**XMSS-style WOTS+ sign:**
+**Sign:**
 ```
-digits = decompose_base4(sighash)   // 128 message + 5 checksum
-for chain in 0..132:
-    sk_chain = H(seed, felt_of_int(chain))
-    sig_chain = H_chain^digits[chain](auth_pub_seed, ADRS(chain, step), sk_chain)
+for attempt in 0, 1, ...:
+    C = BLAKE2s_personal("lmsCSP__")(SEED || u32str(q) || sighash || u32str(attempt))
+    Q = H(I || u32str(q) || D_MESG || C || sighash)
+    a = coef(Q || Cksm(Q), i, 2) for i in 0..132          // MSB-first base-4 digits
+    stop when sum_i (3 - a_i) == 180                      // target sum
+y_i = chain_i(x_i, 0 .. a_i)
 ```
 
 ---

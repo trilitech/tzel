@@ -20,16 +20,18 @@ source = "third_party/leanvm/programs/tzel/guest/src/lib.rs"
 coq    = [
   "coq/Impl/Hashes.v",
   "coq/Impl/Merkle.v",
-  "coq/Impl/Wots.v",
-  "coq/Impl/Xmss.v",
+  "coq/Impl/Lmots.v",
+  "coq/Impl/Lms.v",
   "coq/Impl/Transfer.v",
   "coq/Impl/Shield.v",
   "coq/Impl/Unshield.v",
 ]
-# Multiasset leanVM migration (MAX_INPUTS = 5): consolidates blake_hash,
-# merkle, xmss_common, shield, transfer, and unshield circuits into the
-# leanVM guest library while preserving the identical BLAKE2s-251 hash
-# primitives, WOTS+/XMSS verification, 2-accumulator per-asset balance
-# closure, and producer-fee ASSET_TEZ pin modeled in coq/Spec and coq/Impl.
-sha256 = "03c5fe051572731e1a90ec5c4770c2fea6418720b623ce0d73021a3c2774c3fc"
-
+# LMS migration: the spend-authorization signature is now LMS / LM-OTS
+# (RFC 8554 structure over BLAKE2s-256, w = 2, 133 chains, height-15
+# tree, identifier carried as auth_pub_seed = I || 0^16, target-sum
+# 180 acceptance). Impl.Lmots mirrors LmotsChainTemplate::chain and
+# lmots_digits / lmots_verifier_steps; Impl.Lms mirrors
+# lmots_public_key_hash, lms_leaf, lms_root_from_leaf and lms_verify.
+# Program-hash version bumps (0x01 -> 0x02) and the XMSS->LMS error
+# variants are not modeled.
+sha256 = "00b6180c87e76bd1a8302017c2f90d94ce5a01154a021ac62ca9fe23426ec92e"

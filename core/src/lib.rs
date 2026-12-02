@@ -3,6 +3,9 @@
 pub mod canonical_wire;
 pub mod kem;
 pub mod kernel_wire;
+pub mod lms;
+#[cfg(test)]
+mod lms_rfc8554_tc2;
 pub mod operator_api;
 
 use blake2s_simd::Params;
@@ -134,7 +137,10 @@ impl AssetEntry {
     /// address, because every pre-multiasset commitment in the system
     /// hardcodes ZERO for tez.
     pub fn tez(ticketer: String) -> Self {
-        Self { asset_id: ASSET_TEZ, ticketer }
+        Self {
+            asset_id: ASSET_TEZ,
+            ticketer,
+        }
     }
 
     /// An FA2 entry whose asset_id is derived from its ticketer
@@ -173,9 +179,7 @@ impl AssetEntry {
 ///   shadownet's wallet/kernel-test workflows have a real KT1 to
 ///   target through `gh.gitlab.com/tezos/tezos`-grade origination,
 ///   not just a synthetic test override.
-pub const COMPILE_TIME_FA2_BRIDGES: &[&str] = &[
-    "KT1Um36QJyoMhLNWRohmZAszpaLhQKZRSuo7",
-];
+pub const COMPILE_TIME_FA2_BRIDGES: &[&str] = &["KT1Um36QJyoMhLNWRohmZAszpaLhQKZRSuo7"];
 
 /// Build the full asset registry for the running kernel: tez entry
 /// first (using the durable BridgeConfig's ticketer), followed by the
@@ -268,10 +272,7 @@ pub fn compose_asset_registry_with<S: AsRef<str>>(
 /// if the asset is not in the registry — the caller (kernel) MUST
 /// treat this as a hard error (refuse to emit the outbox message,
 /// surface a kernel-result Error).
-pub fn ticketer_for_asset<'a>(
-    registry: &'a [AssetEntry],
-    asset_id: &F,
-) -> Option<&'a str> {
+pub fn ticketer_for_asset<'a>(registry: &'a [AssetEntry], asset_id: &F) -> Option<&'a str> {
     registry
         .iter()
         .find(|entry| &entry.asset_id == asset_id)
@@ -283,10 +284,7 @@ pub fn ticketer_for_asset<'a>(
 /// kernel matches the sender ticketer to a registered asset (or
 /// rejects the deposit). Returns None when the ticketer is not in
 /// the registry.
-pub fn asset_for_ticketer<'a>(
-    registry: &'a [AssetEntry],
-    ticketer: &str,
-) -> Option<&'a F> {
+pub fn asset_for_ticketer<'a>(registry: &'a [AssetEntry], ticketer: &str) -> Option<&'a F> {
     registry
         .iter()
         .find(|entry| entry.ticketer == ticketer)
@@ -470,18 +468,6 @@ pub fn hash(data: &[u8]) -> F {
     blake2s_generic(data)
 }
 
-pub(crate) fn blake2s_parts(parts: &[&F]) -> F {
-    let mut state = Params::new().hash_length(32).to_state();
-    for part in parts {
-        state.update(&part[..]);
-    }
-    let digest = state.finalize();
-    let mut out = ZERO;
-    out.copy_from_slice(digest.as_bytes());
-    out[31] &= 0x07;
-    out
-}
-
 pub(crate) fn blake2s_parts_personalized(personal: &[u8; 8], parts: &[&F]) -> F {
     let mut state = Params::new().hash_length(32).personal(personal).to_state();
     for part in parts {
@@ -540,12 +526,7 @@ pub fn derive_rcm(rseed: &F) -> F {
 /// makes the pool deployment-scoped: the same wallet deriving the same blind
 /// on two deployments produces two distinct pool ids, so neither can claim
 /// the other's L1 mutez.
-pub fn deposit_pubkey_hash(
-    auth_domain: &F,
-    auth_root: &F,
-    auth_pub_seed: &F,
-    blind: &F,
-) -> F {
+pub fn deposit_pubkey_hash(auth_domain: &F, auth_root: &F, auth_pub_seed: &F, blind: &F) -> F {
     let mut type_tag = ZERO;
     type_tag[0] = 0x04;
     let mut h = sighash_fold(&type_tag, auth_domain);
@@ -555,7 +536,7 @@ pub fn deposit_pubkey_hash(
     h
 }
 
-/// Sighash bound by the in-circuit WOTS+ signature for shield requests. The
+/// Sighash bound by the in-circuit LMS signature for shield requests. The
 /// signature authorizes a specific draw `(v, fee, producer_fee, cm_recipient,
 /// cm_producer, mh_recipient, mh_producer)` against the deposit pool keyed by
 /// `pubkey_hash`. Type tag 0x03 distinguishes from transfer (0x01) and
@@ -912,360 +893,17 @@ pub fn derive_ask(ask_base: &F, j: u32) -> F {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// Auth key tree — XMSS-style WOTS+ tree with explicit pub_seed
+// Auth key tree — LMS / LM-OTS (RFC 8554) over BLAKE2s, see `lms.rs`
 // ═══════════════════════════════════════════════════════════════════════
 
-pub const AUTH_DEPTH: usize = 16;
-pub const AUTH_TREE_SIZE: usize = 1 << AUTH_DEPTH; // 65536
-pub const WOTS_W: usize = 4;
-pub const WOTS_CHAINS: usize = 133; // 128 msg + 5 checksum
-
-const TAG_XMSS_CHAIN_U64: u64 = 0x0068632D73736D78;
-const TAG_XMSS_LTREE_U64: u64 = 0x00746C2D73736D78;
-const TAG_XMSS_TREE_U64: u64 = 0x0072742D73736D78;
-
-fn felt_from_u32(v: u32) -> F {
-    let mut out = ZERO;
-    out[..4].copy_from_slice(&v.to_le_bytes());
-    out
-}
-
-pub fn auth_key_seed(ask_j: &F, key_idx: u32) -> F {
-    blake2s_parts(&[&felt_tag(b"xmss-sk"), ask_j, &felt_from_u32(key_idx)])
-}
-
-pub fn derive_auth_pub_seed(ask_j: &F) -> F {
-    blake2s_parts(&[&felt_tag(b"xmss-ps"), ask_j])
-}
-
-fn wots_sk_chain(ask_j: &F, key_idx: u32, chain_idx: u32) -> F {
-    let root = auth_key_seed(ask_j, key_idx);
-    hash_two(&root, &felt_from_u32(chain_idx))
-}
-
-pub fn pack_adrs(tag: u64, key_idx: u32, a: u32, b: u32, c: u32) -> F {
-    let mut out = ZERO;
-    out[..8].copy_from_slice(&tag.to_le_bytes());
-    out[8..12].copy_from_slice(&key_idx.to_le_bytes());
-    out[12..16].copy_from_slice(&a.to_le_bytes());
-    out[16..20].copy_from_slice(&b.to_le_bytes());
-    out[20..24].copy_from_slice(&c.to_le_bytes());
-    out[31] &= 0x07;
-    out
-}
-
-pub fn hash1_wots(data: &F) -> F {
-    blake2s(b"wotsSP__", data)
-}
-
-pub fn hash_chain(x: &F, n: usize) -> F {
-    let mut current = *x;
-    for _ in 0..n {
-        current = hash1_wots(&current);
-    }
-    current
-}
-
-fn wots_digits(msg_hash: &F) -> Vec<u32> {
-    let mut digits: Vec<usize> = Vec::new();
-    for byte in msg_hash.iter() {
-        let mut b = *byte;
-        for _ in 0..4 {
-            digits.push((b & 3) as usize);
-            b >>= 2;
-        }
-    }
-    let checksum: usize = digits.iter().map(|d| WOTS_W - 1 - d).sum();
-    let mut cs = checksum;
-    for _ in 0..5 {
-        digits.push(cs & 3);
-        cs >>= 2;
-    }
-    digits.truncate(WOTS_CHAINS);
-    digits.into_iter().map(|d| d as u32).collect()
-}
-
-fn xmss_chain_step(x: &F, pub_seed: &F, key_idx: u32, chain_idx: u32, step: u32) -> F {
-    let adrs = pack_adrs(TAG_XMSS_CHAIN_U64, key_idx, chain_idx, step, 0);
-    blake2s_parts(&[pub_seed, &adrs, x])
-}
-
-fn xmss_hash_chain(
-    x: &F,
-    pub_seed: &F,
-    key_idx: u32,
-    chain_idx: u32,
-    start: usize,
-    steps: usize,
-) -> F {
-    let mut current = *x;
-    for step in start..(start + steps) {
-        current = xmss_chain_step(&current, pub_seed, key_idx, chain_idx, step as u32);
-    }
-    current
-}
-
-fn xmss_node_hash(
-    pub_seed: &F,
-    tag: u64,
-    key_idx: u32,
-    level: u32,
-    node_idx: u32,
-    left: &F,
-    right: &F,
-) -> F {
-    let adrs = pack_adrs(tag, key_idx, level, node_idx, 0);
-    blake2s_parts(&[pub_seed, &adrs, left, right])
-}
-
-pub fn xmss_ltree_node_hash(
-    pub_seed: &F,
-    key_idx: u32,
-    level: u32,
-    node_idx: u32,
-    left: &F,
-    right: &F,
-) -> F {
-    xmss_node_hash(
-        pub_seed,
-        TAG_XMSS_LTREE_U64,
-        key_idx,
-        level,
-        node_idx,
-        left,
-        right,
-    )
-}
-
-pub fn xmss_tree_node_hash(pub_seed: &F, level: u32, node_idx: u32, left: &F, right: &F) -> F {
-    xmss_node_hash(pub_seed, TAG_XMSS_TREE_U64, 0, level, node_idx, left, right)
-}
-
-pub fn wots_pk(ask_j: &F, key_idx: u32) -> Vec<F> {
-    let pub_seed = derive_auth_pub_seed(ask_j);
-    (0..WOTS_CHAINS)
-        .map(|j| {
-            let sk = wots_sk_chain(ask_j, key_idx, j as u32);
-            xmss_hash_chain(&sk, &pub_seed, key_idx, j as u32, 0, WOTS_W - 1)
-        })
-        .collect()
-}
-
-pub fn wots_pk_to_leaf(pub_seed: &F, key_idx: u32, pk: &[F]) -> F {
-    let mut level = 0u32;
-    let mut current = pk.to_vec();
-    while current.len() > 1 {
-        let mut next = Vec::with_capacity(current.len().div_ceil(2));
-        let mut node_idx = 0u32;
-        for pair in current.chunks(2) {
-            if pair.len() == 1 {
-                next.push(pair[0]);
-            } else {
-                next.push(xmss_ltree_node_hash(
-                    pub_seed, key_idx, level, node_idx, &pair[0], &pair[1],
-                ));
-                node_idx += 1;
-            }
-        }
-        current = next;
-        level += 1;
-    }
-    current[0]
-}
-
-pub fn auth_leaf_hash_with_pub_seed(ask_j: &F, pub_seed: &F, key_idx: u32) -> F {
-    let mut current = [ZERO; WOTS_CHAINS];
-    for (chain_idx, slot) in current.iter_mut().enumerate() {
-        let sk = wots_sk_chain(ask_j, key_idx, chain_idx as u32);
-        *slot = xmss_hash_chain(&sk, pub_seed, key_idx, chain_idx as u32, 0, WOTS_W - 1);
-    }
-
-    let mut level = 0u32;
-    let mut len = WOTS_CHAINS;
-    while len > 1 {
-        let mut write = 0usize;
-        let mut read = 0usize;
-        let mut node_idx = 0u32;
-        while read < len {
-            if read + 1 == len {
-                current[write] = current[read];
-            } else {
-                current[write] = xmss_ltree_node_hash(
-                    pub_seed,
-                    key_idx,
-                    level,
-                    node_idx,
-                    &current[read],
-                    &current[read + 1],
-                );
-                node_idx += 1;
-            }
-            write += 1;
-            read += 2;
-        }
-        len = write;
-        level += 1;
-    }
-    current[0]
-}
-
-pub fn auth_leaf_hash(ask_j: &F, key_idx: u32) -> F {
-    let pub_seed = derive_auth_pub_seed(ask_j);
-    auth_leaf_hash_with_pub_seed(ask_j, &pub_seed, key_idx)
-}
-
-pub fn wots_sign(ask_j: &F, key_idx: u32, msg_hash: &F) -> (Vec<F>, Vec<F>, Vec<u32>) {
-    let pub_seed = derive_auth_pub_seed(ask_j);
-    let digits = wots_digits(msg_hash);
-    let sig: Vec<F> = (0..WOTS_CHAINS)
-        .map(|j| {
-            let sk = wots_sk_chain(ask_j, key_idx, j as u32);
-            xmss_hash_chain(&sk, &pub_seed, key_idx, j as u32, 0, digits[j] as usize)
-        })
-        .collect();
-    let pk = wots_pk(ask_j, key_idx);
-    (sig, pk, digits)
-}
-
-pub fn recover_wots_pk(msg_hash: &F, pub_seed: &F, key_idx: u32, sig: &[F]) -> Vec<F> {
-    let digits = wots_digits(msg_hash);
-    sig.iter()
-        .zip(digits.iter())
-        .enumerate()
-        .map(|(chain_idx, (sig_part, digit))| {
-            xmss_hash_chain(
-                sig_part,
-                pub_seed,
-                key_idx,
-                chain_idx as u32,
-                *digit as usize,
-                (WOTS_W - 1) - (*digit as usize),
-            )
-        })
-        .collect()
-}
-
-pub fn verify_wots_signature_against_leaf(
-    msg_hash: &F,
-    pub_seed: &F,
-    key_idx: u32,
-    sig: &[F],
-    expected_leaf: &F,
-) -> Result<(), String> {
-    if sig.len() != WOTS_CHAINS {
-        return Err(format!(
-            "bad WOTS signature length: got {}, expected {}",
-            sig.len(),
-            WOTS_CHAINS
-        ));
-    }
-    let recovered_pk = recover_wots_pk(msg_hash, pub_seed, key_idx, sig);
-    let recovered_leaf = wots_pk_to_leaf(pub_seed, key_idx, &recovered_pk);
-    if &recovered_leaf != expected_leaf {
-        return Err("configuration signature verification failed".into());
-    }
-    Ok(())
-}
-
-pub fn xmss_subtree_root(ask_j: &F, pub_seed: &F, start: u32, height: usize) -> F {
-    if height == AUTH_DEPTH && start == 0 {
-        assert_full_xmss_rebuild_allowed("xmss_subtree_root");
-    }
-    if height == 0 {
-        return wots_pk_to_leaf(pub_seed, start, &wots_pk(ask_j, start));
-    }
-    let split = 1u32 << (height - 1);
-    let left = xmss_subtree_root(ask_j, pub_seed, start, height - 1);
-    let right = xmss_subtree_root(ask_j, pub_seed, start + split, height - 1);
-    xmss_tree_node_hash(
-        pub_seed,
-        (height - 1) as u32,
-        start >> height,
-        &left,
-        &right,
-    )
-}
-
-fn xmss_root_and_path_inner(
-    ask_j: &F,
-    pub_seed: &F,
-    start: u32,
-    height: usize,
-    target: u32,
-) -> (F, Option<Vec<F>>) {
-    if height == AUTH_DEPTH && start == 0 {
-        assert_full_xmss_rebuild_allowed("xmss_root_and_path_inner");
-    }
-    if height == 0 {
-        let leaf = wots_pk_to_leaf(pub_seed, start, &wots_pk(ask_j, start));
-        let path = (start == target).then(Vec::new);
-        return (leaf, path);
-    }
-
-    let split = 1u32 << (height - 1);
-    let mid = start + split;
-    let (left, left_path) = if target < mid {
-        xmss_root_and_path_inner(ask_j, pub_seed, start, height - 1, target)
-    } else {
-        (xmss_subtree_root(ask_j, pub_seed, start, height - 1), None)
-    };
-    let (right, right_path) = if target >= mid {
-        xmss_root_and_path_inner(ask_j, pub_seed, mid, height - 1, target)
-    } else {
-        (xmss_subtree_root(ask_j, pub_seed, mid, height - 1), None)
-    };
-
-    let root = xmss_tree_node_hash(
-        pub_seed,
-        (height - 1) as u32,
-        start >> height,
-        &left,
-        &right,
-    );
-
-    let path = if let Some(mut path) = left_path {
-        path.push(right);
-        Some(path)
-    } else if let Some(mut path) = right_path {
-        path.push(left);
-        Some(path)
-    } else {
-        None
-    };
-
-    (root, path)
-}
-
-pub fn build_auth_tree(ask_j: &F) -> F {
-    assert_full_xmss_rebuild_allowed("build_auth_tree");
-    let pub_seed = derive_auth_pub_seed(ask_j);
-    xmss_subtree_root(ask_j, &pub_seed, 0, AUTH_DEPTH)
-}
-
-pub fn auth_tree_path(ask_j: &F, index: usize) -> Vec<F> {
-    assert_full_xmss_rebuild_allowed("auth_tree_path");
-    let pub_seed = derive_auth_pub_seed(ask_j);
-    let (_, path) = xmss_root_and_path_inner(ask_j, &pub_seed, 0, AUTH_DEPTH, index as u32);
-    path.expect("target leaf must be within auth tree")
-}
-
-pub fn auth_root_and_path(ask_j: &F, index: usize) -> (F, Vec<F>) {
-    assert_full_xmss_rebuild_allowed("auth_root_and_path");
-    let pub_seed = derive_auth_pub_seed(ask_j);
-    let (root, path) = xmss_root_and_path_inner(ask_j, &pub_seed, 0, AUTH_DEPTH, index as u32);
-    (root, path.expect("target leaf must be within auth tree"))
-}
-
-fn assert_full_xmss_rebuild_allowed(op: &str) {
-    if std::env::var_os("TZEL_TRAP_FULL_XMSS_REBUILDS").is_some()
-        && std::env::var_os("TZEL_ALLOW_FULL_XMSS_REBUILD").is_none()
-    {
-        panic!(
-            "unexpected full depth-{} XMSS rebuild via {} — default tests must use fixed fixtures or small-depth helpers",
-            AUTH_DEPTH, op
-        );
-    }
-}
+pub use lms::{
+    auth_leaf_from_ots_pk_hash, auth_leaf_hash, auth_leaf_hash_with_pub_seed, auth_lms_id,
+    auth_ots_public_key_hash, auth_recover_leaf, auth_root_and_path, auth_root_from_leaf,
+    auth_sign, auth_subtree_root, auth_tree_node_hash, auth_tree_path, auth_verify,
+    build_auth_tree, derive_auth_pub_seed, derive_auth_secret_seed,
+    verify_auth_signature_against_leaf, AUTH_DEPTH, AUTH_SIG_FELTS, AUTH_TREE_SIZE,
+    LMOTS_CHAIN_LEN, LMOTS_P, LMOTS_TARGET_SUM, LMOTS_W, LMS_I_BYTES,
+};
 
 // ═══════════════════════════════════════════════════════════════════════
 // FrodoKEM-976 encryption + detection
@@ -1931,22 +1569,19 @@ impl ProgramHashes {
     pub const fn leanvm() -> Self {
         Self {
             shield: [
-                0x44, 0x48, 0x53, 0x5f, 0x4c, 0x45, 0x5a, 0x54,
-                0x31, 0x5f, 0x4d, 0x56, 0x4e, 0x41, 0x45, 0x4c,
-                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                0x44, 0x48, 0x53, 0x5f, 0x4c, 0x45, 0x5a, 0x54, 0x31, 0x5f, 0x4d, 0x56, 0x4e, 0x41,
+                0x45, 0x4c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x02,
             ],
             transfer: [
-                0x52, 0x46, 0x58, 0x5f, 0x4c, 0x45, 0x5a, 0x54,
-                0x31, 0x5f, 0x4d, 0x56, 0x4e, 0x41, 0x45, 0x4c,
-                0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                0x52, 0x46, 0x58, 0x5f, 0x4c, 0x45, 0x5a, 0x54, 0x31, 0x5f, 0x4d, 0x56, 0x4e, 0x41,
+                0x45, 0x4c, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x02,
             ],
             unshield: [
-                0x53, 0x4e, 0x55, 0x5f, 0x4c, 0x45, 0x5a, 0x54,
-                0x31, 0x5f, 0x4d, 0x56, 0x4e, 0x41, 0x45, 0x4c,
-                0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                0x53, 0x4e, 0x55, 0x5f, 0x4c, 0x45, 0x5a, 0x54, 0x31, 0x5f, 0x4d, 0x56, 0x4e, 0x41,
+                0x45, 0x4c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x02,
             ],
         }
     }
@@ -2050,7 +1685,7 @@ pub struct PaymentAddress {
 /// pubkey_hash, because the producer-fee output note is permanently tez
 /// (bug-#2 fix, commit aff523a). FA2 shields therefore require BOTH an
 /// FA2 pool AND a tez pool at the same `pubkey_hash`. The proof's
-/// in-circuit WOTS+ signature, verified under the recipient's auth tree,
+/// in-circuit LMS signature, verified under the recipient's auth tree,
 /// binds the entire request payload (pubkey_hash, v, fee, producer_fee,
 /// output commitments, memo hashes, asset_new, asset_producer) so a
 /// delegated prover cannot redirect funds, change values, swap recipients,
@@ -2241,7 +1876,6 @@ pub struct NullifiersResp {
     pub nullifiers: Vec<F>,
 }
 
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfigResp {
     #[serde(with = "hex_f")]
@@ -2330,23 +1964,13 @@ pub trait LedgerState {
     /// Credit `amount` to the pool keyed by `(asset_id, pubkey_hash)`.
     /// Creates the pool if absent. Used by `apply_deposit` on every L1
     /// bridge deposit.
-    fn credit_deposit(
-        &mut self,
-        asset_id: &F,
-        pubkey_hash: &F,
-        amount: u64,
-    ) -> Result<(), String>;
+    fn credit_deposit(&mut self, asset_id: &F, pubkey_hash: &F, amount: u64) -> Result<(), String>;
     /// Debit `amount` from `(asset_id, pubkey_hash)`. The caller
     /// (`commit_prepared_shield`) has already confirmed the pool has at
     /// least `amount`; implementations may panic / error if invariants are
     /// violated. When the balance reaches zero the entry should be removed
     /// to bound storage.
-    fn debit_deposit(
-        &mut self,
-        asset_id: &F,
-        pubkey_hash: &F,
-        amount: u64,
-    ) -> Result<(), String>;
+    fn debit_deposit(&mut self, asset_id: &F, pubkey_hash: &F, amount: u64) -> Result<(), String>;
     /// True iff a shield with this `client_cm` has already been applied.
     /// Used by `prepare_shield` to reject replays of an old shield proof
     /// after a pool top-up; without this, the kernel would mint a
@@ -2443,7 +2067,6 @@ impl Ledger {
     pub fn unshield(&mut self, req: &UnshieldReq) -> Result<UnshieldResp, String> {
         apply_unshield(self, req)
     }
-
 }
 
 impl LedgerState for Ledger {
@@ -2519,12 +2142,7 @@ impl LedgerState for Ledger {
             .and_then(|inner| inner.get(pubkey_hash).copied()))
     }
 
-    fn credit_deposit(
-        &mut self,
-        asset_id: &F,
-        pubkey_hash: &F,
-        amount: u64,
-    ) -> Result<(), String> {
+    fn credit_deposit(&mut self, asset_id: &F, pubkey_hash: &F, amount: u64) -> Result<(), String> {
         let inner = self.deposit_balances.entry(*asset_id).or_default();
         let entry = inner.entry(*pubkey_hash).or_insert(0);
         *entry = entry
@@ -2533,12 +2151,7 @@ impl LedgerState for Ledger {
         Ok(())
     }
 
-    fn debit_deposit(
-        &mut self,
-        asset_id: &F,
-        pubkey_hash: &F,
-        amount: u64,
-    ) -> Result<(), String> {
+    fn debit_deposit(&mut self, asset_id: &F, pubkey_hash: &F, amount: u64) -> Result<(), String> {
         let inner = self.deposit_balances.get_mut(asset_id).ok_or_else(|| {
             format!(
                 "deposit pool ({}, {}) does not exist",
@@ -3013,7 +2626,9 @@ pub fn prepare_unshield<S: LedgerState>(
 ) -> Result<PreparedUnshield, String> {
     let recipient = validate_l1_withdrawal_recipient(&req.recipient)?;
     if req.v_pub == 0 {
-        return Err("unshield requires non-zero v_pub (zero-value withdrawals are rejected)".into());
+        return Err(
+            "unshield requires non-zero v_pub (zero-value withdrawals are rejected)".into(),
+        );
     }
     let required_fee = state.required_tx_fee()?;
     if req.fee < required_fee {
@@ -3304,7 +2919,7 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct XmssFixture {
+    struct AuthFixture {
         account: Account,
         address: PaymentAddress,
         dk_v: Dk,
@@ -3313,8 +2928,8 @@ mod tests {
         auth_path: Vec<F>,
     }
 
-    fn xmss_fixture() -> &'static XmssFixture {
-        static FIXTURE: OnceLock<XmssFixture> = OnceLock::new();
+    fn auth_fixture() -> &'static AuthFixture {
+        static FIXTURE: OnceLock<AuthFixture> = OnceLock::new();
         FIXTURE.get_or_init(|| {
             let fixture: WalletFixture = serde_json::from_str(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -3352,7 +2967,7 @@ mod tests {
                 ek_d: ek_d.to_bytes().to_vec(),
             };
 
-            XmssFixture {
+            AuthFixture {
                 account,
                 address,
                 dk_v,
@@ -3365,7 +2980,7 @@ mod tests {
 
     fn sample_address_bundle(_seed_byte: u8, j: u32) -> (Account, PaymentAddress, Dk, Dk, F) {
         assert_eq!(j, 0, "test helper only supports address index 0");
-        let fixture = xmss_fixture();
+        let fixture = auth_fixture();
         (
             fixture.account.clone(),
             fixture.address.clone(),
@@ -3688,12 +3303,8 @@ mod tests {
             u(10_000 + seed_byte as u64),
             Some(b"dal"),
         );
-        let (client_enc, client_cm) = deterministic_note(
-            &addr,
-            amount,
-            u(20_000 + seed_byte as u64),
-            Some(b"shield"),
-        );
+        let (client_enc, client_cm) =
+            deterministic_note(&addr, amount, u(20_000 + seed_byte as u64), Some(b"shield"));
         let mut ledger = Ledger::new();
         let blind = felt_tag(b"shielded-note-setup-blind");
         let pubkey_hash = test_pubkey_hash_for_address(&ledger.auth_domain, &addr, &blind);
@@ -3913,75 +3524,44 @@ mod tests {
     }
 
     #[test]
-    fn test_wots_signature_recovers_authenticated_leaf() {
-        let fixture = xmss_fixture();
+    fn test_auth_signature_verifies_against_fixture_root() {
+        let fixture = auth_fixture();
         let ask_j = derive_ask(&fixture.account.ask_base, 0);
         let pub_seed = derive_auth_pub_seed(&ask_j);
         let key_idx = 0u32;
         let msg_hash = hash(b"bind-this-signature");
 
-        let (sig, pk, digits) = wots_sign(&ask_j, key_idx, &msg_hash);
-        let recovered_pk = recover_wots_pk(&msg_hash, &pub_seed, key_idx, &sig);
-
-        assert_eq!(recovered_pk, pk);
-        assert_eq!(digits, wots_digits(&msg_hash));
-
-        let leaf = wots_pk_to_leaf(&pub_seed, key_idx, &recovered_pk);
+        let sig = auth_sign(&ask_j, key_idx, &msg_hash);
+        let leaf = auth_recover_leaf(&pub_seed, key_idx, &msg_hash, &sig).unwrap();
         assert_eq!(leaf, auth_leaf_hash(&ask_j, key_idx));
-
-        let auth_root = fixture.address.auth_root;
-        let path = fixture.auth_path.clone();
-        let mut current = leaf;
-        let mut idx = key_idx;
-        for (level, sibling) in path.iter().enumerate() {
-            let node_idx = idx / 2;
-            current = if idx & 1 == 0 {
-                xmss_node_hash(
-                    &pub_seed,
-                    TAG_XMSS_TREE_U64,
-                    0,
-                    level as u32,
-                    node_idx,
-                    &current,
-                    sibling,
-                )
-            } else {
-                xmss_node_hash(
-                    &pub_seed,
-                    TAG_XMSS_TREE_U64,
-                    0,
-                    level as u32,
-                    node_idx,
-                    sibling,
-                    &current,
-                )
-            };
-            idx /= 2;
-        }
-        assert_eq!(current, auth_root);
+        auth_verify(
+            &msg_hash,
+            &fixture.address.auth_root,
+            &pub_seed,
+            key_idx,
+            &sig,
+            &fixture.auth_path,
+        )
+        .expect("fixture auth path must authenticate leaf 0");
     }
 
-    fn assert_wots_signature_recovers_leaf_at(key_idx: u32) {
-        let fixture = xmss_fixture();
+    fn assert_auth_signature_recovers_leaf_at(key_idx: u32) {
+        let fixture = auth_fixture();
         let ask_j = derive_ask(&fixture.account.ask_base, 0);
         let pub_seed = derive_auth_pub_seed(&ask_j);
-        let msg_hash = hash(b"high-index-wots-regression");
+        let msg_hash = hash(b"high-index-lms-regression");
 
-        let (sig, pk, digits) = wots_sign(&ask_j, key_idx, &msg_hash);
-        let recovered_pk = recover_wots_pk(&msg_hash, &pub_seed, key_idx, &sig);
-
-        assert_eq!(recovered_pk, pk);
-        assert_eq!(digits, wots_digits(&msg_hash));
+        let sig = auth_sign(&ask_j, key_idx, &msg_hash);
         assert_eq!(
-            wots_pk_to_leaf(&pub_seed, key_idx, &recovered_pk),
+            auth_recover_leaf(&pub_seed, key_idx, &msg_hash, &sig).unwrap(),
             auth_leaf_hash(&ask_j, key_idx)
         );
     }
 
     #[test]
-    fn test_wots_signature_recovers_authenticated_leaf_at_high_indices() {
-        assert_wots_signature_recovers_leaf_at(256);
-        assert_wots_signature_recovers_leaf_at(u16::MAX as u32);
+    fn test_auth_signature_recovers_authenticated_leaf_at_high_indices() {
+        assert_auth_signature_recovers_leaf_at(256);
+        assert_auth_signature_recovers_leaf_at((AUTH_TREE_SIZE - 1) as u32);
     }
 
     #[test]
@@ -4011,7 +3591,13 @@ mod tests {
             "fixture should encode the canonical low-8-byte u64::MAX layout"
         );
         assert_eq!(
-            commit(&fixture.d_j, u64::MAX, &ASSET_TEZ, &fixture.rcm, &fixture.owner_tag),
+            commit(
+                &fixture.d_j,
+                u64::MAX,
+                &ASSET_TEZ,
+                &fixture.rcm,
+                &fixture.owner_tag
+            ),
             fixture.cm
         );
     }
@@ -4172,10 +3758,10 @@ mod tests {
                 ],
             ),
             (
-                *b"wotsSP__",
+                *b"lmsCSP__",
                 [
                     0x6B08E647, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C,
-                    0x6CF7B6DC, 0x04BF9D4A,
+                    0x5CF0B4C7, 0x04BF9D4A,
                 ],
             ),
             (
@@ -4203,7 +3789,7 @@ mod tests {
         // _public_fields`: verifies that `shield_sighash` fans out
         // every one of its 9 inputs into the digest, so a delegated
         // prover with a leaked witness cannot redirect funds, change
-        // values, or swap recipients without invalidating the WOTS+
+        // values, or swap recipients without invalidating the LMS
         // signature.
         let auth_domain = u(1);
         let pubkey_hash = u(2);
@@ -4226,7 +3812,7 @@ mod tests {
             &mh_recipient,
             &mh_producer,
             &ASSET_TEZ,
-            &ASSET_TEZ
+            &ASSET_TEZ,
         );
 
         let perturbations: Vec<F> = vec![
@@ -4241,7 +3827,7 @@ mod tests {
                 &mh_recipient,
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ
+                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -4254,7 +3840,7 @@ mod tests {
                 &mh_recipient,
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ
+                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -4267,7 +3853,7 @@ mod tests {
                 &mh_recipient,
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ
+                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -4280,7 +3866,7 @@ mod tests {
                 &mh_recipient,
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ
+                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -4293,7 +3879,7 @@ mod tests {
                 &mh_recipient,
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ
+                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -4306,7 +3892,7 @@ mod tests {
                 &mh_recipient,
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ
+                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -4319,7 +3905,7 @@ mod tests {
                 &mh_recipient,
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ
+                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -4332,7 +3918,7 @@ mod tests {
                 &u(99),
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ
+                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -4345,7 +3931,7 @@ mod tests {
                 &mh_recipient,
                 &u(99),
                 &ASSET_TEZ,
-                &ASSET_TEZ
+                &ASSET_TEZ,
             ),
         ];
         for (idx, perturbed) in perturbations.iter().enumerate() {
@@ -4422,20 +4008,17 @@ mod tests {
 
         // Wrong length (not 64 hex chars).
         assert!(parse_deposit_recipient_pubkey_hash("deposit:00").is_err());
-        assert!(parse_deposit_recipient_pubkey_hash(&format!(
-            "deposit:{}",
-            "00".repeat(31)
-        ))
-        .is_err());
-        assert!(parse_deposit_recipient_pubkey_hash(&format!(
-            "deposit:{}",
-            "00".repeat(33)
-        ))
-        .is_err());
+        assert!(
+            parse_deposit_recipient_pubkey_hash(&format!("deposit:{}", "00".repeat(31))).is_err()
+        );
+        assert!(
+            parse_deposit_recipient_pubkey_hash(&format!("deposit:{}", "00".repeat(33))).is_err()
+        );
 
         // 64 chars but non-hex (g..z).
-        assert!(parse_deposit_recipient_pubkey_hash(&format!("deposit:{}", "g".repeat(64)))
-            .is_err());
+        assert!(
+            parse_deposit_recipient_pubkey_hash(&format!("deposit:{}", "g".repeat(64))).is_err()
+        );
 
         // 64 chars but non-canonical (uppercase hex).
         let upper = format!("deposit:{}", "AB".repeat(32));
@@ -4460,8 +4043,12 @@ mod tests {
         // would push a pool past u64::MAX must error rather than wrap.
         let mut ledger = Ledger::new();
         let pubkey_hash = u(0xC0);
-        ledger.credit_deposit(&ASSET_TEZ, &pubkey_hash, u64::MAX).unwrap();
-        let err = ledger.credit_deposit(&ASSET_TEZ, &pubkey_hash, 1).unwrap_err();
+        ledger
+            .credit_deposit(&ASSET_TEZ, &pubkey_hash, u64::MAX)
+            .unwrap();
+        let err = ledger
+            .credit_deposit(&ASSET_TEZ, &pubkey_hash, 1)
+            .unwrap_err();
         assert!(err.contains("overflow"), "{}", err);
         assert_eq!(
             ledger
@@ -4478,7 +4065,9 @@ mod tests {
         // pool entry (only debits to exactly the remaining balance do).
         let mut ledger = Ledger::new();
         let pubkey_hash = u(0xD0);
-        ledger.credit_deposit(&ASSET_TEZ, &pubkey_hash, 100).unwrap();
+        ledger
+            .credit_deposit(&ASSET_TEZ, &pubkey_hash, 100)
+            .unwrap();
         ledger.debit_deposit(&ASSET_TEZ, &pubkey_hash, 0).unwrap();
         assert_eq!(
             ledger
@@ -4494,7 +4083,9 @@ mod tests {
             .get(&ASSET_TEZ)
             .map_or(true, |inner| !inner.contains_key(&pubkey_hash)));
         // Debiting an absent pool errors.
-        let err = ledger.debit_deposit(&ASSET_TEZ, &pubkey_hash, 1).unwrap_err();
+        let err = ledger
+            .debit_deposit(&ASSET_TEZ, &pubkey_hash, 1)
+            .unwrap_err();
         assert!(err.contains("does not exist"), "{}", err);
     }
 
@@ -4526,7 +4117,7 @@ mod tests {
             &mh_1,
             &mh_2,
             &mh_3,
-            &mh_3
+            &mh_3,
         );
         assert_ne!(
             transfer,
@@ -4541,10 +4132,8 @@ mod tests {
                 &cm_3,
                 &mh_1,
                 &mh_2,
+                &mh_3,
                 &mh_3
-            ,
-                &mh_3
-            
             )
         );
         assert_ne!(
@@ -4560,10 +4149,8 @@ mod tests {
                 &cm_3,
                 &mh_1,
                 &mh_2,
+                &mh_3,
                 &mh_3
-            ,
-                &mh_3
-            
             )
         );
         assert_ne!(
@@ -4579,10 +4166,8 @@ mod tests {
                 &cm_3,
                 &mh_1,
                 &mh_2,
+                &mh_3,
                 &mh_3
-            ,
-                &mh_3
-            
             )
         );
         assert_ne!(
@@ -4598,10 +4183,8 @@ mod tests {
                 &cm_3,
                 &mh_1,
                 &mh_2,
+                &mh_3,
                 &mh_3
-            ,
-                &mh_3
-            
             )
         );
         assert_ne!(
@@ -4617,10 +4200,8 @@ mod tests {
                 &cm_3,
                 &mh_1,
                 &mh_2,
+                &mh_3,
                 &mh_3
-            ,
-                &mh_3
-            
             )
         );
         assert_ne!(
@@ -4636,10 +4217,8 @@ mod tests {
                 &cm_3,
                 &mh_1,
                 &mh_2,
+                &mh_3,
                 &mh_3
-            ,
-                &mh_3
-            
             )
         );
         assert_ne!(
@@ -4655,10 +4234,8 @@ mod tests {
                 &cm_3,
                 &mh_1,
                 &mh_2,
+                &mh_3,
                 &mh_3
-            ,
-                &mh_3
-            
             )
         );
         assert_ne!(
@@ -4674,10 +4251,8 @@ mod tests {
                 &u(61),
                 &mh_1,
                 &mh_2,
+                &mh_3,
                 &mh_3
-            ,
-                &mh_3
-            
             )
         );
         assert_ne!(
@@ -4693,10 +4268,8 @@ mod tests {
                 &cm_3,
                 &u(70),
                 &mh_2,
+                &mh_3,
                 &mh_3
-            ,
-                &mh_3
-            
             )
         );
         assert_ne!(
@@ -4712,10 +4285,8 @@ mod tests {
                 &cm_3,
                 &mh_1,
                 &u(80),
+                &mh_3,
                 &mh_3
-            ,
-                &mh_3
-            
             )
         );
         assert_ne!(
@@ -4731,10 +4302,8 @@ mod tests {
                 &cm_3,
                 &mh_1,
                 &mh_2,
+                &u(81),
                 &u(81)
-            ,
-                &u(81)
-            
             )
         );
 
@@ -4751,8 +4320,7 @@ mod tests {
             &ZERO,
             &ZERO,
             &mh_1,
-            &mh_fee
-        
+            &mh_fee,
         );
         assert_ne!(
             unshield,
@@ -4770,9 +4338,6 @@ mod tests {
                 &ZERO,
                 &mh_1,
                 &mh_fee
-            
-            
-            
             )
         );
         assert_ne!(
@@ -4791,9 +4356,6 @@ mod tests {
                 &ZERO,
                 &mh_1,
                 &mh_fee
-            
-            
-            
             )
         );
         assert_ne!(
@@ -4812,9 +4374,6 @@ mod tests {
                 &ZERO,
                 &mh_1,
                 &mh_fee
-            
-            
-            
             )
         );
         assert_ne!(
@@ -4833,9 +4392,6 @@ mod tests {
                 &ZERO,
                 &mh_1,
                 &mh_fee
-            
-            
-            
             )
         );
         assert_ne!(
@@ -4854,9 +4410,6 @@ mod tests {
                 &ZERO,
                 &mh_1,
                 &mh_fee
-            
-            
-            
             )
         );
         assert_ne!(
@@ -4875,9 +4428,6 @@ mod tests {
                 &ZERO,
                 &mh_1,
                 &mh_fee
-            
-            
-            
             )
         );
         assert_ne!(
@@ -4896,9 +4446,6 @@ mod tests {
                 &ZERO,
                 &mh_1,
                 &mh_fee
-            
-            
-            
             )
         );
         assert_ne!(
@@ -4917,9 +4464,6 @@ mod tests {
                 &ZERO,
                 &u(12),
                 &mh_fee
-            
-            
-            
             )
         );
         assert_ne!(
@@ -4938,9 +4482,6 @@ mod tests {
                 &ZERO,
                 &mh_1,
                 &u(15)
-            
-            
-            
             )
         );
     }
@@ -5161,9 +4702,7 @@ mod tests {
         ledger
             .deposit(&deposit_recipient_string(&pubkey_hash), debit)
             .unwrap();
-        let err = ledger
-            .shield(&req)
-            .expect_err("replay must be rejected");
+        let err = ledger.shield(&req).expect_err("replay must be rejected");
         assert!(
             err.contains("shield replay") || err.contains("already applied"),
             "expected replay error, got: {}",
@@ -5176,7 +4715,10 @@ mod tests {
         // Topup is still in the pool (rejected request must not have
         // partially debited).
         assert_eq!(
-            ledger.deposit_balances.get(&ASSET_TEZ).and_then(|inner| inner.get(&pubkey_hash).copied()),
+            ledger
+                .deposit_balances
+                .get(&ASSET_TEZ)
+                .and_then(|inner| inner.get(&pubkey_hash).copied()),
             Some(debit)
         );
         // The applied-shield set has exactly the one cm.
@@ -5203,7 +4745,13 @@ mod tests {
         // Two L1 deposits aggregating to debit + slack.
         ledger.deposit(&recipient, debit / 2).unwrap();
         ledger.deposit(&recipient, debit - debit / 2 + 50).unwrap();
-        assert_eq!(ledger.deposit_balances.get(&ASSET_TEZ).and_then(|inner| inner.get(&pubkey_hash).copied()), Some(debit + 50));
+        assert_eq!(
+            ledger
+                .deposit_balances
+                .get(&ASSET_TEZ)
+                .and_then(|inner| inner.get(&pubkey_hash).copied()),
+            Some(debit + 50)
+        );
 
         let (enc, cm) = deterministic_note(&addr, v, u(31), Some(b"shield"));
         let (producer_enc, producer_cm) =
@@ -5240,7 +4788,13 @@ mod tests {
         .unwrap();
 
         // 50 mutez left in the pool after the first shield.
-        assert_eq!(ledger.deposit_balances.get(&ASSET_TEZ).and_then(|inner| inner.get(&pubkey_hash).copied()), Some(50));
+        assert_eq!(
+            ledger
+                .deposit_balances
+                .get(&ASSET_TEZ)
+                .and_then(|inner| inner.get(&pubkey_hash).copied()),
+            Some(50)
+        );
     }
 
     #[test]
@@ -5323,7 +4877,10 @@ mod tests {
         assert!(err.contains("balance"), "err = {}", err);
         // Pool still has its underfunded balance (rejection left state untouched).
         assert_eq!(
-            ledger.deposit_balances.get(&ASSET_TEZ).and_then(|inner| inner.get(&pubkey_hash).copied()),
+            ledger
+                .deposit_balances
+                .get(&ASSET_TEZ)
+                .and_then(|inner| inner.get(&pubkey_hash).copied()),
             Some(debit - 1)
         );
         assert!(ledger.memos.is_empty());
@@ -5591,10 +5148,17 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(err.contains("public output length mismatch"), "err = {}", err);
+        assert!(
+            err.contains("public output length mismatch"),
+            "err = {}",
+            err
+        );
         // Pool balance untouched.
         assert_eq!(
-            ledger.deposit_balances.get(&ASSET_TEZ).and_then(|inner| inner.get(&pubkey_hash).copied()),
+            ledger
+                .deposit_balances
+                .get(&ASSET_TEZ)
+                .and_then(|inner| inner.get(&pubkey_hash).copied()),
             Some(debit)
         );
         assert!(ledger.memos.is_empty());
@@ -5654,7 +5218,10 @@ mod tests {
         assert!(err.contains("pubkey_hash mismatch"), "err = {}", err);
         // Pool balance untouched.
         assert_eq!(
-            ledger.deposit_balances.get(&ASSET_TEZ).and_then(|inner| inner.get(&pubkey_hash).copied()),
+            ledger
+                .deposit_balances
+                .get(&ASSET_TEZ)
+                .and_then(|inner| inner.get(&pubkey_hash).copied()),
             Some(debit)
         );
     }
@@ -5675,10 +5242,8 @@ mod tests {
         let blind = felt_tag(b"auth-domain-replay-test");
         // Note: pubkey_hash already binds auth_domain, so the same blind
         // produces *different* pubkey_hashes on the two deployments.
-        let pubkey_hash_a =
-            test_pubkey_hash_for_address(&ledger_a.auth_domain, &addr, &blind);
-        let pubkey_hash_b =
-            test_pubkey_hash_for_address(&ledger_b.auth_domain, &addr, &blind);
+        let pubkey_hash_a = test_pubkey_hash_for_address(&ledger_a.auth_domain, &addr, &blind);
+        let pubkey_hash_b = test_pubkey_hash_for_address(&ledger_b.auth_domain, &addr, &blind);
         assert_ne!(pubkey_hash_a, pubkey_hash_b);
 
         let (enc, cm) = deterministic_note(&addr, v, u(60), Some(b"shield"));
@@ -5738,7 +5303,10 @@ mod tests {
         assert!(err.contains("auth_domain mismatch"), "err = {}", err);
         // Ledger B's pool is intact.
         assert_eq!(
-            ledger_b.deposit_balances.get(&ASSET_TEZ).and_then(|inner| inner.get(&pubkey_hash_b).copied()),
+            ledger_b
+                .deposit_balances
+                .get(&ASSET_TEZ)
+                .and_then(|inner| inner.get(&pubkey_hash_b).copied()),
             Some(debit)
         );
     }
@@ -6293,7 +5861,10 @@ mod tests {
         let pubkey_hash = test_pubkey_hash_for_address(&state.inner.auth_domain, &addr, &blind);
         state
             .inner
-            .deposit(&deposit_recipient_string(&pubkey_hash), 125 + MIN_TX_FEE + 1)
+            .deposit(
+                &deposit_recipient_string(&pubkey_hash),
+                125 + MIN_TX_FEE + 1,
+            )
             .unwrap();
 
         let err = apply_shield(
@@ -6721,14 +6292,38 @@ mod tests {
         let cm_tez = commit(&d_j, v, &ASSET_TEZ, &rcm, &otag);
         let cm_primary = commit(&d_j, v, &primary, &rcm, &otag);
 
-        let sh_tez =
-            transfer_sighash(&auth_domain, &root, &[nf], fee, &cm_tez, &cm_tez, &cm_tez, &cm_tez,
-                             &mh, &mh, &mh, &mh);
-        let sh_primary = transfer_sighash(
-            &auth_domain, &root, &[nf], fee, &cm_primary, &cm_tez, &cm_tez, &cm_tez,
-            &mh, &mh, &mh, &mh,
+        let sh_tez = transfer_sighash(
+            &auth_domain,
+            &root,
+            &[nf],
+            fee,
+            &cm_tez,
+            &cm_tez,
+            &cm_tez,
+            &cm_tez,
+            &mh,
+            &mh,
+            &mh,
+            &mh,
         );
-        assert_ne!(sh_tez, sh_primary, "sighash must change when an output's asset flips");
+        let sh_primary = transfer_sighash(
+            &auth_domain,
+            &root,
+            &[nf],
+            fee,
+            &cm_primary,
+            &cm_tez,
+            &cm_tez,
+            &cm_tez,
+            &mh,
+            &mh,
+            &mh,
+            &mh,
+        );
+        assert_ne!(
+            sh_tez, sh_primary,
+            "sighash must change when an output's asset flips"
+        );
     }
 
     /// `unshield_sighash` takes `asset_pub` as an explicit argument
@@ -6755,14 +6350,39 @@ mod tests {
         let primary = u(0xFA2);
 
         let sh_tez = unshield_sighash(
-            &auth_domain, &root, &[nf], v_pub, &ASSET_TEZ, fee, &recipient,
-            &cm_change, &mh_change, &cm_change_2, &mh_change_2, &cm_fee, &mh_fee,
+            &auth_domain,
+            &root,
+            &[nf],
+            v_pub,
+            &ASSET_TEZ,
+            fee,
+            &recipient,
+            &cm_change,
+            &mh_change,
+            &cm_change_2,
+            &mh_change_2,
+            &cm_fee,
+            &mh_fee,
         );
         let sh_primary = unshield_sighash(
-            &auth_domain, &root, &[nf], v_pub, &primary, fee, &recipient,
-            &cm_change, &mh_change, &cm_change_2, &mh_change_2, &cm_fee, &mh_fee,
+            &auth_domain,
+            &root,
+            &[nf],
+            v_pub,
+            &primary,
+            fee,
+            &recipient,
+            &cm_change,
+            &mh_change,
+            &cm_change_2,
+            &mh_change_2,
+            &cm_fee,
+            &mh_fee,
         );
-        assert_ne!(sh_tez, sh_primary, "sighash must change when asset_pub flips");
+        assert_ne!(
+            sh_tez, sh_primary,
+            "sighash must change when asset_pub flips"
+        );
     }
 
     /// `unshield_sighash` binds the change commitments. Since cm
@@ -6794,12 +6414,34 @@ mod tests {
         let cm_change_primary = commit(&d_j_c, v_c, &primary, &rcm_c, &otag_c);
 
         let sh_tez_change = unshield_sighash(
-            &auth_domain, &root, &[nf], v_pub, &ASSET_TEZ, fee, &recipient,
-            &cm_change_tez, &mh_c, &cm_change_2, &mh_change_2, &cm_fee, &mh_fee,
+            &auth_domain,
+            &root,
+            &[nf],
+            v_pub,
+            &ASSET_TEZ,
+            fee,
+            &recipient,
+            &cm_change_tez,
+            &mh_c,
+            &cm_change_2,
+            &mh_change_2,
+            &cm_fee,
+            &mh_fee,
         );
         let sh_primary_change = unshield_sighash(
-            &auth_domain, &root, &[nf], v_pub, &ASSET_TEZ, fee, &recipient,
-            &cm_change_primary, &mh_c, &cm_change_2, &mh_change_2, &cm_fee, &mh_fee,
+            &auth_domain,
+            &root,
+            &[nf],
+            v_pub,
+            &ASSET_TEZ,
+            fee,
+            &recipient,
+            &cm_change_primary,
+            &mh_c,
+            &cm_change_2,
+            &mh_change_2,
+            &cm_fee,
+            &mh_fee,
         );
         assert_ne!(
             sh_tez_change, sh_primary_change,
@@ -6816,8 +6458,7 @@ mod tests {
     /// later FA2 outbox dispatch will look up its ticketer.
     #[test]
     fn test_apply_unshield_records_asset_pub_from_proof_outputs() {
-        let (mut ledger, addr, nk_spend, shield_resp) =
-            shielded_note_setup(0xC0, "alice", 180_000);
+        let (mut ledger, addr, nk_spend, shield_resp) = shielded_note_setup(0xC0, "alice", 180_000);
         let root = ledger.tree.root();
         let auth_domain = ledger.auth_domain;
         let nf = nullifier(&nk_spend, &shield_resp.cm, shield_resp.index as u64);
@@ -6859,7 +6500,11 @@ mod tests {
         .expect("core no longer pins asset_pub == ASSET_TEZ");
 
         assert_eq!(
-            ledger.withdrawals.last().expect("withdrawal recorded").asset_id,
+            ledger
+                .withdrawals
+                .last()
+                .expect("withdrawal recorded")
+                .asset_id,
             primary,
             "withdrawal record should carry the asset_pub from the proof",
         );
@@ -6909,8 +6554,7 @@ mod tests {
         let recipient = deposit_recipient_string(&alice);
 
         // Credit alice's FA2 pool.
-        apply_deposit(&mut ledger, &fa2_id, &recipient, 1_000)
-            .expect("FA2 deposit");
+        apply_deposit(&mut ledger, &fa2_id, &recipient, 1_000).expect("FA2 deposit");
 
         // The tez pool for alice must remain zero.
         assert_eq!(
@@ -6926,10 +6570,7 @@ mod tests {
 
         // A tez deposit to the same pubkey hash sits in its own bucket.
         apply_deposit(&mut ledger, &ASSET_TEZ, &recipient, 7).expect("tez deposit");
-        assert_eq!(
-            ledger.deposit_balance(&ASSET_TEZ, &alice).unwrap(),
-            Some(7),
-        );
+        assert_eq!(ledger.deposit_balance(&ASSET_TEZ, &alice).unwrap(), Some(7),);
         assert_eq!(
             ledger.deposit_balance(&fa2_id, &alice).unwrap(),
             Some(1_000),
@@ -6972,8 +6613,14 @@ mod tests {
     fn test_asset_entry_fa2_distinct_per_ticketer() {
         let a = AssetEntry::fa2("KT1AAA".into());
         let b = AssetEntry::fa2("KT1BBB".into());
-        assert_ne!(a.asset_id, b.asset_id, "two FA2 ticketers must have distinct asset_ids");
-        assert_ne!(a.asset_id, ASSET_TEZ, "FA2 asset_id must not collide with tez");
+        assert_ne!(
+            a.asset_id, b.asset_id,
+            "two FA2 ticketers must have distinct asset_ids"
+        );
+        assert_ne!(
+            a.asset_id, ASSET_TEZ,
+            "FA2 asset_id must not collide with tez"
+        );
         assert_eq!(a.asset_id, derive_asset_id("KT1AAA"));
     }
 
@@ -6985,8 +6632,7 @@ mod tests {
     /// enforces per-asset balance.
     #[test]
     fn test_apply_transfer_accepts_non_tez_recipient_cm() {
-        let (mut ledger, addr, nk_spend, shield_resp) =
-            shielded_note_setup(0xC1, "alice", 250_000);
+        let (mut ledger, addr, nk_spend, shield_resp) = shielded_note_setup(0xC1, "alice", 250_000);
         let root = ledger.tree.root();
         let auth_domain = ledger.auth_domain;
         let nf = nullifier(&nk_spend, &shield_resp.cm, shield_resp.index as u64);
@@ -7368,10 +7014,7 @@ mod tests {
     fn test_validate_l1_ticketer_canonical_accepts_kt1_addresses() {
         // KT1 (Originated) — canonical form passes round-trip.
         let kt1 = "KT1HbQepzV1nVGg8QVznG7z4RcHseD5kwqBn";
-        assert_eq!(
-            validate_l1_ticketer_canonical(kt1).unwrap(),
-            kt1,
-        );
+        assert_eq!(validate_l1_ticketer_canonical(kt1).unwrap(), kt1,);
     }
 
     #[test]
@@ -7413,9 +7056,7 @@ mod tests {
         // Truncated KT1.
         assert!(validate_l1_ticketer_canonical("KT1Hb").is_err());
         // Wrong checksum (last char flipped).
-        assert!(
-            validate_l1_ticketer_canonical("KT1HbQepzV1nVGg8QVznG7z4RcHseD5kwqBz").is_err(),
-        );
+        assert!(validate_l1_ticketer_canonical("KT1HbQepzV1nVGg8QVznG7z4RcHseD5kwqBz").is_err(),);
     }
 
     #[test]
@@ -7465,7 +7106,9 @@ mod tests {
         let recipient = deposit_recipient_string(&pkh);
         // Credit several asset pools at the same pubkey_hash with
         // distinct amounts. Each must be readable independently.
-        let assets: Vec<F> = (0..10).map(|i| hash(format!("asset-{}", i).as_bytes())).collect();
+        let assets: Vec<F> = (0..10)
+            .map(|i| hash(format!("asset-{}", i).as_bytes()))
+            .collect();
         for (i, asset) in assets.iter().enumerate() {
             apply_deposit(&mut ledger, asset, &recipient, (i as u64 + 1) * 100)
                 .expect("deposit succeeds");
@@ -7519,7 +7162,9 @@ mod tests {
         apply_deposit(&mut ledger, &ASSET_TEZ, &recipient, 1_000_000).unwrap();
         apply_deposit(&mut ledger, &fa2, &recipient, 50).unwrap();
 
-        let err = ledger.debit_deposit(&fa2, &pkh, 1000).expect_err("overshoot must fail");
+        let err = ledger
+            .debit_deposit(&fa2, &pkh, 1000)
+            .expect_err("overshoot must fail");
         assert!(err.contains("too small to debit"));
 
         // FA2 pool unchanged.
@@ -7553,9 +7198,7 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&record.asset_id);
         bytes.extend_from_slice(&record.amount.to_le_bytes());
-        bytes.extend_from_slice(
-            &u32::try_from(record.recipient.len()).unwrap().to_le_bytes(),
-        );
+        bytes.extend_from_slice(&u32::try_from(record.recipient.len()).unwrap().to_le_bytes());
         bytes.extend_from_slice(record.recipient.as_bytes());
         assert_eq!(bytes.len(), encoded_len);
     }

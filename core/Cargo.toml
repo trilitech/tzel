@@ -34,3 +34,4 @@ test-fa2-bridges = []
 
 [dev-dependencies]
 proptest = "1"
+sha2 = "0.10"

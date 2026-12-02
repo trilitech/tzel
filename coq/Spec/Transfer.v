@@ -13,7 +13,7 @@
 
     The predicate is parameterized over abstract hash functions so
     soundness proofs compose with the hash-level theorems in
-    [Spec.Hashes], [Spec.Merkle], and [Spec.Xmss].
+    [Spec.Hashes], [Spec.Merkle], and [Spec.Lms].
 
     ** Multiasset model.  Each note commitment binds a hidden asset
     tag [a : Felt] (with [a = Felt(0)] reserved for tez).  The tag
@@ -297,9 +297,9 @@ Section PhiTransfer.
       (recipient, change_1, change_2, producer).  Inputs are a list
       of length 1..7.
 
-      Per-input Merkle inclusion and XMSS signature verification
+      Per-input Merkle inclusion and LMS signature verification
       are NOT in [Phi_transfer] — those are layered on at the
-      Relation level via [Spec.Merkle] and [Spec.Xmss].  Phi
+      Relation level via [Spec.Merkle] and [Spec.Lms].  Phi
       captures the value / asset / sighash / commitment-binding
       safety properties that come directly from this module's
       conjuncts. *)

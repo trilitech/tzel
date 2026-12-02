@@ -6,14 +6,15 @@
    Deterministic (tested via byte-exact comparison):
    - BLAKE2s with the active protocol personalizations
    - Full key hierarchy from master_sk
-   - Per-address: d_j, nk_spend, nk_tag, auth_root/auth_pub_seed (depth-16 XMSS tree), owner_tag
+   - Per-address: d_j, nk_spend, nk_tag, auth_root/auth_pub_seed (height-15 LMS tree), owner_tag
    - KEM 64-byte seed derivation
    - KEM keygen_det: ek and dk bytes from seed (FIPS 203 deterministic)
    - KEM encaps_derand: ss and ct from (ek, coins) (deterministic given coins)
    - ChaCha20-Poly1305 encryption (deterministic given key/nonce/plaintext)
    - Detection tag computation
    - memo_ct_hash (H_memo over encrypted note fields)
-   - WOTS+ keygen, sign (from seed, no randomness)
+   - LMS / LM-OTS: identifier and seed derivation, OTS public keys, leaves,
+     deterministic signatures, interior node hashing
    - Merkle roots from leaves
    - Note commitments, nullifiers
    - Sighash fold
@@ -221,28 +222,48 @@ let test_cross_impl_encrypt_vectors json =
   let mch = Tzel.Encoding.compute_memo_ct_hash enc in
   check_hex "memo_ct_hash" (json_string (json_field "memo_ct_hash" v)) mch
 
-(* ── WOTS+ ── *)
+(* ── LMS / LM-OTS ── *)
 
-let test_wots_vectors json =
-  let vectors = json_list (json_field "wots" json) in
+let test_lms_vectors json =
+  let vectors = json_list (json_field "lms" json) in
+  Alcotest.(check bool) "lms vectors present" true (vectors <> []);
   List.iteri (fun i v ->
-    let seed = felt_of_hex (json_string (json_field "seed" v)) in
-    let pub_seed = felt_of_hex (json_string (json_field "auth_pub_seed" v)) in
-    let key_idx = 0 in
-    let expected_leaf = json_string (json_field "leaf" v) in
-    let pk = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx in
-    let leaf = Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx pk in
-    let prefix = Printf.sprintf "wots[%d]" i in
-    check_hex (prefix ^ ".leaf") expected_leaf leaf;
-    (try
-       let sighash = felt_of_hex (json_string (json_field "sighash" v)) in
-       let expected_sig = json_list (json_field "signature" v) in
-       let sig_vals = Tzel.Wots.sign ~seed ~pub_seed ~key_idx sighash in
-       List.iteri (fun j expected_chain ->
-         check_hex (Printf.sprintf "%s.sig[%d]" prefix j)
-           (json_string expected_chain) sig_vals.(j)
-       ) expected_sig
-     with Not_found -> ())
+    let prefix = Printf.sprintf "lms[%d]" i in
+    let field k = json_string (json_field k v) in
+    let ask_j = felt_of_hex (field "ask_j") in
+    let key_idx = json_int (json_field "key_idx" v) in
+    let auth_pub_seed = Tzel.Lms.derive_auth_pub_seed ask_j in
+    check_hex (prefix ^ ".secret_seed") (field "secret_seed")
+      (Tzel.Lms.derive_auth_secret_seed ask_j);
+    check_hex (prefix ^ ".auth_pub_seed") (field "auth_pub_seed") auth_pub_seed;
+    let ots_pk_hash = Tzel.Lms.auth_ots_public_key_hash ask_j key_idx in
+    check_hex (prefix ^ ".ots_pk_hash") (field "ots_pk_hash") ots_pk_hash;
+    let leaf = Tzel.Lms.auth_leaf_hash ask_j key_idx in
+    check_hex (prefix ^ ".leaf") (field "leaf") leaf;
+    (match Tzel.Lms.auth_leaf_from_ots_pk_hash auth_pub_seed key_idx ots_pk_hash with
+     | Ok l -> check_hex (prefix ^ ".leaf_from_k") (field "leaf") l
+     | Error e -> Alcotest.fail e);
+    let sighash = felt_of_hex (field "sighash") in
+    let expected_sig =
+      Array.of_list (List.map (fun s -> felt_of_hex (json_string s))
+                       (json_list (json_field "signature" v))) in
+    Alcotest.(check int) (prefix ^ ".signature length")
+      Tzel.Lms.auth_sig_felts (Array.length expected_sig);
+    let sig_vals = Tzel.Lms.auth_sign ask_j key_idx sighash in
+    Array.iteri (fun j expected ->
+      check_hex (Printf.sprintf "%s.sig[%d]" prefix j)
+        (hex_of_bytes expected) sig_vals.(j)) expected_sig;
+    (match Tzel.Lms.auth_recover_leaf auth_pub_seed key_idx sighash expected_sig with
+     | Ok l -> check_hex (prefix ^ ".recovered_leaf") (field "leaf") l
+     | Error e -> Alcotest.fail e);
+    let interior = json_field "interior" v in
+    let ifield k = json_string (json_field k interior) in
+    let node =
+      Tzel.Lms.auth_tree_node_hash auth_pub_seed
+        (json_int (json_field "level" interior))
+        (json_int (json_field "parent_idx" interior))
+        (felt_of_hex (ifield "left")) (felt_of_hex (ifield "right")) in
+    check_hex (prefix ^ ".interior.node") (ifield "node") node
   ) vectors
 
 (* ── Merkle ── *)
@@ -377,7 +398,7 @@ let () =
     "detection_tags",   [ run "vectors" test_detection_tag_vectors ];
     "memo_ct_hash",     [ run "vectors" test_memo_ct_hash_vectors ];
     "cross_impl",       [ run "vectors" test_cross_impl_encrypt_vectors ];
-    "wots",             [ run "vectors" test_wots_vectors ];
+    "lms",              [ run "vectors" test_lms_vectors ];
     "merkle",           [ run "vectors" test_merkle_vectors ];
     "notes",            [ run "vectors" test_note_vectors ];
     "sighash",          [ run "vectors" test_sighash_vectors ];

@@ -7,6 +7,20 @@ half a day if you trip over them blind.
 
 Written 2026-05-04 after landing the dune-driven real-hash wiring.
 
+> **Update (LMS migration).** Spend authorization is now LMS / LM-OTS
+> (RFC 8554 over BLAKE2s-256). Module map: `Spec/Wots.v` →
+> `Spec/Lmots.v`, `Spec/Xmss.v` → `Spec/Lms.v`, `Impl/Wots.v` →
+> `Impl/Lmots.v`, `Impl/Xmss.v` → `Impl/Lms.v`. Extraction now emits
+> `tzel_lms.{ml,mli}` (function `lmots_chain_step`), realized by
+> `Tzel.Lms.chain_step`; the old `Hash3` / `pack_adrs_chain` /
+> `Tzel.Wots` realizations are gone. The CI zero-vector is now
+> `ef90fc0f87eefcb19db2c62cafc318efa19a08288fa32c34b2d81585b4daf30d`.
+> The mirrored circuit is the leanVM guest
+> (`third_party/leanvm/programs/tzel/guest/src/lib.rs`), not Cairo.
+> Sections below that mention XMSS/WOTS+, `tzel_wots`, `Hash3`, or the
+> `5ca134c7…` vector are historical; see `STATUS.md` for the current
+> theorem list.
+
 ---
 
 ## 1. The protocol has three implementations. Don't confuse them.
@@ -151,15 +165,18 @@ in dev container). What you *can* do:
 
 | What you want                          | Where it lives                                  |
 |----------------------------------------|-------------------------------------------------|
-| Spec-layer chain step + proofs         | `coq/Spec/Wots.v`                               |
-| Impl-layer chain step + refinement     | `coq/Impl/Wots.v`                               |
+| Spec-layer chain step + proofs         | `coq/Spec/Lmots.v`                              |
+| Spec-layer LMS verifier + binding      | `coq/Spec/Lms.v`                                |
+| Impl-layer chain step + refinement     | `coq/Impl/Lmots.v`                              |
+| Impl-layer guest lms_verify refinement | `coq/Impl/Lms.v`                                |
 | Extraction directives                  | `coq/Impl/Extraction.v`                         |
 | Module layout / imports                | `coq/_CoqProject`                               |
 | Drift manifest                         | `coq/MANIFEST.toml` + `coq/Drift/check.sh`      |
 | Dune driver                            | `ocaml/coq_driver/{dune,main.ml}`               |
 | Build orchestrator                     | `coq/Extracted/build.sh`                        |
-| OCaml hash + WOTS+ port                | `ocaml/protocol/{hash.ml,wots.ml}`              |
-| Cairo chain step (canonical)           | `cairo/src/xmss_common.cairo`                   |
+| OCaml LMS port                         | `ocaml/protocol/lms.ml`                         |
+| Rust LMS (authoritative)               | `core/src/lms.rs`                               |
+| Guest verifier (mirrored circuit)      | `third_party/leanvm/programs/tzel/guest/src/lib.rs` |
 | Status (structured)                    | `coq/STATUS.md`                                 |
 | Status (this file — narrative)         | `coq/HANDOFF.md`                                |
 | Architecture refresher                 | `coq/README.md`                                 |

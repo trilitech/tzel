@@ -1,110 +1,102 @@
-(** Differential fuzzer: Rocq-extracted xmss_chain_step vs OCaml port.
+(** Differential fuzzer: Rocq-extracted lmots_chain_step vs OCaml port.
 
-    Generates random (x, pub_seed, key_idx, chain_idx, step) inputs
-    and asserts that the extracted Rocq function and the OCaml
-    protocol-port function produce byte-identical output.
+    Generates random (x, auth_pub_seed, q, i, j) inputs and asserts
+    that the extracted Rocq function and the OCaml protocol-port
+    function produce byte-identical output; also checks that
+    iterating the extracted step matches the port's own chain loop
+    [Tzel.Lms.chain].
 
     A divergence here means either:
-    - The Rocq model doesn't match the OCaml port, or
+    - The Rocq model doesn't match the OCaml port (argument order,
+      step numbering), or
     - The extraction is wrong.
 
-    Since the OCaml port is cross-impl tested against Cairo
-    (cargo test --test cross_impl_interop), a pass here gives
-    transitive assurance: Rocq ↔ OCaml ↔ Cairo. *)
+    [tzel_lms.ml]/[tzel_lms.mli] in this directory are checked-in
+    copies of the extraction output (coq/Impl/tzel_lms.ml and .mli). *)
 
-let random_felt () =
-  let b = Bytes.create 32 in
-  for i = 0 to 31 do
-    Bytes.set_uint8 b i (Random.int 256)
+let random_bytes n =
+  let b = Bytes.create n in
+  for k = 0 to n - 1 do
+    Bytes.set_uint8 b k (Random.int 256)
   done;
-  (* Clear top 5 bits to stay in felt252 range [0, 2^251) *)
-  let top = Bytes.get_uint8 b 31 in
-  Bytes.set_uint8 b 31 (top land 0x07);
+  b
+
+(** Canonical [auth_pub_seed]: a 16-byte identifier I followed by 16
+    zero bytes. *)
+let random_pub_seed () =
+  let b = Bytes.make 32 '\x00' in
+  Bytes.blit (random_bytes 16) 0 b 0 16;
   b
 
 let felt_to_hex (b : bytes) : string =
   let buf = Buffer.create 64 in
-  for i = 0 to Bytes.length b - 1 do
-    Buffer.add_string buf (Printf.sprintf "%02x" (Bytes.get_uint8 b i))
-  done;
+  Bytes.iter (fun c -> Buffer.add_string buf (Printf.sprintf "%02x" (Char.code c))) b;
   Buffer.contents buf
 
-(** The OCaml protocol port's xmss_chain_step — our reference. *)
-let port_chain_step x pub_seed key_idx chain_idx step =
-  Tzel.Wots.xmss_chain_step x pub_seed key_idx chain_idx step
+(** The OCaml protocol port's chain step — our reference. *)
+let port_chain_step x auth_pub_seed q i j = Tzel.Lms.chain_step auth_pub_seed q i j x
 
-(** The Rocq-extracted xmss_chain_step — what we're testing. *)
-let extracted_chain_step x pub_seed key_idx chain_idx step =
-  Tzel_wots.xmss_chain_step x pub_seed key_idx chain_idx step
+(** The Rocq-extracted chain step — what we're testing. *)
+let extracted_chain_step x auth_pub_seed q i j =
+  Tzel_lms.lmots_chain_step x auth_pub_seed q i j
 
-(** QCheck generator for chain-step inputs. *)
 let gen_chain_input =
   QCheck.Gen.(
-    let* _seed = int in  (* use QCheck's seed for reproducibility *)
-    let x = random_felt () in
-    let pub_seed = random_felt () in
-    let* key_idx = 0 -- 65535 in
-    let* chain_idx = 0 -- 132 in
-    let* step = 0 -- 2 in
-    return (x, pub_seed, key_idx, chain_idx, step))
+    let* _seed = int in
+    let x = random_bytes 32 in
+    let auth_pub_seed = random_pub_seed () in
+    let* q = 0 -- (Tzel.Lms.auth_tree_size - 1) in
+    let* i = 0 -- (Tzel.Lms.p - 1) in
+    let* j = 0 -- (Tzel.Lms.chain_len - 1) in
+    return (x, auth_pub_seed, q, i, j))
 
 let arb_chain_input =
-  QCheck.make gen_chain_input
-    ~print:(fun (x, ps, ki, ci, s) ->
-      Printf.sprintf "x=%s pub_seed=%s key_idx=%d chain_idx=%d step=%d"
-        (felt_to_hex x) (felt_to_hex ps) ki ci s)
+  QCheck.make gen_chain_input ~print:(fun (x, ps, q, i, j) ->
+      Printf.sprintf "x=%s auth_pub_seed=%s q=%d i=%d j=%d" (felt_to_hex x)
+        (felt_to_hex ps) q i j)
 
-(** Multi-step chaining: iterate chain_step n times.
-    Tests that the extracted single-step function composes correctly
-    with the port's multi-step function. *)
-let iter_extracted n x pub_seed key_idx chain_idx start_step =
+(** Iterate the extracted step for j = from .. to_-1. *)
+let iter_extracted x auth_pub_seed q i from to_ =
   let current = ref x in
-  for s = start_step to start_step + n - 1 do
-    current := extracted_chain_step !current pub_seed key_idx chain_idx s
+  for j = from to to_ - 1 do
+    current := extracted_chain_step !current auth_pub_seed q i j
   done;
   !current
 
-let port_hash_chain x pub_seed key_idx chain_idx start_step n =
-  Tzel.Wots.xmss_hash_chain x pub_seed key_idx chain_idx start_step n
-
 let gen_chain_multi_input =
   QCheck.Gen.(
-    let x = random_felt () in
-    let pub_seed = random_felt () in
-    let* key_idx = 0 -- 65535 in
-    let* chain_idx = 0 -- 132 in
-    let* start_step = 0 -- 2 in
-    let* n_steps = 0 -- (3 - start_step) in
-    return (x, pub_seed, key_idx, chain_idx, start_step, n_steps))
+    let* _seed = int in
+    let x = random_bytes 32 in
+    let auth_pub_seed = random_pub_seed () in
+    let* q = 0 -- (Tzel.Lms.auth_tree_size - 1) in
+    let* i = 0 -- (Tzel.Lms.p - 1) in
+    let* from = 0 -- Tzel.Lms.chain_len in
+    return (x, auth_pub_seed, q, i, from))
 
 let arb_chain_multi_input =
-  QCheck.make gen_chain_multi_input
-    ~print:(fun (x, ps, ki, ci, ss, n) ->
-      Printf.sprintf "x=%s pub_seed=%s key_idx=%d chain=%d start=%d steps=%d"
-        (felt_to_hex x) (felt_to_hex ps) ki ci ss n)
-
-(* ---- Tests ---- *)
+  QCheck.make gen_chain_multi_input ~print:(fun (x, ps, q, i, from) ->
+      Printf.sprintf "x=%s auth_pub_seed=%s q=%d i=%d from=%d" (felt_to_hex x)
+        (felt_to_hex ps) q i from)
 
 let test_single_step =
   QCheck_alcotest.to_alcotest
     (QCheck.Test.make ~count:10000 ~name:"chain_step: extracted = port"
-       arb_chain_input
-       (fun (x, pub_seed, key_idx, chain_idx, step) ->
-          let got = extracted_chain_step x pub_seed key_idx chain_idx step in
-          let expected = port_chain_step x pub_seed key_idx chain_idx step in
-          Bytes.equal got expected))
+       arb_chain_input (fun (x, auth_pub_seed, q, i, j) ->
+         Bytes.equal
+           (extracted_chain_step x auth_pub_seed q i j)
+           (port_chain_step x auth_pub_seed q i j)))
 
 let test_multi_step =
   QCheck_alcotest.to_alcotest
-    (QCheck.Test.make ~count:5000 ~name:"hash_chain: iterated extracted = port"
-       arb_chain_multi_input
-       (fun (x, pub_seed, key_idx, chain_idx, start_step, n_steps) ->
-          let got = iter_extracted n_steps x pub_seed key_idx chain_idx start_step in
-          let expected = port_hash_chain x pub_seed key_idx chain_idx start_step n_steps in
-          Bytes.equal got expected))
+    (QCheck.Test.make ~count:5000
+       ~name:"chain: iterated extracted = port (from .. 2^w-1)"
+       arb_chain_multi_input (fun (x, auth_pub_seed, q, i, from) ->
+         let to_ = Tzel.Lms.chain_len in
+         let id = Tzel.Lms.id_of_pub_seed auth_pub_seed in
+         Bytes.equal
+           (iter_extracted x auth_pub_seed q i from to_)
+           (Tzel.Lms.chain id q i x from to_)))
 
 let () =
   Alcotest.run "extraction-diff"
-    [ ("xmss_chain_step",
-       [ test_single_step;
-         test_multi_step ]) ]
+    [ ("lmots_chain_step", [ test_single_step; test_multi_step ]) ]

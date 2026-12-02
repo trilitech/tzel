@@ -218,6 +218,70 @@ mod tests {
         assert_eq!(ProgramHashes::leanvm(), leanvm_program_hashes());
     }
 
+    /// `tzel_core::lms` (wallet signer, kernel config verifier) and the
+    /// guest's word-level `lms_verify` (in-circuit verifier) must agree
+    /// byte for byte on keys, leaves, interior nodes and signatures.
+    #[test]
+    fn test_core_lms_signatures_verify_in_guest() {
+        use tzel_host::exact;
+        let to_felt = tzel_host::felt_from_bytes_le;
+        let ask_j = tzel_core::hash(b"cross-impl lms");
+        let pub_seed = tzel_core::derive_auth_pub_seed(&ask_j);
+        let id = exact::lms_id(&to_felt(&pub_seed)).unwrap();
+        for q in [0u32, 1, 6, 1234, (tzel_core::AUTH_TREE_SIZE - 1) as u32] {
+            let msg = tzel_core::hash(&q.to_le_bytes());
+            let sig = tzel_core::auth_sign(&ask_j, q, &msg);
+            let leaf = tzel_core::auth_leaf_hash(&ask_j, q);
+            // Leaf from the guest's own public-key hash and leaf functions.
+            let sig_felts: Vec<_> = sig.iter().map(to_felt).collect();
+            let digits = exact::lmots_digits(&id, q, &sig_felts[0], &to_felt(&msg));
+            assert_eq!(
+                exact::lmots_verifier_steps(&digits),
+                tzel_core::LMOTS_TARGET_SUM
+            );
+            let y: [_; tzel_core::LMOTS_P] = sig_felts[1..].try_into().unwrap();
+            let k = exact::lmots_public_key_hash(&id, q, &y, &digits);
+            assert_eq!(exact::lms_leaf(&id, q, &k), to_felt(&leaf));
+            // Full verification against an arbitrary path: core computes the
+            // root, the guest must reach the same one.
+            let path: Vec<F> = (0..tzel_core::AUTH_DEPTH as u8)
+                .map(|l| tzel_core::hash(&[l, 7]))
+                .collect();
+            let root = tzel_core::auth_root_from_leaf(&pub_seed, q, &leaf, &path).unwrap();
+            let sig_arr: [_; exact::AUTH_SIG_FELTS] = sig_felts.clone().try_into().unwrap();
+            let path_arr: [_; exact::AUTH_DEPTH] = path
+                .iter()
+                .map(to_felt)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            exact::lms_verify(
+                &to_felt(&msg),
+                &to_felt(&root),
+                &to_felt(&pub_seed),
+                u64::from(q),
+                &sig_arr,
+                &path_arr,
+            )
+            .expect("core signature must verify in the guest");
+            // And a tampered message must not.
+            let mut bad = msg;
+            bad[0] ^= 1;
+            assert!(exact::lms_verify(
+                &to_felt(&bad),
+                &to_felt(&root),
+                &to_felt(&pub_seed),
+                u64::from(q),
+                &sig_arr,
+                &path_arr
+            )
+            .is_err());
+        }
+        assert_eq!(exact::AUTH_DEPTH, tzel_core::AUTH_DEPTH);
+        assert_eq!(exact::AUTH_SIG_FELTS, tzel_core::AUTH_SIG_FELTS);
+        assert_eq!(exact::LMOTS_TARGET_SUM, tzel_core::LMOTS_TARGET_SUM);
+    }
+
     #[test]
     fn test_check_proof_shape_rejects_disallowed_trust_me_bro() {
         let err = check_proof_shape(&Proof::TrustMeBro, false, false).unwrap_err();
@@ -371,10 +435,10 @@ mod tests {
             compute_executable_program_hash(std::path::Path::new("unshield")).unwrap(),
             hashes.unshield
         );
-        assert!(
-            compute_executable_program_hash(std::path::Path::new("/nonexistent/foo_shield_v0.json"))
-                .is_err()
-        );
+        assert!(compute_executable_program_hash(std::path::Path::new(
+            "/nonexistent/foo_shield_v0.json"
+        ))
+        .is_err());
     }
 
     #[test]
@@ -465,8 +529,7 @@ mod tests {
             .iter()
             .map(tzel_host::felt_to_bytes_le)
             .collect();
-        let proof_bytes =
-            ProofBundle::encode_leanvm_proof_bytes(&proven.proof.to_bytes()).unwrap();
+        let proof_bytes = ProofBundle::encode_leanvm_proof_bytes(&proven.proof.to_bytes()).unwrap();
 
         let proof = Proof::Stark {
             proof_bytes,
@@ -505,7 +568,9 @@ mod tests {
         {
             output_preimage[4] = f(999);
         }
-        let err = verifier.validate(&tampered, CircuitKind::Transfer).unwrap_err();
+        let err = verifier
+            .validate(&tampered, CircuitKind::Transfer)
+            .unwrap_err();
         assert!(err.contains("circuit verification FAILED"), "{err}");
     }
 

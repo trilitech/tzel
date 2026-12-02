@@ -40,7 +40,7 @@ before anyone knows whether the cryptography protecting them will survive
 future attacks. \TzEL{} adapts the note/commitment/nullifier architecture of
 shielded payments to that threat by making the shielded path post-quantum end
 to end: incoming notes are delivered with FrodoKEM, spends are authorized with
-one-time hash-based signatures inside an XMSS-style tree, and validity is
+one-time hash-based signatures in an LMS tree (RFC 8554), and validity is
 proved with recursive STARKs. The protocol also separates spend authority from
 proof generation, allowing wallets to authorize exact transaction effects
 locally while outsourcing proof generation to an untrusted prover. Shielded
@@ -179,7 +179,7 @@ Commitments and nullifiers & BLAKE2s-derived field hashes & bind notes and preve
 Incoming-note delivery & FrodoKEM-976 + ChaCha20-Poly1305 & encrypt note payloads and memos \\
 Detection & FrodoKEM-976 clue + short tag & watch-only candidate filtering \\
 Outgoing recovery & BLAKE2s-derived key + ChaCha20-Poly1305 & sender-side accounting for created outputs \\
-Spend authorization & hash-based one-time signatures in an XMSS-style tree & authorize each spent note once \\
+Spend authorization & LMS / LM-OTS hash-based one-time signatures (RFC 8554 over BLAKE2s) & authorize each spent note once \\
 Zero knowledge & Cairo AIR + recursive STARKs & prove validity without exposing witness data \\
 \bottomrule
 \end{tabular}
@@ -366,11 +366,11 @@ notes at different positions must still spend distinctly.
 
 If proof generation is delegated, the wallet needs a way to authorize the exact
 public effects of a transaction without handing the prover a reusable spending
-key. \TzEL{} solves that with an XMSS-style authorization tree of one-time
+key. \TzEL{} solves that with an LMS authorization tree of one-time
 hash-signature keys. Each spent input consumes one unused leaf. The wallet
 signs the transaction locally; the prover only proves, inside the STARK, that
 the signature is valid under the address's authorization root
-\cite{rfc8391,xmss,wotsplus}.
+\cite{rfc8554,lms-katz,sp800208}.
 
 This mechanism is still useful when proving is done locally. It keeps spend
 authorization inside the proof and avoids publishing public keys or signatures
@@ -378,20 +378,34 @@ on chain.
 
 \subsection{Authorization tree and in-circuit verification}
 
-Each address owns a depth-16 authorization tree, giving \(2^{16}\) one-time
-authorization leaves. The per-leaf signature is WOTS-like, with the current
-parameterization using base \(w = 4\), 133 chains, and chain length \(w - 1\).
+Each address owns a height-15 LMS tree, giving \(2^{15}\) one-time
+authorization keys. The scheme is LMS / LM-OTS exactly as specified in RFC 8554
+(byte layouts, domain separators, checksum, and the Appendix~A key derivation),
+with SHA-256 replaced by BLAKE2s-256; the reference implementation is checked
+against the RFC's SHA-256 test vectors before being instantiated with BLAKE2s.
+LM-OTS uses \(w = 2\) bits per digit: 133 chains of length 3. Following an
+established standard rather than a custom construction keeps the analysis
+\cite{lms-katz} applicable, with only the hash function swapped.
+
+One restriction is added on top of RFC 8554: \TzEL{} verifiers accept a
+signature only if the verifier's total chain work \(\sum_i (3 - a_i)\) equals a
+fixed target (180). The signer grinds the signature randomizer \(C\) until this
+holds (about one attempt in 23). Accepted signatures remain valid RFC 8554
+signatures, so unforgeability is unaffected, and in-circuit verification then
+costs the same for every message, so the proof's shape reveals nothing about
+the private digits.
 
 For each spent input, the wallet signs a transaction-specific sighash with the
 corresponding one-time secret. Inside the STARK, the circuit
 
 \begin{enumerate}
   \item recomputes the sighash from the public outputs;
-  \item decomposes it into base-4 WOTS digits;
-  \item hashes the signature chains forward to recover the corresponding public
-        key endpoints;
-  \item compresses those endpoints through the XMSS-style L-tree;
-  \item proves membership of the recovered leaf under \(auth\_root_j\).
+  \item hashes it with the signature randomizer into the message digest and
+        derives the 133 base-4 digits, checking the target sum;
+  \item hashes the signature chains forward to recover the chain ends, and
+        hashes those into the one-time public key;
+  \item hashes the LMS leaf and proves its membership under \(auth\_root_j\)
+        along the 15-level authentication path.
 \end{enumerate}
 
 No authorization leaf, one-time public key, or one-time signature appears in the
@@ -487,7 +501,7 @@ The public outputs of shield are
 \]
 
 The circuit proves the user commitment, the producer-fee commitment, the
-condition \(producer\_fee > 0\), and \emph{verifies an in-circuit WOTS+
+condition \(producer\_fee > 0\), and \emph{verifies an in-circuit LMS
 signature} from the recipient's auth tree (the same scheme used by
 transfer and unshield). The signed message is the shield sighash:
 \begin{multline*}
@@ -517,7 +531,7 @@ wallet-side retry, not a stranded slot.
 
 \paragraph{Untrusted-prover safety.} The witness exposes the recipient's
 address fields, value, randomness, and the encrypted-note bytes. None of these
-grants spend authority because (a) the in-circuit WOTS+ signature binds the
+grants spend authority because (a) the in-circuit LMS signature binds the
 entire request payload, and (b) the prover does not have the wallet's
 auth-tree signing material. Delegated proving requires the wallet to
 sign each request — the same operational model as transfer / unshield.
@@ -944,7 +958,7 @@ protocol guarantee.
         further authorizations. Wallets should therefore allocate one leaf per
         spend and persist that state durably.
   \item \textbf{Shield is signed by the auth tree and aggregates per
-        pool.} The shield circuit verifies an in-circuit WOTS+ signature
+        pool.} The shield circuit verifies an in-circuit LMS signature
         from the recipient's auth tree, binding every prover-rewritable
         field --- value, fees, recipient and producer commitments,
         ciphertext memo hashes --- under the same scheme used for
@@ -952,7 +966,7 @@ protocol guarantee.
         \(auth\_domain\) is in \(pubkey\_hash\); prover-side redirection
         fails because the prover does not have the wallet's signing
         material. The cost is that shielding is no longer stateless on
-        the wallet side: each shield consumes one WOTS+ key from the
+        the wallet side: each shield consumes one LM-OTS key from the
         recipient's auth tree. Top-ups and partial drains are first-class
         — multiple L1 tickets to the same pool aggregate, and one pool
         can be drained by multiple shields.
@@ -1071,25 +1085,24 @@ Valeria Nikolaenko, Ananth Raghunathan, and Douglas Stebila.
 from LWE.
 \newblock In \emph{ACM CCS}, 2016.
 
-\bibitem{rfc8391}
-Andreas H\"ulsing, Denis Butin, Stefan-Lukas Gazdag, Joost Rijneveld,
-and Aziz Mohaisen.
-\newblock RFC 8391: XMSS: eXtended Merkle Signature Scheme.
-\newblock Internet Engineering Task Force, 2018.
-\newblock \url{https://datatracker.ietf.org/doc/html/rfc8391}.
+\bibitem{rfc8554}
+David McGrew, Michael Curcio, and Scott Fluhrer.
+\newblock RFC 8554: Leighton-Micali Hash-Based Signatures.
+\newblock Internet Research Task Force, 2019.
+\newblock \url{https://datatracker.ietf.org/doc/html/rfc8554}.
 
-\bibitem{xmss}
-Johannes Buchmann, Erik Dahmen, and Andreas H\"ulsing.
-\newblock XMSS -- A Practical Forward Secure Signature Scheme Based on Minimal
-Security Assumptions.
-\newblock PQCrypto, 2011.
-\newblock \url{https://eprint.iacr.org/2011/484}.
+\bibitem{sp800208}
+David A. Cooper, Daniel C. Apon, Quynh H. Dang, Michael S. Davidson, Morris J.
+Dworkin, and Carl A. Miller.
+\newblock Recommendation for Stateful Hash-Based Signature Schemes.
+\newblock NIST Special Publication 800-208, 2020.
+\newblock \url{https://doi.org/10.6028/NIST.SP.800-208}.
 
-\bibitem{wotsplus}
-Andreas H\"ulsing.
-\newblock WOTS+ -- Shorter Signatures for Hash-Based Signature Schemes.
-\newblock IACR Cryptology ePrint Archive, Report 2017/965.
-\newblock \url{https://eprint.iacr.org/2017/965}.
+\bibitem{lms-katz}
+Jonathan Katz.
+\newblock Analysis of a Proposed Hash-Based Signature Standard.
+\newblock In \emph{Security Standardisation Research (SSR)}, 2016.
+\newblock \url{https://eprint.iacr.org/2016/1100}.
 
 \bibitem{blake2-rfc}
 Markku-Juhani O. Saarinen and Jean-Philippe Aumasson.

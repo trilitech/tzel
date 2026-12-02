@@ -309,7 +309,7 @@ let checked_add_nonneg a b =
 
 (* Pool-bound shield. The shield message names a `pubkey_hash` identifying
    a deposit-balance pool; the kernel decrements it by `v + fee +
-   producer_fee` and appends both notes. The in-circuit WOTS+ signature
+   producer_fee` and appends both notes. The in-circuit LM-OTS signature
    under the recipient's auth tree binds (v, fee, producer_fee, cm_recipient,
    cm_producer, mh_recipient, mh_producer); this OCaml mirror trusts the
    STARK has already validated those bindings. *)

@@ -6,7 +6,7 @@
     transfer of [v_pub] mutez to a tz/KT1 recipient, optionally creates
     a private change note, and creates a producer-fee note. The
     structure mirrors transfer for the input side (Merkle inclusion
-    + nullifier + WOTS+ verification per input) but the outputs differ:
+    + nullifier + LMS verification per input) but the outputs differ:
     one public exit, optional change, one producer fee.
 
     Soundness target:
@@ -33,6 +33,6 @@
 From Common Require Import Felt.
 From Impl Require Import Hashes.
 From Impl Require Import Merkle.
-From Impl Require Import Wots.
-From Impl Require Import Xmss.
+From Impl Require Import Lmots.
+From Impl Require Import Lms.
 From Spec Require Unshield.

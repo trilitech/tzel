@@ -18,6 +18,6 @@ Makefile.coq.conf
 # during `make`). Copied into ocaml/coq_driver/ by build.sh, where
 # they're gitignored separately. The chain_step symlink points at
 # the dune-built binary in ocaml/_build/.
-Impl/tzel_wots.ml
-Impl/tzel_wots.mli
+Impl/tzel_lms.ml
+Impl/tzel_lms.mli
 Extracted/chain_step

@@ -6,8 +6,8 @@ Common/Felt.v
 
 Spec/Hashes.v
 Spec/Merkle.v
-Spec/Wots.v
-Spec/Xmss.v
+Spec/Lmots.v
+Spec/Lms.v
 Spec/Transfer.v
 Spec/Shield.v
 Spec/Unshield.v
@@ -15,8 +15,8 @@ Spec/Unshield.v
 Impl/Common.v
 Impl/Hashes.v
 Impl/Merkle.v
-Impl/Wots.v
-Impl/Xmss.v
+Impl/Lmots.v
+Impl/Lms.v
 Impl/Transfer.v
 Impl/Shield.v
 Impl/Unshield.v

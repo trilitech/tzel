@@ -3,12 +3,11 @@
 pub use leanvm_guest::Run;
 use leanvm_guest::{PublicValues, as_words_unchecked};
 pub use tzel_guest::{
-    ASSET_TEZ, Felt, OpTag, PROGRAM_HASH_SHIELD, PROGRAM_HASH_TRANSFER, PROGRAM_HASH_UNSHIELD,
-    ZERO,
+    ASSET_TEZ, Felt, OpTag, PROGRAM_HASH_SHIELD, PROGRAM_HASH_TRANSFER, PROGRAM_HASH_UNSHIELD, ZERO,
     exact::{
-        self, AUTH_DEPTH as EXACT_AUTH_DEPTH, InputNoteWitness, OutputNoteWitness, ShieldTx,
-        TREE_DEPTH as EXACT_TREE_DEPTH, TransferHeader, UnshieldChangeSlot, UnshieldHeader,
-        WOTS_CHAINS, WOTS_W,
+        self, AUTH_DEPTH as EXACT_AUTH_DEPTH, AUTH_SIG_FELTS, InputNoteWitness, LMOTS_P, LMOTS_TARGET_SUM,
+        OutputNoteWitness, ShieldTx, TREE_DEPTH as EXACT_TREE_DEPTH, TransferHeader, UnshieldChangeSlot,
+        UnshieldHeader,
     },
     u64_to_felt,
 };
@@ -105,10 +104,7 @@ pub fn validate_and_digest_preimage(output_preimage: &[Felt]) -> Result<[u64; 4]
     let pub_outs = &output_preimage[4..];
     let is_u64_felt = |f: &Felt| f[1] == 0 && f[2] == 0 && f[3] == 0;
     let valid_prog = if prog == PROGRAM_HASH_SHIELD {
-        k == 10
-            && is_u64_felt(&pub_outs[2])
-            && is_u64_felt(&pub_outs[3])
-            && is_u64_felt(&pub_outs[4])
+        k == 10 && is_u64_felt(&pub_outs[2]) && is_u64_felt(&pub_outs[3]) && is_u64_felt(&pub_outs[4])
     } else if prog == PROGRAM_HASH_TRANSFER {
         (12..=16).contains(&k) && is_u64_felt(&pub_outs[k - 9])
     } else if prog == PROGRAM_HASH_UNSHIELD {
@@ -144,78 +140,102 @@ pub const FA2_ASSET_FELT: Felt = [0xFA20_0001_CAFE_BABE, 0x1234_5678_9ABC_DEF0, 
 // 1. TzEL-Exact Host Keygen, Signing, Merkle & Witness Builders
 // ============================================================================
 
-const TAG_XMSS_TREE: u64 = 0x0072_742D_7373_6D78;
-const TAG_PRF: u64 = 0x0066_7270_7373_6D78;
-
-/// Single-leaf TzEL-Exact XMSS keypair (real leaf at `auth_idx`, deterministic filler siblings).
+/// Single-leaf TzEL-Exact LMS keypair (real leaf at `auth_idx`, deterministic filler siblings).
+///
+/// Uses the same RFC 8554 structure as `tzel_core::lms` (Appendix A private
+/// elements, `C || y` signatures, target-sum randomizer grinding) with
+/// host-local seeds.
 #[derive(Clone)]
-pub struct ExactXmssKey {
-    pub sk_seed: Felt,
+pub struct ExactAuthKey {
+    pub lms_seed: [u8; 32],
+    pub lms_id: [u64; 2],
     pub pub_seed: Felt,
     pub auth_idx: u32,
     pub auth_siblings: [Felt; EXACT_AUTH_DEPTH],
     pub auth_root: Felt,
 }
 
-impl ExactXmssKey {
+/// Plain BLAKE2s-256 over the concatenation of `parts` (host-side key derivation).
+fn blake2s_concat(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = leanvm_guest::Blake2s::new();
+    for p in parts {
+        h.update(p);
+    }
+    h.finalize()
+}
+
+impl ExactAuthKey {
     pub fn generate(seed: u64, auth_idx: u32) -> Self {
-        let sk_seed = exact::hash1(&[seed, 0xA11CE, 0, 0]);
-        let pub_seed = exact::hash1(&[seed, 0xB0B, 0, 0]);
-        let mut pk_tips = [ZERO; WOTS_CHAINS];
-        for (c, tip) in pk_tips.iter_mut().enumerate() {
-            let sk_c = Self::chain_secret(&sk_seed, &pub_seed, auth_idx, c as u32);
-            let mut cur = sk_c;
-            for step in 0..(WOTS_W - 1) {
-                cur = exact::xmss_chain_step(&cur, &pub_seed, auth_idx, c as u32, step);
-            }
-            *tip = cur;
-        }
-        let leaf = exact::xmss_ltree(&pk_tips, &pub_seed, auth_idx);
+        let seed_le = seed.to_le_bytes();
+        let id_digest = blake2s_concat(&[b"tzel-host-lms-I", &seed_le]);
+        let mut pub_seed_bytes = [0u8; 32];
+        pub_seed_bytes[..16].copy_from_slice(&id_digest[..16]);
+        let pub_seed = felt_from_bytes_le(&pub_seed_bytes);
+        let lms_id = exact::lms_id(&pub_seed).expect("canonical identifier");
+        let lms_seed = blake2s_concat(&[b"tzel-host-lms-seed", &seed_le]);
+
+        let x: [Felt; LMOTS_P] =
+            std::array::from_fn(|i| Self::private_element(&pub_seed_bytes, &lms_seed, auth_idx, i as u16));
+        let k = exact::lmots_public_key_hash(&lms_id, auth_idx, &x, &[0u8; LMOTS_P]);
+        let leaf = exact::lms_leaf(&lms_id, auth_idx, &k);
+        let filler_seed = felt_from_bytes_le(&lms_seed);
         let auth_siblings: [Felt; EXACT_AUTH_DEPTH] = std::array::from_fn(|lvl| {
-            exact::hash2_generic(&sk_seed, &[0xF111_E000 + lvl as u64, u64::from(auth_idx), 0, 0])
+            exact::hash2_generic(&filler_seed, &[0xF111_E000 + lvl as u64, u64::from(auth_idx), 0, 0])
         });
-        let mut current = leaf;
-        let mut node_idx = auth_idx;
-        for (lvl, sib) in auth_siblings.iter().enumerate() {
-            let bit = node_idx & 1;
-            node_idx >>= 1;
-            current = if bit == 0 {
-                exact::xmss_node_hash(&pub_seed, TAG_XMSS_TREE, 0, lvl as u32, node_idx, &current, sib)
-            } else {
-                exact::xmss_node_hash(&pub_seed, TAG_XMSS_TREE, 0, lvl as u32, node_idx, sib, &current)
-            };
-        }
+        let auth_root = exact::lms_root_from_leaf(&lms_id, auth_idx, &leaf, &auth_siblings);
         Self {
-            sk_seed,
+            lms_seed,
+            lms_id,
             pub_seed,
             auth_idx,
             auth_siblings,
-            auth_root: current,
+            auth_root,
         }
     }
 
-    fn chain_secret(sk_seed: &Felt, pub_seed: &Felt, key_idx: u32, chain_idx: u32) -> Felt {
-        let adrs = exact::pack_adrs(TAG_PRF, key_idx, chain_idx, 0, 0);
-        exact::hash3_generic(pub_seed, &adrs, sk_seed)
+    /// RFC 8554 Appendix A: `x_q[i] = H(I || u32str(q) || u16str(i) || u8str(0xff) || SEED)`.
+    fn private_element(pub_seed_bytes: &[u8; 32], seed: &[u8; 32], q: u32, i: u16) -> Felt {
+        felt_from_bytes_le(&blake2s_concat(&[
+            &pub_seed_bytes[..16],
+            &q.to_be_bytes(),
+            &i.to_be_bytes(),
+            &[0xff],
+            seed,
+        ]))
     }
 
-    pub fn sign(&self, sighash: &Felt) -> [Felt; WOTS_CHAINS] {
-        let digits = exact::sighash_to_wots_digits(sighash);
-        std::array::from_fn(|c| {
-            let d = u32::from(digits[c]);
-            let mut cur = Self::chain_secret(&self.sk_seed, &self.pub_seed, self.auth_idx, c as u32);
-            for step in 0..d {
-                cur = exact::xmss_chain_step(&cur, &self.pub_seed, self.auth_idx, c as u32, step);
+    /// Returns `C || y[0..p]`.
+    pub fn sign(&self, sighash: &Felt) -> [Felt; AUTH_SIG_FELTS] {
+        let msg = felt_to_bytes_le(sighash);
+        let pub_seed_bytes = felt_to_bytes_le(&self.pub_seed);
+        // Grind the randomizer until the verifier's chain work hits the target sum.
+        let (c, digits) = (0u32..)
+            .map(|attempt| {
+                let c = felt_from_bytes_le(&blake2s_concat(&[
+                    b"tzel-host-lms-C",
+                    &self.lms_seed,
+                    &self.auth_idx.to_be_bytes(),
+                    &msg,
+                    &attempt.to_be_bytes(),
+                ]));
+                (c, exact::lmots_digits(&self.lms_id, self.auth_idx, &c, sighash))
+            })
+            .find(|(_, d)| exact::lmots_verifier_steps(d) == LMOTS_TARGET_SUM)
+            .expect("a randomizer meeting the target sum exists");
+        let mut tpl = exact::LmotsChainTemplate::new(&self.lms_id);
+        std::array::from_fn(|j| {
+            if j == 0 {
+                return c;
             }
-            cur
+            let i = j - 1;
+            let x = Self::private_element(&pub_seed_bytes, &self.lms_seed, self.auth_idx, i as u16);
+            tpl.chain(self.auth_idx, i as u16, &x, 0, u32::from(digits[i]))
         })
     }
 }
 
 fn exact_merkle_path(subtree_root_lvl3: &Felt, pos: u64, seed: u64) -> (Felt, [Felt; EXACT_TREE_DEPTH]) {
-    let siblings: [Felt; EXACT_TREE_DEPTH] = std::array::from_fn(|lvl| {
-        exact::hash1(&[seed, pos, lvl as u64, 0xABCD])
-    });
+    let siblings: [Felt; EXACT_TREE_DEPTH] = std::array::from_fn(|lvl| exact::hash1(&[seed, pos, lvl as u64, 0xABCD]));
     let mut current = *subtree_root_lvl3;
     let mut idx = pos >> 3;
     for sib in siblings.iter().skip(3) {
@@ -235,9 +255,9 @@ pub fn build_exact_shield(asset_new: Felt) -> (ShieldTx, Run) {
     build_exact_shield_with_auth_idx(asset_new, 7)
 }
 
-/// Build a valid TzEL-Exact `ShieldTx` witness with a specific XMSS leaf index `auth_idx`.
+/// Build a valid TzEL-Exact `ShieldTx` witness with a specific LMS leaf index `auth_idx`.
 pub fn build_exact_shield_with_auth_idx(asset_new: Felt, auth_idx: u32) -> (ShieldTx, Run) {
-    let key = ExactXmssKey::generate(101, auth_idx);
+    let key = ExactAuthKey::generate(101, auth_idx);
     let auth_domain = exact::hash1(&[0xD00D_0001, 0, 0, 0]);
     let nk_spend = exact::hash1(&[0x7777, 1, 0, 0]);
     let nk_tag = exact::derive_nk_tag(&nk_spend);
@@ -283,7 +303,7 @@ pub fn build_exact_shield_with_auth_idx(asset_new: Felt, auth_idx: u32) -> (Shie
     sighash = exact::sighash_fold(&sighash, &memo_ct_hash);
     sighash = exact::sighash_fold(&sighash, &producer_memo_ct_hash);
 
-    let wots_sig = key.sign(&sighash);
+    let auth_sig = key.sign(&sighash);
 
     let tx = ShieldTx {
         auth_domain,
@@ -302,7 +322,7 @@ pub fn build_exact_shield_with_auth_idx(asset_new: Felt, auth_idx: u32) -> (Shie
         rseed,
         blind,
         auth_idx: u64::from(key.auth_idx),
-        wots_sig,
+        auth_sig,
         auth_siblings: key.auth_siblings,
         producer_auth_root,
         producer_auth_pub_seed,
@@ -328,10 +348,7 @@ pub fn build_exact_shield_with_auth_idx(asset_new: Felt, auth_idx: u32) -> (Shie
 
 /// Build a valid TzEL-Exact `Transfer (N -> 4)` witness.
 /// When `mixed_fa2` is true (`n_inputs >= 2`), input 0 is FA2 (`FA2_ASSET_FELT`) and remaining inputs are `ASSET_TEZ`.
-pub fn build_exact_transfer(
-    n_inputs: usize,
-    mixed_fa2: bool,
-) -> (TransferHeader, Vec<InputNoteWitness>, Run) {
+pub fn build_exact_transfer(n_inputs: usize, mixed_fa2: bool) -> (TransferHeader, Vec<InputNoteWitness>, Run) {
     assert!((1..=tzel_guest::MAX_INPUTS).contains(&n_inputs));
     let auth_domain = exact::hash1(&[0xD00D_0002, 0, 0, 0]);
     let fee: u64 = 100_000;
@@ -351,7 +368,7 @@ pub fn build_exact_transfer(
     // Even simpler: a small subtree at top 3 levels (depth 45..48) so all `n_inputs <= 7` share one exact `root`!
     let mut leaf_cms = Vec::with_capacity(n_inputs);
     for i in 0..n_inputs {
-        let key = ExactXmssKey::generate(200 + i as u64, (10 + i) as u32);
+        let key = ExactAuthKey::generate(200 + i as u64, (10 + i) as u32);
         let nk_spend = exact::hash1(&[0x5000 + i as u64, 0, 0, 0]);
         let nk_tag = exact::derive_nk_tag(&nk_spend);
         let d_j = exact::hash1(&[0x6000 + i as u64, 0, 0, 0]);
@@ -414,7 +431,7 @@ pub fn build_exact_transfer(
             asset,
             cm_siblings,
             auth_siblings: key.auth_siblings,
-            wots_sig: [ZERO; WOTS_CHAINS],
+            auth_sig: [ZERO; AUTH_SIG_FELTS],
         });
     }
 
@@ -483,7 +500,7 @@ pub fn build_exact_transfer(
     }
 
     for (inp, key) in inputs.iter_mut().zip(keys.iter()) {
-        inp.wots_sig = key.sign(&sighash);
+        inp.auth_sig = key.sign(&sighash);
     }
 
     let hdr = TransferHeader {
@@ -517,10 +534,7 @@ pub fn build_exact_transfer(
 }
 
 /// Build a valid TzEL-Exact `Unshield` witness.
-pub fn build_exact_unshield(
-    n_inputs: usize,
-    mixed_fa2: bool,
-) -> (UnshieldHeader, Vec<InputNoteWitness>, Run) {
+pub fn build_exact_unshield(n_inputs: usize, mixed_fa2: bool) -> (UnshieldHeader, Vec<InputNoteWitness>, Run) {
     assert!((1..=tzel_guest::MAX_INPUTS).contains(&n_inputs));
     let auth_domain = exact::hash1(&[0xD00D_0003, 0, 0, 0]);
     let fee: u64 = 100_000;
@@ -535,7 +549,7 @@ pub fn build_exact_unshield(
     let mut leaf_cms = Vec::with_capacity(n_inputs);
 
     for i in 0..n_inputs {
-        let key = ExactXmssKey::generate(300 + i as u64, (20 + i) as u32);
+        let key = ExactAuthKey::generate(300 + i as u64, (20 + i) as u32);
         let nk_spend = exact::hash1(&[0x9100 + i as u64, 0, 0, 0]);
         let nk_tag = exact::derive_nk_tag(&nk_spend);
         let d_j = exact::hash1(&[0x9200 + i as u64, 0, 0, 0]);
@@ -597,7 +611,7 @@ pub fn build_exact_unshield(
             asset,
             cm_siblings,
             auth_siblings: key.auth_siblings,
-            wots_sig: [ZERO; WOTS_CHAINS],
+            auth_sig: [ZERO; AUTH_SIG_FELTS],
         });
     }
 
@@ -678,12 +692,8 @@ pub fn build_exact_unshield(
         asset: ASSET_TEZ,
     };
 
-    let (cm_change_1, _, _) = change_1
-        .commitment_or_zero(&primary_non_tez_asset)
-        .unwrap();
-    let (cm_change_2, _, _) = change_2
-        .commitment_or_zero(&primary_non_tez_asset)
-        .unwrap();
+    let (cm_change_1, _, _) = change_1.commitment_or_zero(&primary_non_tez_asset).unwrap();
+    let (cm_change_2, _, _) = change_2.commitment_or_zero(&primary_non_tez_asset).unwrap();
 
     let mut sighash = exact::sighash_fold(&u64_to_felt(0x02), &auth_domain);
     sighash = exact::sighash_fold(&sighash, &root);
@@ -702,7 +712,7 @@ pub fn build_exact_unshield(
     sighash = exact::sighash_fold(&sighash, &fee_note.memo_ct_hash);
 
     for (inp, key) in inputs.iter_mut().zip(keys.iter()) {
-        inp.wots_sig = key.sign(&sighash);
+        inp.auth_sig = key.sign(&sighash);
     }
 
     let hdr = UnshieldHeader {
@@ -756,8 +766,7 @@ pub fn parse_hex_felt(s: &str) -> Result<Felt, String> {
     let padded = format!("{body:0>64}");
     let mut be = [0u8; 32];
     for (i, byte) in be.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&padded[i * 2..i * 2 + 2], 16)
-            .map_err(|e| format!("invalid hex in {s}: {e}"))?;
+        *byte = u8::from_str_radix(&padded[i * 2..i * 2 + 2], 16).map_err(|e| format!("invalid hex in {s}: {e}"))?;
     }
     let mut le = [0u8; 32];
     for i in 0..32 {
@@ -775,11 +784,8 @@ fn felt_to_u64(f: &Felt) -> Result<u64, String> {
 
 /// Parse a Cairo `run_shield` `--arguments-file` array into a `leanVM` `Run` and `output_preimage`.
 pub fn parse_cairo_shield_args(args: &[String]) -> Result<(Vec<Felt>, Run), String> {
-    let felts: Vec<Felt> = args
-        .iter()
-        .map(|s| parse_hex_felt(s))
-        .collect::<Result<_, _>>()?;
-    let expected_fields = 16 + WOTS_CHAINS + EXACT_AUTH_DEPTH + 5 + 2;
+    let felts: Vec<Felt> = args.iter().map(|s| parse_hex_felt(s)).collect::<Result<_, _>>()?;
+    let expected_fields = 16 + AUTH_SIG_FELTS + EXACT_AUTH_DEPTH + 5 + 2;
     if felts.len() != expected_fields + 1 {
         return Err(format!(
             "shield args length mismatch: got {}, expected {}",
@@ -827,10 +833,10 @@ pub fn parse_cairo_shield_args(args: &[String]) -> Result<(Vec<Felt>, Run), Stri
     let auth_idx = felt_to_u64(&felts[pos])?;
     pos += 1;
 
-    let wots_sig: [Felt; WOTS_CHAINS] = felts[pos..pos + WOTS_CHAINS]
+    let auth_sig: [Felt; AUTH_SIG_FELTS] = felts[pos..pos + AUTH_SIG_FELTS]
         .try_into()
-        .map_err(|_| "wots_sig slice".to_string())?;
-    pos += WOTS_CHAINS;
+        .map_err(|_| "auth_sig slice".to_string())?;
+    pos += AUTH_SIG_FELTS;
     let auth_siblings: [Felt; EXACT_AUTH_DEPTH] = felts[pos..pos + EXACT_AUTH_DEPTH]
         .try_into()
         .map_err(|_| "auth_siblings slice".to_string())?;
@@ -867,7 +873,7 @@ pub fn parse_cairo_shield_args(args: &[String]) -> Result<(Vec<Felt>, Run), Stri
         rseed,
         blind,
         auth_idx,
-        wots_sig,
+        auth_sig,
         auth_siblings,
         producer_auth_root,
         producer_auth_pub_seed,
@@ -890,10 +896,7 @@ pub fn parse_cairo_shield_args(args: &[String]) -> Result<(Vec<Felt>, Run), Stri
 
 /// Parse a Cairo `run_transfer` `--arguments-file` array into a `leanVM` `Run` and `output_preimage`.
 pub fn parse_cairo_transfer_args(args: &[String]) -> Result<(Vec<Felt>, Run), String> {
-    let felts: Vec<Felt> = args
-        .iter()
-        .map(|s| parse_hex_felt(s))
-        .collect::<Result<_, _>>()?;
+    let felts: Vec<Felt> = args.iter().map(|s| parse_hex_felt(s)).collect::<Result<_, _>>()?;
     if felts.len() < 5 {
         return Err("transfer args too short".into());
     }
@@ -905,7 +908,7 @@ pub fn parse_cairo_transfer_args(args: &[String]) -> Result<(Vec<Felt>, Run), St
         + 9 * n_inputs
         + n_inputs * EXACT_TREE_DEPTH
         + n_inputs * EXACT_AUTH_DEPTH
-        + n_inputs * WOTS_CHAINS
+        + n_inputs * AUTH_SIG_FELTS
         + n_inputs
         + 9 * 4
         + 1;
@@ -974,13 +977,13 @@ pub fn parse_cairo_transfer_args(args: &[String]) -> Result<(Vec<Felt>, Run), St
         auth_paths.push(path);
     }
 
-    let mut wots_sigs = Vec::with_capacity(n_inputs);
+    let mut auth_sigs = Vec::with_capacity(n_inputs);
     for _ in 0..n_inputs {
-        let sig: [Felt; WOTS_CHAINS] = felts[pos..pos + WOTS_CHAINS]
+        let sig: [Felt; AUTH_SIG_FELTS] = felts[pos..pos + AUTH_SIG_FELTS]
             .try_into()
-            .map_err(|_| "wots_sig slice".to_string())?;
-        pos += WOTS_CHAINS;
-        wots_sigs.push(sig);
+            .map_err(|_| "auth_sig slice".to_string())?;
+        pos += AUTH_SIG_FELTS;
+        auth_sigs.push(sig);
     }
 
     let mut input_assets = Vec::with_capacity(n_inputs);
@@ -991,8 +994,7 @@ pub fn parse_cairo_transfer_args(args: &[String]) -> Result<(Vec<Felt>, Run), St
 
     let mut inputs = Vec::with_capacity(n_inputs);
     for i in 0..n_inputs {
-        let (nf, nk_spend, auth_root, auth_pub_seed, auth_idx, d_j, v, rseed, cm_path_idx) =
-            base_inputs[i];
+        let (nf, nk_spend, auth_root, auth_pub_seed, auth_idx, d_j, v, rseed, cm_path_idx) = base_inputs[i];
         inputs.push(InputNoteWitness {
             nf,
             nk_spend,
@@ -1006,7 +1008,7 @@ pub fn parse_cairo_transfer_args(args: &[String]) -> Result<(Vec<Felt>, Run), St
             asset: input_assets[i],
             cm_siblings: cm_paths[i],
             auth_siblings: auth_paths[i],
-            wots_sig: wots_sigs[i],
+            auth_sig: auth_sigs[i],
         });
     }
 
@@ -1034,9 +1036,7 @@ pub fn parse_cairo_transfer_args(args: &[String]) -> Result<(Vec<Felt>, Run), St
             asset,
         });
     }
-    let outputs: [OutputNoteWitness; 4] = outputs_vec
-        .try_into()
-        .map_err(|_| "outputs slice".to_string())?;
+    let outputs: [OutputNoteWitness; 4] = outputs_vec.try_into().map_err(|_| "outputs slice".to_string())?;
     let primary_non_tez_asset = felts[pos];
 
     let hdr = TransferHeader {
@@ -1065,10 +1065,7 @@ pub fn parse_cairo_transfer_args(args: &[String]) -> Result<(Vec<Felt>, Run), St
 
 /// Parse a Cairo `run_unshield` `--arguments-file` array into a `leanVM` `Run` and `output_preimage`.
 pub fn parse_cairo_unshield_args(args: &[String]) -> Result<(Vec<Felt>, Run), String> {
-    let felts: Vec<Felt> = args
-        .iter()
-        .map(|s| parse_hex_felt(s))
-        .collect::<Result<_, _>>()?;
+    let felts: Vec<Felt> = args.iter().map(|s| parse_hex_felt(s)).collect::<Result<_, _>>()?;
     if felts.len() < 7 {
         return Err("unshield args too short".into());
     }
@@ -1080,7 +1077,7 @@ pub fn parse_cairo_unshield_args(args: &[String]) -> Result<(Vec<Felt>, Run), St
         + 9 * n_inputs
         + n_inputs * EXACT_TREE_DEPTH
         + n_inputs * EXACT_AUTH_DEPTH
-        + n_inputs * WOTS_CHAINS
+        + n_inputs * AUTH_SIG_FELTS
         + n_inputs
         + 9
         + 9
@@ -1155,13 +1152,13 @@ pub fn parse_cairo_unshield_args(args: &[String]) -> Result<(Vec<Felt>, Run), St
         auth_paths.push(path);
     }
 
-    let mut wots_sigs = Vec::with_capacity(n_inputs);
+    let mut auth_sigs = Vec::with_capacity(n_inputs);
     for _ in 0..n_inputs {
-        let sig: [Felt; WOTS_CHAINS] = felts[pos..pos + WOTS_CHAINS]
+        let sig: [Felt; AUTH_SIG_FELTS] = felts[pos..pos + AUTH_SIG_FELTS]
             .try_into()
-            .map_err(|_| "wots_sig slice".to_string())?;
-        pos += WOTS_CHAINS;
-        wots_sigs.push(sig);
+            .map_err(|_| "auth_sig slice".to_string())?;
+        pos += AUTH_SIG_FELTS;
+        auth_sigs.push(sig);
     }
 
     let mut input_assets = Vec::with_capacity(n_inputs);
@@ -1172,8 +1169,7 @@ pub fn parse_cairo_unshield_args(args: &[String]) -> Result<(Vec<Felt>, Run), St
 
     let mut inputs = Vec::with_capacity(n_inputs);
     for i in 0..n_inputs {
-        let (nf, nk_spend, auth_root, auth_pub_seed, auth_idx, d_j, v, rseed, cm_path_idx) =
-            base_inputs[i];
+        let (nf, nk_spend, auth_root, auth_pub_seed, auth_idx, d_j, v, rseed, cm_path_idx) = base_inputs[i];
         inputs.push(InputNoteWitness {
             nf,
             nk_spend,
@@ -1187,7 +1183,7 @@ pub fn parse_cairo_unshield_args(args: &[String]) -> Result<(Vec<Felt>, Run), St
             asset: input_assets[i],
             cm_siblings: cm_paths[i],
             auth_siblings: auth_paths[i],
-            wots_sig: wots_sigs[i],
+            auth_sig: auth_sigs[i],
         });
     }
 
@@ -1317,7 +1313,7 @@ mod tests {
         xfer_hdr2.outputs[0].asset = [0xDEAD_BEEF, 0, 0, 0];
         assert_eq!(xfer_hdr2.verify(&xfer_inputs2), Err(TzelError::BadAsset));
 
-        // 4. Duplicate nullifier rejected (either via sighash/XMSS or DuplicateNullifier check).
+        // 4. Duplicate nullifier rejected (either via sighash/LMS or DuplicateNullifier check).
         let (xfer_hdr3, mut xfer_inputs3, _) = build_exact_transfer(2, false);
         xfer_inputs3[1] = xfer_inputs3[0];
         assert!(xfer_hdr3.verify(&xfer_inputs3).is_err());
@@ -1344,10 +1340,7 @@ mod tests {
         let (hdr, inputs, run) = build_exact_transfer(2, true);
         let pub_outputs = transfer_public_outputs(&hdr, &inputs);
         let valid_preimage = wrap_bootloader_output_preimage(PROGRAM_HASH_TRANSFER, &pub_outputs);
-        assert_eq!(
-            validate_and_digest_preimage(&valid_preimage).unwrap(),
-            run.expected
-        );
+        assert_eq!(validate_and_digest_preimage(&valid_preimage).unwrap(), run.expected);
 
         // Even if pub_outputs[k - 8] (cm_1) were crafted to look like a u64 felt,
         // swapping PROGRAM_HASH_TRANSFER to PROGRAM_HASH_UNSHIELD changes the digest!
@@ -1362,30 +1355,14 @@ mod tests {
 
     #[test]
     fn parse_cairo_args_reject_mismatched_declared_length() {
-        let xfer_fields = 4
-            + 9
-            + EXACT_TREE_DEPTH
-            + EXACT_AUTH_DEPTH
-            + WOTS_CHAINS
-            + 1
-            + 9 * 4
-            + 1;
+        let xfer_fields = 4 + 9 + EXACT_TREE_DEPTH + EXACT_AUTH_DEPTH + AUTH_SIG_FELTS + 1 + 9 * 4 + 1;
         let mut xfer_args = vec!["0x0".to_string(); xfer_fields + 1];
         xfer_args[0] = format!("0x{:x}", xfer_fields - 1);
         xfer_args[1] = "0x1".to_string();
         let err = parse_cairo_transfer_args(&xfer_args).unwrap_err();
         assert!(err.contains("transfer declared length mismatch"), "{err}");
 
-        let unshield_fields = 6
-            + 9
-            + EXACT_TREE_DEPTH
-            + EXACT_AUTH_DEPTH
-            + WOTS_CHAINS
-            + 1
-            + 9
-            + 9
-            + 8
-            + 2;
+        let unshield_fields = 6 + 9 + EXACT_TREE_DEPTH + EXACT_AUTH_DEPTH + AUTH_SIG_FELTS + 1 + 9 + 9 + 8 + 2;
         let mut unshield_args = vec!["0x0".to_string(); unshield_fields + 1];
         unshield_args[0] = format!("0x{:x}", unshield_fields + 1);
         unshield_args[1] = "0x1".to_string();
@@ -1397,7 +1374,7 @@ mod tests {
     fn zk_table_heights_are_independent_of_private_witness_values() {
         let program = Program::from_elf(ELF).expect("valid tzel.elf");
 
-        // Shield: tez vs FA2 asset routing, plus varying private XMSS leaf index bit patterns
+        // Shield: tez vs FA2 asset routing, plus varying private LMS leaf index bit patterns
         let (_, shield_tez) = build_exact_shield(ASSET_TEZ);
         let (_, shield_fa2) = build_exact_shield(FA2_ASSET_FELT);
         let m_shield_tez = program.measure(&shield_tez.advice).unwrap();
@@ -1446,7 +1423,7 @@ mod tests {
                 0x545A_454C_5F53_4844,
                 0x4C45_414E_564D_5F31,
                 0x0000_0000_0000_0001,
-                0x0100_0000_0000_0000,
+                0x0200_0000_0000_0000,
             ]
         );
         assert_eq!(
@@ -1455,7 +1432,7 @@ mod tests {
                 0x545A_454C_5F58_4652,
                 0x4C45_414E_564D_5F31,
                 0x0000_0000_0000_0002,
-                0x0100_0000_0000_0000,
+                0x0200_0000_0000_0000,
             ]
         );
         assert_eq!(
@@ -1464,16 +1441,16 @@ mod tests {
                 0x545A_454C_5F55_4E53,
                 0x4C45_414E_564D_5F31,
                 0x0000_0000_0000_0003,
-                0x0100_0000_0000_0000,
+                0x0200_0000_0000_0000,
             ]
         );
         assert_eq!(
             pv.digest(),
             [
-                17266481233476179038,
-                10115622727630409731,
-                11212739744090798557,
-                7296736276791755098
+                8757218004370638500,
+                12954494200868134716,
+                11621738858732308499,
+                1563800864408903300
             ],
             "tzel.elf changed! If this guest change is intentional, bump PROGRAM_HASH_{{SHIELD,TRANSFER,UNSHIELD}} version tags (and tzel_core::ProgramHashes::leanvm()) and update this pinned ELF digest."
         );
@@ -1484,10 +1461,7 @@ mod tests {
         // across all rustc versions.
         const GUEST_SOURCES: &[(&[u8], &[u8])] = &[
             (b"Cargo.toml", include_bytes!("../../guest/Cargo.toml")),
-            (
-                b".cargo/config.toml",
-                include_bytes!("../../guest/.cargo/config.toml"),
-            ),
+            (b".cargo/config.toml", include_bytes!("../../guest/.cargo/config.toml")),
             (b"src/main.rs", include_bytes!("../../guest/src/main.rs")),
             (b"src/lib.rs", include_bytes!("../../guest/src/lib.rs")),
         ];
@@ -1509,10 +1483,10 @@ mod tests {
         assert_eq!(
             guest_pv.digest(),
             [
-                14840840415856029090,
-                1564297598878571658,
-                6821128577967752786,
-                16041536885558460047,
+                5414120834706500786,
+                7649394693849813077,
+                15722306103071634645,
+                13156210615441886540,
             ],
             "third_party/leanvm/programs/tzel/guest sources changed! Regenerate tzel.elf, bump PROGRAM_HASH_{{SHIELD,TRANSFER,UNSHIELD}} version tags (and tzel_core::ProgramHashes::leanvm()), and update both pinned digests."
         );

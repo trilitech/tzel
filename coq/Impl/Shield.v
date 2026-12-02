@@ -5,7 +5,7 @@
     Shield drains some balance from a deposit pool keyed by
     [pubkey_hash = H(0x04, auth_domain, auth_root, auth_pub_seed,
     blind)] and produces two private notes (recipient + producer-fee).
-    The Cairo circuit verifies an in-circuit WOTS+ signature against
+    The Cairo circuit verifies an in-circuit LMS signature against
     the recipient's auth tree, binding every public output (including
     the deposit pool key, both output commitments, and both memo
     hashes).
@@ -25,7 +25,7 @@
     The interesting wrinkle here vs transfer/unshield: shield has no
     nullifier — it's the entry point. The L1 ticket landing on the
     [deposit:<hex(pubkey_hash)>] recipient is what authenticates the
-    pool's existence, and the circuit's WOTS+ signature is what
+    pool's existence, and the circuit's LMS signature is what
     authenticates the drain. Modeling that L1↔kernel handshake is
     out of scope here (it's a kernel-side property); the circuit-side
     obligation is "the in-circuit signature binds [pubkey_hash] to a
@@ -37,6 +37,6 @@
 
 From Common Require Import Felt.
 From Impl Require Import Hashes.
-From Impl Require Import Wots.
-From Impl Require Import Xmss.
+From Impl Require Import Lmots.
+From Impl Require Import Lms.
 From Spec Require Shield.

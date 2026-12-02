@@ -28,7 +28,7 @@ Supported message kinds:
   for tez shields the same asset pool is debited the full
   `v + fee + producer_fee`. Appends the recipient note plus a
   DAL-producer fee note (always tez). The proof verifies an in-circuit
-  WOTS+ signature under the recipient's auth tree, binding the entire
+  LMS signature under the recipient's auth tree, binding the entire
   shield request including `asset_new`.)
 - `transfer` (shielded transfer inside the rollup, creating up to 4
   output notes — recipient, up to two change notes (one per asset under

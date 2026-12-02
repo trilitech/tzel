@@ -30,7 +30,7 @@ use tzel_core::{
         RollupDalChunk, RollupSubmission, RollupSubmissionKind, RollupSubmissionStatus,
         RollupSubmissionTransport, SubmitRollupMessageReq, SubmitRollupMessageResp,
     },
-    owner_tag, verify_wots_signature_against_leaf, EncryptedNote, PaymentAddress, ASSET_TEZ, F,
+    owner_tag, verify_auth_signature_against_leaf, EncryptedNote, PaymentAddress, ASSET_TEZ, F,
 };
 
 const DEFAULT_DIRECT_MAX_MESSAGE_BYTES: usize = 4096;
@@ -548,7 +548,7 @@ fn authenticate_config_submission(message: &KernelInboxMessage) -> Result<(), St
             let pub_seed = operator_config_admin_pub_seed()?;
             let expected_leaf = operator_verifier_config_leaf()?;
             let sighash = kernel_verifier_config_sighash(&config.config)?;
-            verify_wots_signature_against_leaf(
+            verify_auth_signature_against_leaf(
                 &sighash,
                 &pub_seed,
                 KERNEL_VERIFIER_CONFIG_KEY_INDEX,
@@ -560,7 +560,7 @@ fn authenticate_config_submission(message: &KernelInboxMessage) -> Result<(), St
             let pub_seed = operator_config_admin_pub_seed()?;
             let expected_leaf = operator_bridge_config_leaf()?;
             let sighash = kernel_bridge_config_sighash(&config.config)?;
-            verify_wots_signature_against_leaf(
+            verify_auth_signature_against_leaf(
                 &sighash,
                 &pub_seed,
                 KERNEL_BRIDGE_CONFIG_KEY_INDEX,

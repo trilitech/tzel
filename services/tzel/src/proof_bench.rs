@@ -1,9 +1,9 @@
 use tzel_core::{
-    commit, deposit_pubkey_hash, derive_account, derive_address, derive_ask,
-    derive_auth_pub_seed, derive_nk_tag, derive_rcm, felt_tag, hash, hash_two, nullifier,
-    owner_tag, shield_sighash, transfer_sighash, u64_to_felt, unshield_sighash, wots_pk,
-    wots_pk_to_leaf, wots_sign, xmss_tree_node_hash, Account, CircuitKind, MerkleTree,
-    ASSET_TEZ, AUTH_DEPTH, AUTH_TREE_SIZE, DEPTH, F, MIN_TX_FEE, WOTS_CHAINS, ZERO,
+    auth_leaf_hash, auth_sign, auth_tree_node_hash, commit, deposit_pubkey_hash, derive_account,
+    derive_address, derive_ask, derive_auth_pub_seed, derive_nk_tag, derive_rcm, felt_tag, hash,
+    hash_two, nullifier, owner_tag, shield_sighash, transfer_sighash, u64_to_felt,
+    unshield_sighash, Account, CircuitKind, MerkleTree, ASSET_TEZ, AUTH_DEPTH, AUTH_SIG_FELTS,
+    AUTH_TREE_SIZE, DEPTH, F, MIN_TX_FEE, ZERO,
 };
 
 pub const MAX_BENCH_INPUTS: usize = 5;
@@ -50,7 +50,7 @@ fn build_auth_root_and_paths(ask_j: &F, prefix_len: usize) -> (F, F, Vec<Vec<F>>
 
     let pub_seed = derive_auth_pub_seed(ask_j);
     let mut level: Vec<F> = (0..AUTH_TREE_SIZE)
-        .map(|key_idx| wots_pk_to_leaf(&pub_seed, key_idx as u32, &wots_pk(ask_j, key_idx as u32)))
+        .map(|key_idx| auth_leaf_hash(ask_j, key_idx as u32))
         .collect();
 
     let mut paths = vec![Vec::with_capacity(AUTH_DEPTH); prefix_len];
@@ -61,7 +61,7 @@ fn build_auth_root_and_paths(ask_j: &F, prefix_len: usize) -> (F, F, Vec<Vec<F>>
         }
         let mut next = Vec::with_capacity(level.len() / 2);
         for (node_idx, pair) in level.chunks_exact(2).enumerate() {
-            next.push(xmss_tree_node_hash(
+            next.push(auth_tree_node_hash(
                 &pub_seed,
                 depth as u32,
                 node_idx as u32,
@@ -86,9 +86,9 @@ fn synthetic_output_fields(base: u64) -> (F, F, F, F, F, F) {
     )
 }
 
-/// Build a witness for the XMSS-signed shield circuit. The recipient
+/// Build a witness for the LMS-signed shield circuit. The recipient
 /// note is owned by `addr_index = 0`'s auth tree (which the shield
-/// circuit also signs under), and the WOTS+ key at `auth_idx = 0` is
+/// circuit also signs under), and the LM-OTS key at `auth_idx = 0` is
 /// consumed.
 pub fn build_shield_bench_witness() -> BenchWitness {
     let account = bench_account();
@@ -114,18 +114,30 @@ pub fn build_shield_bench_witness() -> BenchWitness {
         v_note,
         &ASSET_TEZ,
         &derive_rcm(&rseed),
-        &owner_tag(&auth_root, &auth_pub_seed, &nk_tag));
+        &owner_tag(&auth_root, &auth_pub_seed, &nk_tag),
+    );
 
     // Producer note has its own independent owner witness; the circuit
     // only checks the commitment opens correctly.
-    let (producer_d_j, producer_auth_root, producer_auth_pub_seed, producer_nk_tag, mh_producer, producer_rseed) =
-        synthetic_output_fields(0xE100);
+    let (
+        producer_d_j,
+        producer_auth_root,
+        producer_auth_pub_seed,
+        producer_nk_tag,
+        mh_producer,
+        producer_rseed,
+    ) = synthetic_output_fields(0xE100);
     let cm_producer = commit(
         &producer_d_j,
         producer_fee,
         &ASSET_TEZ,
         &derive_rcm(&producer_rseed),
-        &owner_tag(&producer_auth_root, &producer_auth_pub_seed, &producer_nk_tag));
+        &owner_tag(
+            &producer_auth_root,
+            &producer_auth_pub_seed,
+            &producer_nk_tag,
+        ),
+    );
     let mh_recipient = hash_two(&felt_tag(b"bench-mh-recipient"), &u64_to_felt(0));
 
     let sighash = shield_sighash(
@@ -141,10 +153,10 @@ pub fn build_shield_bench_witness() -> BenchWitness {
         &ASSET_TEZ,
         &ASSET_TEZ,
     );
-    let (sig, _, _) = wots_sign(&ask_j, 0, &sighash);
+    let sig = auth_sign(&ask_j, 0, &sighash);
 
     // +2 for asset_new and asset_producer.
-    let total_fields = 16 + WOTS_CHAINS + AUTH_DEPTH + 5 + 2;
+    let total_fields = 16 + AUTH_SIG_FELTS + AUTH_DEPTH + 5 + 2;
     let mut args = Vec::with_capacity(total_fields + 1);
     args.push(felt_u64_to_hex(total_fields as u64));
     args.push(felt_to_hex(&auth_domain));
@@ -251,25 +263,29 @@ pub fn build_transfer_bench_witness(n_inputs: usize) -> BenchWitness {
         v_1,
         &ASSET_TEZ,
         &derive_rcm(&rseed_1),
-        &owner_tag(&auth_root_1, &auth_pub_seed_1, &nk_tag_1));
+        &owner_tag(&auth_root_1, &auth_pub_seed_1, &nk_tag_1),
+    );
     let cm_2 = commit(
         &d_j_2,
         v_2,
         &ASSET_TEZ,
         &derive_rcm(&rseed_2),
-        &owner_tag(&auth_root_2, &auth_pub_seed_2, &nk_tag_2));
+        &owner_tag(&auth_root_2, &auth_pub_seed_2, &nk_tag_2),
+    );
     let cm_3 = commit(
         &d_j_3,
         v_3,
         &ASSET_TEZ,
         &derive_rcm(&rseed_3),
-        &owner_tag(&auth_root_3, &auth_pub_seed_3, &nk_tag_3));
+        &owner_tag(&auth_root_3, &auth_pub_seed_3, &nk_tag_3),
+    );
     let cm_4 = commit(
         &d_j_4,
         producer_fee,
         &ASSET_TEZ,
         &derive_rcm(&rseed_4),
-        &owner_tag(&auth_root_4, &auth_pub_seed_4, &nk_tag_4));
+        &owner_tag(&auth_root_4, &auth_pub_seed_4, &nk_tag_4),
+    );
 
     let auth_domain = u64_to_felt(0xF001);
     let fee = MIN_TX_FEE;
@@ -289,13 +305,13 @@ pub fn build_transfer_bench_witness(n_inputs: usize) -> BenchWitness {
     );
 
     let mut cm_paths = Vec::with_capacity(n_inputs);
-    let mut wots_sigs = Vec::with_capacity(n_inputs);
+    let mut auth_sigs = Vec::with_capacity(n_inputs);
     for i in 0..n_inputs {
         let (cm_path, path_root) = tree.auth_path(i);
         assert_eq!(path_root, root);
         cm_paths.push(cm_path);
-        let (sig, _, _) = wots_sign(&ask_j, i as u32, &sighash);
-        wots_sigs.push(sig);
+        let sig = auth_sign(&ask_j, i as u32, &sighash);
+        auth_sigs.push(sig);
     }
 
     // Phase C: 4 output blocks of 9 fields each + n input asset tags + 1
@@ -304,7 +320,7 @@ pub fn build_transfer_bench_witness(n_inputs: usize) -> BenchWitness {
         + 9 * n_inputs
         + n_inputs * DEPTH
         + n_inputs * AUTH_DEPTH
-        + n_inputs * WOTS_CHAINS
+        + n_inputs * AUTH_SIG_FELTS
         + n_inputs
         + 9 * 4
         + 1;
@@ -336,7 +352,7 @@ pub fn build_transfer_bench_witness(n_inputs: usize) -> BenchWitness {
             args.push(felt_to_hex(sibling));
         }
     }
-    for sig in &wots_sigs {
+    for sig in &auth_sigs {
         for s in sig {
             args.push(felt_to_hex(s));
         }
@@ -421,7 +437,7 @@ pub fn build_transfer_mixed_assets_bench_witness(primary_asset: F) -> BenchWitne
     let nk_spend = account.nk;
     let nk_tag = derive_nk_tag(&nk_spend);
 
-    // Two inputs at auth_idx 0 and 1 sharing the same XMSS tree.
+    // Two inputs at auth_idx 0 and 1 sharing the same LMS tree.
     let ask_j = derive_ask(&account.ask_base, 0);
     let d_j = derive_address(&account.incoming_seed, 0);
     let (auth_root, auth_pub_seed, auth_paths) = build_auth_root_and_paths(&ask_j, 2);
@@ -435,7 +451,13 @@ pub fn build_transfer_mixed_assets_bench_witness(primary_asset: F) -> BenchWitne
     let mut tree = MerkleTree::new();
     let cm_0 = commit(&d_j, v_in_0, &ASSET_TEZ, &derive_rcm(&rseed_in_0), &otag);
     tree.append(cm_0);
-    let cm_1 = commit(&d_j, v_in_1, &primary_asset, &derive_rcm(&rseed_in_1), &otag);
+    let cm_1 = commit(
+        &d_j,
+        v_in_1,
+        &primary_asset,
+        &derive_rcm(&rseed_in_1),
+        &otag,
+    );
     tree.append(cm_1);
     let root = tree.root();
 
@@ -508,13 +530,13 @@ pub fn build_transfer_mixed_assets_bench_witness(primary_asset: F) -> BenchWitne
     );
 
     let mut cm_paths = Vec::with_capacity(2);
-    let mut wots_sigs = Vec::with_capacity(2);
+    let mut auth_sigs = Vec::with_capacity(2);
     for i in 0..2 {
         let (cm_path, path_root) = tree.auth_path(i);
         assert_eq!(path_root, root);
         cm_paths.push(cm_path);
-        let (sig, _, _) = wots_sign(&ask_j, i as u32, &sighash);
-        wots_sigs.push(sig);
+        let sig = auth_sign(&ask_j, i as u32, &sighash);
+        auth_sigs.push(sig);
     }
 
     let n_inputs = 2usize;
@@ -522,7 +544,7 @@ pub fn build_transfer_mixed_assets_bench_witness(primary_asset: F) -> BenchWitne
         + 9 * n_inputs
         + n_inputs * DEPTH
         + n_inputs * AUTH_DEPTH
-        + n_inputs * WOTS_CHAINS
+        + n_inputs * AUTH_SIG_FELTS
         + n_inputs
         + 9 * 4
         + 1;
@@ -538,7 +560,12 @@ pub fn build_transfer_mixed_assets_bench_witness(primary_asset: F) -> BenchWitne
     let in_v = [v_in_0, v_in_1];
     let in_rseed = [rseed_in_0, rseed_in_1];
     let in_nf = [nf_0, nf_1];
-    for (i, ((nf, v), rseed)) in in_nf.iter().zip(in_v.iter()).zip(in_rseed.iter()).enumerate() {
+    for (i, ((nf, v), rseed)) in in_nf
+        .iter()
+        .zip(in_v.iter())
+        .zip(in_rseed.iter())
+        .enumerate()
+    {
         args.push(felt_to_hex(nf));
         args.push(felt_to_hex(&nk_spend));
         args.push(felt_to_hex(&auth_root));
@@ -559,7 +586,7 @@ pub fn build_transfer_mixed_assets_bench_witness(primary_asset: F) -> BenchWitne
             args.push(felt_to_hex(sib));
         }
     }
-    for sig in &wots_sigs {
+    for sig in &auth_sigs {
         for s in sig {
             args.push(felt_to_hex(s));
         }
@@ -684,7 +711,8 @@ pub fn build_unshield_bench_witness(n_inputs: usize) -> BenchWitness {
         v_change,
         &ASSET_TEZ,
         &derive_rcm(&rseed_change),
-        &owner_tag(&auth_root_change, &auth_pub_seed_change, &nk_tag_change));
+        &owner_tag(&auth_root_change, &auth_pub_seed_change, &nk_tag_change),
+    );
     let (d_j_fee, auth_root_fee, auth_pub_seed_fee, nk_tag_fee, mh_fee, rseed_fee) =
         synthetic_output_fields(0xF300);
     let cm_fee = commit(
@@ -692,7 +720,8 @@ pub fn build_unshield_bench_witness(n_inputs: usize) -> BenchWitness {
         producer_fee,
         &ASSET_TEZ,
         &derive_rcm(&rseed_fee),
-        &owner_tag(&auth_root_fee, &auth_pub_seed_fee, &nk_tag_fee));
+        &owner_tag(&auth_root_fee, &auth_pub_seed_fee, &nk_tag_fee),
+    );
     let sighash = unshield_sighash(
         &auth_domain,
         &root,
@@ -706,23 +735,22 @@ pub fn build_unshield_bench_witness(n_inputs: usize) -> BenchWitness {
         &ZERO,
         &ZERO,
         &cm_fee,
-        &mh_fee
-    
+        &mh_fee,
     );
 
     let mut cm_paths = Vec::with_capacity(n_inputs);
-    let mut wots_sigs = Vec::with_capacity(n_inputs);
+    let mut auth_sigs = Vec::with_capacity(n_inputs);
     for i in 0..n_inputs {
         let (cm_path, path_root) = tree.auth_path(i);
         assert_eq!(path_root, root);
         cm_paths.push(cm_path);
-        let (sig, _, _) = wots_sign(&ask_j, i as u32, &sighash);
-        wots_sigs.push(sig);
+        let sig = auth_sign(&ask_j, i as u32, &sighash);
+        auth_sigs.push(sig);
     }
 
     // Phase B+C wire layout:
     //   prefix(6): N, auth_domain, root, v_pub, fee, recipient
-    //   inputs: 9N + N*DEPTH + N*AUTH_DEPTH + N*WOTS_CHAINS + N (asset tags)
+    //   inputs: 9N + N*DEPTH + N*AUTH_DEPTH + N*AUTH_SIG_FELTS + N (asset tags)
     //   change_1 slot: 9 fields (has_change + 7 fields + asset)
     //   change_2 slot: 9 fields (has_change_2 + 7 fields + asset)
     //   fee slot: 8 fields (7 + asset, no has_change)
@@ -731,7 +759,7 @@ pub fn build_unshield_bench_witness(n_inputs: usize) -> BenchWitness {
         + 9 * n_inputs
         + n_inputs * DEPTH
         + n_inputs * AUTH_DEPTH
-        + n_inputs * WOTS_CHAINS
+        + n_inputs * AUTH_SIG_FELTS
         + n_inputs
         + 9
         + 9
@@ -767,7 +795,7 @@ pub fn build_unshield_bench_witness(n_inputs: usize) -> BenchWitness {
             args.push(felt_to_hex(sibling));
         }
     }
-    for sig in &wots_sigs {
+    for sig in &auth_sigs {
         for s in sig {
             args.push(felt_to_hex(s));
         }

@@ -38,8 +38,8 @@ let tag_detect   = felt_tag "detect"
 let tag_rcm      = felt_tag "rcm"
 let tag_frodo_v  = felt_tag "frodo-v"
 let tag_frodo_d  = felt_tag "frodo-d"
-let tag_xmss_sk  = felt_tag "xmss-sk"
-let tag_xmss_ps  = felt_tag "xmss-ps"
+let tag_lms_i    = felt_tag "lms-I"
+let tag_lms_seed = felt_tag "lms-seed"
 
 (* ── Core hash primitives ── *)
 
@@ -127,10 +127,6 @@ let hash_owner auth_root auth_pub_seed nk_tag =
   Bytes.blit auth_pub_seed 0 buf 32 32;
   Bytes.blit nk_tag 0 buf 64 32;
   hash_personalized "ownrSP__" buf
-
-(* H_wots(data): WOTS+ chain hash *)
-let hash_wots data =
-  hash_personalized "wotsSP__" data
 
 (* Sighash fold: H_sighash(a, b) *)
 let hash_sighash a b =

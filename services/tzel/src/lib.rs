@@ -176,7 +176,10 @@ fn encode_verify_bundle_json(
     .map_err(|e| e.to_string())
 }
 
-fn load_program_hashes(_reprove_bin: &str, _executables_dir: &str) -> Result<ProgramHashes, String> {
+fn load_program_hashes(
+    _reprove_bin: &str,
+    _executables_dir: &str,
+) -> Result<ProgramHashes, String> {
     Ok(ProgramHashes::leanvm())
 }
 
@@ -281,7 +284,7 @@ mod tests {
     }
 
     /// Check the deterministic address/tag/commitment path without rebuilding a
-    /// full depth-16 XMSS tree. The ignored wallet fixture test covers the
+    /// full height-15 LMS tree. The ignored wallet fixture test covers the
     /// expensive full-tree regeneration separately.
     #[test]
     fn test_cross_implementation_auth_material() {
@@ -297,13 +300,14 @@ mod tests {
         let nf = nullifier(&nk_sp, &cm, 0);
         let ask_j = derive_ask(&acc.ask_base, 0);
         let pub_seed = derive_auth_pub_seed(&ask_j);
-        let wots_leaf = wots_pk_to_leaf(&pub_seed, 0, &wots_pk(&ask_j, 0));
+        let leaf_from_k =
+            auth_leaf_from_ots_pk_hash(&pub_seed, 0, &auth_ots_public_key_hash(&ask_j, 0)).unwrap();
 
         assert_eq!(addr.auth_pub_seed, pub_seed);
         assert_eq!(addr.nk_tag, nk_tg);
         assert_ne!(addr.auth_root, ZERO, "auth_root must not be zero");
         assert_ne!(addr.auth_pub_seed, ZERO, "auth_pub_seed must not be zero");
-        assert_eq!(wots_leaf, auth_leaf_hash(&ask_j, 0));
+        assert_eq!(leaf_from_k, auth_leaf_hash(&ask_j, 0));
         assert_ne!(cm, ZERO, "cm must not be zero");
         assert_ne!(nf, ZERO, "nf must not be zero");
     }
@@ -326,18 +330,19 @@ mod tests {
         assert!(json.get("verify_meta").is_none());
     }
 
-    /// Verify that auth_leaf_hash using WOTS+ key derivation produces a valid
-    /// 32-byte hash and that the auth tree built from it is consistent.
+    /// auth_leaf_hash is the LMS leaf over the LM-OTS public key hash.
     #[test]
-    fn test_auth_leaf_wots() {
+    fn test_auth_leaf_lms() {
         let mut ask_j = ZERO;
         ask_j[0] = 0x42;
         let pub_seed = derive_auth_pub_seed(&ask_j);
         let leaf_0 = auth_leaf_hash(&ask_j, 0);
         let leaf_1 = auth_leaf_hash(&ask_j, 1);
         assert_ne!(leaf_0, ZERO);
-        assert_eq!(leaf_0, wots_pk_to_leaf(&pub_seed, 0, &wots_pk(&ask_j, 0)));
-        assert_eq!(leaf_1, wots_pk_to_leaf(&pub_seed, 1, &wots_pk(&ask_j, 1)));
+        for (q, leaf) in [(0u32, leaf_0), (1, leaf_1)] {
+            let k = auth_ots_public_key_hash(&ask_j, q);
+            assert_eq!(leaf, auth_leaf_from_ots_pk_hash(&pub_seed, q, &k).unwrap());
+        }
         assert_ne!(leaf_0, leaf_1);
     }
 
@@ -456,15 +461,8 @@ mod tests {
         let rcm = derive_rcm(&rseed);
         let otag = owner_tag(&auth_root, &auth_pub_seed, &nk_tg);
         let cm_recipient = commit(&d_j, v, &ASSET_TEZ, &rcm, &otag);
-        let enc_recipient = encrypt_note_deterministic(
-            v,
-            &rseed,
-            None,
-            &ek_v,
-            &ek_d,
-            &[0xAA; 32],
-            &[0xBB; 32],
-        );
+        let enc_recipient =
+            encrypt_note_deterministic(v, &rseed, None, &ek_v, &ek_d, &[0xAA; 32], &[0xBB; 32]);
         let (producer_cm, producer_enc, _producer_mh) = test_output_note(0x04);
         let blind = u(0xBEEF);
         let pubkey_hash =
@@ -511,7 +509,19 @@ mod tests {
 
         // Build output_preimage as if the proof proved (root, nf, real_cm_1, cm_2, mh1, mh2)
         // but submit the request with fake_cm_1
-        let preimage = vec![root, nf, fee_f(), real_cm_1, cm_2, cm_3, ZERO, ZERO, ZERO, mh_3, ZERO];
+        let preimage = vec![
+            root,
+            nf,
+            fee_f(),
+            real_cm_1,
+            cm_2,
+            cm_3,
+            ZERO,
+            ZERO,
+            ZERO,
+            mh_3,
+            ZERO,
+        ];
 
         let result = ledger.transfer(&TransferReq {
             root,
@@ -554,7 +564,19 @@ mod tests {
         let (ek_atk, _) = kem_keygen_from_seed(&seed_atk);
         let fake_enc = encrypt_note(999, &random_felt(), None, &ek_atk, &ek_atk);
         // Output_preimage commits to mh_1 (real note's hash)
-        let preimage = vec![root, nf, fee_f(), cm_1, cm_2, cm_3, ZERO, mh_1, ZERO, mh_3, ZERO];
+        let preimage = vec![
+            root,
+            nf,
+            fee_f(),
+            cm_1,
+            cm_2,
+            cm_3,
+            ZERO,
+            mh_1,
+            ZERO,
+            mh_3,
+            ZERO,
+        ];
 
         let result = ledger.transfer(&TransferReq {
             root,
@@ -693,7 +715,19 @@ mod tests {
         let mh = ZERO;
 
         // Proof commits to the REAL nullifier
-        let preimage = vec![root, nf, fee_f(), cm_1, cm_2, cm_3, ZERO, mh, mh, mh_3, ZERO];
+        let preimage = vec![
+            root,
+            nf,
+            fee_f(),
+            cm_1,
+            cm_2,
+            cm_3,
+            ZERO,
+            mh,
+            mh,
+            mh_3,
+            ZERO,
+        ];
 
         let result = ledger.transfer(&TransferReq {
             root,
@@ -937,7 +971,19 @@ mod tests {
         let mh = memo_ct_hash(&enc);
 
         // Proof commits to fake_root
-        let preimage = vec![fake_root, nf, fee_f(), cm_1, cm_2, cm_3, ZERO, mh, mh, mh_3, ZERO];
+        let preimage = vec![
+            fake_root,
+            nf,
+            fee_f(),
+            cm_1,
+            cm_2,
+            cm_3,
+            ZERO,
+            mh,
+            mh,
+            mh_3,
+            ZERO,
+        ];
 
         let r = ledger.transfer(&TransferReq {
             root, // request uses the REAL root
@@ -1013,7 +1059,19 @@ mod tests {
         let (cm_3, enc_3, mh_3) = test_output_note(0x32);
         let mh = memo_ct_hash(&enc);
 
-        let preimage = vec![root, nf, fee_f(), cm_1, real_cm_2, cm_3, ZERO, mh, mh, mh_3, ZERO];
+        let preimage = vec![
+            root,
+            nf,
+            fee_f(),
+            cm_1,
+            real_cm_2,
+            cm_3,
+            ZERO,
+            mh,
+            mh,
+            mh_3,
+            ZERO,
+        ];
 
         let r = ledger.transfer(&TransferReq {
             root,
@@ -1054,7 +1112,7 @@ mod tests {
             ZERO,
             ZERO,
             cm_fee,
-            mh_fee
+            mh_fee,
         ];
 
         let r = ledger.unshield(&UnshieldReq {
@@ -1098,7 +1156,7 @@ mod tests {
             ZERO,
             ZERO,
             cm_fee,
-            mh_fee
+            mh_fee,
         ];
 
         let result = ledger.unshield(&UnshieldReq {
@@ -1168,51 +1226,32 @@ mod tests {
             let h4 = derive_nk_spend(&input, &ZERO);
             assert_eq!(h4[31] & 0xF8, 0, "derive_nk_spend output >251 bits");
 
-            let h5 = hash1_wots(&input);
-            assert_eq!(h5[31] & 0xF8, 0, "hash1_wots output >251 bits");
-
             let h6 = sighash_fold(&input, &ZERO);
             assert_eq!(h6[31] & 0xF8, 0, "sighash_fold output >251 bits");
         }
     }
 
-    /// Regression: WOTS+ key indices must produce different keys.
+    /// Regression: one-time key indices must produce different keys.
     /// Bug: wallet always used key index 0, causing one-time signature reuse
     /// which leaks secret key material and allows forgery.
     #[test]
-    fn test_regression_wots_key_index_produces_different_keys() {
+    fn test_regression_ots_key_index_produces_different_keys() {
         let ask_j = random_felt();
-        let pub_seed = derive_auth_pub_seed(&ask_j);
-
-        // Different key indices produce different seeds
-        let seed_0 = auth_key_seed(&ask_j, 0);
-        let seed_1 = auth_key_seed(&ask_j, 1);
+        let k_0 = auth_ots_public_key_hash(&ask_j, 0);
+        let k_1 = auth_ots_public_key_hash(&ask_j, 1);
         assert_ne!(
-            seed_0, seed_1,
-            "different key indices must produce different seeds"
-        );
-
-        // Different key indices produce different public keys
-        let pk_0 = wots_pk(&ask_j, 0);
-        let pk_1 = wots_pk(&ask_j, 1);
-        assert_ne!(
-            pk_0, pk_1,
+            k_0, k_1,
             "different key indices must produce different public keys"
         );
-
-        // Different key indices produce different auth leaves
-        let leaf_0 = wots_pk_to_leaf(&pub_seed, 0, &pk_0);
-        let leaf_1 = wots_pk_to_leaf(&pub_seed, 1, &pk_1);
         assert_ne!(
-            leaf_0, leaf_1,
+            auth_leaf_hash(&ask_j, 0),
+            auth_leaf_hash(&ask_j, 1),
             "different key indices must produce different auth leaves"
         );
 
         // Same key + different message = different signature (one-time property)
-        let msg1 = hash(b"msg1");
-        let msg2 = hash(b"msg2");
-        let (sig1, _, _) = wots_sign(&ask_j, 0, &msg1);
-        let (sig2, _, _) = wots_sign(&ask_j, 0, &msg2);
+        let sig1 = auth_sign(&ask_j, 0, &hash(b"msg1"));
+        let sig2 = auth_sign(&ask_j, 0, &hash(b"msg2"));
         assert_ne!(
             sig1, sig2,
             "same key + different messages must produce different signatures"
@@ -1277,21 +1316,6 @@ mod tests {
         assert!(r.unwrap_err().contains("memo_ct_hash_change should be 0"));
     }
 
-
-    /// Regression: WOTS+ chain hashing uses dedicated wotsSP__ IV, not generic.
-    /// Bug: WOTS+ chains shared the generic IV with key derivation, violating
-    /// domain separation. Now uses dedicated wotsSP__ personalization.
-    #[test]
-    fn test_regression_wots_dedicated_iv() {
-        let x = random_felt();
-        let generic = hash(&x);
-        let wots = hash1_wots(&x);
-        assert_ne!(
-            generic, wots,
-            "WOTS+ chain hash must differ from generic hash (different IVs)"
-        );
-    }
-
     /// Regression: sighash uses dedicated sighSP__ IV.
     #[test]
     fn test_regression_sighash_dedicated_iv() {
@@ -1331,7 +1355,7 @@ mod tests {
             &mh,
             &mh,
             &mh_3,
-            &mh_3
+            &mh_3,
         );
 
         // Unshield with same values (treating cm_1 as v_pub felt, cm_2 as recipient, etc.)
@@ -1348,8 +1372,7 @@ mod tests {
             &ZERO,
             &ZERO,
             &mh_3,
-            &mh
-        
+            &mh,
         );
 
         assert_ne!(
@@ -1382,7 +1405,7 @@ mod tests {
             &mh,
             &mh,
             &mh_3,
-            &mh_3
+            &mh_3,
         );
         let sh_b = transfer_sighash(
             &auth_domain_b,
@@ -1396,7 +1419,7 @@ mod tests {
             &mh,
             &mh,
             &mh_3,
-            &mh_3
+            &mh_3,
         );
 
         assert_ne!(
@@ -1762,7 +1785,19 @@ mod tests {
         let (ek, _) = kem_keygen_from_seed(&seed);
         let fake_enc_2 = encrypt_note(100, &random_felt(), None, &ek, &ek);
 
-        let preimage = vec![root, nf, fee_f(), cm_1, cm_2, cm_3, ZERO, mh_1, real_mh_2, mh_3, ZERO];
+        let preimage = vec![
+            root,
+            nf,
+            fee_f(),
+            cm_1,
+            cm_2,
+            cm_3,
+            ZERO,
+            mh_1,
+            real_mh_2,
+            mh_3,
+            ZERO,
+        ];
         let r = ledger.transfer(&TransferReq {
             root,
             nullifiers: vec![nf],
@@ -1861,7 +1896,7 @@ mod tests {
             &mh_1,
             &mh_2,
             &mh_3,
-            &mh_3
+            &mh_3,
         );
         assert_ne!(sh, ZERO, "transfer_sighash must not be zero");
         // Pin the value — any mutation that changes the fold will break this
@@ -1880,7 +1915,7 @@ mod tests {
             &mh_1,
             &mh_2,
             &mh_3,
-            &mh_3
+            &mh_3,
         );
         assert_eq!(sh, sh2, "sighash must be deterministic");
 
@@ -1897,7 +1932,7 @@ mod tests {
             &mh_1,
             &mh_2,
             &mh_3,
-            &mh_3
+            &mh_3,
         );
         assert_ne!(sh, sh3, "swapping cm_1/cm_2 must change sighash");
 
@@ -1916,8 +1951,7 @@ mod tests {
             &ZERO,
             &ZERO,
             &cm_3,
-            &mh_3
-        
+            &mh_3,
         );
         assert_ne!(ush, ZERO, "unshield_sighash must not be zero");
         assert_ne!(ush, sh, "transfer and unshield sighash must differ");
@@ -1936,8 +1970,7 @@ mod tests {
             &ZERO,
             &ZERO,
             &cm_3,
-            &mh_3
-        
+            &mh_3,
         );
         assert_eq!(ush, ush2);
 
@@ -1955,8 +1988,7 @@ mod tests {
             &ZERO,
             &ZERO,
             &cm_3,
-            &mh_3
-        
+            &mh_3,
         );
         assert_ne!(ush, ush3, "different v_pub must change sighash");
 
@@ -1965,128 +1997,98 @@ mod tests {
         assert_ne!(pinned, ZERO);
     }
 
-    /// Group 2: WOTS+ pk derivation must produce correct chain length.
-    /// Kills: replace - with +/÷ in wots_pk (chain length), replace auth_leaf_hash -> Default
+    /// Group 2: LM-OTS public key derivation (full chains) must match what
+    /// verification recovers from a signature.
     #[test]
-    fn test_mutant_wots_pk_correctness() {
+    fn test_mutant_ots_pk_correctness() {
         let ask_j = [0x42; 32];
         let pub_seed = derive_auth_pub_seed(&ask_j);
-
-        // wots_pk returns 133 chain endpoints
-        let pk = wots_pk(&ask_j, 0);
-        assert_eq!(pk.len(), WOTS_CHAINS);
-
-        let msg = hash(b"wots pk correctness");
-        let (sig, pk_from_sign, digits) = wots_sign(&ask_j, 0, &msg);
-        assert_eq!(pk_from_sign, pk, "wots_sign pk must match wots_pk");
-        let recovered_pk = recover_wots_pk(&msg, &pub_seed, 0, &sig);
-        assert_eq!(recovered_pk, pk, "recover_wots_pk must match wots_pk");
-        assert_eq!(digits.len(), WOTS_CHAINS);
-
-        // auth_leaf_hash must be non-zero and match wots_pk_to_leaf(wots_pk(...))
+        let k = auth_ots_public_key_hash(&ask_j, 0);
         let leaf = auth_leaf_hash(&ask_j, 0);
         assert_ne!(leaf, ZERO, "auth_leaf_hash must not be zero");
-        assert_eq!(
-            leaf,
-            wots_pk_to_leaf(&pub_seed, 0, &pk),
-            "auth_leaf_hash must match fold(wots_pk)"
-        );
+        assert_eq!(leaf, auth_leaf_from_ots_pk_hash(&pub_seed, 0, &k).unwrap());
+
+        let msg = hash(b"ots pk correctness");
+        let sig = auth_sign(&ask_j, 0, &msg);
+        assert_eq!(sig.len(), AUTH_SIG_FELTS);
+        assert_eq!(auth_recover_leaf(&pub_seed, 0, &msg, &sig).unwrap(), leaf);
 
         // Different key index → different leaf
-        let leaf_1 = auth_leaf_hash(&ask_j, 1);
-        assert_ne!(leaf, leaf_1);
+        assert_ne!(leaf, auth_leaf_hash(&ask_j, 1));
     }
 
-    /// Group 3: WOTS+ sign must produce verifiable signatures.
-    /// Kills: all 9 wots_sign mutations (shift, checksum, chain hash count)
+    /// Group 3: LM-OTS digits are RFC 8554 `coef` (most significant bits
+    /// first) of `Q || Cksm(Q)`, and signatures verify.
     #[test]
-    fn test_mutant_wots_sign_then_verify() {
+    fn test_mutant_ots_sign_then_verify() {
+        use tzel_core::lms::{checksum, coef, digits_of, message_digest, Blake2s256, AUTH_LMOTS};
         let ask_j = [0x55; 32];
-        let msg = hash(b"test message for wots");
-
-        let (sig, pk, digits) = wots_sign(&ask_j, 0, &msg);
-        assert_eq!(sig.len(), WOTS_CHAINS);
-        assert_eq!(pk.len(), WOTS_CHAINS);
-        assert_eq!(digits.len(), WOTS_CHAINS);
-
+        let msg = hash(b"test message for lms");
+        let sig = auth_sign(&ask_j, 0, &msg);
         let pub_seed = derive_auth_pub_seed(&ask_j);
-        let recovered_pk = recover_wots_pk(&msg, &pub_seed, 0, &sig);
         assert_eq!(
-            recovered_pk, pk,
-            "recover_wots_pk must reproduce the signer pk"
+            auth_recover_leaf(&pub_seed, 0, &msg, &sig).unwrap(),
+            auth_leaf_hash(&ask_j, 0)
         );
 
-        // Verify checksum: sum(W-1 - msg_digit[i] for i in 0..128) must decompose into digits[128..133]
-        let msg_checksum: u32 = digits[..128].iter().map(|&d| (WOTS_W as u32 - 1) - d).sum();
-        let mut cs_reconstructed: u32 = 0;
-        for (i, &d) in digits[128..].iter().enumerate() {
-            cs_reconstructed += d * (4u32.pow(i as u32));
+        let id = auth_lms_id(&pub_seed).unwrap();
+        let q_digest = message_digest::<Blake2s256>(&id, 0, &sig[0], &msg);
+        let digits = digits_of(AUTH_LMOTS, &q_digest);
+        assert_eq!(digits.len(), LMOTS_P);
+        // Message digits: base-4, most significant pair of bits first.
+        for (j, &d) in digits[..128].iter().enumerate() {
+            let byte = q_digest[j / 4];
+            assert_eq!(d, (byte >> (6 - 2 * (j % 4))) & 3, "digit {}", j);
         }
-        assert_eq!(
-            msg_checksum, cs_reconstructed,
-            "checksum digits must encode the message checksum"
-        );
-
-        // Verify pk matches independently derived wots_pk
-        let pk_direct = wots_pk(&ask_j, 0);
-        assert_eq!(pk, pk_direct, "wots_sign pk must match wots_pk");
-
-        // Verify digits match independent decomposition of the message hash.
-        // This catches >>= to <<= mutation in digit extraction.
-        let mut expected_digits: Vec<usize> = Vec::new();
-        for &byte in msg.iter() {
-            expected_digits.push((byte & 3) as usize);
-            expected_digits.push(((byte >> 2) & 3) as usize);
-            expected_digits.push(((byte >> 4) & 3) as usize);
-            expected_digits.push(((byte >> 6) & 3) as usize);
-        }
-        for j in 0..128 {
-            assert_eq!(
-                digits[j] as usize, expected_digits[j],
-                "digit {} mismatch: wots_sign produced {} but expected {} from byte decomposition",
-                j, digits[j], expected_digits[j]
-            );
+        // Checksum digits encode sum(3 - a_i) << ls, big-endian.
+        let sum: u32 = digits[..128].iter().map(|&d| 3 - u32::from(d)).sum();
+        let ck = checksum(AUTH_LMOTS, &q_digest);
+        assert_eq!(u32::from(ck), sum << 6);
+        let ck_be = ck.to_be_bytes();
+        for (k, &d) in digits[128..].iter().enumerate() {
+            assert_eq!(d, coef(&ck_be, k, 2));
         }
     }
 
-    /// Regression: the auth leaf must be the fold of the WOTS+ public key
-    /// recovered from the signature itself.
+    /// Regression: the leaf recovered from a signature must be the
+    /// authenticated auth-tree leaf at that index, and only that one.
     #[test]
-    fn test_regression_wots_signature_binds_to_auth_leaf() {
+    fn test_regression_ots_signature_binds_to_auth_leaf() {
         let ask_j = [0x66; 32];
         let pub_seed = derive_auth_pub_seed(&ask_j);
         let key_idx = 7u32;
-        let msg = hash(b"bind recovered wots pk to auth leaf");
+        let msg = hash(b"bind recovered ots pk to auth leaf");
 
-        let (sig, _, _digits) = wots_sign(&ask_j, key_idx, &msg);
-        let recovered_pk = recover_wots_pk(&msg, &pub_seed, key_idx, &sig);
-
-        let recovered_leaf = wots_pk_to_leaf(&pub_seed, key_idx, &recovered_pk);
-        let expected_leaf = auth_leaf_hash(&ask_j, key_idx);
+        let sig = auth_sign(&ask_j, key_idx, &msg);
+        let recovered_leaf = auth_recover_leaf(&pub_seed, key_idx, &msg, &sig).unwrap();
         assert_eq!(
-            recovered_leaf, expected_leaf,
-            "the recovered WOTS+ endpoints must fold to the authenticated auth-tree leaf"
+            recovered_leaf,
+            auth_leaf_hash(&ask_j, key_idx),
+            "the recovered LM-OTS public key must hash to the authenticated auth-tree leaf"
         );
-
-        let wrong_leaf = auth_leaf_hash(&ask_j, key_idx + 1);
-        assert_ne!(wrong_leaf, recovered_leaf, "leaf index binding must hold");
+        assert_ne!(
+            auth_leaf_hash(&ask_j, key_idx + 1),
+            recovered_leaf,
+            "leaf index binding must hold"
+        );
     }
 
     /// Group 4: auth leaf derivation must stay index-bound.
-    /// This keeps the WOTS/XMSS boundary covered without regenerating a full tree.
     #[test]
     fn test_mutant_auth_leaf_index_binding() {
         let ask_j = [0x77; 32];
         let pub_seed = derive_auth_pub_seed(&ask_j);
-        let leaf_0 = auth_leaf_hash(&ask_j, 0);
-        let leaf_1 = auth_leaf_hash(&ask_j, 1);
-        let leaf_2 = auth_leaf_hash(&ask_j, 2);
-        assert_eq!(leaf_0, wots_pk_to_leaf(&pub_seed, 0, &wots_pk(&ask_j, 0)));
-        assert_eq!(leaf_1, wots_pk_to_leaf(&pub_seed, 1, &wots_pk(&ask_j, 1)));
-        assert_eq!(leaf_2, wots_pk_to_leaf(&pub_seed, 2, &wots_pk(&ask_j, 2)));
-        assert_ne!(leaf_0, leaf_1);
-        assert_ne!(leaf_1, leaf_2);
-        assert_ne!(leaf_0, leaf_2);
+        let leaves: Vec<F> = (0..3).map(|q| auth_leaf_hash(&ask_j, q)).collect();
+        for (q, leaf) in leaves.iter().enumerate() {
+            let k = auth_ots_public_key_hash(&ask_j, q as u32);
+            assert_eq!(
+                *leaf,
+                auth_leaf_from_ots_pk_hash(&pub_seed, q as u32, &k).unwrap()
+            );
+        }
+        assert_ne!(leaves[0], leaves[1]);
+        assert_ne!(leaves[1], leaves[2]);
+        assert_ne!(leaves[0], leaves[2]);
     }
 
     /// Group 5a: shield balance edge cases.
@@ -2098,7 +2100,6 @@ mod tests {
     /// Group 5b: shield with client_cm but no client_enc (TrustMeBro path).
     /// Kills: replace && with || in client_cm/client_enc check at line 932.
     /// With ||, cm!=ZERO alone would enter the client path and unwrap() None → panic.
-
 
     /// Group 5c: transfer and unshield with 5 inputs (max) must succeed, 6 must fail.
     /// Kills: replace > with ==/>=  in N > MAX_INPUTS check
@@ -2220,7 +2221,19 @@ mod tests {
         // [root, nf, fee, cm_1, cm_2, cm_3, cm_4, mh_1, mh_2, mh_3, mh_4].
         // The wallet uses cm_4: ZERO and enc_4: enc_3 as placeholders, so
         // mh_4 = memo_ct_hash(enc_3) = mh_3.
-        let preimage = vec![root, nf, fee_f(), cm_1, cm_2, cm_3, ZERO, mh_1, mh_2, mh_3, mh_3];
+        let preimage = vec![
+            root,
+            nf,
+            fee_f(),
+            cm_1,
+            cm_2,
+            cm_3,
+            ZERO,
+            mh_1,
+            mh_2,
+            mh_3,
+            mh_3,
+        ];
 
         // This should succeed — all fields at correct positions
         let r = ledger.transfer(&TransferReq {
@@ -2244,7 +2257,19 @@ mod tests {
         );
 
         // Now test with preimage that has cm_1 and cm_2 SWAPPED in position
-        let bad_preimage = vec![root, nf, fee_f(), cm_2, cm_1, cm_3, ZERO, mh_1, mh_2, mh_3, mh_3];
+        let bad_preimage = vec![
+            root,
+            nf,
+            fee_f(),
+            cm_2,
+            cm_1,
+            cm_3,
+            ZERO,
+            mh_1,
+            mh_2,
+            mh_3,
+            mh_3,
+        ];
         let r = ledger.transfer(&TransferReq {
             root,
             nullifiers: vec![nf],
@@ -2606,7 +2631,6 @@ exit 2
         let err = parse_single_task_output_preimage(&output_preimage).unwrap_err();
         assert!(err.contains("length mismatch"), "unexpected error: {}", err);
     }
-
 
     #[test]
     fn test_unshield_queues_withdrawal() {

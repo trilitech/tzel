@@ -3,7 +3,7 @@ use crate::canonical_wire::{
     wire_to_u64, WireEncryptedNote, WireFelt, WireU16Le, WireU64Le,
 };
 use crate::{
-    hash, wots_sign, EncryptedNote, ProgramHashes, Proof, ShieldReq, ShieldResp, TransferReq,
+    auth_sign, hash, EncryptedNote, ProgramHashes, Proof, ShieldReq, ShieldResp, TransferReq,
     TransferResp, UnshieldReq, UnshieldResp, ENCRYPTED_NOTE_BYTES, F, KEM_CIPHERTEXT_BYTES,
     NOTE_AEAD_NONCE_BYTES, OUTGOING_RECOVERY_CT_BYTES,
 };
@@ -90,7 +90,7 @@ pub struct KernelStarkProof {
 /// shields require BOTH an FA2 pool AND a tez pool at the same pubkey_hash.
 /// Both notes are fully constructed client-side and the server has no
 /// role in fabricating them. The shield's STARK proof includes an
-/// in-circuit WOTS+ signature under the recipient's auth tree
+/// in-circuit LMS signature under the recipient's auth tree
 /// (matching `pubkey_hash = H(auth_domain, auth_root, auth_pub_seed, blind)`),
 /// authorizing this specific draw and binding `asset_new`.
 #[derive(Debug, Clone)]
@@ -527,7 +527,7 @@ pub fn sign_kernel_verifier_config(
     let sighash = kernel_verifier_config_sighash(&config)?;
     Ok(KernelSignedVerifierConfig {
         config,
-        signature: wots_sign(ask, KERNEL_VERIFIER_CONFIG_KEY_INDEX, &sighash).0,
+        signature: auth_sign(ask, KERNEL_VERIFIER_CONFIG_KEY_INDEX, &sighash),
     })
 }
 
@@ -538,7 +538,7 @@ pub fn sign_kernel_bridge_config(
     let sighash = kernel_bridge_config_sighash(&config)?;
     Ok(KernelSignedBridgeConfig {
         config,
-        signature: wots_sign(ask, KERNEL_BRIDGE_CONFIG_KEY_INDEX, &sighash).0,
+        signature: auth_sign(ask, KERNEL_BRIDGE_CONFIG_KEY_INDEX, &sighash),
     })
 }
 

@@ -1,8 +1,8 @@
 (** * Spec.Hashes — abstract hash families and protocol constants
 
     Source: whitepaper §"Cryptographic primitives" and spec.md hash
-    catalogue.  The protocol uses domain-separated BLAKE2s at three
-    arities; the spec layer abstracts each use-site as a distinct
+    catalogue.  The protocol uses domain-separated BLAKE2s-256 (felt
+    hashes truncated to 251 bits; LMS hashes full width); the spec layer abstracts each use-site as a distinct
     opaque function parameterized in each module's Section.
 
     Hash arities used by the protocol:
@@ -12,41 +12,60 @@
         [mrklSP__]), nullifier derivation ([nulfSP__]), sighash fold
         ([sighSP__]), nk_spend key derivation ([nkspSP__]).
 
-    - [H3 : Felt -> Felt -> Felt -> Felt]
-        WOTS+ chain step (unpersonalized BLAKE2s over 96 bytes;
-        domain separation via ADRS packed into the second argument).
+    - LMS / LM-OTS hashes (RFC 8554 structure, SHA-256 replaced by
+      plain full-width BLAKE2s-256).  Every LMS hash input begins
+      with the 16-byte identifier [I] and a 4-byte big-endian index
+      ([q] or the node number [r]); domain separation comes from the
+      RFC 8554 byte layout ([u16str(i) || u8str(j)] for chain steps,
+      [D_PBLC]/[D_MESG]/[D_LEAF]/[D_INTR] otherwise), not from
+      personalized IVs.  The spec abstracts each use-site as its own
+      function of the structured inputs:
+        * chain step      [F I q i j tmp]
+        * message digest  [H_mesg I q C msg]
+        * public-key hash [H_pblc I q (y_0 .. y_132)]
+        * leaf            [H_leaf I r K]
+        * interior node   [H_intr I r left right]
 
-    - [H4 : Felt -> Felt -> Felt -> Felt -> Felt]
-        L-tree and auth-tree internal node hashing (unpersonalized
-        BLAKE2s over 128 bytes: [pub_seed || ADRS || left || right]).
-
-    Cryptographic properties (collision resistance, preimage resistance,
-    PRF) will be stated as axioms here when soundness proofs in
-    [Spec.Xmss] or [Spec.Transfer] need them.  Currently unused —
-    the structural properties proved so far hold for any functions of
-    the right arity.
+    Cryptographic properties are stated below as injectivity-style
+    predicates and taken as [Section] hypotheses where soundness proofs
+    need them; they are never globally axiomatized.
 *)
 
-From Stdlib Require Import List.
+From Stdlib Require Import List Arith.
 From Common Require Import Felt.
 
-(** ** WOTS+ protocol parameters (whitepaper / RFC 8391)
+(** ** LM-OTS / LMS protocol parameters (RFC 8554 shapes)
 
-    Base [w = 4]: each WOTS digit is in [{0, 1, 2, 3}].
-    Chain length [w − 1 = 3]: each chain applies the hash [w − 1]
-    times from secret key to public key endpoint.
-    Total chains: 128 message digits + 5 checksum digits = 133. *)
+    LM-OTS [w = 2] bits per digit ([LMOTS_SHA256_N32_W2] shape): each
+    digit is in [{0, 1, 2, 3}] and each chain has [2^w − 1 = 3] hash
+    steps.  [p = 133] chains: 128 message digits of the 32-byte
+    digest [Q] plus 5 digits of the 16-bit checksum (left shift
+    [ls = 6]).  TzEL verifiers additionally require the verifier's
+    chain work [sum_i (3 − a_i)] to equal [lmots_target_sum = 180]
+    (the signer grinds the randomizer [C]).  A signature is the
+    randomizer [C] followed by [y_0 .. y_132]: 134 felts. *)
 
-Definition wots_w : nat := 4.
-Definition wots_chain_len : nat := wots_w - 1.
-Definition wots_chains : nat := 133.
+Definition lmots_w_bits : nat := 2.
+Definition lmots_chain_len : nat := 2 ^ lmots_w_bits - 1.
+Definition lmots_msg_digits : nat := 128.
+Definition lmots_cksm_digits : nat := 5.
+Definition lmots_p : nat := lmots_msg_digits + lmots_cksm_digits.
+Definition lmots_ls : nat := 6.
+Definition lmots_target_sum : nat := 180.
+Definition auth_sig_felts : nat := 1 + lmots_p.
+
+Lemma lmots_chain_len_val : lmots_chain_len = 3.
+Proof. reflexivity. Qed.
+
+Lemma lmots_p_val : lmots_p = 133.
+Proof. reflexivity. Qed.
 
 (** ** Tree depth parameters
 
-    Auth tree depth: 16 (2^16 = 65 536 one-time keys per address).
-    Commitment tree depth: 48 (2^48 leaves). *)
+    LMS tree height: 15 (2^15 = 32 768 one-time keys per address,
+    [LMS_SHA256_M32_H15] shape).  Commitment tree depth: 48. *)
 
-Definition auth_depth : nat := 16.
+Definition auth_depth : nat := 15.
 Definition tree_depth : nat := 48.
 
 (* ================================================================ *)
@@ -77,30 +96,43 @@ Definition injective_5
     H a1 a2 a3 a4 a5 = H b1 b2 b3 b4 b5 ->
     a1 = b1 /\ a2 = b2 /\ a3 = b3 /\ a4 = b4 /\ a5 = b5.
 
-(** Per-slot injectivity for the level/position-indexed node hash
-    used in auth trees and L-trees.  The hash is injective within
-    each (level, node_idx) slot; cross-slot collisions are prevented
-    by domain separation (different ADRS). *)
+(** Per-node injectivity of the LMS interior-node hash with the
+    identifier [I] fixed: [H_node r] is [H_intr I r].  The hash is
+    injective within each node number [r]; cross-node collisions are
+    prevented by the [u32str(r)] prefix (domain separation). *)
 Definition node_injective
-    (H_node : nat -> nat -> Felt -> Felt -> Felt) : Prop :=
-  forall level nidx a b c d,
-    H_node level nidx a b = H_node level nidx c d ->
+    (H_node : nat -> Felt -> Felt -> Felt) : Prop :=
+  forall r a b c d,
+    H_node r a b = H_node r c d ->
     a = c /\ b = d.
 
-(** Third-argument injectivity of the 3-input hash (chain hash).
-    Models second-preimage resistance: given [F(a, b, x)], finding
-    [x' ≠ x] with [F(a, b, x') = F(a, b, x)] is hard.  Weaker
-    than full injectivity — only the chain element (third arg) must
-    be recoverable; the key and ADRS (first two args) are fixed by
-    the protocol context. *)
-Definition hash3_third_injective (F : Felt -> Felt -> Felt -> Felt) : Prop :=
-  forall a b x1 x2, F a b x1 = F a b x2 -> x1 = x2.
+(** Chain-value injectivity of the LM-OTS chain step
+    [F I q i j tmp = H(I || u32str(q) || u16str(i) || u8str(j) || tmp)].
+    Models second-preimage resistance: with the prefix fixed, finding
+    [tmp' ≠ tmp] with the same image is hard.  Only the running chain
+    value must be recoverable; the prefix is fixed by the context. *)
+Definition chain_injective
+    (F : Felt -> nat -> nat -> nat -> Felt -> Felt) : Prop :=
+  forall I q i j x1 x2, F I q i j x1 = F I q i j x2 -> x1 = x2.
+
+(** Injectivity of the LM-OTS public-key hash in the chain ends,
+    [K = H(I || u32str(q) || D_PBLC || y_0 || ... || y_{p-1})], with
+    [I] and [q] fixed. *)
+Definition pblc_injective
+    (H_pblc : Felt -> nat -> list Felt -> Felt) : Prop :=
+  forall I q ys1 ys2, H_pblc I q ys1 = H_pblc I q ys2 -> ys1 = ys2.
+
+(** Injectivity of the LMS leaf hash
+    [H(I || u32str(r) || D_LEAF || K)] in [K], with [I] and [r] fixed. *)
+Definition leaf_injective
+    (H_leaf : Felt -> nat -> Felt -> Felt) : Prop :=
+  forall I r k1 k2, H_leaf I r k1 = H_leaf I r k2 -> k1 = k2.
 
 (* ================================================================ *)
 (** ** Sighash fold                                                   *)
 (* ================================================================ *)
 
-(** The sighash binds all public outputs to the WOTS+ signature.
+(** The sighash binds all public outputs to the LMS signature.
     It is computed as a sequential left-fold over the transaction's
     public fields using a personalized 2-input hash ([sighSP__] IV
     in Cairo).  The first element is the type tag (0x01 = transfer,
@@ -111,7 +143,7 @@ Definition hash3_third_injective (F : Felt -> Felt -> Felt -> Felt) : Prop :=
     the sighash, which invalidates the signature.  This is the
     "sighash completeness" property — if any public output is
     omitted or reordered, the sighash doesn't match, and the
-    WOTS+ signature check fails.
+    LMS signature check fails.
 
     Source: spec.md "Sighash" + whitepaper "Authorization binding". *)
 

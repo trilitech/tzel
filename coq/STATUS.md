@@ -3,6 +3,63 @@
 Snapshot of where the formalization stands as of branch `coq-model`,
 commit pending. Pause here; main-branch PR review takes priority.
 
+## Current state: LMS spend authorization (supersedes WOTS+/XMSS below)
+
+The protocol's spend-authorization signature is LMS / LM-OTS (RFC 8554
+structure with SHA-256 replaced by BLAKE2s-256; reference:
+`core/src/lms.rs`, guest: `lms_verify` in
+`third_party/leanvm/programs/tzel/guest/src/lib.rs`). The model was
+migrated accordingly; `Spec/Wots.v`, `Spec/Xmss.v`, `Impl/Wots.v`,
+`Impl/Xmss.v` (L-tree, `pack_adrs` tweaks, depth 16) were removed.
+Historical bullets below that mention WOTS+/XMSS/L-tree/`Hash3`/
+`pack_adrs` describe the pre-migration model.
+
+- **`Spec/Hashes.v`:** LM-OTS/LMS constants (`lmots_w_bits = 2`,
+  `lmots_chain_len = 3`, `lmots_p = 133` = 128 + 5, `lmots_ls = 6`,
+  `lmots_target_sum = 180`, `auth_sig_felts = 134`, `auth_depth = 15`)
+  and CR-as-injectivity predicates `chain_injective`,
+  `pblc_injective`, `leaf_injective`, `node_injective` (per node
+  number).
+- **`Spec/Lmots.v`:** chain step `F I q i j tmp` with `iter`,
+  `iter_succ`, `iter_compose`, `recover_correct`, `iter_injective`
+  (ported from Spec/Wots.v). RFC checksum digits: `cksm_digits_rfc`
+  (literal `coef(Cksm << 6)`) proved equal to the MSB-first base-4
+  expansion (`cksm_digits_rfc_eq`). `lmots_no_dominance`: two
+  in-range 128-digit message vectors whose full `Q || Cksm(Q)` digit
+  vectors dominate pointwise are equal. `target_sum_no_dominance`: the
+  TzEL target-sum restriction alone already rules out domination.
+- **`Spec/Merkle.v`:** auth tree now indexed by heap node number
+  (`auth_root`, `auth_binding`, `auth_walk`, `auth_walk_bits`);
+  `nat_to_bits_leaf_node` shows the parity walk from `2^h + q` uses
+  the bits of `q`; `merkle_verify` / `idx_zero_iff_in_range` moved here.
+- **`Spec/Lms.v`:** recovery (`recover_all_correct`,
+  `recover_all_binding`), `lms_verify` (single public-key hash → leaf
+  → node-numbered path; no L-tree), `lms_completeness`,
+  `lms_verify_unique_leaf`, `lms_soundness_reduces_to_lmots` (same
+  root/index ⇒ same chain ends), `lms_same_digits_same_sig`;
+  full verifiers `rfc_lms_verify` / `tzel_lms_verify` (index range,
+  canonical identifier, 134 sig felts, 15 siblings, target sum, root);
+  `tzel_lms_verify_implies_rfc` (every TzEL-accepted signature is a
+  valid RFC 8554 signature) and `tzel_lms_no_forward_forgery`
+  (an accepted signature whose digits dominate another accepted one at
+  the same key has the same digits and chain values).
+- **`Impl/Lmots.v`:** `lmots_chain_step` (extracted), `chain_loop`,
+  guest byte-level checksum digits `cksm_digits_guest` proved equal to
+  the RFC reading, `lmots_digits`, `lmots_verifier_steps`, refinement
+  lemmas.
+- **`Impl/Lms.v`:** guest-shaped `lms_verify : … -> bool`;
+  `lms_verify_refines_spec` (`= true` iff `Spec.Lms.tzel_lms_verify`)
+  under two facts about the abstract `coef` digits (128 digits, each
+  ≤ 3) taken as theorem hypotheses; `lms_verify_rfc_valid`.
+- **Extraction:** `Impl/Extraction.v` extracts `lmots_chain_step` to
+  `tzel_lms.ml`, realizing `Lms_chain_hash` as `Tzel.Lms.chain_step`.
+  Driver CLI: `chain_step <x> <auth_pub_seed> <q> <i> <j>`. CI smoke
+  vector (all zero) = `ef90fc0f…b4daf30d` (= BLAKE2s-256 of 55 zero
+  bytes). Differential QCheck test: `ocaml/coq_driver/test/`.
+- Not modeled: the guest's byte-level `coef` extraction of `Q` and
+  its per-byte checksum accumulation (abstracted as `Lms_coef_digits`
+  + `Lmots.checksum`), program-hash constants, error variants.
+
 ## Architecture (recommended by team expert)
 
 Three layers, with the spec layer derived from documents (whitepaper

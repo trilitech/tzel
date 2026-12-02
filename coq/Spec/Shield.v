@@ -5,7 +5,7 @@
 
     Shield deposits funds from L1 into the private pool.  The
     circuit:
-    - Verifies the signer controls the pubkey_hash (via XMSS sig).
+    - Verifies the signer controls the pubkey_hash (via LMS sig).
     - Checks the recipient commitment is well-formed.
     - Checks the producer-fee commitment is well-formed.
     - Ensures the producer fee is positive.

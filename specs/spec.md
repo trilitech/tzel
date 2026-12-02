@@ -11,9 +11,9 @@ A UTXO-based private transaction system with:
 - **Merkle commitment tree** for note storage
 - **Nullifiers** for double-spend prevention
 - **Two-level recursive STARKs** (Cairo AIR + Stwo circuit reprover) with ZK blinding
-- **Post-quantum cryptography**: BLAKE2s hashing, FrodoKEM-976-SHAKE for memos/detection, WOTS+ (w=4) for spend authorization verified inside the STARK, STARKs for proofs. No elliptic curves.
-- **Delegated proving**: untrusted provers generate the STARK proof; the WOTS+ signature is included in the witness and verified inside the STARK, so the proof itself proves spend authorization
-- **Unlinkable spend authorization**: each spend uses a fresh one-time WOTS+ key from a Merkle tree of WOTS+ public keys. The tree root stays private inside the STARK, so on-chain outputs cannot be linked back to the spender's address.
+- **Post-quantum cryptography**: BLAKE2s hashing, FrodoKEM-976-SHAKE for memos/detection, LMS / LM-OTS (RFC 8554 over BLAKE2s) for spend authorization verified inside the STARK, STARKs for proofs. No elliptic curves.
+- **Delegated proving**: untrusted provers generate the STARK proof; the LMS signature is included in the witness and verified inside the STARK, so the proof itself proves spend authorization
+- **Unlinkable spend authorization**: each spend uses a fresh one-time LM-OTS key from the address's LMS tree of one-time public keys. The tree root stays private inside the STARK, so on-chain outputs cannot be linked back to the spender's address.
 - **Penumbra-inspired key hierarchy**: spending and address material in separate branches
 - **Per-address nullifier binding**: nullifier keys are bound into commitments via owner tags
 
@@ -21,7 +21,7 @@ A UTXO-based private transaction system with:
 
 ## Key Hierarchy
 
-Notation: quoted labels such as `"spend"`, `"view"`, or `"xmss-sk"` denote **fixed felt252 domain-tag constants**, not UTF-8 strings that are themselves hashed first. The exact encoding of these tag constants is defined below in [Domain Tag Constants](#domain-tag-constants). In particular:
+Notation: quoted labels such as `"spend"`, `"view"`, or `"lms-I"` denote **fixed felt252 domain-tag constants**, not UTF-8 strings that are themselves hashed first. The exact encoding of these tag constants is defined below in [Domain Tag Constants](#domain-tag-constants). In particular:
 
 - `H("spend", x)` means `H(TAG_SPEND, x)`
 - `H("view", x)` means `H(TAG_VIEW, x)`
@@ -35,9 +35,10 @@ master_sk
 │   │       └── nk_tag_j  = H_nktg(nk_spend_j)   — per-address public binding tag
 │   ├── ask_base   = H(TAG_ASK, spend_seed)         — base authorization secret
 │   │   └── ask_j  = H(ask_base, j)               — per-address auth secret
-│   │       └── sk_root_i = H(TAG_XMSS_SK, ask_j, i_felt) — per-key WOTS+ secret root
-│   │           └── pk_i = WOTS+.KeyGen(sk_root_i) — 133 chain endpoints (w=4)
-│   │       └── (auth_root_j, pub_seed_j) = XMSS-style address auth public key
+│   │       ├── I_j    = BLAKE2s(TAG_LMS_I, ask_j)[0..16]   — LMS identifier (public)
+│   │       ├── SEED_j = BLAKE2s(TAG_LMS_SEED, ask_j)        — LMS private seed
+│   │       │   └── x_q[i] = H(I_j || u32str(q) || u16str(i) || 0xff || SEED_j) — RFC 8554 App. A
+│   │       └── (auth_root_j, pub_seed_j = I_j || 0^16) = LMS public key of address j
 │
 ├── incoming_seed = H(TAG_INCOMING, master_sk)
 │   ├── dsk         = H(TAG_DSK, incoming_seed)     — diversifier derivation key
@@ -76,68 +77,39 @@ Interoperable implementations MUST match the shared vectors in `specs/ocaml_vect
 
 ### Auth Key Tree
 
-Each address `j` has a Merkle tree of K one-time XMSS-style public keys (K = 2^AUTH_DEPTH, default AUTH_DEPTH = 16, giving 65536 keys per address). The construction is intentionally close to XMSS / WOTS+ (RFC 8391), but instantiated with BLAKE2s and a simplified single-field ADRS packing that fits the Cairo implementation. The public authentication key for an address is the pair `(auth_root_j, pub_seed_j)`, not just the root.
+Each address `j` has an LMS tree of K one-time LM-OTS public keys (K = 2^AUTH_DEPTH, AUTH_DEPTH = 15, giving 32,768 keys per address). The construction is **LMS / LM-OTS as specified in RFC 8554 (also NIST SP 800-208), with SHA-256 replaced by BLAKE2s-256**: every byte layout, domain-separation constant, the checksum and the digit extraction are the RFC's; only the hash function differs. The reference implementation (`core/src/lms.rs`) is generic over the hash and is checked against the official RFC 8554 Test Case 2 vectors under SHA-256 before being instantiated with BLAKE2s. The public authentication key for an address is the pair `(auth_root_j, pub_seed_j)`.
 
-Per-address public seed:
+Parameters (shapes of the RFC's `LMOTS_SHA256_N32_W2` and `LMS_SHA256_M32_H15`):
 
-1. `pub_seed_j = H(TAG_XMSS_PS, ask_j)`
+- `H` = plain BLAKE2s-256 (unkeyed, unpersonalized) with the **full 256-bit output** (no felt252 truncation inside the scheme)
+- `n = m = 32`, Winternitz `w = 2` bits per digit, `p = 133` chains (128 message digits + 5 checksum digits), chain length `2^w - 1 = 3`, checksum left-shift `ls = 6`
+- tree height `h = 15`
 
-Per-address one-time secret material for key index `i`:
+Per-address keys:
 
-1. `sk_root_i = H(TAG_XMSS_SK, ask_j, i_felt)`
-2. `sk_i[c] = H(sk_root_i, c_felt)` for chain index `c` in `0..132`
+1. `I_j = BLAKE2s(TAG_LMS_I || ask_j)[0..16]` — the 16-byte LMS identifier; the payment address carries it as `pub_seed_j = I_j || 0^16` (verifiers reject non-zero padding)
+2. `SEED_j = BLAKE2s(TAG_LMS_SEED || ask_j)` — 32-byte private seed
+3. `x_q[i] = H(I || u32str(q) || u16str(i) || u8str(0xff) || SEED)` — RFC 8554 Appendix A private element `i` of one-time key `q`
 
-WOTS parameters:
+Hashes (`u32str`/`u16str`/`u8str` are big-endian):
 
-- `w = 4`
-- `WOTS_CHAINS = 133` (128 message digits + 5 checksum digits)
-- chain length = `w - 1 = 3`
+- chain step: `tmp = H(I || u32str(q) || u16str(i) || u8str(j) || tmp)`
+- one-time public key: `K_q = H(I || u32str(q) || u16str(D_PBLC) || y_0 || ... || y_132)` with `y_i = chain_i(x_q[i], 0 .. 3)`
+- message digest: `Q = H(I || u32str(q) || u16str(D_MESG) || C || message)`
+- leaf: `T[2^h + q] = H(I || u32str(2^h + q) || u16str(D_LEAF) || K_q)`
+- interior node `r < 2^h`: `T[r] = H(I || u32str(r) || u16str(D_INTR) || T[2r] || T[2r+1])`, and `auth_root_j = T[1]`
+- `D_PBLC = 0x8080`, `D_MESG = 0x8181`, `D_LEAF = 0x8282`, `D_INTR = 0x8383`
 
-ADRS packing:
+Digits are the RFC's `coef(Q || Cksm(Q), i, 2)` for `i < 133`, most significant bits first, with `Cksm(Q) = (sum_i (3 - coef(Q, i, 2))) << 6` as a big-endian `u16`.
 
-- `ADRS = pack(tag, key_idx, a, b, c)` encoded as one felt252:
-  - bytes `0..8`: 8-byte little-endian ASCII tag constant
-  - bytes `8..12`: `key_idx` little-endian `u32`
-  - bytes `12..16`: `a` little-endian `u32`
-  - bytes `16..20`: `b` little-endian `u32`
-  - bytes `20..24`: `c` little-endian `u32`
-  - remaining bytes zero, with the top felt bits masked to fit felt252
-
-XMSS-style hash roles:
-
-- `H_chain(pub_seed, adrs, x) = H(pub_seed, adrs, x)` using unpersonalized BLAKE2s over the 96 raw bytes
-- `H_node(pub_seed, adrs, left, right) = H(pub_seed, adrs, left, right)` using unpersonalized BLAKE2s over the 128 raw bytes
-- `TAG_XMSS_CHAIN = "xmss-ch"`
-- `TAG_XMSS_LTREE = "xmss-lt"`
-- `TAG_XMSS_TREE = "xmss-tr"`
-
-For key index `i`, chain index `c`, and WOTS digit `d_c`:
-
-1. `pk_i[c] = H_chain^{w-1}(sk_i[c])`, where each chain step uses `ADRS = pack(TAG_XMSS_CHAIN, i, c, step, 0)`
-2. `leaf_i = LTree(pub_seed_j, i, pk_i[0..132])`
-
-`LTree(pub_seed_j, i, ...)` is the standard pairwise compression tree:
-
-- at level `ell`, pair adjacent nodes
-- hash each pair with `H_node(pub_seed_j, pack(TAG_XMSS_LTREE, i, ell, node_idx, 0), left, right)`
-- if a level has odd length, carry the last node upward unchanged
-- repeat until one node remains
-
-The auth tree root is:
-
-- `auth_root_j = XMSSMerkleRoot(pub_seed_j, leaf_0, ..., leaf_{K-1})`
-
-where each internal node at tree level `ell` and node index `node_idx` is:
-
-- `H_node(pub_seed_j, pack(TAG_XMSS_TREE, 0, ell, node_idx, 0), left, right)`
+**Signatures.** A signature with one-time key `q` on the 32-byte sighash is `C || y[0..132]` (134 32-byte values, the RFC wire order without type codes) with `y[i] = chain_i(x_q[i], 0 .. a_i)`. TzEL adds one restriction on top of RFC 8554 verification: the verifier's chain work `sum_i (3 - a_i)` must equal `LMOTS_TARGET_SUM = 180`. The signer grinds its randomizer, `C = BLAKE2s_{"lmsCSP__"}(SEED || u32str(q) || message || u32str(attempt))` for `attempt = 0, 1, ...`, keeping the first `C` that meets the target (about 1 in 23 attempts). Every accepted signature is still a valid RFC 8554 signature, and rejecting more signatures cannot weaken unforgeability; the point is that in-circuit verification then always performs exactly 180 chain compressions, so the proof's trace shape does not depend on the private message digits. Verifiers accept any `C` that meets the target; the derivation above is only the reference signer's.
 
 The `auth_root_j` and `pub_seed_j` are both included in the payment address and bound into commitments via `owner_tag`. Each key index is used at most once. When spending, the STARK:
 
 1. computes the sighash from the public outputs
-2. decomposes it into the 133 base-4 WOTS digits
-3. recovers the WOTS public key endpoints by hashing each signature chain forward with `H_chain`
-4. compresses those recovered endpoints with the XMSS L-tree
-5. proves Merkle membership of that exact recovered leaf under `auth_root_j` using `pub_seed_j`
+2. computes `Q` and the 133 digits from the witness `C` and checks the target sum
+3. recovers each chain end `z_i = chain_i(y_i, a_i .. 3)` and hashes them into `K`
+4. computes the leaf `T[2^h + q]` and climbs the 15-level authentication path to `auth_root_j`
 
 No auth leaf, public key, or signature appears in the public outputs — the STARK proof itself proves spend authorization.
 
@@ -152,7 +124,7 @@ The account-level `nk` never leaves the user's device. Instead, each address der
 
 These are bound into the commitment via an owner tag:
 
-- `owner_tag_j = H_owner(auth_root_j, pub_seed_j, nk_tag_j)` — fuses the full XMSS public key + nullifier binding
+- `owner_tag_j = H_owner(auth_root_j, pub_seed_j, nk_tag_j)` — fuses the full LMS public key + nullifier binding
 
 This ensures the commitment cryptographically binds to the nullifier key material. Given a commitment `cm`, an attacker who wants to spend it with a fake `nk'` would need to find values that produce the same commitment under `H_commit`, which requires a second-preimage. Note that `auth_root_j` is public in the payment address (the sender needs it to create notes) but stays private on-chain (it never appears in proof outputs). The security rests on the collision resistance of `H_owner` and `H_commit`.
 
@@ -180,7 +152,7 @@ address_j = (d_j, auth_root_j, pub_seed_j, nk_tag_j, ek_v_j, ek_d_j)
 
 - `d_j` — diversifier (32 bytes): identifies the address, appears in the note commitment
 - `auth_root_j` — auth key tree root (32 bytes): bound into the commitment; stays private on-chain
-- `pub_seed_j` — XMSS public seed (32 bytes): part of the address's public spend-auth key, bound into the commitment
+- `pub_seed_j` — LMS identifier `I_j || 0^16` (32 bytes): part of the address's public spend-auth key, bound into the commitment
 - `nk_tag_j` — nullifier binding tag (32 bytes): binds the commitment to the owner's nullifier key
 - `ek_v_j` — FrodoKEM-976 encapsulation key (15,632 bytes): sender encrypts memos with this
 - `ek_d_j` — FrodoKEM-976 encapsulation key (15,632 bytes): sender creates detection clues with this
@@ -194,7 +166,7 @@ For circuit purposes, `d_j`, `auth_root_j`, and `nk_tag_j` matter. The FrodoKEM 
 ```
 rseed       — random per-note seed
 rcm         = H(H(TAG_RCM), rseed)                              — commitment randomness
-owner_tag   = H_owner(auth_root_j, pub_seed_j, nk_tag_j)        — fuses the XMSS public key + nullifier binding
+owner_tag   = H_owner(auth_root_j, pub_seed_j, nk_tag_j)        — fuses the LMS public key + nullifier binding
 asset_id    — 32-byte L2 asset tag (ASSET_TEZ = 0 for tez; FA2 = H("tzel:asset:" || ticketer_kt1))
 cm          = H_commit(d_j, v, asset_id, rcm, owner_tag)        — note commitment (5-ary as of canonical wire v4)
 nf          = H_nf(nk_spend_j, H_nf(cm, pos))                   — position-dependent nullifier
@@ -292,7 +264,7 @@ separate resource price from the burned rollup fee above.
 
 **Public outputs:** `[auth_domain, pubkey_hash, v_pub, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new]` (10 felts as of multiasset; was 9 in the pre-multiasset spec).
 
-`pubkey_hash` is the deposit-pool key (see [Deposit-Pool Identifiers](#deposit-pool-identifiers) below). The shield circuit additionally verifies an **in-circuit WOTS+ signature** from the recipient's auth tree, mirroring the structure used by transfer and unshield. The signature binds the entire request payload, so a delegated prover that holds the witness still cannot redirect funds, change values, or swap recipients without the wallet's spending key.
+`pubkey_hash` is the deposit-pool key (see [Deposit-Pool Identifiers](#deposit-pool-identifiers) below). The shield circuit additionally verifies an **in-circuit LMS signature** from the recipient's auth tree, mirroring the structure used by transfer and unshield. The signature binds the entire request payload, so a delegated prover that holds the witness still cannot redirect funds, change values, or swap recipients without the wallet's spending key.
 
 **Circuit constraints:**
 1. `rcm = H(H(TAG_RCM), rseed)`
@@ -303,7 +275,7 @@ separate resource price from the burned rollup fee above.
 6. `cm_producer = H_commit(producer_d_j, producer_fee, ASSET_TEZ, producer_rcm, producer_owner_tag)` — producer-fee output is permanently tez (DAL slot publisher liquidity argument)
 7. `producer_fee > 0`
 8. `pubkey_hash = H_pubkey(auth_domain, auth_root, pub_seed, blind)` (left-fold with the `sighSP__` personalization and leading type tag `0x04`); the `blind` is a private input the wallet derives deterministically from `master_sk` per deposit
-9. WOTS+ signature verification under the recipient's auth tree: the circuit recovers the WOTS+ public-key endpoints from the signature, computes the `auth_leaf` via the L-tree, and verifies its inclusion in `auth_root`. The signed message is the shield sighash:
+9. LMS signature verification under the recipient's auth tree: the circuit recovers the LM-OTS public key hash from the signature, computes the leaf, and verifies its inclusion in `auth_root`. The signed message is the shield sighash:
    ```
    sighash = fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee,
                   cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash,
@@ -313,18 +285,18 @@ separate resource price from the burned rollup fee above.
 
 `memo_ct_hash` and `producer_memo_ct_hash` are computed client-side as `H(ct_d || tag || ct_v || nonce || encrypted_data || outgoing_ct)` and passed into the circuit as public inputs.
 
-The L1 deposit transaction (signed by the depositor's L1 key) credits the deposit pool keyed by `pubkey_hash`. The actual `(v, fee, producer_fee, cm_recipient, cm_producer)` is chosen at *shield time*, not at deposit time, and the in-circuit WOTS+ sig is what binds it. This means the wallet must be online to sign each shield, but it also makes shielding much more flexible: the same pool can be drained over multiple shields, and the user can pick the recipient at shield time rather than committing at deposit time.
+The L1 deposit transaction (signed by the depositor's L1 key) credits the deposit pool keyed by `pubkey_hash`. The actual `(v, fee, producer_fee, cm_recipient, cm_producer)` is chosen at *shield time*, not at deposit time, and the in-circuit LMS sig is what binds it. This means the wallet must be online to sign each shield, but it also makes shielding much more flexible: the same pool can be drained over multiple shields, and the user can pick the recipient at shield time rather than committing at deposit time.
 
-**Contract / ledger checks:** proof valid (including in-circuit WOTS+ verify), `H(posted_client_note_calldata) == memo_ct_hash`, `H(posted_producer_note_calldata) == producer_memo_ct_hash`, `fee >= required_tx_fee`, and the kernel's pinned public outputs (`auth_domain`, `pubkey_hash`, `v`, `fee`, `producer_fee`, `cm_new`, `cm_producer`, memo hashes, `asset_new`) match the request fields. The kernel also checks that `asset_new` is in the registered-asset list (`compose_asset_registry(tez_ticketer)` over the kernel-binary's `COMPILE_TIME_FA2_BRIDGES`); shields for unregistered assets are rejected. Consensus also requires the deposit pool(s) below to be sufficiently funded.
+**Contract / ledger checks:** proof valid (including in-circuit LMS verify), `H(posted_client_note_calldata) == memo_ct_hash`, `H(posted_producer_note_calldata) == producer_memo_ct_hash`, `fee >= required_tx_fee`, and the kernel's pinned public outputs (`auth_domain`, `pubkey_hash`, `v`, `fee`, `producer_fee`, `cm_new`, `cm_producer`, memo hashes, `asset_new`) match the request fields. The kernel also checks that `asset_new` is in the registered-asset list (`compose_asset_registry(tez_ticketer)` over the kernel-binary's `COMPILE_TIME_FA2_BRIDGES`); shields for unregistered assets are rejected. Consensus also requires the deposit pool(s) below to be sufficiently funded.
 
 **Aggregated deposit pools.** Every L1 ticket the kernel observes for a `deposit:<hex(pubkey_hash)>` recipient credits a per-pool aggregated balance keyed by `(asset_id, pubkey_hash)`. The `asset_id` is determined by the L1 ticketer that minted the deposit ticket: tez ticketer → `ASSET_TEZ`; FA2 ticketer KT1 → `derive_asset_id(KT1) = H("tzel:asset:" || KT1)`. Two tickets to the same recipient string from the same ticketer sum into one balance — there is no per-ticket "slot" to brick. The same `pubkey_hash` can host distinct pools for tez and an FA2 simultaneously, which the bug-#2 fix below explicitly relies on. Properties:
 
-- A wallet that doesn't reveal its `(auth_root, pub_seed, blind)` triple is the only entity that can produce a valid WOTS+ sig under `auth_root`, and therefore the only entity that can shield against the pool.
+- A wallet that doesn't reveal its `(auth_root, pub_seed, blind)` triple is the only entity that can produce a valid LMS sig under `auth_root`, and therefore the only entity that can shield against the pool.
 - Dust attackers who mirror-deposit to the same `(asset_id, pubkey_hash)` simply add to the victim's pool balance — they pay L1 token to subsidize the victim's eventual shield.
 - The user can top up an existing pool by sending another L1 ticket; multiple deposits compose linearly.
 
 **Shield debits one or two pools.** For a tez shield (`asset_new == ASSET_TEZ`) the kernel debits `v + fee + producer_fee` from `(ASSET_TEZ, pubkey_hash)`. For a non-tez shield (`asset_new = X`, an FA2), the kernel debits `v + fee` from `(X, pubkey_hash)` AND debits `producer_fee` from `(ASSET_TEZ, pubkey_hash)` — the producer-fee output note is permanently tez (asserted in-circuit), so the kernel must back it from the user's tez pool at the same `pubkey_hash`. **An FA2 shield therefore requires the user to have BOTH an FA2 pool AND a tez pool at the same `pubkey_hash`.** Without this split, an FA2 shield would mint `producer_fee` tez out of nothing — backed only by other users' tez deposits at unshield time. The user picks (recipient, value, fees, asset) at shield time. The kernel:
-1. Verifies the proof (which includes the in-circuit WOTS+ sig and the in-circuit `asset_producer == ASSET_TEZ` assertion).
+1. Verifies the proof (which includes the in-circuit LMS sig and the in-circuit `asset_producer == ASSET_TEZ` assertion).
 2. Pins the proof's public outputs to the request fields, including `asset_new`.
 3. Reads `asset_balance = pool[(asset_new, pubkey_hash)]`. Rejects if it cannot cover the asset-side debit (`v + fee + producer_fee` for tez shields, `v + fee` for FA2 shields).
 4. For FA2 shields ONLY: reads `tez_balance = pool[(ASSET_TEZ, pubkey_hash)]` and rejects if `tez_balance < producer_fee`.
@@ -348,7 +320,7 @@ Consumes N private notes and creates exactly 4 new private note slots (Phase C):
 
 **Public outputs:** `[auth_domain, root, nf_0..nf_{N-1}, fee, cm_1, cm_2, cm_3, cm_4, memo_ct_hash_1, memo_ct_hash_2, memo_ct_hash_3, memo_ct_hash_4]` — `2 + N + 9` felts total.
 
-XMSS-style WOTS+ signature verification happens inside the STARK. No auth leaves, public keys, or signatures appear in the public outputs. The witness-declared primary asset `A` is NOT public; only the commitments are, and the commitments hide which asset each note carries.
+LMS signature verification happens inside the STARK. No auth leaves, public keys, or signatures appear in the public outputs. The witness-declared primary asset `A` is NOT public; only the commitments are, and the commitments hide which asset each note carries.
 
 **Circuit constraints:**
 1. For each input i (0..N):
@@ -359,9 +331,9 @@ XMSS-style WOTS+ signature verification happens inside the STARK. No auth leaves
    - Merkle membership of `cm_i` at position `pos_i` against `root` (commitment tree)
    - `nf_i = H_nf(nk_spend_i, H_nf(cm_i, pos_i))`
    - `asset_i ∈ {ASSET_TEZ, A}` (the witness-declared primary non-tez asset)
-   - XMSS-style WOTS+ verification: the circuit computes the sighash from the public outputs, decomposes it into 128 base-4 digits + 5 checksum digits, then for each of the 133 chains recovers the final public-key endpoint with `H_chain^{w-1-digit}(sig_j, pub_seed_i, ADRS_j)`. The digits are NOT witness data — they are deterministically derived inside the circuit.
-   - `auth_leaf_i = LTree(pub_seed_i, key_idx_i, pk_0, ..., pk_132)` from those recovered chain endpoints
-   - Merkle membership of that exact `auth_leaf_i` at position `key_idx_i` against `auth_root_i` using the XMSS tree-node hash (auth key tree)
+   - LMS verification (RFC 8554 Algorithms 4b and 6a): the circuit computes the sighash from the public outputs, `Q = H(I || u32str(q) || D_MESG || C || sighash)` from the witness randomizer `C`, and its 128 base-4 digits + 5 checksum digits, checks the target sum, then for each of the 133 chains recovers the end `z_j = chain_j(y_j, a_j .. 3)`. The digits are NOT witness data — they are derived inside the circuit.
+   - `K = H(I || u32str(q) || D_PBLC || z_0 || ... || z_132)` and the leaf `T[2^15 + key_idx_i]`
+   - the 15-level LMS authentication path from that leaf must reach `auth_root_i`
 2. For each output slot k ∈ {1, 2, 3, 4}:
    - `owner_tag_k = H_owner(auth_root_k, pub_seed_k, nk_tag_k)`
    - `cm_k = H_commit(d_j_k, v_k, asset_k, rcm_k, owner_tag_k)`
@@ -386,7 +358,7 @@ Consumes N private notes, queues an L1 withdrawal of `v_pub` units of `asset_pub
 `cm_change` / `cm_change_2` (and their memo hashes) are 0 if their respective slot is unused. The circuit's witness flags `has_change` and `has_change_2` gate the change-slot computations.
 
 **Circuit constraints:**
-1. Same per-input verification as Transfer (including auth tree membership proof, WOTS+ signature verification, and `asset_i ∈ {ASSET_TEZ, A}` per-input asset check where `A` is the witness-declared primary non-tez asset).
+1. Same per-input verification as Transfer (including auth tree membership proof, LMS signature verification, and `asset_i ∈ {ASSET_TEZ, A}` per-input asset check where `A` is the witness-declared primary non-tez asset).
 2. `asset_pub ∈ {ASSET_TEZ, A}` (the L1-exit asset must be in the same in-pair set as inputs/outputs). The audit found a CRITICAL bug in pre-fix versions of this constraint: an unconditional `tez_out += v_pub` mistakenly routed `v_pub` to the tez accumulator regardless of `asset_pub`, allowing a tez-only input set to mint FA2 tokens on L1. The fix (commit `2003bf5`) routes `v_pub` to `tez_out` or `primary_out` based on `asset_pub`.
 3. If `has_change`:
    - `owner_tag_c = H_owner(auth_root_c, pub_seed_c, nk_tag_c)`
@@ -460,21 +432,21 @@ For each output note, the contract MUST verify `H(posted_note_calldata) == memo_
 
 Bridge deposits for shielding MUST be addressed to the canonical recipient string `deposit:<hex(pubkey_hash)>` where `pubkey_hash = H_pubkey(auth_domain, auth_root, auth_pub_seed, blind)`. Each accepted L1 ticket credits a **per-pool aggregated balance keyed by `(asset_id, pubkey_hash)`**, where `asset_id` is determined by the ticketer KT1 that emitted the L1 ticket (`ASSET_TEZ` for the tez bridge ticketer; `derive_asset_id(KT1)` for an FA2 bridge ticketer). Multiple tickets from the same ticketer to the same recipient string aggregate (top-ups); dust attackers depositing to a victim's pool simply add to the victim's balance.
 
-The shield proof verifies an in-circuit WOTS+ signature under the recipient's auth tree — the same signature scheme used by transfer and unshield. The signed message is the full shield sighash `fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new, asset_producer)`, so the prover cannot redirect funds, change values, swap recipients, OR change the asset — only the wallet that holds the corresponding signing key in the auth tree can produce a valid shield.
+The shield proof verifies an in-circuit LMS signature under the recipient's auth tree — the same signature scheme used by transfer and unshield. The signed message is the full shield sighash `fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new, asset_producer)`, so the prover cannot redirect funds, change values, swap recipients, OR change the asset — only the wallet that holds the corresponding signing key in the auth tree can produce a valid shield.
 
 `ShieldReq` carries `(asset_id, pubkey_hash)` selecting the deposit pool plus the user-chosen `(v, fee, producer_fee, cm_recipient, cm_producer)` quintuple. The kernel MUST verify that the proof is valid, the pinned public outputs match the request fields (including `asset_new`), `asset_new` is in the registered-asset set, and the deposit pool(s) are sufficiently funded as described in the Shield section above (one pool for tez shields; both the FA2 pool and the tez pool at the same `pubkey_hash` for FA2 shields). On success the relevant pool(s) are debited; entries reaching zero are removed.
 
 ### Spend authorization (all spending transactions)
 
-WOTS+ signature verification happens entirely inside the STARK circuit. The contract does not verify any signatures — it only verifies the STARK proof. A valid proof guarantees that:
-1. Each input note's WOTS+ key is a leaf in the spender's auth tree (bound to the spent commitment)
-2. A valid WOTS+ signature over the sighash was provided for each input
+LMS signature verification happens entirely inside the STARK circuit. The contract does not verify any signatures — it only verifies the STARK proof. A valid proof guarantees that:
+1. Each input note's LM-OTS key is a leaf in the spender's auth tree (bound to the spent commitment)
+2. A valid LMS signature over the sighash was provided for each input
 
 No public keys, auth leaves, or signatures appear in the public outputs or on-chain calldata.
 
 ### Sighash
 
-The WOTS+ signature inside the STARK binds to the transaction's public outputs. The sighash is computed inside the circuit by folding all public outputs with a circuit-type tag using the `sighSP__` personalization:
+The LMS signature inside the STARK binds to the transaction's public outputs. The sighash is computed inside the circuit by folding all public outputs with a circuit-type tag using the `sighSP__` personalization:
 
 ```
 // Transfer (type_tag = 0x01):
@@ -513,9 +485,9 @@ The contract appends commitments to the tree in sequential order (each new commi
 
 ## Delegated Proving
 
-1. User constructs the transaction, computing the WOTS+ signature over the sighash with `sk_i` for each input.
-2. User gives the prover per-input: `(nk_spend_j, auth_root_j, pub_seed_j, wots_sig_i, auth_tree_path_i, d_j, v, rseed, commitment_tree_path, pos)`, plus output data including `auth_root`, `pub_seed`, and `nk_tag` for output notes.
-3. Prover generates the STARK proof. The WOTS+ signature is verified inside the circuit.
+1. User constructs the transaction, computing the LMS signature over the sighash with `sk_i` for each input.
+2. User gives the prover per-input: `(nk_spend_j, auth_root_j, pub_seed_j, auth_sig_i, auth_tree_path_i, d_j, v, rseed, commitment_tree_path, pos)`, plus output data including `auth_root`, `pub_seed`, and `nk_tag` for output notes.
+3. Prover generates the STARK proof. The LMS signature is verified inside the circuit.
 4. Prover returns proof to user. Public outputs contain only `[auth_domain, root, nullifiers, fee, cm_1..cm_4, memo_ct_hash_1..memo_ct_hash_4]` for transfer (Phase C 4-output layout), or `[auth_domain, root, nullifiers, v_pub, asset_pub, fee, recipient_id, cm_change, memo_ct_hash_change, cm_change_2, memo_ct_hash_change_2, cm_fee, memo_ct_hash_fee]` for unshield — no auth leaves, public keys, or signatures.
 5. Transaction (proof + note data) submitted on-chain. No separate signatures or public keys needed.
 
@@ -600,21 +572,21 @@ outgoing_ct     —   185 bytes   ChaCha20-Poly1305(role:1 || v:8 || rseed:32 ||
 ### Shield
 
 ```
-proof             — ~295 KB    circuit proof (WOTS+ sig verified inside STARK)
+proof             — ~295 KB    circuit proof (LMS sig verified inside STARK)
 public_outputs    —  320 B     [auth_domain, pubkey_hash, v, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new] (10 x 32 bytes — multiasset)
 note_data         —  6.8 KB    2 output notes
                   ----------
-                  ~302 KB total (in-circuit WOTS+ signature under the recipient's auth tree binds the entire request payload)
+                  ~302 KB total (in-circuit LMS signature under the recipient's auth tree binds the entire request payload)
 ```
 
 ### Transfer (N->recipient + up to two change notes + producer fee)
 
 ```
-proof             — ~295 KB    circuit proof (WOTS+ sig verified inside STARK)
+proof             — ~295 KB    circuit proof (LMS sig verified inside STARK)
 public_outputs    — (N+11)*32 B [auth_domain, root, nf_0..nf_{N-1}, fee, cm_1, cm_2, cm_3, cm_4, mh_1, mh_2, mh_3, mh_4]
 note_data         — 13.6 KB    up to 4 output notes (recipient + up to two change + producer fee)
                   ----------
-                  ~309 KB + 32N B  (no signatures — WOTS+ verified inside STARK)
+                  ~309 KB + 32N B  (no signatures — LMS verified inside STARK)
 ```
 
 For a typical N=2 transfer: ~306 KB total.
@@ -622,11 +594,11 @@ For a typical N=2 transfer: ~306 KB total.
 ### Unshield (N->withdrawal + up to two change notes + producer fee)
 
 ```
-proof             — ~295 KB    circuit proof (WOTS+ sig verified inside STARK)
+proof             — ~295 KB    circuit proof (LMS sig verified inside STARK)
 public_outputs    — (N+12)*32 B [auth_domain, root, nf_0..nf_{N-1}, v_pub, asset_pub, fee, recipient_id, cm_change, mh_change, cm_change_2, mh_change_2, cm_fee, mh_fee]
 note_data         — 3.4-10.2 KB up to 3 output notes (producer fee plus up to two change notes)
                   ----------
-                  ~299-306 KB + 32N B  (no signatures — WOTS+ verified inside STARK)
+                  ~299-306 KB + 32N B  (no signatures — LMS verified inside STARK)
 ```
 
 For a typical N=2 unshield: ~300-306 KB total.
@@ -637,7 +609,7 @@ For transfer and unshield public-output parsing, the verifier infers the input c
 
 ## Domain Separation
 
-All hashing uses BLAKE2s-256 truncated to 251 bits, with domain separation via BLAKE2s personalization (parameter block P[6..7]):
+All hashing outside the LMS auth scheme uses BLAKE2s-256 truncated to 251 bits, with domain separation via BLAKE2s personalization (parameter block P[6..7]):
 
 | Use | Personalization | Function |
 |-----|----------------|----------|
@@ -648,15 +620,15 @@ All hashing uses BLAKE2s-256 truncated to 251 bits, with domain separation via B
 | Per-address nk_spend | `nkspSP__` | `derive_nk_spend` |
 | Per-address nk_tag | `nktgSP__` | `derive_nk_tag` |
 | Owner tag | `ownrSP__` | `owner_tag` |
-| XMSS WOTS+ chain hash | (none) | `H_chain(pub_seed, adrs, x)` |
-| XMSS L-tree / auth-tree node hash | (none) | `H_node(pub_seed, adrs, left, right)` |
-| Standalone WOTS regression helper | `wotsSP__` | `hash1_wots` |
+| LMS / LM-OTS (chains, `K`, `Q`, leaves, interior nodes) | (none, full 256-bit output) | RFC 8554 layouts, see [Auth Key Tree](#auth-key-tree) |
+| LMS address keys `I_j`, `SEED_j` | (none) | `BLAKE2s(TAG_LMS_I \|\| ask_j)`, `BLAKE2s(TAG_LMS_SEED \|\| ask_j)` |
+| LM-OTS signer randomizer (client-side) | `lmsCSP__` | -- (not in circuit) |
 | Sighash | `sighSP__` | `sighash_fold` (in circuit + client) |
 | Memo hash (client-side) | `memoSP__` | -- (not in circuit) |
 | Outgoing recovery key | `ovkKSP__` | -- (client-side sender recovery) |
 | Outgoing recovery nonce | `ovkNSP__` | -- (client-side sender recovery) |
 
-The commitment tree uses `mrklSP__` for internal nodes. The XMSS address tree does **not** use that personalization; it uses unpersonalized BLAKE2s with ADRS-based domain separation via `H_node`.
+The commitment tree uses `mrklSP__` for internal nodes. The LMS auth tree does **not** use that personalization; it uses unpersonalized, untruncated BLAKE2s with RFC 8554's `I || u32str(r) || D_*` prefixes for domain separation.
 
 ## Canonical Encodings
 
@@ -689,16 +661,13 @@ Examples:
 | `TAG_VIEW` | `"view"` | `7765697600000000000000000000000000000000000000000000000000000000` |
 | `TAG_DETECT` | `"detect"` | `7463657465640000000000000000000000000000000000000000000000000000` |
 | `TAG_RCM` | `"rcm"` | `6d63720000000000000000000000000000000000000000000000000000000000` |
-| `TAG_XMSS_SK` | `"xmss-sk"` | `6b732d73736d7800000000000000000000000000000000000000000000000000` |
-| `TAG_XMSS_PS` | `"xmss-ps"` | `73702d73736d7800000000000000000000000000000000000000000000000000` |
-| `TAG_XMSS_CHAIN` | `"xmss-ch"` | `68632d73736d7800000000000000000000000000000000000000000000000000` |
-| `TAG_XMSS_LTREE` | `"xmss-lt"` | `746c2d73736d7800000000000000000000000000000000000000000000000000` |
-| `TAG_XMSS_TREE` | `"xmss-tr"` | `72742d73736d7800000000000000000000000000000000000000000000000000` |
+| `TAG_LMS_I` | `"lms-I"` | `492d736d6c000000000000000000000000000000000000000000000000000000` |
+| `TAG_LMS_SEED` | `"lms-seed"` | `646565732d736d6c000000000000000000000000000000000000000000000000` |
 
 Examples of use:
 
 - `H("spend", master_sk)` means `H(TAG_SPEND, master_sk)`
-- `H("xmss-sk", ask_j, i_felt)` means `H(TAG_XMSS_SK, ask_j, i_felt)`
+- `BLAKE2s("lms-I" || ask_j)` means `BLAKE2s(TAG_LMS_I || ask_j)` over the two 32-byte felts
 - `H("rcm")` means `H(TAG_RCM)`
 
 ### Canonical Binary Wire Format
@@ -783,7 +752,7 @@ deposit_recipient   = "deposit:" || lowercase_hex_32(pubkey_hash)
 
 `H_pubkey` is the sequential left-fold using BLAKE2s with the `sighSP__` personalization (the same primitive as `sighash_fold`) over a leading type-tag felt `0x04` followed by the four pubkey-hash fields. The 0x04 tag domain-separates pubkey hashes from transfer sighashes (0x01), unshield sighashes (0x02), and shield sighashes (0x03).
 
-`auth_domain` is the deployment's frozen authentication domain. `auth_root` and `auth_pub_seed` together name a specific WOTS+ key tree that the wallet controls; only the holder of that tree's signing material can later produce a valid shield. `blind` is a per-deposit randomness the wallet derives deterministically from `master_sk` so each pool gets its own unlinkable identifier even when the same auth tree is reused.
+`auth_domain` is the deployment's frozen authentication domain. `auth_root` and `auth_pub_seed` together name a specific LMS key tree that the wallet controls; only the holder of that tree's signing material can later produce a valid shield. `blind` is a per-deposit randomness the wallet derives deterministically from `master_sk` so each pool gets its own unlinkable identifier even when the same auth tree is reused.
 
 The `deposit:` namespace is the canonical L1-bridge recipient string. It prevents a raw 64-character hex pubkey hash from being confused with hex-encoded durable bytes by rollup RPC clients. The bridge MUST reject non-canonical deposit recipients, including missing prefixes, mixed-case hex, and malformed lengths.
 
@@ -797,11 +766,11 @@ Each L1 ticket addressed to `deposit:<hex(pubkey_hash)>` increments `deposit_bal
 
 This scheme is robust against the dust-bricking attack that motivated the original per-slot scheme. Under the slot scheme, an attacker depositing 1 mutez to a victim's `deposit:<hex(intent)>` string created an "orphan slot" because the intent committed to a specific debit and the kernel demanded an exact match. Under aggregated pools, the dust just adds to the victim's pool balance — the victim drains whatever they want at shield time, and any extra mutez in the pool is the user's to drain in a follow-up shield. **Mirror-depositing is therefore a donation to the victim**, not a brick.
 
-#### Shield Authorization (in-circuit XMSS sig)
+#### Shield Authorization (in-circuit LMS sig)
 
-A shield proof verifies an in-circuit WOTS+ signature under the recipient's auth tree, mirroring the structure used by transfer and unshield. The signature signs `fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new, asset_producer)`, so it binds the entire request payload including the chosen asset. A delegated prover with the witness still cannot redirect funds, change values, swap recipients, or change the asset because they don't have access to the wallet's WOTS+ signing material.
+A shield proof verifies an in-circuit LMS signature under the recipient's auth tree, mirroring the structure used by transfer and unshield. The signature signs `fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new, asset_producer)`, so it binds the entire request payload including the chosen asset. A delegated prover with the witness still cannot redirect funds, change values, swap recipients, or change the asset because they don't have access to the wallet's LMS signing material.
 
-This makes the wallet **not stateless**: each shield consumes one WOTS+ key index from the recipient's auth tree (the same index management used for transfer and unshield).
+This makes the wallet **not stateless**: each shield consumes one LM-OTS key index from the recipient's auth tree (the same index management used for transfer and unshield).
 
 Top-ups, partial drains, and abandoned deposits are all natural under this scheme:
 
@@ -843,7 +812,7 @@ Both the commitment tree and auth key tree use left-right BLAKE2s Merkle trees:
 ### Position and Index Canonicalization
 
 - **Commitment tree position `pos`:** MUST satisfy `0 <= pos < 2^TREE_DEPTH` (TREE_DEPTH=48). The Cairo circuit enforces this by checking all `path_indices` bits are 0 or 1, and rejecting the path if any bit beyond depth TREE_DEPTH is set (`src/merkle.cairo:77-81`). This prevents alias nullifiers via `pos = real_pos + k*2^TREE_DEPTH`.
-- **Auth tree key index `key_idx`:** MUST satisfy `0 <= key_idx < 2^AUTH_DEPTH` (AUTH_DEPTH=16). The circuit rejects out-of-range indices. This prevents aliasing of auth tree leaves.
+- **Auth tree key index `key_idx`:** MUST satisfy `0 <= key_idx < 2^AUTH_DEPTH` (AUTH_DEPTH=15). The circuit rejects out-of-range indices. This prevents aliasing of auth tree leaves.
 - **Values `v`:** MUST be u64. Arithmetic uses u128 to prevent overflow. The circuit enforces this via felt-to-u64 conversion.
 
 ### Memo-Hash Preimage

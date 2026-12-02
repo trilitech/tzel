@@ -30,8 +30,8 @@ implementations must produce byte-identical outputs.
 | key hierarchy         | master_sk                            | nk, ask_base, dsk, view/detect roots |
 | per-address keys      | master_sk, j                         | d_j, nk_spend, nk_tag, auth_root, auth_pub_seed, owner_tag |
 | KEM seeds             | view_root/detect_root, j             | 88-byte FrodoKEM keygen seeds |
-| XMSS/WOTS+ keygen     | ask_j, auth_pub_seed, key_idx        | per-key seed, leaf         |
-| XMSS/WOTS+ sign/verify| ask_j, auth_pub_seed, key_idx, sighash | signature values         |
+| LMS keygen            | ask_j, key_idx                       | secret seed, I, K, leaf    |
+| LMS sign / tree node  | ask_j, key_idx, sighash              | signature (C, y), interior node |
 | Merkle tree           | leaf list                            | root                       |
 | note commitment       | d_j, v, asset_id, rseed, auth_root, auth_pub_seed, nk_tag | rcm, owner_tag, cm |
 | nullifier             | nk_spend, cm, pos                    | nf                         |

@@ -1,7 +1,7 @@
 //! TzEL Multiasset Privacy Circuits on leanVM (`Shield`, `Transfer N->4`, `Unshield`):
 //! - Personalized BLAKE2s-256 IVs (`mrklSP__`, `nulfSP__`, `cmmtSP__`, `nktgSP__`, `ownrSP__`, `sighSP__`)
 //! - 251-bit felt truncation (`w[3] &= 0x07FF_FFFF_FFFF_FFFF`)
-//! - 133-chain `w = 4` WOTS+ with L-tree and depth-16 XMSS auth tree
+//! - LMS / LM-OTS (RFC 8554 structure over BLAKE2s-256): `w = 2`, 133 chains, height-15 auth tree
 //! - Depth-48 commitment Merkle tree
 //! - 2-accumulator per-asset balance (`ASSET_TEZ` and `primary_non_tez_asset`)
 #![no_std]
@@ -22,7 +22,7 @@ pub const PROGRAM_HASH_SHIELD: Felt = [
     0x545A_454C_5F53_4844,
     0x4C45_414E_564D_5F31,
     0x0000_0000_0000_0001,
-    0x0100_0000_0000_0000,
+    0x0200_0000_0000_0000,
 ];
 
 /// Canonical leanVM program hash committed for TzEL `Transfer` (`OpTag::ExactTransfer`).
@@ -30,7 +30,7 @@ pub const PROGRAM_HASH_TRANSFER: Felt = [
     0x545A_454C_5F58_4652,
     0x4C45_414E_564D_5F31,
     0x0000_0000_0000_0002,
-    0x0100_0000_0000_0000,
+    0x0200_0000_0000_0000,
 ];
 
 /// Canonical leanVM program hash committed for TzEL `Unshield` (`OpTag::ExactUnshield`).
@@ -38,7 +38,7 @@ pub const PROGRAM_HASH_UNSHIELD: Felt = [
     0x545A_454C_5F55_4E53,
     0x4C45_414E_564D_5F31,
     0x0000_0000_0000_0003,
-    0x0100_0000_0000_0000,
+    0x0200_0000_0000_0000,
 ];
 
 /// Maximum number of inputs in a TzEL JoinSplit (`Transfer` or `Unshield`).
@@ -78,10 +78,14 @@ pub enum TzelError {
     BadProducerCommitment,
     #[error("deposit pubkey_hash mismatch")]
     BadPubkeyHash,
-    #[error("XMSS auth key index out of range")]
-    XmssKeyIndexOutOfRange,
-    #[error("XMSS authentication root mismatch")]
-    XmssAuthRootMismatch,
+    #[error("LMS auth key index out of range")]
+    AuthKeyIndexOutOfRange,
+    #[error("auth_pub_seed is not a zero-padded 16-byte LMS identifier")]
+    BadAuthPubSeed,
+    #[error("LM-OTS signature does not meet the target sum")]
+    LmotsTargetSumMismatch,
+    #[error("LMS authentication root mismatch")]
+    AuthRootMismatch,
     #[error("input count out of range (must be 1..=5)")]
     BadInputCount,
     #[error("asset not in {{ASSET_TEZ, primary_non_tez_asset}}")]
@@ -118,9 +122,18 @@ pub mod exact {
     use leanvm_guest::Words;
 
     pub const TREE_DEPTH: usize = 48;
-    pub const AUTH_DEPTH: usize = 16;
-    pub const WOTS_W: u32 = 4;
-    pub const WOTS_CHAINS: usize = 133;
+    /// LMS tree height (`LMS_SHA256_M32_H15` shape).
+    pub const AUTH_DEPTH: usize = 15;
+    /// LM-OTS `w = 2` (`LMOTS_SHA256_N32_W2` shape): 133 chains of length 3.
+    pub const LMOTS_P: usize = 133;
+    pub const LMOTS_CHAIN_LEN: u32 = 3;
+    pub const LMOTS_LS: u32 = 6;
+    /// Exact verifier chain work `sum_i (3 - a_i)` a TzEL signature must
+    /// have (see `tzel_core::lms::LMOTS_TARGET_SUM`); keeps the trace shape
+    /// independent of the private message digits.
+    pub const LMOTS_TARGET_SUM: u32 = 180;
+    /// Auth signature: randomizer `C` followed by `y[0..p]`.
+    pub const AUTH_SIG_FELTS: usize = 1 + LMOTS_P;
 
     const FELT_HIGH_MASK: u64 = 0x07FF_FFFF_FFFF_FFFF;
 
@@ -168,9 +181,6 @@ pub mod exact {
         0x04BF_9D4A_77E4_B0D8,
     ];
 
-    const TAG_XMSS_CHAIN: u64 = 0x0068_632D_7373_6D78;
-    const TAG_XMSS_LTREE: u64 = 0x0074_6C2D_7373_6D78;
-    const TAG_XMSS_TREE: u64 = 0x0072_742D_7373_6D78;
     const TAG_RCM: u64 = 0x0072_636D;
 
     #[inline(always)]
@@ -242,7 +252,9 @@ pub mod exact {
     #[inline(always)]
     pub fn commit(d_j: &Felt, v: u64, asset: &Felt, rcm: &Felt, otag: &Felt) -> Felt {
         let v_felt = u64_to_felt(v);
-        let m1 = [d_j[0], d_j[1], d_j[2], d_j[3], v_felt[0], v_felt[1], v_felt[2], v_felt[3]];
+        let m1 = [
+            d_j[0], d_j[1], d_j[2], d_j[3], v_felt[0], v_felt[1], v_felt[2], v_felt[3],
+        ];
         let s1 = compress(&IV_COMMIT, &m1, 64, false);
         let m2 = [asset[0], asset[1], asset[2], asset[3], rcm[0], rcm[1], rcm[2], rcm[3]];
         let s2 = compress(&s1, &m2, 128, false);
@@ -277,151 +289,211 @@ pub mod exact {
         hash2_with_iv(&IV_SIGHASH, a, b)
     }
 
+    // ------------------------------------------------------------------
+    // LMS / LM-OTS (RFC 8554) with SHA-256 replaced by plain BLAKE2s-256.
+    // Byte layouts and constants follow the RFC exactly; see
+    // `core/src/lms.rs`, which is checked against the RFC test vectors.
+    //
+    // Everything here works on little-endian u64 words (BLAKE2s's own
+    // message layout) instead of bytes: every LMS hash input is
+    // `I (16) || u32str (4) || u16str (2) || 32-byte values...`, so the
+    // values sit at a fixed 6-byte phase and each word is two shifts.
+    // The chain step `I || u32str(q) || u16str(i) || u8str(j) || tmp`
+    // puts `tmp` at a 7-byte phase instead.
+    // ------------------------------------------------------------------
+
+    const D_PBLC: u64 = 0x8080;
+    const D_MESG: u64 = 0x8181;
+    const D_LEAF: u64 = 0x8282;
+    const D_INTR: u64 = 0x8383;
+
+    /// The 6-byte word `u32str(a) || u16str(b)` (big-endian fields, LE word).
     #[inline(always)]
-    pub const fn pack_adrs(tag: u64, key_idx: u32, a: u32, b: u32, c: u32) -> Felt {
+    const fn header_word(a: u32, b: u64) -> u64 {
+        (a.swap_bytes() as u64) | (((b as u16).swap_bytes() as u64) << 32)
+    }
+
+    /// Words of `header (6 bytes) || a (32 bytes)` after `I`, ending with the carry word
+    /// holding `a`'s last 6 bytes in its low half.
+    #[inline(always)]
+    const fn phase6(header: u64, a: &Felt) -> [u64; 5] {
         [
-            tag,
-            (key_idx as u64) | ((a as u64) << 32),
-            (b as u64) | ((c as u64) << 32),
-            0,
+            header | (a[0] << 48),
+            (a[0] >> 16) | (a[1] << 48),
+            (a[1] >> 16) | (a[2] << 48),
+            (a[2] >> 16) | (a[3] << 48),
+            a[3] >> 16,
         ]
     }
 
+    /// `H(I || header || a)`, 54 bytes.
     #[inline(always)]
-    pub fn xmss_chain_step(
-        x: &Felt,
-        pub_seed: &Felt,
-        key_idx: u32,
-        chain_idx: u32,
-        step: u32,
-    ) -> Felt {
-        let adrs = pack_adrs(TAG_XMSS_CHAIN, key_idx, chain_idx, step, 0);
-        hash3_generic(pub_seed, &adrs, x)
+    fn lms_hash54(id: &[u64; 2], header: u64, a: &Felt) -> Felt {
+        let w = phase6(header, a);
+        leanvm_guest::hash_prefix_with::<54>(|st| {
+            st.write([id[0], id[1], w[0], w[1], w[2], w[3], w[4]]);
+        })
+    }
+
+    /// `H(I || header || a || b)`, 86 bytes.
+    #[inline(always)]
+    fn lms_hash86(id: &[u64; 2], header: u64, a: &Felt, b: &Felt) -> Felt {
+        let w = phase6(header, a);
+        let v = phase6(w[4], b);
+        leanvm_guest::hash_prefix_with::<86>(|st| {
+            st.write([id[0], id[1], w[0], w[1], w[2], w[3], v[0], v[1], v[2], v[3], v[4]]);
+        })
+    }
+
+    /// Extracts `I` (as two LE words) from `auth_pub_seed = I || 0^16`.
+    #[inline(always)]
+    pub fn lms_id(auth_pub_seed: &Felt) -> Result<[u64; 2], TzelError> {
+        if auth_pub_seed[2] != 0 || auth_pub_seed[3] != 0 {
+            return Err(TzelError::BadAuthPubSeed);
+        }
+        Ok([auth_pub_seed[0], auth_pub_seed[1]])
     }
 
     #[inline(always)]
-    pub fn xmss_node_hash(
-        pub_seed: &Felt,
-        tag: u64,
-        key_idx: u32,
-        level: u32,
-        node_idx: u32,
-        left: &Felt,
-        right: &Felt,
-    ) -> Felt {
-        let adrs = pack_adrs(tag, key_idx, level, node_idx, 0);
-        hash4_generic(pub_seed, &adrs, left, right)
+    fn byte_of(w: &Felt, k: usize) -> u8 {
+        (w[k >> 3] >> ((k & 7) * 8)) as u8
     }
 
-    pub fn sighash_to_wots_digits(sighash: &Felt) -> [u8; WOTS_CHAINS] {
-        let mut digits = [0u8; WOTS_CHAINS];
-        let mut checksum: u32 = 0;
-        let mut idx = 0;
-        for &word in sighash {
-            // Two u32s per u64 in little-endian order, 16 base-4 digits each.
-            let mut w = word;
-            for _ in 0..32 {
-                let d = (w & 3) as u32;
-                digits[idx] = d as u8;
-                checksum += 3 - d;
-                w >>= 2;
-                idx += 1;
-            }
+    /// Digits `a_0..a_{p-1}` of `Q || Cksm(Q)` (`w = 2`, most significant first),
+    /// `Q = H(I || u32str(q) || u16str(D_MESG) || C || message)`.
+    pub fn lmots_digits(id: &[u64; 2], q: u32, c: &Felt, message: &Felt) -> [u8; LMOTS_P] {
+        let qd = lms_hash86(id, header_word(q, D_MESG), c, message);
+        let mut digits = [0u8; LMOTS_P];
+        let mut sum: u32 = 0;
+        for k in 0..32 {
+            let b = byte_of(&qd, k);
+            let d = [(b >> 6) & 3, (b >> 4) & 3, (b >> 2) & 3, b & 3];
+            digits[4 * k..4 * k + 4].copy_from_slice(&d);
+            sum += 12 - u32::from(d[0] + d[1] + d[2] + d[3]);
         }
-        let mut cs = checksum;
-        for i in 0..5 {
-            digits[128 + i] = (cs & 3) as u8;
-            cs >>= 2;
-        }
+        let ck = ((sum << LMOTS_LS) as u16).to_be_bytes();
+        digits[128] = (ck[0] >> 6) & 3;
+        digits[129] = (ck[0] >> 4) & 3;
+        digits[130] = (ck[0] >> 2) & 3;
+        digits[131] = ck[0] & 3;
+        digits[132] = (ck[1] >> 6) & 3;
         digits
     }
 
-    pub fn xmss_ltree(
-        pk_tips: &[Felt; WOTS_CHAINS],
-        pub_seed: &Felt,
-        key_idx_u32: u32,
-    ) -> Felt {
-        let mut nodes = *pk_tips;
-        let mut len = WOTS_CHAINS;
-        let mut level: u32 = 0;
-        while len > 1 {
-            let pairs = len / 2;
-            for node_idx in 0..pairs {
-                nodes[node_idx] = xmss_node_hash(
-                    pub_seed,
-                    TAG_XMSS_LTREE,
-                    key_idx_u32,
-                    level,
-                    node_idx as u32,
-                    &nodes[2 * node_idx],
-                    &nodes[2 * node_idx + 1],
-                );
-            }
-            if len & 1 == 1 {
-                nodes[pairs] = nodes[len - 1];
-                len = pairs + 1;
-            } else {
-                len = pairs;
-            }
-            level += 1;
+    /// Chain steps a verifier performs for `digits`: `sum_i (3 - a_i)`.
+    pub fn lmots_verifier_steps(digits: &[u8; LMOTS_P]) -> u32 {
+        let mut sum = 0u32;
+        for &a in digits {
+            sum += 3 - u32::from(a);
         }
-        nodes[0]
+        sum
     }
 
-    pub fn xmss_verify(
+    /// One-block message `I || u32str(q) || u16str(i) || u8str(j) || tmp` (55 bytes),
+    /// kept in the instruction's block and rewritten in place between steps.
+    pub struct LmotsChainTemplate(leanvm_guest::Template<7>);
+
+    impl LmotsChainTemplate {
+        #[inline(always)]
+        pub fn new(id: &[u64; 2]) -> Self {
+            Self(leanvm_guest::Template::new([id[0], id[1], 0, 0, 0, 0, 0]))
+        }
+
+        /// LM-OTS chain `i` of key `q` from step `from` up to (not including) step `to`:
+        /// `tmp = H(I || u32str(q) || u16str(i) || u8str(j) || tmp)`.
+        #[inline(always)]
+        pub fn chain(&mut self, q: u32, i: u16, x: &Felt, from: u32, to: u32) -> Felt {
+            let qi = header_word(q, u64::from(i));
+            let mut tmp = *x;
+            let mut j = from;
+            while j < to {
+                self.0.set(
+                    2,
+                    [
+                        qi | (u64::from(j) << 48) | (tmp[0] << 56),
+                        (tmp[0] >> 8) | (tmp[1] << 56),
+                        (tmp[1] >> 8) | (tmp[2] << 56),
+                        (tmp[2] >> 8) | (tmp[3] << 56),
+                        tmp[3] >> 8,
+                    ],
+                );
+                tmp = self.0.digest_prefix::<55>();
+                j += 1;
+            }
+            tmp
+        }
+    }
+
+    /// `K = H(I || u32str(q) || u16str(D_PBLC) || z[0] || ... || z[p-1])` with
+    /// `z[i] = chain_i(x[i], a[i] .. 2^w - 1)` (verification) or `chain_i(x[i], 0 .. 2^w - 1)`
+    /// (key generation, all `a[i] = 0`).
+    pub fn lmots_public_key_hash(id: &[u64; 2], q: u32, x: &[Felt; LMOTS_P], a: &[u8; LMOTS_P]) -> Felt {
+        let mut tpl = LmotsChainTemplate::new(id);
+        leanvm_guest::hash_prefix_with::<{ 22 + 32 * LMOTS_P }>(|st| {
+            st.write([id[0], id[1]]);
+            let mut carry = header_word(q, D_PBLC);
+            for i in 0..LMOTS_P {
+                let z = tpl.chain(q, i as u16, &x[i], u32::from(a[i]), LMOTS_CHAIN_LEN);
+                let w = phase6(carry, &z);
+                st.write([w[0], w[1], w[2], w[3]]);
+                carry = w[4];
+            }
+            st.write([carry]);
+        })
+    }
+
+    /// Leaf `H(I || u32str(2^h + q) || u16str(D_LEAF) || K)` (54 bytes, one compression).
+    #[inline(always)]
+    pub fn lms_leaf(id: &[u64; 2], q: u32, k: &Felt) -> Felt {
+        lms_hash54(id, header_word((1u32 << AUTH_DEPTH) + q, D_LEAF), k)
+    }
+
+    /// Interior node `H(I || u32str(r) || u16str(D_INTR) || left || right)` (86 bytes).
+    #[inline(always)]
+    pub fn lms_interior(id: &[u64; 2], r: u32, left: &Felt, right: &Felt) -> Felt {
+        lms_hash86(id, header_word(r, D_INTR), left, right)
+    }
+
+    /// Root reached from `leaf` (index `q`) through `auth_siblings`.
+    pub fn lms_root_from_leaf(id: &[u64; 2], q: u32, leaf: &Felt, auth_siblings: &[Felt; AUTH_DEPTH]) -> Felt {
+        let mut node_num: u32 = (1u32 << AUTH_DEPTH) + q;
+        let mut tmp = *leaf;
+        for sibling in auth_siblings {
+            tmp = if node_num & 1 == 1 {
+                lms_interior(id, node_num / 2, sibling, &tmp)
+            } else {
+                lms_interior(id, node_num / 2, &tmp, sibling)
+            };
+            node_num /= 2;
+        }
+        tmp
+    }
+
+    /// LMS signature verification (RFC 8554 Algorithms 4b and 6a) of the
+    /// 32-byte message `sighash` under `auth_root`, restricted to signatures
+    /// whose verifier chain work equals `LMOTS_TARGET_SUM`. `auth_sig` is
+    /// `C || y[0..p]`; `auth_pub_seed` carries the identifier as `I || 0^16`.
+    pub fn lms_verify(
         sighash: &Felt,
         auth_root: &Felt,
-        pub_seed: &Felt,
+        auth_pub_seed: &Felt,
         key_idx: u64,
-        wots_sig: &[Felt; WOTS_CHAINS],
+        auth_sig: &[Felt; AUTH_SIG_FELTS],
         auth_siblings: &[Felt; AUTH_DEPTH],
     ) -> Result<(), TzelError> {
         if key_idx >= (1u64 << AUTH_DEPTH) {
-            return Err(TzelError::XmssKeyIndexOutOfRange);
+            return Err(TzelError::AuthKeyIndexOutOfRange);
         }
-        let key_idx_u32 = key_idx as u32;
-        let digits = sighash_to_wots_digits(sighash);
-
-        let mut nodes = [ZERO; WOTS_CHAINS];
-        for j in 0..WOTS_CHAINS {
-            let mut cur = wots_sig[j];
-            let mut step = u32::from(digits[j]);
-            while step < WOTS_W - 1 {
-                cur = xmss_chain_step(&cur, pub_seed, key_idx_u32, j as u32, step);
-                step += 1;
-            }
-            nodes[j] = cur;
+        let id = lms_id(auth_pub_seed)?;
+        let q = key_idx as u32;
+        let digits = lmots_digits(&id, q, &auth_sig[0], sighash);
+        if lmots_verifier_steps(&digits) != LMOTS_TARGET_SUM {
+            return Err(TzelError::LmotsTargetSumMismatch);
         }
-
-        let mut current = xmss_ltree(&nodes, pub_seed, key_idx_u32);
-        let mut idx = key_idx_u32;
-        for (lvl, sibling) in auth_siblings.iter().enumerate() {
-            let node_idx = idx >> 1;
-            if idx & 1 == 1 {
-                current = xmss_node_hash(
-                    pub_seed,
-                    TAG_XMSS_TREE,
-                    0,
-                    lvl as u32,
-                    node_idx,
-                    sibling,
-                    &current,
-                );
-            } else {
-                current = xmss_node_hash(
-                    pub_seed,
-                    TAG_XMSS_TREE,
-                    0,
-                    lvl as u32,
-                    node_idx,
-                    &current,
-                    sibling,
-                );
-            }
-            idx >>= 1;
-        }
-        if &current != auth_root {
-            return Err(TzelError::XmssAuthRootMismatch);
+        let y: &[Felt; LMOTS_P] = auth_sig[1..].try_into().expect("p chain values");
+        let leaf = lms_leaf(&id, q, &lmots_public_key_hash(&id, q, y, &digits));
+        if &lms_root_from_leaf(&id, q, &leaf, auth_siblings) != auth_root {
+            return Err(TzelError::AuthRootMismatch);
         }
         Ok(())
     }
@@ -471,7 +543,7 @@ pub mod exact {
         pub rseed: Felt,
         pub blind: Felt,
         pub auth_idx: u64,
-        pub wots_sig: [Felt; WOTS_CHAINS],
+        pub auth_sig: [Felt; AUTH_SIG_FELTS],
         pub auth_siblings: [Felt; AUTH_DEPTH],
         pub producer_auth_root: Felt,
         pub producer_auth_pub_seed: Felt,
@@ -537,12 +609,12 @@ pub mod exact {
             sighash = sighash_fold(&sighash, &self.memo_ct_hash);
             sighash = sighash_fold(&sighash, &self.producer_memo_ct_hash);
 
-            xmss_verify(
+            lms_verify(
                 &sighash,
                 &self.auth_root,
                 &self.auth_pub_seed,
                 self.auth_idx,
-                &self.wots_sig,
+                &self.auth_sig,
                 &self.auth_siblings,
             )?;
 
@@ -577,7 +649,7 @@ pub mod exact {
         pub asset: Felt,
         pub cm_siblings: [Felt; TREE_DEPTH],
         pub auth_siblings: [Felt; AUTH_DEPTH],
-        pub wots_sig: [Felt; WOTS_CHAINS],
+        pub auth_sig: [Felt; AUTH_SIG_FELTS],
     }
 
     // SAFETY: `repr(C)` of `u64` words throughout with no padding.
@@ -599,12 +671,12 @@ pub mod exact {
             let cm = commit(&self.d_j, self.v, &self.asset, &rcm, &otag);
 
             merkle_verify(&cm, root, &self.cm_siblings, self.cm_path_idx)?;
-            xmss_verify(
+            lms_verify(
                 sighash,
                 &self.auth_root,
                 &self.auth_pub_seed,
                 self.auth_idx,
-                &self.wots_sig,
+                &self.auth_sig,
                 &self.auth_siblings,
             )?;
 
@@ -746,10 +818,7 @@ pub mod exact {
     unsafe impl Words for UnshieldChangeSlot {}
 
     impl UnshieldChangeSlot {
-        pub fn commitment_or_zero(
-            &self,
-            primary_non_tez_asset: &Felt,
-        ) -> Result<(Felt, u128, u128), TzelError> {
+        pub fn commitment_or_zero(&self, primary_non_tez_asset: &Felt) -> Result<(Felt, u128, u128), TzelError> {
             if self.asset != ASSET_TEZ && &self.asset != primary_non_tez_asset {
                 return Err(TzelError::BadAsset);
             }
@@ -818,10 +887,8 @@ pub mod exact {
                 return Err(TzelError::BadAsset);
             }
 
-            let (cm_change_1, tez_c1, pri_c1) =
-                self.change_1.commitment_or_zero(&self.primary_non_tez_asset)?;
-            let (cm_change_2, tez_c2, pri_c2) =
-                self.change_2.commitment_or_zero(&self.primary_non_tez_asset)?;
+            let (cm_change_1, tez_c1, pri_c1) = self.change_1.commitment_or_zero(&self.primary_non_tez_asset)?;
+            let (cm_change_2, tez_c2, pri_c2) = self.change_2.commitment_or_zero(&self.primary_non_tez_asset)?;
             let (tez_fee, _) = self.fee_note.verify(&self.primary_non_tez_asset)?;
 
             let mut sighash = sighash_fold(&u64_to_felt(0x02), &self.auth_domain);
