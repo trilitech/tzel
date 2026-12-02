@@ -32,6 +32,11 @@ coq    = [
 # 180 acceptance). Impl.Lmots mirrors LmotsChainTemplate::chain and
 # lmots_digits / lmots_verifier_steps; Impl.Lms mirrors
 # lmots_public_key_hash, lms_leaf, lms_root_from_leaf and lms_verify.
-# Program-hash version bumps (0x01 -> 0x02) and the XMSS->LMS error
-# variants are not modeled.
-sha256 = "00b6180c87e76bd1a8302017c2f90d94ce5a01154a021ac62ca9fe23426ec92e"
+# Program-hash version bumps (0x01 -> 0x02 -> 0x03) and the XMSS->LMS
+# error variants are not modeled.
+# Constant-flow rewrite (v3): chains visit every step and hash from their
+# digit on, Merkle / LMS path ordering and asset routing use masks
+# (ct_order, ct_route, asset_class) instead of branches. The computed
+# values are unchanged, so the functional [Impl] mirrors still match; only
+# the executed instruction mix (proof shape) differs.
+sha256 = "50fe42c577fd2d58db05fc841e6e02bdb4f8d5b2967f46cc5b74dd96830f9be7"

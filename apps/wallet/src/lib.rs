@@ -406,7 +406,7 @@ impl AuthBdsState {
         }
 
         self.next_index += 1;
-        for _ in 0..(treehash_levels / 2) {
+        for _ in 0..treehash_levels.div_ceil(2) {
             let mut best_idx = None;
             let mut best_height = u8::MAX;
             let mut best_start = u32::MAX;
@@ -754,6 +754,18 @@ impl WalletFile {
                 .push(self.derive_address_state(j, next_ots_index)?);
         }
         for addr in &self.addresses {
+            // Signing reads `bds.next_index`; a recorded index that disagrees
+            // means the file was edited or partially restored, and the floor
+            // check may have passed on the wrong one. Refuse rather than
+            // risk reusing a one-time key.
+            if let Some(&recorded) = self.ots_key_indices.get(&addr.index) {
+                if recorded != addr.bds.next_index {
+                    return Err(format!(
+                        "wallet is inconsistent: address {} LMS state is at key {} but ots_key_indices records {}",
+                        addr.index, addr.bds.next_index, recorded
+                    ));
+                }
+            }
             self.ots_key_indices.insert(addr.index, addr.bds.next_index);
         }
         Ok(())
@@ -1345,14 +1357,15 @@ fn note_nullifier(note: &Note) -> F {
 }
 
 #[derive(Debug)]
+/// Exclusive OS advisory lock (`flock`) on `<wallet>.lock`, held for as long
+/// as this value lives. The kernel drops it when the process exits however it
+/// exits, so there is no stale lock to recover, and no check-then-unlink
+/// window in which two processes could both take it (and then sign with the
+/// same one-time key index). The file itself is never removed: unlinking a
+/// locked file lets a waiter lock the orphaned inode while a newcomer locks a
+/// fresh one.
 struct WalletLock {
-    path: PathBuf,
-}
-
-impl Drop for WalletLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+    _file: std::fs::File,
 }
 
 fn wallet_lock_path(path: &str) -> PathBuf {
@@ -1372,8 +1385,7 @@ fn wallet_yield_path(path: &str) -> PathBuf {
 }
 
 /// True iff the cooperative-yield sentinel at `path` was written by a
-/// daemon process that no longer exists. Mirrors the existing
-/// `is_stale_wallet_lock` discipline: a daemon that crashed after
+/// daemon process that no longer exists. A daemon that crashed after
 /// `touch <wallet>.yield` but before `rm` would otherwise leave a
 /// permanent sentinel — every subsequent sync would yield at its
 /// first checkpoint and never make progress.
@@ -1388,7 +1400,7 @@ fn wallet_yield_path(path: &str) -> PathBuf {
 /// live ones.
 ///
 /// On non-unix targets we cannot probe `/proc`, so we always say
-/// "live" — same conservative posture as `is_stale_wallet_lock`.
+/// "live".
 #[cfg(unix)]
 fn is_stale_yield_sentinel(path: &Path) -> bool {
     let content = match std::fs::read_to_string(path) {
@@ -1407,53 +1419,32 @@ fn is_stale_yield_sentinel(_path: &Path) -> bool {
     false
 }
 
-#[cfg(unix)]
-fn is_stale_wallet_lock(path: &Path) -> Result<bool, String> {
-    let pid_text = std::fs::read_to_string(path).map_err(|e| format!("read lock file: {}", e))?;
-    let pid = pid_text
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| "lock file contains invalid pid".to_string())?;
-    Ok(!PathBuf::from(format!("/proc/{}", pid)).exists())
-}
-
-#[cfg(not(unix))]
-fn is_stale_wallet_lock(_path: &Path) -> Result<bool, String> {
-    Ok(false)
-}
-
 fn acquire_wallet_lock(path: &str) -> Result<WalletLock, String> {
-    fn try_acquire(lock_path: &Path, allow_stale_recovery: bool) -> Result<WalletLock, String> {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut file) => {
-                writeln!(file, "{}", std::process::id())
-                    .map_err(|e| format!("write lock file: {}", e))?;
-                file.sync_all()
-                    .map_err(|e| format!("fsync lock file: {}", e))?;
-                Ok(WalletLock {
-                    path: lock_path.to_path_buf(),
-                })
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if allow_stale_recovery && is_stale_wallet_lock(lock_path).unwrap_or(false) {
-                    std::fs::remove_file(lock_path)
-                        .map_err(|e| format!("remove stale lock: {}", e))?;
-                    return try_acquire(lock_path, false);
-                }
-                Err(format!(
-                    "wallet is locked by another process: {}",
-                    lock_path.display()
-                ))
-            }
-            Err(e) => Err(format!("create lock file: {}", e)),
+    let lock_path = wallet_lock_path(path);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open lock file: {}", e))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(format!(
+                "wallet is locked by another process: {}",
+                lock_path.display()
+            ));
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(format!("lock wallet {}: {}", lock_path.display(), e));
         }
     }
-
-    try_acquire(&wallet_lock_path(path), true)
+    // The holder's PID, for diagnostics only: the lock is the flock, not the contents.
+    file.set_len(0)
+        .and_then(|()| writeln!(file, "{}", std::process::id()))
+        .map_err(|e| format!("write lock file: {}", e))?;
+    Ok(WalletLock { _file: file })
 }
 
 fn load_wallet(path: &str) -> Result<WalletFile, String> {
@@ -1526,18 +1517,16 @@ fn save_wallet_auth_floor(path: &str, floor: &WalletAuthFloor) -> Result<(), Str
     sync_parent_dir(&floor_path)
 }
 
+/// The next LM-OTS key index the wallet would sign with for `addr_index`: the
+/// materialized address's BDS state when there is one (that is what
+/// `reserve_next_auth` uses), else the index the address will be derived at.
 fn current_wallet_ots_floor(wallet: &WalletFile, addr_index: u32) -> u32 {
     wallet
-        .ots_key_indices
-        .get(&addr_index)
-        .copied()
-        .or_else(|| {
-            wallet
-                .addresses
-                .iter()
-                .find(|addr| addr.index == addr_index)
-                .map(|addr| addr.bds.next_index)
-        })
+        .addresses
+        .iter()
+        .find(|addr| addr.index == addr_index)
+        .map(|addr| addr.bds.next_index)
+        .or_else(|| wallet.ots_key_indices.get(&addr_index).copied())
         .unwrap_or(0)
 }
 
@@ -7787,6 +7776,47 @@ mod tests {
     }
 
     #[test]
+    fn test_load_wallet_rejects_stale_bds_state_behind_recorded_key_index() {
+        // A partially restored wallet whose ots_key_indices was carried forward
+        // (so it matches the floor) while the address's BDS state is stale: the
+        // signer would reuse the stale key, so the load must fail.
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+
+        let original = test_wallet(1);
+        save_wallet(wallet_path_str, &original).expect("save original wallet");
+        let stale_json = std::fs::read_to_string(&wallet_path).unwrap();
+
+        let mut advanced = load_wallet(wallet_path_str).expect("reload wallet");
+        let _ = advanced.reserve_next_auth(0).expect("advance auth state");
+        let advanced_next = advanced.addresses[0].bds.next_index;
+        save_wallet(wallet_path_str, &advanced).expect("save advanced wallet");
+
+        let mut tampered: serde_json::Value = serde_json::from_str(&stale_json).unwrap();
+        tampered["ots_key_indices"] = serde_json::json!({ "0": advanced_next });
+        std::fs::write(&wallet_path, serde_json::to_string(&tampered).unwrap()).unwrap();
+
+        let err = match load_wallet(wallet_path_str) {
+            Ok(_) => panic!("stale BDS state must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("stale backup"), "unexpected error: {}", err);
+
+        // Without the floor sidecar, the mismatch itself is still refused.
+        std::fs::remove_file(wallet_auth_floor_path(wallet_path_str)).unwrap();
+        let err = match load_wallet(wallet_path_str) {
+            Ok(_) => panic!("inconsistent key index must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("wallet is inconsistent"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
     fn test_load_address_rejects_invalid_json() {
         let dir = tempfile::tempdir().unwrap();
         let address_path = dir.path().join("address.json");
@@ -7822,32 +7852,69 @@ mod tests {
     }
 
     #[test]
-    fn test_wallet_lock_recovers_stale_lock() {
+    fn test_wallet_lock_ignores_leftover_lock_file() {
+        // A lock file left by a crashed process (old PID-file format or not)
+        // holds no flock, so it never blocks the next holder.
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
-        let lock_path = wallet_lock_path(wallet_path.to_str().unwrap());
+        let wallet_path_str = wallet_path.to_str().unwrap();
+        let lock_path = wallet_lock_path(wallet_path_str);
 
-        std::fs::write(&lock_path, "999999\n").expect("write stale lock");
-        let guard = acquire_wallet_lock(wallet_path.to_str().unwrap())
-            .expect("stale lock should be recovered");
-        assert!(lock_path.exists(), "live lock file should exist while held");
-        drop(guard);
-        assert!(
-            !lock_path.exists(),
-            "lock file should be removed when guard drops"
-        );
+        for leftover in ["999999\n", "not-a-pid\n", ""] {
+            std::fs::write(&lock_path, leftover).expect("write leftover lock");
+            let guard =
+                acquire_wallet_lock(wallet_path_str).expect("leftover lock file must not block");
+            assert_eq!(
+                std::fs::read_to_string(&lock_path).unwrap(),
+                format!("{}\n", std::process::id())
+            );
+            drop(guard);
+        }
     }
 
     #[test]
-    fn test_wallet_lock_invalid_pid_is_not_recovered() {
+    fn test_wallet_lock_is_released_on_drop_and_reacquirable() {
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
-        let lock_path = wallet_lock_path(wallet_path.to_str().unwrap());
+        let wallet_path_str = wallet_path.to_str().unwrap();
 
-        std::fs::write(&lock_path, "not-a-pid\n").expect("write invalid lock");
-        let err = acquire_wallet_lock(wallet_path.to_str().unwrap()).unwrap_err();
-        assert!(err.contains("wallet is locked by another process"));
-        assert!(lock_path.exists(), "invalid lock should remain in place");
+        let guard = acquire_wallet_lock(wallet_path_str).expect("first lock");
+        drop(guard);
+        let _guard = acquire_wallet_lock(wallet_path_str).expect("lock must be free after drop");
+        assert!(acquire_wallet_lock(wallet_path_str).is_err());
+    }
+
+    #[test]
+    fn test_wallet_lock_admits_one_holder_under_contention() {
+        // Many threads race for the lock, each through its own open file
+        // description: exactly one may hold it at any time.
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap().to_string();
+        let holders = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_holders = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let path = wallet_path_str.clone();
+                let holders = holders.clone();
+                let max_holders = max_holders.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        if let Ok(guard) = acquire_wallet_lock(&path) {
+                            let now = holders.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            max_holders.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::yield_now();
+                            holders.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            drop(guard);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(max_holders.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -8060,6 +8127,63 @@ mod tests {
             state
                 .advance(&ask_j, &pub_seed)
                 .expect("advance should succeed");
+        }
+    }
+
+    #[test]
+    fn test_auth_bds_exhausts_small_trees_with_odd_and_even_treehash_levels() {
+        // BDS with depth - k odd (as for the production depth 15, k 2) used
+        // to starve the top treehash instance and fail at key 2^(depth-1) - 1.
+        let acc = derive_account(&felt_tag(b"wallet-bds-exhaust"));
+        let ask_j = derive_ask(&acc.ask_base, 0);
+        let pub_seed = derive_auth_pub_seed(&ask_j);
+        for (depth, k) in [(5usize, 2usize), (6, 2), (7, 2), (7, 3)] {
+            let (mut state, _) =
+                AuthBdsState::from_index_with_params(&ask_j, &pub_seed, 0, depth, k)
+                    .expect("small-depth BDS state should build");
+            for key_idx in 0u32..(1u32 << depth) {
+                let (_, reference_path) =
+                    small_reference_root_and_path(&ask_j, &pub_seed, depth, key_idx);
+                assert_eq!(
+                    state.current_path(),
+                    reference_path.as_slice(),
+                    "BDS path differs at key {} (depth {}, k {})",
+                    key_idx,
+                    depth,
+                    k
+                );
+                state.advance(&ask_j, &pub_seed).unwrap_or_else(|e| {
+                    panic!(
+                        "advance at key {} (depth {}, k {}): {}",
+                        key_idx, depth, k, e
+                    )
+                });
+            }
+            assert_eq!(state.next_index, 1u32 << depth);
+        }
+    }
+
+    #[test]
+    #[ignore = "walks all 2^15 production keys; run with --release"]
+    fn test_auth_bds_exhausts_production_tree() {
+        let acc = derive_account(&felt_tag(b"wallet-bds-exhaust-prod"));
+        let ask_j = derive_ask(&acc.ask_base, 0);
+        let pub_seed = derive_auth_pub_seed(&ask_j);
+        let (mut state, root) = allow_full_auth_rebuild(|| {
+            AuthBdsState::from_index_with_params(&ask_j, &pub_seed, 0, AUTH_DEPTH, AUTH_BDS_K)
+        })
+        .expect("production BDS state should build");
+        for key_idx in 0u32..(1u32 << AUTH_DEPTH) {
+            let leaf = auth_leaf_hash_with_pub_seed(&ask_j, &pub_seed, key_idx);
+            assert_eq!(
+                recompute_auth_root_from_path(leaf, key_idx, &pub_seed, state.current_path()),
+                root,
+                "BDS path must verify for key {}",
+                key_idx
+            );
+            state
+                .advance(&ask_j, &pub_seed)
+                .unwrap_or_else(|e| panic!("advance at key {}: {}", key_idx, e));
         }
     }
 
@@ -15196,11 +15320,9 @@ mod network_profile_tests {
     /// `touch <wallet>.yield` but before `rm` would otherwise leave
     /// a permanent sentinel. Every subsequent sync would see it,
     /// exit at the first checkpoint, make K commits of progress,
-    /// then exit again — wedged forever, identical to the
-    /// stale-WalletLock failure mode the existing
-    /// `is_stale_wallet_lock` recovery solves. Mirror the same
-    /// discipline: the daemon writes its PID into the sentinel; the
-    /// CLI checks `/proc/<pid>` and unlinks if dead.
+    /// then exit again — wedged forever. The daemon writes its PID
+    /// into the sentinel; the CLI checks `/proc/<pid>` and unlinks
+    /// if dead.
     ///
     /// This test pre-creates the sentinel containing a guaranteed-dead
     /// PID (1 = init, never the daemon; in a sandbox it's PID 1 of the

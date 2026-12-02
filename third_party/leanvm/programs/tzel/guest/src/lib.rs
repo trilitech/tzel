@@ -22,7 +22,7 @@ pub const PROGRAM_HASH_SHIELD: Felt = [
     0x545A_454C_5F53_4844,
     0x4C45_414E_564D_5F31,
     0x0000_0000_0000_0001,
-    0x0200_0000_0000_0000,
+    0x0300_0000_0000_0000,
 ];
 
 /// Canonical leanVM program hash committed for TzEL `Transfer` (`OpTag::ExactTransfer`).
@@ -30,7 +30,7 @@ pub const PROGRAM_HASH_TRANSFER: Felt = [
     0x545A_454C_5F58_4652,
     0x4C45_414E_564D_5F31,
     0x0000_0000_0000_0002,
-    0x0200_0000_0000_0000,
+    0x0300_0000_0000_0000,
 ];
 
 /// Canonical leanVM program hash committed for TzEL `Unshield` (`OpTag::ExactUnshield`).
@@ -38,7 +38,7 @@ pub const PROGRAM_HASH_UNSHIELD: Felt = [
     0x545A_454C_5F55_4E53,
     0x4C45_414E_564D_5F31,
     0x0000_0000_0000_0003,
-    0x0200_0000_0000_0000,
+    0x0300_0000_0000_0000,
 ];
 
 /// Maximum number of inputs in a TzEL JoinSplit (`Transfer` or `Unshield`).
@@ -403,38 +403,60 @@ pub mod exact {
         /// `tmp = H(I || u32str(q) || u16str(i) || u8str(j) || tmp)`.
         #[inline(always)]
         pub fn chain(&mut self, q: u32, i: u16, x: &Felt, from: u32, to: u32) -> Felt {
-            let qi = header_word(q, u64::from(i));
             let mut tmp = *x;
             let mut j = from;
             while j < to {
-                self.0.set(
-                    2,
-                    [
-                        qi | (u64::from(j) << 48) | (tmp[0] << 56),
-                        (tmp[0] >> 8) | (tmp[1] << 56),
-                        (tmp[1] >> 8) | (tmp[2] << 56),
-                        (tmp[2] >> 8) | (tmp[3] << 56),
-                        tmp[3] >> 8,
-                    ],
-                );
-                tmp = self.0.digest_prefix::<55>();
+                tmp = self.step(q, i, j, &tmp);
                 j += 1;
             }
             tmp
+        }
+
+        /// One chain step `H(I || u32str(q) || u16str(i) || u8str(j) || tmp)`.
+        #[inline(always)]
+        pub fn step(&mut self, q: u32, i: u16, j: u32, tmp: &Felt) -> Felt {
+            let qi = header_word(q, u64::from(i));
+            self.0.set(
+                2,
+                [
+                    qi | (u64::from(j) << 48) | (tmp[0] << 56),
+                    (tmp[0] >> 8) | (tmp[1] << 56),
+                    (tmp[1] >> 8) | (tmp[2] << 56),
+                    (tmp[2] >> 8) | (tmp[3] << 56),
+                    tmp[3] >> 8,
+                ],
+            );
+            self.0.digest_prefix::<55>()
         }
     }
 
     /// `K = H(I || u32str(q) || u16str(D_PBLC) || z[0] || ... || z[p-1])` with
     /// `z[i] = chain_i(x[i], a[i] .. 2^w - 1)` (verification) or `chain_i(x[i], 0 .. 2^w - 1)`
     /// (key generation, all `a[i] = 0`).
+    ///
+    /// The instructions executed depend only on the total step count (fixed
+    /// at `LMOTS_TARGET_SUM` for verification), never on how the private
+    /// digits are distributed.
     pub fn lmots_public_key_hash(id: &[u64; 2], q: u32, x: &[Felt; LMOTS_P], a: &[u8; LMOTS_P]) -> Felt {
+        // Every chain visits all `2^w - 1` steps and hashes on those at or
+        // past its digit: `p * (2^w - 1)` visits, of which exactly
+        // `sum (2^w - 1 - a_i)` hash, both totals fixed. `opaque` keeps the
+        // compiler from unrolling the visits into per-step copies of
+        // different cost, or threading one visit's comparison into the next:
+        // either would make a chain's cost depend on its digit.
         let mut tpl = LmotsChainTemplate::new(id);
         leanvm_guest::hash_prefix_with::<{ 22 + 32 * LMOTS_P }>(|st| {
             st.write([id[0], id[1]]);
             let mut carry = header_word(q, D_PBLC);
             for i in 0..LMOTS_P {
-                let z = tpl.chain(q, i as u16, &x[i], u32::from(a[i]), LMOTS_CHAIN_LEN);
-                let w = phase6(carry, &z);
+                let ai = u64::from(a[i]);
+                let mut tmp = x[i];
+                for j in 0..opaque(u64::from(LMOTS_CHAIN_LEN)) {
+                    if opaque(ai) <= j {
+                        tmp = tpl.step(q, i as u16, j as u32, &tmp);
+                    }
+                }
+                let w = phase6(carry, &tmp);
                 st.write([w[0], w[1], w[2], w[3]]);
                 carry = w[4];
             }
@@ -459,11 +481,8 @@ pub mod exact {
         let mut node_num: u32 = (1u32 << AUTH_DEPTH) + q;
         let mut tmp = *leaf;
         for sibling in auth_siblings {
-            tmp = if node_num & 1 == 1 {
-                lms_interior(id, node_num / 2, sibling, &tmp)
-            } else {
-                lms_interior(id, node_num / 2, &tmp, sibling)
-            };
+            let (left, right) = ct_order(u64::from(node_num & 1), &tmp, sibling);
+            tmp = lms_interior(id, node_num / 2, &left, &right);
             node_num /= 2;
         }
         tmp
@@ -498,6 +517,55 @@ pub mod exact {
         Ok(())
     }
 
+    // ------------------------------------------------------------------
+    // Constant-flow helpers. Table heights are public in a ZK proof, so the
+    // instructions a successful run executes must not depend on private
+    // witness values: these replace data-dependent branches and
+    // early-exit comparisons on private data.
+    // ------------------------------------------------------------------
+
+    /// `x`, hidden from the optimizer: no fact about it carries from one use to the next.
+    #[inline(always)]
+    pub fn opaque(mut x: u64) -> u64 {
+        // SAFETY: an empty instruction sequence; it only launders the value through a register.
+        unsafe { core::arch::asm!("/* {0} */", inout(reg) x, options(nomem, nostack, preserves_flags)) };
+        x
+    }
+
+    /// `1` if `a == b`, else `0`, without an early exit.
+    #[inline(always)]
+    pub fn ct_eq(a: &Felt, b: &Felt) -> u64 {
+        let d = (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]);
+        1 ^ ((d | d.wrapping_neg()) >> 63)
+    }
+
+    /// `(a, b)` if `bit == 0`, `(b, a)` if `bit == 1`.
+    #[inline(always)]
+    pub fn ct_order(bit: u64, a: &Felt, b: &Felt) -> (Felt, Felt) {
+        let mask = bit.wrapping_neg();
+        let left: Felt = core::array::from_fn(|k| a[k] ^ ((a[k] ^ b[k]) & mask));
+        let right: Felt = core::array::from_fn(|k| a[k] ^ b[k] ^ left[k]);
+        (left, right)
+    }
+
+    /// `1` for `ASSET_TEZ`, `0` for `primary_non_tez_asset`; any other asset is rejected.
+    #[inline(always)]
+    pub fn asset_class(asset: &Felt, primary_non_tez_asset: &Felt) -> Result<u64, TzelError> {
+        // `opaque` keeps the compiler from skipping the second comparison once the first matches.
+        let is_tez = opaque(ct_eq(asset, &ASSET_TEZ));
+        if (is_tez | ct_eq(asset, primary_non_tez_asset)) == 0 {
+            return Err(TzelError::BadAsset);
+        }
+        Ok(is_tez)
+    }
+
+    /// `(v, 0)` for a tez note, `(0, v)` for a primary-asset note.
+    #[inline(always)]
+    pub fn ct_route(is_tez: u64, v: u64) -> (u128, u128) {
+        let mask = is_tez.wrapping_neg();
+        (u128::from(v & mask), u128::from(v & !mask))
+    }
+
     pub fn merkle_verify(
         leaf: &Felt,
         root: &Felt,
@@ -510,11 +578,8 @@ pub mod exact {
         let mut current = *leaf;
         let mut idx = path_indices;
         for sibling in siblings {
-            if idx & 1 == 1 {
-                current = hash2_merkle(sibling, &current);
-            } else {
-                current = hash2_merkle(&current, sibling);
-            }
+            let (left, right) = ct_order(idx & 1, &current, sibling);
+            current = hash2_merkle(&left, &right);
             idx >>= 1;
         }
         if &current != root {
@@ -662,9 +727,7 @@ pub mod exact {
             sighash: &Felt,
             primary_non_tez_asset: &Felt,
         ) -> Result<(u128, u128), TzelError> {
-            if self.asset != ASSET_TEZ && &self.asset != primary_non_tez_asset {
-                return Err(TzelError::BadAsset);
-            }
+            let is_tez = asset_class(&self.asset, primary_non_tez_asset)?;
             let nk_tag = derive_nk_tag(&self.nk_spend);
             let otag = owner_tag(&self.auth_root, &self.auth_pub_seed, &nk_tag);
             let rcm = derive_rcm(&self.rseed);
@@ -683,11 +746,7 @@ pub mod exact {
             if nullifier(&self.nk_spend, &cm, self.cm_path_idx) != self.nf {
                 return Err(TzelError::BadNullifier);
             }
-            if self.asset == ASSET_TEZ {
-                Ok((u128::from(self.v), 0))
-            } else {
-                Ok((0, u128::from(self.v)))
-            }
+            Ok(ct_route(is_tez, self.v))
         }
     }
 
@@ -711,19 +770,13 @@ pub mod exact {
 
     impl OutputNoteWitness {
         pub fn verify(&self, primary_non_tez_asset: &Felt) -> Result<(u128, u128), TzelError> {
-            if self.asset != ASSET_TEZ && &self.asset != primary_non_tez_asset {
-                return Err(TzelError::BadAsset);
-            }
+            let is_tez = asset_class(&self.asset, primary_non_tez_asset)?;
             let rcm = derive_rcm(&self.rseed);
             let otag = owner_tag(&self.auth_root, &self.auth_pub_seed, &self.nk_tag);
             if commit(&self.d_j, self.v, &self.asset, &rcm, &otag) != self.cm {
                 return Err(TzelError::BadCommitment);
             }
-            if self.asset == ASSET_TEZ {
-                Ok((u128::from(self.v), 0))
-            } else {
-                Ok((0, u128::from(self.v)))
-            }
+            Ok(ct_route(is_tez, self.v))
         }
     }
 
@@ -819,18 +872,13 @@ pub mod exact {
 
     impl UnshieldChangeSlot {
         pub fn commitment_or_zero(&self, primary_non_tez_asset: &Felt) -> Result<(Felt, u128, u128), TzelError> {
-            if self.asset != ASSET_TEZ && &self.asset != primary_non_tez_asset {
-                return Err(TzelError::BadAsset);
-            }
+            let is_tez = asset_class(&self.asset, primary_non_tez_asset)?;
             if self.has_change != 0 {
                 let rcm = derive_rcm(&self.rseed);
                 let otag = owner_tag(&self.auth_root, &self.auth_pub_seed, &self.nk_tag);
                 let cm = commit(&self.d_j, self.v, &self.asset, &rcm, &otag);
-                if self.asset == ASSET_TEZ {
-                    Ok((cm, u128::from(self.v), 0))
-                } else {
-                    Ok((cm, 0, u128::from(self.v)))
-                }
+                let (tez, primary) = ct_route(is_tez, self.v);
+                Ok((cm, tez, primary))
             } else {
                 if self.v != 0
                     || self.memo_ct_hash != ZERO

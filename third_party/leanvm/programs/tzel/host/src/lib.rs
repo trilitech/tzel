@@ -349,6 +349,29 @@ pub fn build_exact_shield_with_auth_idx(asset_new: Felt, auth_idx: u32) -> (Shie
 /// Build a valid TzEL-Exact `Transfer (N -> 4)` witness.
 /// When `mixed_fa2` is true (`n_inputs >= 2`), input 0 is FA2 (`FA2_ASSET_FELT`) and remaining inputs are `ASSET_TEZ`.
 pub fn build_exact_transfer(n_inputs: usize, mixed_fa2: bool) -> (TransferHeader, Vec<InputNoteWitness>, Run) {
+    build_exact_transfer_salted(n_inputs, mixed_fa2, 0)
+}
+
+/// Commitment-tree position of the 8-leaf subtree holding a salted witness's inputs
+/// (`0` for salt `0`): varies every private path bit above the subtree.
+fn salted_subtree_pos(salt: u64) -> u64 {
+    salt.wrapping_mul(0x9E37_79B9_7F4A_7C15) & ((1u64 << EXACT_TREE_DEPTH) - 1) & !7
+}
+
+/// Auth-key seed and LMS leaf index for input `i` of a salted witness.
+fn salted_key(seed_base: u64, idx_base: u64, i: usize, salt: u64) -> ExactAuthKey {
+    let idx = (idx_base + i as u64 + salt.wrapping_mul(4099)) % (1 << EXACT_AUTH_DEPTH);
+    ExactAuthKey::generate(seed_base + i as u64 + salt * 1000, idx as u32)
+}
+
+/// `build_exact_transfer` with every private witness value but the asset mix
+/// (auth keys, LMS leaf indices, signature digits, commitment-tree position)
+/// derived from `salt`; the public shape is unchanged.
+pub fn build_exact_transfer_salted(
+    n_inputs: usize,
+    mixed_fa2: bool,
+    salt: u64,
+) -> (TransferHeader, Vec<InputNoteWitness>, Run) {
     assert!((1..=tzel_guest::MAX_INPUTS).contains(&n_inputs));
     let auth_domain = exact::hash1(&[0xD00D_0002, 0, 0, 0]);
     let fee: u64 = 100_000;
@@ -368,7 +391,7 @@ pub fn build_exact_transfer(n_inputs: usize, mixed_fa2: bool) -> (TransferHeader
     // Even simpler: a small subtree at top 3 levels (depth 45..48) so all `n_inputs <= 7` share one exact `root`!
     let mut leaf_cms = Vec::with_capacity(n_inputs);
     for i in 0..n_inputs {
-        let key = ExactAuthKey::generate(200 + i as u64, (10 + i) as u32);
+        let key = salted_key(200, 10, i, salt);
         let nk_spend = exact::hash1(&[0x5000 + i as u64, 0, 0, 0]);
         let nk_tag = exact::derive_nk_tag(&nk_spend);
         let d_j = exact::hash1(&[0x6000 + i as u64, 0, 0, 0]);
@@ -405,10 +428,11 @@ pub fn build_exact_transfer(n_inputs: usize, mixed_fa2: bool) -> (TransferHeader
         cur_level = next;
     }
     let subtree_root = cur_level[0];
-    let (root, upper_siblings) = exact_merkle_path(&subtree_root, 0, 999);
+    let subtree_pos = salted_subtree_pos(salt);
+    let (root, upper_siblings) = exact_merkle_path(&subtree_root, subtree_pos, 999);
 
     for (i, (key, nk_spend, d_j, v, rseed, asset, cm)) in leaf_cms.into_iter().enumerate() {
-        let cm_path_idx = i as u64;
+        let cm_path_idx = subtree_pos | i as u64;
         let nf = exact::nullifier(&nk_spend, &cm, cm_path_idx);
         let cm_siblings: [Felt; EXACT_TREE_DEPTH] = std::array::from_fn(|lvl| {
             if lvl < 3 {
@@ -535,6 +559,16 @@ pub fn build_exact_transfer(n_inputs: usize, mixed_fa2: bool) -> (TransferHeader
 
 /// Build a valid TzEL-Exact `Unshield` witness.
 pub fn build_exact_unshield(n_inputs: usize, mixed_fa2: bool) -> (UnshieldHeader, Vec<InputNoteWitness>, Run) {
+    build_exact_unshield_salted(n_inputs, mixed_fa2, 0)
+}
+
+/// `build_exact_unshield` with its private witness values derived from `salt`
+/// (see `build_exact_transfer_salted`); the public shape is unchanged.
+pub fn build_exact_unshield_salted(
+    n_inputs: usize,
+    mixed_fa2: bool,
+    salt: u64,
+) -> (UnshieldHeader, Vec<InputNoteWitness>, Run) {
     assert!((1..=tzel_guest::MAX_INPUTS).contains(&n_inputs));
     let auth_domain = exact::hash1(&[0xD00D_0003, 0, 0, 0]);
     let fee: u64 = 100_000;
@@ -549,7 +583,7 @@ pub fn build_exact_unshield(n_inputs: usize, mixed_fa2: bool) -> (UnshieldHeader
     let mut leaf_cms = Vec::with_capacity(n_inputs);
 
     for i in 0..n_inputs {
-        let key = ExactAuthKey::generate(300 + i as u64, (20 + i) as u32);
+        let key = salted_key(300, 20, i, salt);
         let nk_spend = exact::hash1(&[0x9100 + i as u64, 0, 0, 0]);
         let nk_tag = exact::derive_nk_tag(&nk_spend);
         let d_j = exact::hash1(&[0x9200 + i as u64, 0, 0, 0]);
@@ -585,10 +619,11 @@ pub fn build_exact_unshield(n_inputs: usize, mixed_fa2: bool) -> (UnshieldHeader
         cur_level = next;
     }
     let subtree_root = cur_level[0];
-    let (root, upper_siblings) = exact_merkle_path(&subtree_root, 0, 1234);
+    let subtree_pos = salted_subtree_pos(salt);
+    let (root, upper_siblings) = exact_merkle_path(&subtree_root, subtree_pos, 1234);
 
     for (i, (key, nk_spend, d_j, v, rseed, asset, cm)) in leaf_cms.into_iter().enumerate() {
-        let cm_path_idx = i as u64;
+        let cm_path_idx = subtree_pos | i as u64;
         let nf = exact::nullifier(&nk_spend, &cm, cm_path_idx);
         let cm_siblings: [Felt; EXACT_TREE_DEPTH] = std::array::from_fn(|lvl| {
             if lvl < 3 {
@@ -1370,41 +1405,68 @@ mod tests {
         assert!(err.contains("unshield declared length mismatch"), "{err}");
     }
 
+    /// Table heights are public in a ZK proof, so the rows a run fills must
+    /// depend only on the public shape. Compares the raw per-table row
+    /// counts, before padding to a power of two: a count that varies with
+    /// private data would leak whenever it straddles a boundary.
     #[test]
     fn zk_table_heights_are_independent_of_private_witness_values() {
         let program = Program::from_elf(ELF).expect("valid tzel.elf");
+        let base = |advice: &[u64]| program.measure(advice).unwrap().base_counts;
 
-        // Shield: tez vs FA2 asset routing, plus varying private LMS leaf index bit patterns
-        let (_, shield_tez) = build_exact_shield(ASSET_TEZ);
-        let (_, shield_fa2) = build_exact_shield(FA2_ASSET_FELT);
-        let m_shield_tez = program.measure(&shield_tez.advice).unwrap();
-        let m_shield_fa2 = program.measure(&shield_fa2.advice).unwrap();
-        assert_eq!(
-            m_shield_tez.counts, m_shield_fa2.counts,
-            "Shield table counts must not leak private witness values"
-        );
-        assert_eq!(m_shield_tez.proven_rows, m_shield_fa2.proven_rows);
-        for auth_idx in [0u32, 341, 682, 1023] {
-            let (_, shield_idx) = build_exact_shield_with_auth_idx(ASSET_TEZ, auth_idx);
-            let m_idx = program.measure(&shield_idx.advice).unwrap();
+        // Shield: LMS leaf index and signature digits (the asset is public, and still costs the same).
+        let shield = base(&build_exact_shield(ASSET_TEZ).1.advice);
+        assert_eq!(shield, base(&build_exact_shield(FA2_ASSET_FELT).1.advice));
+        for auth_idx in [0u32, 341, 682, 1023, 32_767] {
             assert_eq!(
-                m_shield_tez.counts, m_idx.counts,
-                "Shield table counts must not leak private auth_idx ({auth_idx})"
+                shield,
+                base(&build_exact_shield_with_auth_idx(ASSET_TEZ, auth_idx).1.advice),
+                "Shield row counts must not leak private auth_idx ({auth_idx})"
             );
-            assert_eq!(m_shield_tez.proven_rows, m_idx.proven_rows);
         }
 
-        // Transfer (fixed public shape n_inputs = 2): single-asset tez vs mixed FA2+tez
-        // (exercises both branches of the 2-accumulator asset router and different output values/assets).
-        let (_, _, xfer_tez) = build_exact_transfer(2, false);
-        let (_, _, xfer_mixed) = build_exact_transfer(2, true);
-        let m_xfer_tez = program.measure(&xfer_tez.advice).unwrap();
-        let m_xfer_mixed = program.measure(&xfer_mixed.advice).unwrap();
-        assert_eq!(
-            m_xfer_tez.counts, m_xfer_mixed.counts,
-            "Transfer table counts for fixed n_inputs must not leak private witness values/asset routing"
-        );
-        assert_eq!(m_xfer_tez.proven_rows, m_xfer_mixed.proven_rows);
+        for n in 1..=tzel_guest::MAX_INPUTS {
+            // Transfer: keys, digits, tree positions and the (private) asset mix.
+            let transfer = base(&build_exact_transfer(n, false).2.advice);
+            for mixed in [false, true].into_iter().filter(|&m| !m || n >= 2) {
+                for salt in 0..3 {
+                    assert_eq!(
+                        transfer,
+                        base(&build_exact_transfer_salted(n, mixed, salt).2.advice),
+                        "Transfer n={n} row counts must not leak private witness values (mixed={mixed}, salt={salt})"
+                    );
+                }
+            }
+            // Unshield: keys, digits and tree positions (its asset mix is public through asset_pub).
+            for mixed in [false, true].into_iter().filter(|&m| !m || n >= 2) {
+                let unshield = base(&build_exact_unshield(n, mixed).2.advice);
+                for salt in 1..3 {
+                    assert_eq!(
+                        unshield,
+                        base(&build_exact_unshield_salted(n, mixed, salt).2.advice),
+                        "Unshield n={n} row counts must not leak private witness values (mixed={mixed}, salt={salt})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constant_flow_helpers_match_their_branching_definitions() {
+        let a: Felt = [1, 2, 3, 4];
+        let b: Felt = [1, 2, 3, 5];
+        assert_eq!(exact::ct_eq(&a, &a), 1);
+        assert_eq!(exact::ct_eq(&a, &b), 0);
+        assert_eq!(exact::ct_eq(&ZERO, &[0, 0, 0, 1 << 63]), 0);
+        assert_eq!(exact::ct_order(0, &a, &b), (a, b));
+        assert_eq!(exact::ct_order(1, &a, &b), (b, a));
+        assert_eq!(exact::ct_route(1, 7), (7, 0));
+        assert_eq!(exact::ct_route(0, 7), (0, 7));
+        assert_eq!(exact::asset_class(&ASSET_TEZ, &FA2_ASSET_FELT), Ok(1));
+        assert_eq!(exact::asset_class(&FA2_ASSET_FELT, &FA2_ASSET_FELT), Ok(0));
+        assert_eq!(exact::asset_class(&ASSET_TEZ, &ASSET_TEZ), Ok(1));
+        assert_eq!(exact::asset_class(&a, &FA2_ASSET_FELT), Err(TzelError::BadAsset));
+        assert_eq!(exact::opaque(42), 42);
     }
 
     #[test]
@@ -1423,7 +1485,7 @@ mod tests {
                 0x545A_454C_5F53_4844,
                 0x4C45_414E_564D_5F31,
                 0x0000_0000_0000_0001,
-                0x0200_0000_0000_0000,
+                0x0300_0000_0000_0000,
             ]
         );
         assert_eq!(
@@ -1432,7 +1494,7 @@ mod tests {
                 0x545A_454C_5F58_4652,
                 0x4C45_414E_564D_5F31,
                 0x0000_0000_0000_0002,
-                0x0200_0000_0000_0000,
+                0x0300_0000_0000_0000,
             ]
         );
         assert_eq!(
@@ -1441,16 +1503,16 @@ mod tests {
                 0x545A_454C_5F55_4E53,
                 0x4C45_414E_564D_5F31,
                 0x0000_0000_0000_0003,
-                0x0200_0000_0000_0000,
+                0x0300_0000_0000_0000,
             ]
         );
         assert_eq!(
             pv.digest(),
             [
-                8757218004370638500,
-                12954494200868134716,
-                11621738858732308499,
-                1563800864408903300
+                956102139661364428,
+                2956994512464054857,
+                17997672187209832490,
+                16537417714845031717
             ],
             "tzel.elf changed! If this guest change is intentional, bump PROGRAM_HASH_{{SHIELD,TRANSFER,UNSHIELD}} version tags (and tzel_core::ProgramHashes::leanvm()) and update this pinned ELF digest."
         );
@@ -1483,10 +1545,10 @@ mod tests {
         assert_eq!(
             guest_pv.digest(),
             [
-                5414120834706500786,
-                7649394693849813077,
-                15722306103071634645,
-                13156210615441886540,
+                11741274164345102891,
+                18314878245143633606,
+                17972434732717196720,
+                13069437807523939545,
             ],
             "third_party/leanvm/programs/tzel/guest sources changed! Regenerate tzel.elf, bump PROGRAM_HASH_{{SHIELD,TRANSFER,UNSHIELD}} version tags (and tzel_core::ProgramHashes::leanvm()), and update both pinned digests."
         );

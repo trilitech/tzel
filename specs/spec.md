@@ -278,8 +278,8 @@ separate resource price from the burned rollup fee above.
 9. LMS signature verification under the recipient's auth tree: the circuit recovers the LM-OTS public key hash from the signature, computes the leaf, and verifies its inclusion in `auth_root`. The signed message is the shield sighash:
    ```
    sighash = fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee,
-                  cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash,
-                  asset_new, asset_producer)
+                  asset_new, asset_producer,
+                  cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash)
    ```
    `asset_new` is the recipient note's asset; `asset_producer` is always `ASSET_TEZ` (asserted in-circuit).
 
@@ -432,7 +432,7 @@ For each output note, the contract MUST verify `H(posted_note_calldata) == memo_
 
 Bridge deposits for shielding MUST be addressed to the canonical recipient string `deposit:<hex(pubkey_hash)>` where `pubkey_hash = H_pubkey(auth_domain, auth_root, auth_pub_seed, blind)`. Each accepted L1 ticket credits a **per-pool aggregated balance keyed by `(asset_id, pubkey_hash)`**, where `asset_id` is determined by the ticketer KT1 that emitted the L1 ticket (`ASSET_TEZ` for the tez bridge ticketer; `derive_asset_id(KT1)` for an FA2 bridge ticketer). Multiple tickets from the same ticketer to the same recipient string aggregate (top-ups); dust attackers depositing to a victim's pool simply add to the victim's balance.
 
-The shield proof verifies an in-circuit LMS signature under the recipient's auth tree — the same signature scheme used by transfer and unshield. The signed message is the full shield sighash `fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new, asset_producer)`, so the prover cannot redirect funds, change values, swap recipients, OR change the asset — only the wallet that holds the corresponding signing key in the auth tree can produce a valid shield.
+The shield proof verifies an in-circuit LMS signature under the recipient's auth tree — the same signature scheme used by transfer and unshield. The signed message is the full shield sighash `fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee, asset_new, asset_producer, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash)`, so the prover cannot redirect funds, change values, swap recipients, OR change the asset — only the wallet that holds the corresponding signing key in the auth tree can produce a valid shield.
 
 `ShieldReq` carries `(asset_id, pubkey_hash)` selecting the deposit pool plus the user-chosen `(v, fee, producer_fee, cm_recipient, cm_producer)` quintuple. The kernel MUST verify that the proof is valid, the pinned public outputs match the request fields (including `asset_new`), `asset_new` is in the registered-asset set, and the deposit pool(s) are sufficiently funded as described in the Shield section above (one pool for tez shields; both the FA2 pool and the tez pool at the same `pubkey_hash` for FA2 shields). On success the relevant pool(s) are debited; entries reaching zero are removed.
 
@@ -768,7 +768,7 @@ This scheme is robust against the dust-bricking attack that motivated the origin
 
 #### Shield Authorization (in-circuit LMS sig)
 
-A shield proof verifies an in-circuit LMS signature under the recipient's auth tree, mirroring the structure used by transfer and unshield. The signature signs `fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new, asset_producer)`, so it binds the entire request payload including the chosen asset. A delegated prover with the witness still cannot redirect funds, change values, swap recipients, or change the asset because they don't have access to the wallet's LMS signing material.
+A shield proof verifies an in-circuit LMS signature under the recipient's auth tree, mirroring the structure used by transfer and unshield. The signature signs `fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee, asset_new, asset_producer, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash)`, so it binds the entire request payload including the chosen asset. A delegated prover with the witness still cannot redirect funds, change values, swap recipients, or change the asset because they don't have access to the wallet's LMS signing material.
 
 This makes the wallet **not stateless**: each shield consumes one LM-OTS key index from the recipient's auth tree (the same index management used for transfer and unshield).
 
