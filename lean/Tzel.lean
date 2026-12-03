@@ -9,3 +9,8 @@ import Tzel.Spec.Transfer
 import Tzel.Spec.Unshield
 import Tzel.Spec.Shield
 import Tzel.Spec.Separation
+import Tzel.Impl.Blake2s
+import Tzel.Impl.Hashes
+import Tzel.Impl.Merkle
+import Tzel.Impl.Lmots
+import Tzel.Impl.Lms

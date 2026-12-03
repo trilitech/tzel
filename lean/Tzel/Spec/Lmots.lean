@@ -142,6 +142,22 @@ theorem cksmDigitsRfc_eq (s : Nat) (h : s < 4 ^ lmots_cksm_digits) :
   norm_num
   refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> omega
 
+/-- RFC 8554 §3.1.3 `coef(S, i, w) = (2^w - 1) AND (byte(S, floor(i * w / 8)) >>
+(8 - (w * (i % (8 / w)) + w)))` for `w = 2` and the 128 message digits of a
+32-byte string `S` (spec.md: "Digits are the RFC's coef(Q || Cksm(Q), i, 2)"). -/
+def coefRfc (S : List UInt8) : List Nat :=
+  (List.range lmots_msg_digits).map fun i =>
+    (2 ^ 2 - 1) &&& ((S.getD (i * 2 / 8) 0).toNat >>> (8 - (2 * (i % (8 / 2)) + 2)))
+
+theorem coefRfc_length (S : List UInt8) : (coefRfc S).length = lmots_msg_digits := by
+  simp [coefRfc]
+
+theorem coefRfc_range (S : List UInt8) : ∀ d ∈ coefRfc S, d ≤ 3 := by
+  intro d hd
+  simp only [coefRfc, List.mem_map] at hd
+  obtain ⟨_, _, rfl⟩ := hd
+  exact Nat.and_le_left
+
 /-- `Q || Cksm(Q)` digits from the message digits `coef(Q)`. -/
 def lmotsDigitsOf (coef : F → List Nat) (Q : F) : List Nat :=
   let m := coef Q
