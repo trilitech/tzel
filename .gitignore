@@ -2,8 +2,6 @@ target/
 .codex
 .codex/
 ocaml/_build/
-# Extracted Rocq sources copied into the dune driver dir by
-# coq/Extracted/build.sh; the canonical copy lives in coq/Impl/.
 alice.json
 bob.json
 mutants.out*/
