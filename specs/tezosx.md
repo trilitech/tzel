@@ -35,10 +35,11 @@ proof alone.
   notes and detection data are unchanged.
 - **No signature.** The proof is the authorization, and fees come out of
   shielded value.
-- **Carriage.** Proofs travel on the DAL. The blueprint transaction carries
-  the public outputs, note data and a reference (slot, page range, payload
-  hash) to a DAL payload that the kernel has imported. Many private operations
-  then fit in one blueprint, unlike an inline ~450 KiB ZK proof.
+- **Carriage.** Proofs and encrypted notes travel on the DAL (a note is
+  ~33 KB with FrodoKEM). The blueprint transaction carries only the public
+  outputs and a reference (slot, page range, payload hash) to a DAL payload
+  that the kernel has imported, about 600 bytes. Many private operations
+  then fit in one blueprint.
 - **Prevalidation.** The sequencer verifies proofs before putting them in a
   blueprint. An operation that fails at apply time (for example two operations
   spending the same nullifier) is dropped as invalid with no state change, as
@@ -240,4 +241,8 @@ proof alone.
 | Code home | All upstream in the Tezos X tree |
 | Wallet access | `tzel_*` RPC namespace on the node |
 | Standalone rollup | Retired, no migration |
+| Note carriage | Notes only in the DAL payload, never inline in the blueprint |
+| Forced-inclusion root | Checked when the delayed message is first processed; the root is then pinned until the operation is consumed |
+| Token unshield recipient | Must be in the token's own runtime (FA2 → `tezos:`, ERC-20 → `ethereum:`) |
+| Tez unshield to an alias | Rejected as invalid (dropped with no state change) |
 | Proof verification | WASM verifier as reference; native substitution in node fast paths; one proof per kernel run; no protocol change |
