@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*", "sdk", "programs/tzel/host"]
+members = ["crates/*", "sdk", "programs/tzel/host", "programs/tzel/statement"]
 exclude = ["programs/tzel/guest"]
 resolver = "3"
 

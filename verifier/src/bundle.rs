@@ -19,7 +19,7 @@ pub const MAX_DECOMPRESSED_PROOF_BYTES: usize = 2 * 1024 * 1024;
 fn leanvm_program() -> &'static leanvm::Program {
     static PROGRAM: std::sync::OnceLock<leanvm::Program> = std::sync::OnceLock::new();
     PROGRAM.get_or_init(|| {
-        leanvm::Program::from_elf(tzel_host::ELF).expect("compiled-in tzel.elf must be valid")
+        leanvm::Program::from_elf(tzel_statement::ELF).expect("compiled-in tzel.elf must be valid")
     })
 }
 
@@ -44,12 +44,12 @@ impl ProofBundle {
     }
 
     fn verify_leanvm(&self, raw_leanvm_proof: &[u8]) -> Result<()> {
-        let preimage_felts: Vec<tzel_host::Felt> = self
+        let preimage_felts: Vec<tzel_statement::Felt> = self
             .output_preimage
             .iter()
-            .map(tzel_host::felt_from_bytes_le)
+            .map(tzel_statement::felt_from_bytes_le)
             .collect();
-        let expected_output = tzel_host::validate_and_digest_preimage(&preimage_felts)
+        let expected_output = tzel_statement::validate_and_digest_preimage(&preimage_felts)
             .map_err(|e| anyhow!("circuit verification FAILED: {e}"))?;
         let proof = leanvm::Proof::from_bytes(raw_leanvm_proof)
             .map_err(|e| anyhow!("deserialize leanVM proof: {e}"))?;

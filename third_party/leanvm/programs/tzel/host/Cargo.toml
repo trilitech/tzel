@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 tzel-guest = { path = "../guest" }
+tzel-statement = { path = "../statement" }
 leanvm_guest.workspace = true
 leanvm.workspace = true
 

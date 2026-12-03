@@ -13,8 +13,10 @@ hex = "0.4"
 leanvm = { path = "../third_party/leanvm/crates/leanvm_core" }
 serde = { version = "1", features = ["derive"] }
 tzel-core = { path = "../core" }
-tzel-host = { path = "../third_party/leanvm/programs/tzel/host" }
+tzel-statement = { path = "../third_party/leanvm/programs/tzel/statement" }
 zstd = "0.13"
 
 [dev-dependencies]
+# Witness builders for tests only: the guest code must not reach verifier builds (wasm32).
+tzel-host = { path = "../third_party/leanvm/programs/tzel/host" }
 serde_json = "1"

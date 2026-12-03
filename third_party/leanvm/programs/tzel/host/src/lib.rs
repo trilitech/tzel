@@ -1,7 +1,7 @@
 //! Host witness builders, keygen, signing, and test suite for TzEL Multiasset circuits on `leanVM`.
 
 pub use leanvm_guest::Run;
-use leanvm_guest::{PublicValues, as_words_unchecked};
+use leanvm_guest::as_words_unchecked;
 pub use tzel_guest::{
     ASSET_TEZ, Felt, OpTag, PROGRAM_HASH_SHIELD, PROGRAM_HASH_TRANSFER, PROGRAM_HASH_UNSHIELD, ZERO,
     exact::{
@@ -12,32 +12,10 @@ pub use tzel_guest::{
     u64_to_felt,
 };
 
-/// Convert a `Felt` (`[u64; 4]` LE) to a 32-byte little-endian array (`tzel_core::F`).
-pub fn felt_to_bytes_le(f: &Felt) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (i, w) in f.iter().enumerate() {
-        out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
-/// Convert a 32-byte little-endian array (`tzel_core::F`) to a `Felt` (`[u64; 4]` LE).
-pub fn felt_from_bytes_le(b: &[u8; 32]) -> Felt {
-    std::array::from_fn(|i| u64::from_le_bytes(b[i * 8..(i + 1) * 8].try_into().unwrap()))
-}
-
-/// Wrap raw circuit public outputs in the 4-element single-task bootloader header
-/// expected by `tzel_core::parse_single_task_output_preimage` and `transition_public_outputs`.
-pub fn wrap_bootloader_output_preimage(program_hash: Felt, public_outputs: &[Felt]) -> Vec<Felt> {
-    let k = public_outputs.len();
-    let mut out = Vec::with_capacity(4 + k);
-    out.push(u64_to_felt(1));
-    out.push(u64_to_felt((3 + k) as u64));
-    out.push(program_hash);
-    out.push(u64_to_felt(k as u64));
-    out.extend_from_slice(public_outputs);
-    out
-}
+pub use tzel_statement::{
+    ELF, felt_from_bytes_le, felt_to_bytes_le, public_digest_for_preimage, validate_and_digest_preimage,
+    wrap_bootloader_output_preimage,
+};
 
 /// Assemble the flat public output sequence for a `Transfer` transaction:
 /// `[auth_domain, root, nf_1..nf_n, fee, cm_1..cm_4, memo_ct_hash_1..memo_ct_hash_4]`.
@@ -84,54 +62,6 @@ pub fn unshield_public_outputs(
     pub_outputs
 }
 
-/// Validate the 4-element bootloader header and compute the `leanVM` `PublicValues` digest
-/// for a full `output_preimage` slice (`[1, 3 + k, program_hash, k, public_outputs...]`).
-pub fn validate_and_digest_preimage(output_preimage: &[Felt]) -> Result<[u64; 4], String> {
-    if output_preimage.len() < 5 {
-        return Err("output_preimage too short".into());
-    }
-    let k = output_preimage.len() - 4;
-    if output_preimage[0] != u64_to_felt(1) {
-        return Err("invalid bootloader task count in output_preimage".into());
-    }
-    if output_preimage[1] != u64_to_felt((3 + k) as u64) {
-        return Err("invalid bootloader task output size in output_preimage".into());
-    }
-    if output_preimage[3] != u64_to_felt(k as u64) {
-        return Err("invalid public output array length in output_preimage".into());
-    }
-    let prog = output_preimage[2];
-    let pub_outs = &output_preimage[4..];
-    let is_u64_felt = |f: &Felt| f[1] == 0 && f[2] == 0 && f[3] == 0;
-    let valid_prog = if prog == PROGRAM_HASH_SHIELD {
-        k == 10 && is_u64_felt(&pub_outs[2]) && is_u64_felt(&pub_outs[3]) && is_u64_felt(&pub_outs[4])
-    } else if prog == PROGRAM_HASH_TRANSFER {
-        (12..=16).contains(&k) && is_u64_felt(&pub_outs[k - 9])
-    } else if prog == PROGRAM_HASH_UNSHIELD {
-        (13..=17).contains(&k)
-            && is_u64_felt(&pub_outs[k - 10])
-            && pub_outs[k - 10][0] > 0
-            && is_u64_felt(&pub_outs[k - 8])
-    } else {
-        false
-    };
-    if !valid_prog {
-        return Err("unknown or mismatched leanVM program hash in output_preimage".into());
-    }
-    let mut public = PublicValues::new();
-    for felt in output_preimage {
-        public.commit(felt);
-    }
-    Ok(public.digest())
-}
-
-/// Compute the `leanVM` `PublicValues` digest for an `output_preimage` slice of `Felt`s.
-pub fn public_digest_for_preimage(output_preimage: &[Felt]) -> [u64; 4] {
-    validate_and_digest_preimage(output_preimage).expect("valid output_preimage")
-}
-
-/// Embedded RV64IM guest ELF (`../tzel.elf`).
-pub const ELF: &[u8] = include_bytes!("../../tzel.elf");
 
 /// Example non-tez FA2 asset tag (`asset_id != ASSET_TEZ`).
 pub const FA2_ASSET_FELT: Felt = [0xFA20_0001_CAFE_BABE, 0x1234_5678_9ABC_DEF0, 0x1111_2222, 0x0123];
@@ -1305,6 +1235,7 @@ pub fn parse_cairo_unshield_args(args: &[String]) -> Result<(Vec<Felt>, Run), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use leanvm_guest::PublicValues;
     use leanvm::{Machine, Program, Proof, Prover, Randomness, Rate, Trap};
     use tzel_guest::TzelError;
 
@@ -1467,6 +1398,17 @@ mod tests {
         assert_eq!(exact::asset_class(&ASSET_TEZ, &ASSET_TEZ), Ok(1));
         assert_eq!(exact::asset_class(&a, &FA2_ASSET_FELT), Err(TzelError::BadAsset));
         assert_eq!(exact::opaque(42), 42);
+    }
+
+    #[test]
+    fn statement_constants_match_the_guest() {
+        // `tzel-statement` duplicates these so verifiers never compile the guest crate.
+        assert_eq!(tzel_statement::PROGRAM_HASH_SHIELD, tzel_guest::PROGRAM_HASH_SHIELD);
+        assert_eq!(tzel_statement::PROGRAM_HASH_TRANSFER, tzel_guest::PROGRAM_HASH_TRANSFER);
+        assert_eq!(tzel_statement::PROGRAM_HASH_UNSHIELD, tzel_guest::PROGRAM_HASH_UNSHIELD);
+        for v in [0, 1, 13, u64::MAX] {
+            assert_eq!(tzel_statement::u64_to_felt(v), tzel_guest::u64_to_felt(v));
+        }
     }
 
     #[test]

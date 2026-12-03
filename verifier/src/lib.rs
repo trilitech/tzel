@@ -153,9 +153,9 @@ fn stringify_bundle_verify_error(e: anyhow::Error) -> String {
 
 pub fn leanvm_program_hashes() -> ProgramHashes {
     ProgramHashes {
-        shield: tzel_host::felt_to_bytes_le(&tzel_host::PROGRAM_HASH_SHIELD),
-        transfer: tzel_host::felt_to_bytes_le(&tzel_host::PROGRAM_HASH_TRANSFER),
-        unshield: tzel_host::felt_to_bytes_le(&tzel_host::PROGRAM_HASH_UNSHIELD),
+        shield: tzel_statement::felt_to_bytes_le(&tzel_statement::PROGRAM_HASH_SHIELD),
+        transfer: tzel_statement::felt_to_bytes_le(&tzel_statement::PROGRAM_HASH_TRANSFER),
+        unshield: tzel_statement::felt_to_bytes_le(&tzel_statement::PROGRAM_HASH_UNSHIELD),
     }
 }
 

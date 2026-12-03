@@ -9,6 +9,7 @@ members = [
   "services/tzel",
   "tezos/rollup-kernel",
   "third_party/leanvm/programs/tzel/host",
+  "third_party/leanvm/programs/tzel/statement",
   "verifier",
 ]
 exclude = [
