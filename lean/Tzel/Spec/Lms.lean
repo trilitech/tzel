@@ -13,7 +13,7 @@ BLAKE2s-256, as instantiated by TzEL (spec.md §"Auth Key Tree"):
 * a signature is `C` followed by `y_0 .. y_132` (134 values);
 * verifiers additionally require the chain work `Σ (3 - a_i)` to be 180.
 
-Ported from `coq/Spec/Lms.v`.  Headline results:
+Ported from the former Rocq model (`coq/Spec/Lms.v`, since removed).  Headline results:
 * `lms_completeness` — honestly generated signatures verify;
 * `lms_verify_unique_leaf`, `lms_soundness_reduces_to_lmots` — two signatures
   verifying at the same index against the same root recover the same leaf and

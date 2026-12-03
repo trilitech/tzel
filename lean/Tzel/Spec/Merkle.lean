@@ -14,7 +14,7 @@ Two variants:
 Key results: path composition (`merkleRoot_append`), binding under collision
 resistance (`merkle_binding`, `auth_binding`), the integer-loop walks and their
 bit decompositions (`authWalk_bits`, `natToBits_leaf_node`), and the range
-check (`idx_zero_iff_in_range`).  Ported from `coq/Spec/Merkle.v`.
+check (`idx_zero_iff_in_range`).  Ported from the former Rocq model (`coq/Spec/Merkle.v`, since removed).
 -/
 
 namespace Tzel.Spec

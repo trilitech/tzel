@@ -6,7 +6,7 @@ import Tzel.Spec.Hashes
 Source: RFC 8554 §4 (LM-OTS) as instantiated by TzEL (spec.md §"Auth Key
 Tree"): `n = 32`, `w = 2`, `p = 133` chains of length 3, checksum shift
 `ls = 6`, `H` = BLAKE2s-256.  Transcribes the RFC algorithms; does not look at
-the guest.  Ported from `coq/Spec/Lmots.v`.
+the guest.  Ported from the former Rocq model (`coq/Spec/Lmots.v`, since removed).
 
 * chain step `F I q i j tmp` (= `H(I || u32str(q) || u16str(i) || u8str(j) || tmp)`),
   its iteration `iter`, and the chain lemmas (`iter_succ`, `iter_compose`,

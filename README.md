@@ -163,6 +163,8 @@ cairo/                  Cairo circuits and executable build
 ocaml/                  Independent OCaml implementation
   protocol/             Pure protocol modules
   services/             Ledger/prover service modules
+lean/                   Lean 4 formal model of the circuits (spec, guest
+                        mirror, soundness proofs, differential test)
 ```
 
 ## Running benchmarks

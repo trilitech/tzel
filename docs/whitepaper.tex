@@ -687,13 +687,13 @@ via a 2-accumulator value-balance scheme described next.
 
 The protocol specification expresses value conservation per asset:
 for every \(\alpha\), \(sum_{in}(\alpha) = sum_{out}(\alpha) + (fee\)
-if \(\alpha = tez\)). The Coq development under \texttt{coq/Spec/}
-defines the corresponding \(\Phi\) predicates for shield, transfer,
-and unshield (each binding the per-asset balance and the
-producer-fee tez pin) — these are intentionally aspirational specs
-at the present stage of the project; the Cairo \(\to\) Coq
-refinement theorem connecting the executable Relation to \(\Phi\)
-is future work, as documented in \texttt{coq/STATUS.md}.
+if \(\alpha = tez\)). The Lean 4 development under \texttt{lean/}
+states the corresponding safety predicates for shield, transfer, and
+unshield (\texttt{lean/Tzel/Spec/}, each binding the per-asset balance
+and the producer-fee tez pin) and proves that whenever the leanVM guest
+circuit accepts, they hold (\texttt{lean/Tzel/Impl/}); in particular the
+two-accumulator check below implies conservation for every asset. See
+\texttt{lean/README.md}.
 Cairo cannot iterate over felts, so the circuit
 implements this via a stronger constraint: the witness supplies one
 primary non-tez asset \(A\) per transaction, and every input/output
