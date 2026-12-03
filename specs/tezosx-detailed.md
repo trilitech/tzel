@@ -397,7 +397,7 @@ feeds the base-fee backlog (`gas_price.rs:21-41`).
    standalone kernel). A shield has no nullifier, so this marker is the
    only thing that stops a replay while the pool is still funded.
 4. Append `cm_new` and `cm_producer`, then record the root (§3.4).
-5. `supply[TEZ] -= fee`. Burn: `Sink::TzelFee` (§8).
+5. `supply[TEZ] -= fee`. Burn: move `fee` out of `EvmHolder::TzelPool` to a new `Sink::TzelFee` (§8): burned value really leaves the system.
 
 **Transfer:**
 
@@ -611,14 +611,17 @@ handle. Writing directly to the keyspace while a frame is open is a bug.
 - **Today.** `state_hash.rs:1-45` hashes `/evm/eth_accounts` and
   `/tez/tez_accounts` together with a `blueprint_hash` that commits EVM,
   delayed and Michelson transaction hashes.
-- **Proposal:**
+- **Decided (2026-12-03):**
   - `tzel_state_root = keccak256(h_keyspace(/tzel/state) || blueprint_hash)`,
     stored at `/tzel/world_state/state_root` and exposed by
     `tzel_getStateRoot`;
   - add `tzel_ops_commitment = keccak256(concat(tx_hash of applied TzEL ops))`
     to `blueprint_hash` (`state_hash.rs:63-84`). This changes the formula
-    for the EVM and Tez roots too.
-- Staging is excluded by construction. See Q6.
+    for the EVM and Tez roots too, once, and keeps the invariant that two
+    different blueprints never share a root on any runtime;
+  - TzEL transaction hashes are **not** pushed into `valid_txs`, so they
+    never appear in the EVM transactions root or EVM tooling.
+- Staging is excluded by construction.
 
 ---
 
@@ -697,9 +700,13 @@ semantics are unchanged.
   `runtime_gateway.rs:564`).
 - **Effect.** `pool[(TEZ, pkh)] += amount`; `supply[TEZ] += amount`;
   `Deposit` event.
-- **Accounting.** The caller side debits or burns as for any NAC value.
-  TzEL is the receiving ledger: record `Source::TzelDeposit` in the token
-  accounting (§8, `tezosx-token/src/token.rs:24-44`).
+- **Accounting (decided, 2026-12-03).** Shielded tez is held by one
+  reserved holder, `EvmHolder::TzelPool`, a durable balance outside the
+  account map, like `EvmHolder::DaFees` (`tezosx-token/src/token.rs:15-23`).
+  A deposit is an ordinary move into it; from Michelson it takes the same
+  cross-ledger leg as any Michelson-to-EVM NAC value. Total supply never
+  changes, so the existing conservation checks cover TzEL, and
+  `balance(TzelPool) == supply[TEZ]` becomes a kernel invariant.
 
 **`POST /vault/deposit`:**
 
@@ -937,7 +944,8 @@ recipient_id = H(UTF8(recipient))                ; core::hash (BLAKE2s-256, 251-
      but becomes one before inclusion makes the operation invalid, with the
      same harmless outcome.
    - Lookup gas is part of `TZEL_GAS_PAYOUT`.
-2. **Michelson** (`tezos:`):
+2. **Michelson** (`tezos:`): debit `EvmHolder::TzelPool` with the same
+   cross-ledger leg as an EVM-to-Michelson NAC transfer, then credit:
    - implicit account: `allocate`, then `add_balance(account, tez_accounts,
      v_pub)` (`tezos_execution/src/account_storage.rs:128-139`), as
      `tezlink_deposit` does (`bridge.rs:634-656`);
@@ -945,7 +953,7 @@ recipient_id = H(UTF8(recipient))                ; core::hash (BLAKE2s-256, 251-
      (`account_storage.rs:182`, **(inferred: the trait method exists for
      originated accounts)**), with **no** script execution.
 3. **EVM** (`ethereum:`):
-   `Token::transfer_wei(ledger, Giver::Mint(Source::TzelUnshield),
+   `Token::transfer_wei(ledger, Giver::Holder(EvmHolder::TzelPool),
    Receiver::Holder(EvmHolder::Account(addr)), Wei(v_pub × 10^12))`
    (`tezosx-token/src/token.rs:108-160`). The ledger is the block scope's
    `EvmLedger` (`revm/src/storage/block_scope.rs:181`). No call frame, no
@@ -1010,12 +1018,12 @@ listed below.
 | `kernel/src/chains.rs:559-645` | `apply_transaction` arms: `Tzel(tx)` and `Ethereum(TransactionContent::TzelDelayed)`; `CracId::new(2, index)` (`tezosx-journal/src/tezosx_journal.rs:33-46`; update the doc comment "0 = Tezos, 1 = Ethereum") |
 | `kernel/src/block.rs:226-268` | Stage payloads; new `BlueprintValidity` variant (`blueprint_storage.rs`) |
 | `kernel/src/block_in_progress.rs:48-200`, `:397`, `:502-600` | `tzel_receipts`, `tzel_staged` (RLP, which changes the BIP encoding); register the gas; store `/tzel/world_state/current_receipts`; `tzel_state_root` |
-| `kernel/src/state_hash.rs:63-84` | `tzel_ops_commitment` (Q6) |
+| `kernel/src/state_hash.rs:63-84` | `blueprint_hash` gains `tzel_ops_commitment`; new `tzel_state_root` (§4.5) |
 | `kernel/src/evm_node_entrypoint.rs` | New `populate_tzel_payload` (pattern at `:83-104`) |
 | `kernel/src/migration.rs` | Activation: initialize `/tzel/state` and predeploy the vaults |
 | `runtime/src/runtime_keyspaces.rs:76-120`, `:813-860`, `:869-960` | `/tzel/state`, `/tzel/world_state` names and fields; `/tzel/staging` loader |
 | `tezosx-journal/src/tezosx_journal.rs:18-21`, `:263-314`, `:365-408` | `TzelJournal` (§4.4) |
-| `tezosx-token/src/token.rs:24-44` | `Source::TzelUnshield`, `Source::TzelDeposit`? and `Sink::TzelFee`, `Sink::TzelDeposit`. **Q8:** how TzEL appears in two-ledger accounting. |
+| `tezosx-token/src/token.rs:15-44` | `EvmHolder::TzelPool` (durable balance, like `DaFees`) and `Sink::TzelFee`. No new `Source`: TzEL never mints. |
 | `kernel/src/apply.rs:1137-1140` | `RuntimeExecutionInfo::Tzel(TzelExecutionInfo)` |
 | New crate `tezosx-tzel-runtime/` | Depends on `tzel-core` (hash, felts, frontier) and `tzel-verifier`. Workspace `Cargo.toml`. wasm32 build: the guest is kept out of verifier builds since `8330012` (this repo), so tezosx.md §6 risk 5 is resolved; re-verify in the kernel workspace. |
 
@@ -1254,10 +1262,16 @@ token assets. They should be formally reviewed and immutable.
   bites when the rollup lags a long way. `TZEL_MAX_DAL_AGE` keeps a margin.
 - **Forced path.** The payload is copied at stage one. The user must post
   the delayed message within the validity lag.
-- **Archival.** Payloads are not kept after apply. The proof is not needed
-  to replay state: it is verified once, and observers replay through the
-  rollup. The notes remain in receipts and the node index. Re-verifying
-  history needs a DAL archive (Q10).
+- **Delivery to observers (decided, 2026-12-03).** The sequencer ships
+  each payload alongside the blueprint that references it in its blueprint
+  feed. Observer nodes check it against `payload_hash` and stage it before
+  applying the block. If it is missing, they fetch it from a DAL node
+  within the validity lag. The rollup node imports it from the DAL as the
+  kernel does today.
+- **Archival.** Nodes do not keep payloads after apply by default; an
+  archive mode keeps them (~0.5 MB per private operation). The notes remain
+  in receipts and the node index. Re-executing old blocks from scratch
+  needs an archive node or a DAL archive.
 
 ### 10.7 Determinism and divergence
 
@@ -1286,16 +1300,16 @@ token assets. They should be formally reviewed and immutable.
 | Q3 | **Root window.** Decided: forced operations are checked against the window at enqueue time and pin their root (§3.4, §10.2). `TZEL_ROOT_WINDOW_BLOCKS` still TBD. |
 | Q4 | **Asset-to-runtime rule.** Decided: a token unshield must name a recipient in the token's own runtime (§7.4). |
 | Q5 | **Alias recipients.** Decided: tez unshields to an alias are `Invalid` (§7.3). |
-| Q6 | **State hash.** Fold `tzel_ops_commitment` into `blueprint_hash` (this changes the EVM and Tez roots), or give TzEL a separate root only? Are TzEL transaction hashes pushed into `valid_txs`, which feeds the EVM transactions root? |
-| Q7 | **Undecodable tag-2 transaction.** In a sequencer blueprint, does it invalidate the transaction or the blueprint? Check `transaction_from_bytes` error propagation in `blueprint_storage.rs:629-640`. |
-| Q8 | **Native-token accounting.** How TzEL appears in the two-ledger accounting of `tezosx-token`, which today has only an EVM ledger: new `Source` / `Sink` variants, or a third ledger? |
-| Q9 | **EVM-node verification.** Link `tzel-verifier` natively into the node (Rust side of `wasm_runtime`), or verify by running the kernel? |
-| Q10 | **Payload delivery to observers.** Sequencer blueprint stream (needs a protocol change), DAL node, or rollup-node durable storage? Is history re-verification (DAL archive) required? |
+| Q6 | **State hash.** Decided: `tzel_ops_commitment` folds into `blueprint_hash`, TzEL gets its own state root, and TzEL hashes stay out of `valid_txs` (§4.5). |
+| Q7 | **Undecodable tag-2 transaction.** Follow existing behaviour: `transactions_from_bytes` propagates the decode error with `?` (`blueprint_storage.rs:629-640`, `:668`), as for an undecodable EVM or Michelson transaction. No TzEL-specific rule. |
+| Q8 | **Native-token accounting.** Decided: TzEL is a holder, `EvmHolder::TzelPool`; burned fees go to `Sink::TzelFee` (§5, §7.3). |
+| Q9 | **EVM-node verification.** Settled by tezosx.md §6.1: the node prevalidates with the same native verifier its fast path substitutes for the WASM one (§8.0). |
+| Q10 | **Payload delivery.** Decided: in the sequencer's blueprint feed, DAL node as fallback; archive mode optional (§10.6). |
 | Q11 | **FA2 vault.** Confirm the Michelson internal-operation ordering and the gateway callback being same-operation. Do FA2 tokens with on-chain `get_balance` views justify measuring the balance delta, as for ERC-20? |
 | Q12 | **tz4 recipients.** Does `Contract::from_b58check` in Tezos X accept them, and can such accounts receive tez? |
 | Q13 | **DAL protocol parameters.** Concrete values of `attestation_lag`, `attested_slots_validity_lag`, `slot_size`, `page_size` and `number_of_slots` on the target network. Is a short reveal on an unattested slot guaranteed to be empty (§1.5)? |
 | Q14 | **Copy cost.** Durable cost of copying `/tzel/state` into the safe copy each block as the nullifier set grows (§4.1). |
-| Q15 | **Producer fee per proof.** Should a relayer batching several proofs in one slot get one `producer_fee` per proof? Today each proof carries its own, so yes. Is any kernel rule needed? None is proposed. |
+| Q15 | **Producer fee per proof.** Decided: each proof pays its own `producer_fee` to its publisher; no kernel rule. |
 
 ---
 

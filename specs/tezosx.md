@@ -245,4 +245,8 @@ proof alone.
 | Forced-inclusion root | Checked when the delayed message is first processed; the root is then pinned until the operation is consumed |
 | Token unshield recipient | Must be in the token's own runtime (FA2 → `tezos:`, ERC-20 → `ethereum:`) |
 | Tez unshield to an alias | Rejected as invalid (dropped with no state change) |
+| Commitments | TzEL ops fold into `blueprint_hash`; TzEL gets its own state root; not in the EVM transactions root |
+| Tez accounting | Shielded tez is one reserved holder in the native-token ledger; burned fees leave through a new sink |
+| Payloads for observers | Shipped in the sequencer's blueprint feed, DAL as fallback; archiving optional |
+| Relayer fees | One `producer_fee` per proof, no kernel rule |
 | Proof verification | WASM verifier as reference; native substitution in node fast paths; one proof per kernel run; no protocol change |
