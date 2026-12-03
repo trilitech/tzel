@@ -1,0 +1,12 @@
+[package]
+name = "tzel-lean-difftest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Differential test: the Lean Impl model (lake exe tzel-conformance) vs the leanVM TzEL guest"
+
+[dependencies]
+tzel-guest = { path = "../../third_party/leanvm/programs/tzel/guest" }
+
+# Standalone: not a member of the repository's root workspace.
+[workspace]
