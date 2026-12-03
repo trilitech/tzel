@@ -288,9 +288,10 @@ Under 4 KB, so one `NEW_CHUNK(1)` + one `CHUNK` message is enough.
 `HostReveal` is available:
 
 1. Decode `TzelTx`. Refuse anything malformed: drop the message
-   and log it, as for any unparsable delayed message. Check the root
-   against the window now; if it is not valid, drop. Otherwise pin it
-   (§3.4).
+   and log it, as for any unparsable delayed message. Stage one charges
+   `TICKS_PER_TZEL_PAYLOAD_BYTE × payload_len` ticks for the reveal, hash
+   and store below, and keeps that much in reserve before each input
+   (`tick_model.rs`).
 2. Check `payload_len <= TZEL_MAX_PAYLOAD_BYTES`, and that the staging
    area has room (`TZEL_STAGING_MAX_BYTES` TBD). Otherwise drop.
 3. Reveal the pages and check the hash. On failure, drop: nothing is
@@ -445,20 +446,17 @@ feeds the base-fee backlog (`gas_price.rs:21-41`).
 
   Suggestion: 24 h of L2 blocks. The ring needs `R = TZEL_ROOT_RING`
   `>= TZEL_ROOT_WINDOW_BLOCKS × max_tzel_appends_per_block` (TBD).
-- **Forced operations: root checked at enqueue time (decided,
+- **Forced operations: any past root (revised during implementation,
   2026-12-03).** A censoring sequencer must not be able to wait out a
   forced operation's root (§10.2).
-  - When stage one (§2.3) accepts a delayed TzEL message, it checks the
-    root against the window **then**. An expired or unknown root drops the
-    message.
-  - An accepted message **pins** its root: `roots/pinned/<root> += 1`.
-    Eviction skips a pinned root's `by_key` entry. The pin is released
-    when the delayed item is consumed (applied, invalid or dropped).
-  - At consumption, a delayed operation's root is valid iff it is pinned.
-    The window is not rechecked. Sequencer-path operations still use the
-    window.
-  - The window then only has to cover wallet sync, proving, DAL publication
-    and sequencer queueing, not the delayed-inbox timeout.
+  - Writes between blocks to the live `/tzel/state` would be lost when a
+    suspended block's safe copy is promoted, so the root cannot be pinned
+    at enqueue time as first decided.
+  - Instead every recorded root also goes into `/roots/ever/<root>`, which
+    is never pruned (one entry per operation, as the nullifier set). A
+    forced operation is valid against any root there; sequencer operations
+    still use the window. This is what the standalone rollup did (F9), and
+    nullifiers still prevent double spends.
 
 ### 3.5 Receipts and events
 
@@ -1204,12 +1202,9 @@ submission.
   - proving time;
   - the DAL attestation lag;
   - the sequencer queue.
-- **Forced inclusion (decided).** A forced operation's root is checked
-  when the kernel first processes its delayed message, and is pinned
-  until the operation is consumed (§3.4). A censoring sequencer therefore
-  cannot wait out the root, and the window does not depend on the
-  delayed-inbox timeout. Pins cost storage only while a delayed message is
-  pending, and every delayed message pays an L1 fee.
+- **Forced inclusion.** A forced operation is valid against any root the
+  tree ever had (§3.4), so a censoring sequencer cannot wait out its root,
+  and the window does not depend on the delayed-inbox timeout.
 - **Remaining race.** Between enqueue and consumption, the sequencer can
   include another operation that spends the same nullifier. That is not
   censorship: only the note's owner can produce that proof.
@@ -1299,7 +1294,7 @@ token assets. They should be formally reviewed and immutable.
 |---|---|
 | Q1 | **Note carriage.** Decided: notes travel only in the DAL payload (§1.4). |
 | Q2 | **Phase-0 constants.** All `TZEL_GAS_*` values, `TZEL_TICKS_VERIFY` (honest transfer: 21.2e9 WASM instructions), ticks per page reveal, ticks per EVM gas, OCaml replay time of one verification (measured: over 14,000 s, timed out). |
-| Q3 | **Root window.** Decided: forced operations are checked against the window at enqueue time and pin their root (§3.4, §10.2). `TZEL_ROOT_WINDOW_BLOCKS` still TBD. |
+| Q3 | **Root window.** Revised: forced operations are valid against any past root (`/roots/ever`), sequencer operations against the window (§3.4, §10.2). `TZEL_ROOT_WINDOW_BLOCKS` still TBD. |
 | Q4 | **Asset-to-runtime rule.** Decided: a token unshield must name a recipient in the token's own runtime (§7.4). |
 | Q5 | **Alias recipients.** Decided: tez unshields to an alias are `Invalid` (§7.3). |
 | Q6 | **State hash.** Decided: `tzel_ops_commitment` folds into `blueprint_hash`, TzEL gets its own state root, and TzEL hashes stay out of `valid_txs` (§4.5). |

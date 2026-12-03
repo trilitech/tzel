@@ -247,7 +247,7 @@ proof alone.
 | Wallet access | `tzel_*` RPC namespace on the node |
 | Standalone rollup | Retired, no migration |
 | Note carriage | Notes only in the DAL payload, never inline in the blueprint |
-| Forced-inclusion root | Checked when the delayed message is first processed; the root is then pinned until the operation is consumed |
+| Forced-inclusion root | Any root the tree ever had (revised: pins written between blocks would be lost with a suspended block's safe copy) |
 | Token unshield recipient | Must be in the token's own runtime (FA2 → `tezos:`, ERC-20 → `ethereum:`) |
 | Tez unshield to an alias | Rejected as invalid (dropped with no state change) |
 | Commitments | TzEL ops fold into `blueprint_hash`; TzEL gets its own state root; not in the EVM transactions root |
@@ -255,3 +255,29 @@ proof alone.
 | Payloads for observers | Shipped in the sequencer's blueprint feed, DAL as fallback; archiving optional |
 | Relayer fees | One `producer_fee` per proof, no kernel rule |
 | Proof verification | WASM verifier as reference; native substitution in node fast paths; one proof per kernel run; no protocol change |
+
+## Implementation status (2026-12-03)
+
+Branch `murbard@tzel-runtime` of `nomadic-labs/private/tezos` (not pushed):
+
+- **Kernel:** `tezosx-tzel-runtime` (pool state, wire format, apply),
+  `RuntimeId::Tzel` with its NAC routes and journal, blueprint tag 2,
+  payload staging, unshield payouts, receipts and state root, forced
+  inclusion, the `tezosx_tzel_prevalidate` entrypoint.
+- **EVM node:** `tzel_sendRawOperation` and `tzel_getPayload`, the TzEL
+  pool, inclusion in blueprints and preconfirmed blocks, payload staging.
+  The sequencer accepts an operation only once its DAL node
+  (`experimental_features.tzel_dal_node`) shows the payload attested, and
+  after the kernel prevalidated it.
+- **Availability layer:** an operation names its payload by a tagged
+  reference (scheme 0: pages of DAL slots); the kernel trusts only the
+  payload's length and hash and reads DAL parameters at run time. A ZODA
+  DAL that keeps the rollup page-reveal interface needs no kernel
+  upgrade; a new reveal kind is a new reference scheme. Letting operations
+  carry raw reveal requests would avoid even that, but would let anyone
+  request data the rollup node cannot serve (an unknown preimage) and stall
+  it.
+- **Not yet:** tokens (vaults, claims), the gateway's caller-identity
+  change (§5.1 of the detailed spec, needed for vault deposits), tez
+  unshields to Michelson contracts, and the native verifier substitution
+  in the nodes' fast paths (§6.1; nodes currently run the WASM verifier).
