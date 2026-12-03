@@ -304,6 +304,27 @@ theorem lmotsVerifierSteps_toNat (ds : List UInt8) (hr : ∀ d ∈ ds, d.toNat �
 def chainF (I : Felt) (q i j : Nat) (x : Felt) : Felt :=
   chainStep (idOf I) q.toUInt32 i.toUInt16 j.toUInt32 x
 
+/-- `LmotsChainTemplate::chain` (used by signers and key generation) is the
+spec's chain iteration, as long as the `u32` step counter does not wrap. -/
+theorem chainLoop_eq (seed : Felt) (q : UInt32) (i : UInt16) :
+    ∀ (n : Nat) (x : Felt) (j : UInt32), j.toNat + n < 2 ^ 32 →
+      chainLoop (idOf seed) q i n x j = iter chainF n x seed q.toNat i.toNat j.toNat := by
+  intro n
+  induction n with
+  | zero => intro x j _; rfl
+  | succ n ih =>
+    intro x j hj
+    have hj1 : (j + 1).toNat = j.toNat + 1 := by
+      rw [UInt32.toNat_add]; simp; omega
+    simp only [chainLoop, iter_succ_unfold]
+    rw [ih _ _ (by omega), hj1]
+    simp [step, chainF]
+
+theorem chain_eq (seed : Felt) (q : UInt32) (i : UInt16) (x : Felt) (frm upto : UInt32) :
+    chain (idOf seed) q i x frm upto =
+      iter chainF (upto.toNat - frm.toNat) x seed q.toNat i.toNat frm.toNat :=
+  chainLoop_eq seed q i _ x frm (by have := upto.toNat_lt; have := frm.toNat_lt; omega)
+
 theorem cfChain_eq (seed : Felt) (q : UInt32) (i : Nat) (a : UInt8) (x : Felt) :
     cfChain (idOf seed) q i a x = iter chainF (lmots_chain_len - a.toNat) x seed q.toNat i a.toNat := by
   have hle : ∀ j : Nat, j < 3 → (a.toUInt64 ≤ UInt64.ofNat j ↔ a.toNat ≤ j) := by

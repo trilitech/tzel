@@ -22,7 +22,7 @@ Compared to the Rocq `Phi_shield`:
   a free variable) is replaced: the circuit binds the *public* `v`, `fee`,
   `producer_fee`, `asset_new` that the kernel debits to the note contents
   (`recipient` / `producer` fields), and `shield_kernel_conservation` shows
-  that the kernel's pool debit rule (spec.md, one or two pools) then mints
+  that the kernel's pool debit rule (one or two pools, fees in tez) then mints
   exactly what it debits, per asset;
 * the Rocq placeholder `phi_shield_asset_registered := True` is dropped
   (registry membership is a kernel check).
@@ -120,33 +120,35 @@ theorem shield_sighash_binding (hS : Inj2 P.sigh) (hU : Function.Injective P.ofU
   cases p1; cases p2
   simp_all
 
-/-! ### Kernel pool debit (spec.md "Shield debits one or two pools")
+/-! ### Kernel pool debit
 
 The circuit cannot see pool balances; the kernel debits them from the public
-outputs.  The spec's rule: a tez shield debits `v + fee + producer_fee` from
-`(ASSET_TEZ, pkh)`; a shield of `X ≠ tez` debits `v + fee` from `(X, pkh)` and
-`producer_fee` from `(ASSET_TEZ, pkh)`.  In both cases that is the following
-per-asset debit.  Note: as written, the spec takes the public `fee` of an FA2
-shield from the *FA2* pool, whereas whitepaper §"Fee model" says the public
-fee is always tez — a documentation inconsistency (kernel side, not circuit). -/
+outputs.  The rule modelled here is whitepaper §"Fee model" (the public fee
+and the producer fee are always tez) as implemented by the reference kernel
+(`core/src/kernel_wire.rs` `ShieldReq`, `core/src/lib.rs` shield debit): a tez
+shield debits `v + fee + producer_fee` from `(ASSET_TEZ, pkh)`; a shield of
+`X ≠ tez` debits `v` from `(X, pkh)` and `fee + producer_fee` from
+`(ASSET_TEZ, pkh)`.  NOTE: `specs/spec.md` §"Shield" ("debits `v + fee` from
+`(X, pubkey_hash)`") and the top-level README say the FA2 pool pays the fee;
+that text is stale relative to the whitepaper and the kernel. -/
 
 variable [DecidableEq F]
 
 def shieldDebit (pub : ShieldPublic F) (a : F) : Nat :=
-  (if a = pub.assetNew then pub.v.toNat + pub.fee.toNat else 0) +
-    (if a = P.tez then pub.producerFee.toNat else 0)
+  (if a = pub.assetNew then pub.v.toNat else 0) +
+    (if a = P.tez then pub.fee.toNat + pub.producerFee.toNat else 0)
 
 /-- Value minted into notes by a shield. -/
 def shieldMinted (w : ShieldWitness F) : List (F × Nat) :=
   [(w.recipient.asset, w.recipient.v.toNat), (w.producer.asset, w.producer.v.toNat)]
 
 /-- **Shield conservation (kernel + circuit).**  Per asset, the notes minted
-plus the burned fee equal what the kernel debits from the pools: no asset is
-minted without a matching pool debit (the bug-#2 property: an FA2 shield's tez
-producer note is backed by the tez pool). -/
+plus the burned (tez) fee equal what the kernel debits from the pools: no
+asset is minted without a matching pool debit (the bug-#2 property: an FA2
+shield's tez producer note is backed by the tez pool). -/
 theorem shield_kernel_conservation {pub : ShieldPublic F} {w : ShieldWitness F}
     (h : ShieldPhi P L pub w) (a : F) :
-    sumAt a (shieldMinted w) + (if a = pub.assetNew then pub.fee.toNat else 0) =
+    sumAt a (shieldMinted w) + (if a = P.tez then pub.fee.toNat else 0) =
       shieldDebit P pub a := by
   obtain ⟨-, hv, ha⟩ := h.recipient
   obtain ⟨-, hpv, hpa⟩ := h.producer
@@ -154,7 +156,7 @@ theorem shield_kernel_conservation {pub : ShieldPublic F} {w : ShieldWitness F}
   rw [hv, ha, hpv, hpa, sumAt_cons, sumAt_cons, sumAt_nil]
   by_cases h1 : a = pub.assetNew <;> by_cases h2 : a = P.tez
   · subst h1; simp only [h2, ite_true]; omega
-  · subst h1; simp only [h2, ite_true, ite_false, Ne.symm h2]; omega
+  · subst h1; simp only [h2, ite_true, ite_false, Ne.symm h2]
   · subst h2; simp only [Ne.symm h1, h1, ite_true, ite_false]; omega
   · simp only [Ne.symm h1, h1, Ne.symm h2, h2, ite_false]
 

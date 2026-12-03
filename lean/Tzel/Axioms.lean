@@ -23,6 +23,8 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms merkleVerify_refines
 #print axioms lmsVerify_refines
 #print axioms lmotsDigits_toNat
+#print axioms chain_eq
+#print axioms cfChain_eq
 #print axioms ctEq_spec
 #print axioms assetClass_spec
 
