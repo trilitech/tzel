@@ -82,9 +82,20 @@ struct FixtureBdsState {
     auth_path: Vec<F>,
 }
 
+/// The unshield recipient: the L1 address by default, or
+/// `TZEL_FIXTURE_RECIPIENT` (e.g. `tezos:tz1...` for the Tezos X runtime).
+fn withdrawal_recipient() -> String {
+    std::env::var("TZEL_FIXTURE_RECIPIENT").unwrap_or_else(|_| WITHDRAWAL_RECIPIENT.into())
+}
+
 fn main() -> Result<(), String> {
     let fixture = build_fixture()?;
-    let output_path = workspace_root().join(FIXTURE_PATH);
+    // `TZEL_FIXTURE_PATH` writes the fixture elsewhere (absolute, or
+    // relative to the workspace root).
+    let output_path = match std::env::var("TZEL_FIXTURE_PATH") {
+        Ok(p) => workspace_root().join(p),
+        Err(_) => workspace_root().join(FIXTURE_PATH),
+    };
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create fixture dir: {}", e))?;
     }
@@ -275,7 +286,7 @@ fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
         &transfer_rseed_bob,
         UNSHIELD_AMOUNT,
         MIN_TX_FEE,
-        WITHDRAWAL_RECIPIENT,
+        &withdrawal_recipient(),
         &alice_addr_1.payment,
         DAL_PRODUCER_FEE,
         &unshield_fee_rseed,
@@ -318,7 +329,7 @@ fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
             nullifiers: vec![bob_nf],
             v_pub: UNSHIELD_AMOUNT,
             fee: MIN_TX_FEE,
-            recipient: WITHDRAWAL_RECIPIENT.into(),
+            recipient: withdrawal_recipient(),
             cm_change: ZERO,
             enc_change: None,
             cm_change_2: ZERO,
