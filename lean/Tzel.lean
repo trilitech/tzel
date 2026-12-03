@@ -4,3 +4,8 @@ import Tzel.Spec.Hashes
 import Tzel.Spec.Merkle
 import Tzel.Spec.Lmots
 import Tzel.Spec.Lms
+import Tzel.Spec.Spend
+import Tzel.Spec.Transfer
+import Tzel.Spec.Unshield
+import Tzel.Spec.Shield
+import Tzel.Spec.Separation
