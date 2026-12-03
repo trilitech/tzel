@@ -199,8 +199,13 @@ proof alone.
    - Work: native substitution in both fast paths; a test that the native
      and WASM verifiers agree on valid and invalid proofs; kernel tick and
      gas accounting.
-   - Still to measure: the OCaml interpretation time of one verification
-     (the dispute cost).
+   - Dispute cost, measured: the reference OCaml interpreter
+     (`octez-smart-rollup-wasm-debugger`) had not finished one transfer
+     verification after 14,000 s (timed out), so it runs at under ~1.5M
+     ticks/s and replaying a disputed run with one verification takes
+     **over 4 hours**. That is no worse than any full 30e9-tick EVM run
+     today, which replays at the same rate (~5.5 h or more), and is well
+     inside the dispute window.
 2. **DAL budget.** A ~450 KiB ZK proof spans several DAL slots. Throughput
    is then bounded by DAL slots per level and by import ticks.
 3. **Unsigned operations and spam.** Prevalidating means a full verification

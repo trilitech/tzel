@@ -1296,7 +1296,7 @@ token assets. They should be formally reviewed and immutable.
 | # | Question |
 |---|---|
 | Q1 | **Note carriage.** Decided: notes travel only in the DAL payload (§1.4). |
-| Q2 | **Phase-0 constants.** All `TZEL_GAS_*` values, `TZEL_TICKS_VERIFY` (honest transfer: 21.2e9 WASM instructions), ticks per page reveal, ticks per EVM gas, OCaml replay time of one verification. |
+| Q2 | **Phase-0 constants.** All `TZEL_GAS_*` values, `TZEL_TICKS_VERIFY` (honest transfer: 21.2e9 WASM instructions), ticks per page reveal, ticks per EVM gas, OCaml replay time of one verification (measured: over 14,000 s, timed out). |
 | Q3 | **Root window.** Decided: forced operations are checked against the window at enqueue time and pin their root (§3.4, §10.2). `TZEL_ROOT_WINDOW_BLOCKS` still TBD. |
 | Q4 | **Asset-to-runtime rule.** Decided: a token unshield must name a recipient in the token's own runtime (§7.4). |
 | Q5 | **Alias recipients.** Decided: tez unshields to an alias are `Invalid` (§7.3). |
