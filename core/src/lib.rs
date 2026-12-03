@@ -1981,6 +1981,13 @@ pub trait LedgerState {
     /// Called by `commit_prepared_shield` so subsequent replays observe
     /// the marker.
     fn mark_applied_shield(&mut self, client_cm: F) -> Result<(), String>;
+    /// Validate an unshield recipient and return the canonical string whose
+    /// hash the proof must commit to as `recipient_id`. The default accepts
+    /// an L1 address (the standalone rollup's withdrawal target); a host with
+    /// another recipient grammar (the Tezos X runtime) overrides it.
+    fn validate_withdrawal_recipient(&self, recipient: &str) -> Result<String, String> {
+        validate_l1_withdrawal_recipient(recipient)
+    }
 }
 
 impl Ledger {
@@ -2624,7 +2631,7 @@ pub fn prepare_unshield<S: LedgerState>(
     state: &S,
     req: &UnshieldReq,
 ) -> Result<PreparedUnshield, String> {
-    let recipient = validate_l1_withdrawal_recipient(&req.recipient)?;
+    let recipient = state.validate_withdrawal_recipient(&req.recipient)?;
     if req.v_pub == 0 {
         return Err(
             "unshield requires non-zero v_pub (zero-value withdrawals are rejected)".into(),
