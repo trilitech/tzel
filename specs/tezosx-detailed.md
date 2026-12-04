@@ -1136,16 +1136,33 @@ G_total(kind, N, P, n_cm, payout) =
     honest, 2.62e9 worst case). The kernel therefore builds the verifier's
     crates with one codegen unit each, which brings it to 1.52e9 honest and
     1.63e9 worst case. The kernel is priced from that last figure.
-  - **Tick budget.** The kernel charges each proof attempt `RUN_GAS` = 5M
-    gas (~4.9e9 ticks) against the per-run budget (`MAX_TICKS` = 30e9,
-    `tick_model.rs:28`). That covers the worst-case verification with a
-    margin, and the rest of the operation. A kernel run then holds several
-    verifications, and the per-run accounting decides when to reboot. A run
-    that staged payloads (up to 4 x 1 MiB) verifies no proof.
   - **Gas.** `TZEL_GAS_VERIFY_BASE` = 2.5M gas, about 1.5 times
-    `1.63e9 / 983`. A TzEL operation then pays for the ticks it uses, like
-    an EVM transaction of the same weight. The per-input part is TBD from
-    benchmarks.
+    `1.63e9 / 983`, is the worst-case verification. Each extra input adds
+    ~4e6 ticks (~4k gas) of verification (1.490e9 with one input, 1.506e9
+    with five).
+  - **What the kernel charges.** The kernel prices an operation at the gas
+    it consumes, and the same gas counts against the run's tick budget,
+    in the block's gas (base-fee backlog) and in the receipt's `gas_used`:
+
+    ```text
+    G_total = payload_len / 3 + 1           // hashing and decoding the payload
+            + RUN_GAS                       // 5M: verification and the rest of apply
+            + TZEL_GAS_PER_INPUT × N        // 10k: verification and nullifier write
+    ```
+
+    `payload_len` is the length the operation's reference declares, so the
+    fee is known before the payload is fetched. `RUN_GAS` = 5M gas
+    (~4.9e9 ticks) covers the worst-case verification (2.5M gas) and the
+    rest of the operation (pool writes, payout) with a margin. It is
+    recorded once the proof is attempted, valid or not; an operation
+    refused by the cheaper checks before its proof records only its
+    payload's gas. A TzEL operation then pays for the ticks it uses, like
+    an EVM transaction of the same weight. A two-input transfer with a
+    1 MiB payload is 5,369,526 gas, 5,370 mutez at 1 gwei.
+  - **Tick budget.** The per-run budget is `MAX_TICKS` = 30e9
+    (`tick_model.rs:28`). A kernel run holds several verifications, and the
+    per-run accounting decides when to reboot. A run that staged payloads
+    (up to 4 x 1 MiB) verifies no proof.
 - **Calibration.** The other `TZEL_GAS_*` values (apply, payload, payout)
   come from WASM ticks, divided by ticks per EVM gas. **(inferred)** That
   ratio is about `MAX_TICKS / max_gas_per_reboot = 30e9 / 30.5e6 ≈ 983`
@@ -1158,8 +1175,8 @@ G_total(kind, N, P, n_cm, payout) =
 - **Hard constraints.** `G_total <= 30,000,000`, and
   `TZEL_TICKS_VERIFY + ticks for the rest of the operation <= MAX_TICKS`.
   The second holds with room to spare: 1.63e9 against 30e9.
-- **Throughput.** A kernel run holds up to six TzEL operations at 5M gas
-  each (30.5M gas per run). Verification is no longer the bound: a
+- **Throughput.** A kernel run holds five to six TzEL operations at
+  5.0-5.4M gas each (30.5M gas per run). Verification is no longer the bound: a
   blueprint carries at most 4 TzEL operations (`MAX_PER_BLUEPRINT`, plus 4
   forced ones), and staging their payloads takes a run of its own. In wall
   time, a verification takes ~92 ms on nodes running the WASM JIT, about
@@ -1177,8 +1194,9 @@ required_fee = ceil(G_total × base / 10^12)                    // mutez; 1 mute
 
 - **Burning.** `fee >= required_fee` is checked in step 2. The **whole**
   `fee` is burned: no refund, no tip, nothing to the sequencer.
-- **Examples** (**illustrative**, with `G_total = 22M` and `base = 1 gwei`):
-  - verification part: 0.022 tez;
+- **Examples** (with `base = 1 gwei`):
+  - a two-input transfer with a 1 MiB payload, `G_total` = 5,369,526:
+    5,370 mutez;
   - blueprint bytes: about 600 B, so 2,400 mutez of DA (notes are on the
     DAL, paid by the publisher).
 - **DAL cost.** The DAL publisher pays for the payload (L1 publish

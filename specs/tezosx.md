@@ -51,8 +51,9 @@ proof alone.
     crowding them out or to fill the anonymity set with its own notes and
     trace other users (an "n−1" attack). Burning makes flooding cost the
     same for everyone.
-  - The required burn is **gas-priced**: a fixed verification gas per circuit
-    and input count, times the Tezos X base fee. This replaces the per-level
+  - The required burn is **gas-priced**: the gas the operation consumes (a
+    fixed part for verification and application, a part per input and one
+    per payload byte), times the Tezos X base fee. This replaces the per-level
     doubling schedule.
   - `producer_fee` stays a shielded tez note, paid to **whoever publishes the
     proof on the DAL** (the user or a relayer). Nothing can enforce that this
@@ -264,7 +265,7 @@ proof alone.
 | Tez accounting | TzEL is a ledger of its own, like each runtime: value is burned on entry and minted on exit (revised: no cross-runtime ledger exists to hold it) |
 | Payloads for observers | Shipped in the sequencer's blueprint feed, DAL as fallback; archiving optional |
 | Relayer fees | One `producer_fee` per proof, no kernel rule |
-| Proof verification | WASM verifier as reference, priced at its worst-case WASM cost (~1.63e9 ticks in the kernel build, priced at 2.5M gas); several proofs per kernel run; native substitution in node fast paths as an optional node optimisation; a PVM primitive later, as a protocol change |
+| Proof verification | WASM verifier as reference, priced at its worst-case WASM cost (~1.63e9 ticks in the kernel build, priced within the 5M gas each proof attempt costs); several proofs per kernel run; native substitution in node fast paths as an optional node optimisation; a PVM primitive later, as a protocol change |
 
 ## Implementation status (2026-12-03)
 
