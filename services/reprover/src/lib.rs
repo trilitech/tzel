@@ -19,15 +19,15 @@ use cairo_program_runner_lib::types::{
     HashFunc, PrivacySimpleBootloaderInput, SimpleBootloaderInput, TaskSpec,
 };
 use cairo_program_runner_lib::{ProgramInput, cairo_run_program};
-use privacy_circuit_verify::get_privacy_bootloader_program;
+use privacy_common::get_privacy_bootloader_program;
 use privacy_prove::consts::{CAIRO_PROVER_PARAMS, CAIRO_RUN_CONFIG};
 use starknet_types_core::felt::Felt;
-use stwo::core::vcs_lifted::blake2_merkle::Blake2sM31MerkleChannel;
+use stwo::core::vcs_lifted::blake2_merkle::Blake2sMerkleChannel;
 use stwo_cairo_adapter::adapter::adapt;
 use stwo_cairo_prover::prover::prove_cairo;
 use tempfile::NamedTempFile;
 
-pub use custom_circuit::CustomProofOutput;
+pub use custom_circuit::{CircuitVerifyMeta, CustomProofOutput};
 
 /// Run a Cairo executable through the privacy bootloader,
 /// generate a two-level recursive ZK proof.
@@ -60,7 +60,7 @@ pub fn prove_with_args_file(
 /// single-level (NON-ZK) proof. For debugging/testing only.
 pub fn prove_single_level(executable_path: &PathBuf) -> Result<(Vec<u8>, Vec<Felt>)> {
     let (prover_input, output_preimage) = run_privacy_bootloader(executable_path, None, None)?;
-    let cairo_proof = prove_cairo::<Blake2sM31MerkleChannel>(prover_input, CAIRO_PROVER_PARAMS)
+    let cairo_proof = prove_cairo::<Blake2sMerkleChannel>(prover_input, CAIRO_PROVER_PARAMS)
         .map_err(|e| anyhow!("{e}"))?;
     let json_bytes = serde_json::to_vec(&cairo_proof)?;
     let compressed = zstd::encode_all(&json_bytes[..], 3)?;
@@ -73,7 +73,7 @@ pub fn prove_single_level_with_args_file(
     args_file: Option<PathBuf>,
 ) -> Result<(Vec<u8>, Vec<Felt>)> {
     let (prover_input, output_preimage) = run_privacy_bootloader(executable_path, None, args_file)?;
-    let cairo_proof = prove_cairo::<Blake2sM31MerkleChannel>(prover_input, CAIRO_PROVER_PARAMS)
+    let cairo_proof = prove_cairo::<Blake2sMerkleChannel>(prover_input, CAIRO_PROVER_PARAMS)
         .map_err(|e| anyhow!("{e}"))?;
     let json_bytes = serde_json::to_vec(&cairo_proof)?;
     let compressed = zstd::encode_all(&json_bytes[..], 3)?;

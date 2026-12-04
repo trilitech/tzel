@@ -16,15 +16,15 @@ starknet-types-core = { version = "=0.2.4", default-features = false, features =
 tzel-core = { path = "../core" }
 zstd = "0.13"
 
-stwo = { git = "https://github.com/starkware-libs/stwo", rev = "aeceb74c", default-features = false }
-stwo-constraint-framework = { git = "https://github.com/starkware-libs/stwo", rev = "aeceb74c", default-features = false }
-circuit-air = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuit-serialize = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuits = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuits-stark-verifier = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
+stwo = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf", default-features = false }
+stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf", default-features = false }
+circuit-verifier = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+circuit-serialize = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+circuits = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+circuits-stark-verifier = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cairo-program-runner-lib = { git = "https://github.com/starkware-libs/proving-utils", tag = "v1.2.2" }
+cairo-program-runner-lib = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2.17", features = ["custom"] }

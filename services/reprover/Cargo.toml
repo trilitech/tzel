@@ -23,30 +23,31 @@ zstd = "0.13"
 cairo-vm = { version = "=3.2.0", features = ["extensive_hints", "mod_builtin"] }
 
 # proving-utils
-cairo-program-runner-lib = { git = "https://github.com/starkware-libs/proving-utils", tag = "v1.2.2" }
-privacy-prove = { git = "https://github.com/starkware-libs/proving-utils", tag = "v1.2.2" }
-privacy-circuit-verify = { git = "https://github.com/starkware-libs/proving-utils", tag = "v1.2.2" }
+cairo-program-runner-lib = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+privacy-prove = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+privacy_common = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+privacy-circuit-verify = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
 
 serde = { version = "1.0", features = ["derive"] }
 tzel-core = { path = "../../core" }
 
 # stwo cairo (same revs as proving-utils v1.2.2)
-cairo-air = { git = "https://github.com/starkware-libs/stwo-cairo", rev = "467d5c6d" }
-stwo-cairo-adapter = { git = "https://github.com/starkware-libs/stwo-cairo", rev = "467d5c6d" }
-stwo-cairo-prover = { git = "https://github.com/starkware-libs/stwo-cairo", rev = "467d5c6d" }
-stwo-cairo-serialize = { git = "https://github.com/starkware-libs/stwo-cairo", rev = "467d5c6d" }
-stwo-cairo-common = { git = "https://github.com/starkware-libs/stwo-cairo", rev = "467d5c6d" }
-stwo = { git = "https://github.com/starkware-libs/stwo", rev = "aeceb74c", features = ["parallel", "prover"] }
-stwo-constraint-framework = { git = "https://github.com/starkware-libs/stwo", rev = "aeceb74c" }
+cairo-air = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+stwo-cairo-adapter = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+stwo-cairo-prover = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+stwo-cairo-serialize = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+stwo-cairo-common = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+stwo = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf", features = ["parallel", "prover"] }
+stwo-constraint-framework = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
 
 # stwo circuits (same rev as proving-utils v1.2.2)
-circuit-cairo-air = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuit-air = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuit-common = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuit-prover = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuit-serialize = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuits = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuits-stark-verifier = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
+circuit-cairo-verifier = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+circuit-verifier = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+circuit-common = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+circuit-prover = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+circuit-serialize = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+circuits = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
+circuits-stark-verifier = { git = "https://github.com/starkware-libs/proving", rev = "303c0167b2cf" }
 
 [profile.release]
 opt-level = 3

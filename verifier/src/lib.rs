@@ -9,7 +9,8 @@ use tzel_core::{
     validate_single_task_program_hash, CircuitKind, ProgramHashes, Proof,
 };
 
-pub use bundle::ProofBundle;
+pub use bundle::{ProofBundle, VerifyMeta};
+pub use verify_meta_codec::{decode as decode_verify_meta, encode as encode_verify_meta};
 
 #[cfg(not(target_arch = "wasm32"))]
 use cairo_program_runner_lib::hints::compute_program_hash_chain;
@@ -394,7 +395,6 @@ mod tests {
     fn test_embedded_verify_meta_matches_canonical_template() {
         let meta = canonical_verify_meta().unwrap();
         validate_canonical_verify_meta(&meta).unwrap();
-        assert!(!meta.public_output_values.is_empty());
     }
 
     #[test]

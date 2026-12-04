@@ -16,7 +16,7 @@ use tzel_reprover::{
     compute_executable_program_hash, prove_single_level, prove_single_level_with_args_file,
     prove_with_args_file,
 };
-use tzel_verifier::ProofBundle;
+use tzel_verifier::{encode_verify_meta, ProofBundle, VerifyMeta};
 
 #[derive(Parser)]
 #[command(
@@ -47,6 +47,11 @@ struct Cli {
     /// Print the bootloader-authenticated program hash for the executable and exit.
     #[arg(long)]
     program_hash: bool,
+
+    /// After proving, write the level-2 circuit's verifier metadata (hex) to
+    /// this file. This is the content of verifier/src/canonical_verify_meta.hex.
+    #[arg(long)]
+    dump_verify_meta: Option<PathBuf>,
 }
 
 fn get_peak_memory_kb() -> Option<u64> {
@@ -166,16 +171,59 @@ fn main() -> Result<()> {
             eprintln!("Peak RSS: {:.1} MB", mem as f64 / 1024.0);
         }
 
+        let bundle = ProofBundle::from_proof_parts(
+            proof_output.proof.clone(),
+            proof_output
+                .output_preimage
+                .iter()
+                .map(|felt| felt.to_bytes_le())
+                .collect(),
+        );
+
+        // Standalone (kernel-style) verification of the bundle against the
+        // metadata of the circuit that was just proven.
+        let m = &proof_output.verify_meta;
+        let fri = m.pcs_config.fri_params;
+        let meta = VerifyMeta {
+            circuit_pow_bits: fri.pow_bits,
+            circuit_fri_log_blowup: fri.log_blowup_factor,
+            circuit_fri_log_last_layer: fri.log_last_layer_degree_bound,
+            circuit_fri_n_queries: fri.n_queries,
+            circuit_fri_fold_step: fri.fold_step,
+            circuit_trace_lifting_log_size: m.pcs_config.trace_lifting_log_size,
+            circuit_preprocessed_lifting_log_size: m.pcs_config.preprocessed_lifting_log_size,
+            preprocessed_column_ids: m
+                .preprocessed_column_log_sizes
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect(),
+            preprocessed_column_log_sizes: m
+                .preprocessed_column_log_sizes
+                .iter()
+                .map(|(_, s)| *s)
+                .collect(),
+            preprocessed_root: m.preprocessed_root.to_vec(),
+            // 2x safety margin over the actual size, as in StarkWare's privacy verifier.
+            max_uncompressed_proof_bytes: m.uncompressed_proof_bytes * 2,
+        };
+        let meta_hex = hex::encode(encode_verify_meta(&meta).map_err(|e| anyhow!(e))?);
+        if let Some(path) = &cli.dump_verify_meta {
+            fs::write(path, format!("{meta_hex}\n"))?;
+            eprintln!("Verifier metadata written to {:?}", path);
+        }
+        let t_bundle_verify = Instant::now();
+        bundle
+            .verify_with_meta(&meta)
+            .map_err(|e| anyhow!("standalone bundle verification failed: {e}"))?;
+        let bundle_verify_ms = t_bundle_verify.elapsed().as_millis();
+        let canonical = match bundle.verify() {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("failed ({e})"),
+        };
+        eprintln!("Standalone verify: {}ms; canonical meta: {}", bundle_verify_ms, canonical);
+
         // Write proof bundle (JSON with proof + output_preimage)
         if let Some(path) = cli.output {
-            let bundle = ProofBundle::from_proof_parts(
-                proof_output.proof.clone(),
-                proof_output
-                    .output_preimage
-                    .iter()
-                    .map(|felt| felt.to_bytes_le())
-                    .collect(),
-            );
             let json = serde_json::to_string(&bundle)?;
             fs::write(&path, &json)?;
             eprintln!("Proof bundle written to {:?} ({} bytes)", path, json.len());
@@ -186,6 +234,8 @@ fn main() -> Result<()> {
         println!("circuit_prove_ms={}", proof_output.circuit_prove_ms);
         println!("prove_ms={}", prove_ms);
         println!("verify_ms={}", proof_output.verify_ms);
+        println!("bundle_verify_ms={}", bundle_verify_ms);
+        println!("canonical_meta_verify={}", if canonical == "ok" { "ok" } else { "mismatch" });
         println!("proof_bytes={}", proof_size);
         println!("output_preimage_len={}", proof_output.output_preimage.len());
         if let Some(mem) = peak_mem_kb {

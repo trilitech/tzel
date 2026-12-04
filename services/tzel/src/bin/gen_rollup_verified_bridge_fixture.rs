@@ -28,7 +28,7 @@ use std::process::Command;
 use tzel_services::*;
 use tzel_verifier::{load_program_hashes, DirectProofVerifier, ProofBundle as VerifyProofBundle};
 
-const PROVER_TOOLCHAIN: &str = "+nightly-2025-07-14";
+const PROVER_TOOLCHAIN: &str = "+nightly-2026-01-15";
 const FIXTURE_PATH: &str = "tezos/rollup-kernel/testdata/verified_bridge_flow.json";
 const BRIDGE_TICKETER: &str = "KT1BuEZtb68c1Q4yjtckcNjGELqWt56Xyesc";
 const WITHDRAWAL_RECIPIENT: &str = "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx";
