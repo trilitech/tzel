@@ -8,13 +8,7 @@ members = [
   "core",
   "services/tzel",
   "tezos/rollup-kernel",
-  "third_party/leanvm/programs/tzel/host",
-  "third_party/leanvm/programs/tzel/statement",
   "verifier",
-]
-exclude = [
-  "third_party/leanvm",
-  "third_party/leanvm/programs/tzel/guest",
 ]
 
 [workspace.package]
@@ -37,16 +31,20 @@ transmute_undefined_repr = "allow"
 cognitive_complexity = "allow"
 
 [workspace.dependencies]
-bench = { path = "third_party/leanvm/crates/bench" }
-leanvm = { path = "third_party/leanvm/crates/leanvm_core" }
-primitives = { path = "third_party/leanvm/crates/primitives" }
-fiat_shamir = { path = "third_party/leanvm/crates/fiat_shamir" }
-pcs = { path = "third_party/leanvm/crates/pcs" }
-flock = { path = "third_party/leanvm/crates/flock" }
-parallel = { path = "third_party/leanvm/crates/parallel" }
-zk = { path = "third_party/leanvm/crates/zk" }
-leanvm_guest = { path = "third_party/leanvm/sdk" }
-tzel-host = { path = "third_party/leanvm/programs/tzel/host" }
+# leanVM and the TzEL guest/host/statement crates come from the trilitech/leanVM
+# fork (branch `tzel`), pinned by commit. Bumping the rev can change the guest
+# ELF and so the program hash; the pinned-digest tests in tzel-host and
+# tzel-verifier catch that.
+bench = { git = "https://github.com/trilitech/leanVM", rev = "2cea683994eacb8fa21a882017cbf68d48612145" }
+leanvm = { git = "https://github.com/trilitech/leanVM", rev = "2cea683994eacb8fa21a882017cbf68d48612145" }
+primitives = { git = "https://github.com/trilitech/leanVM", rev = "2cea683994eacb8fa21a882017cbf68d48612145" }
+fiat_shamir = { git = "https://github.com/trilitech/leanVM", rev = "2cea683994eacb8fa21a882017cbf68d48612145" }
+pcs = { git = "https://github.com/trilitech/leanVM", rev = "2cea683994eacb8fa21a882017cbf68d48612145" }
+flock = { git = "https://github.com/trilitech/leanVM", rev = "2cea683994eacb8fa21a882017cbf68d48612145" }
+parallel = { git = "https://github.com/trilitech/leanVM", rev = "2cea683994eacb8fa21a882017cbf68d48612145" }
+zk = { git = "https://github.com/trilitech/leanVM", rev = "2cea683994eacb8fa21a882017cbf68d48612145" }
+leanvm_guest = { git = "https://github.com/trilitech/leanVM", rev = "2cea683994eacb8fa21a882017cbf68d48612145" }
+tzel-host = { git = "https://github.com/trilitech/leanVM", rev = "2cea683994eacb8fa21a882017cbf68d48612145" }
 libc = "0.2"
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }

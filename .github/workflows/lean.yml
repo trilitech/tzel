@@ -3,8 +3,10 @@ name: lean model
 # Lean 4 model of the TzEL circuits (lean/). Three jobs:
 #
 # - drift:    lean/scripts/drift_check.sh re-hashes the modeled leanVM guest
-#             and SDK sources and compares them with lean/MANIFEST.toml, so a
-#             circuit edit forces a re-review of the Lean Impl mirror.
+#             and SDK sources at the pinned trilitech/leanVM commit and
+#             compares them with lean/MANIFEST.toml, so a circuit edit (a
+#             bump of the leanVM rev in Cargo.toml) forces a re-review of the
+#             Lean Impl mirror.
 # - build:    `lake build` (Mathlib from its cache) of the Spec / Impl theory
 #             and of the `tzel-conformance` executable, then the axiom audit
 #             (no sorry / admit / native_decide; standard axioms only) and
@@ -19,14 +21,12 @@ on:
     branches: [main, multiasset, multiasset-leanvm]
     paths:
       - "lean/**"
-      - "third_party/leanvm/programs/tzel/guest/**"
-      - "third_party/leanvm/sdk/src/**"
+      - "Cargo.toml"
       - ".github/workflows/lean.yml"
   pull_request:
     paths:
       - "lean/**"
-      - "third_party/leanvm/programs/tzel/guest/**"
-      - "third_party/leanvm/sdk/src/**"
+      - "Cargo.toml"
       - ".github/workflows/lean.yml"
   workflow_dispatch:
 

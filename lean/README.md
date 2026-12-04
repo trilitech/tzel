@@ -1,7 +1,9 @@
 # Lean 4 model of the TzEL circuits
 
 This directory is a Lean 4 formalization of the TzEL circuits: the leanVM
-guest program at `third_party/leanvm/programs/tzel/guest/src/{lib,main}.rs`.
+guest program at `programs/tzel/guest/src/{lib,main}.rs` in the
+[trilitech/leanVM](https://github.com/trilitech/leanVM) fork, at the commit
+pinned in the root `Cargo.toml`.
 It replaces the earlier Rocq (Coq) model, which has been removed.
 
 ZK circuits tend to fail by *omission*. A missing assertion looks fine when
@@ -51,7 +53,7 @@ specs/spec.md + docs/whitepaper.tex
   random and mutated inputs. These include full valid witnesses with real
   LMS signatures and consistent Merkle paths.
 * **Drift check** (`MANIFEST.toml`, `scripts/drift_check.sh`) pins the
-  SHA-256 of the mirrored sources. Any edit to the circuit then forces a
+  leanVM commit and the SHA-256 of the mirrored sources at that commit. Any edit to the circuit then forces a
   re-review of the Lean mirror.
 
 ## Layout

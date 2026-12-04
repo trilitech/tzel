@@ -2,7 +2,12 @@
 #
 # lean/scripts/drift_check.sh — fail if any modeled circuit source file's
 # SHA-256 differs from the pin in lean/MANIFEST.toml. CI runs this on every
-# change to lean/** or to the leanVM guest / SDK sources.
+# change to lean/** or to the leanVM pin.
+#
+# The circuit sources live in the trilitech/leanVM fork. The script fetches
+# the commit named in MANIFEST.toml's [leanvm] table and hashes the files at
+# that commit. It also checks that this commit is the leanVM rev pinned in
+# the root Cargo.toml, so the Lean model tracks the code TzEL builds.
 #
 # Drift means the circuit source moved out of sync with its Lean mirror.
 # Resolving it requires (a) re-reading the affected Lean Impl mirror(s) and
@@ -14,27 +19,53 @@ set -euo pipefail
 manifest="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/../MANIFEST.toml"
 repo_root="$(git rev-parse --show-toplevel)"
 
-python3 - "$manifest" "$repo_root" <<'PY'
+checkout="$(mktemp -d)"
+trap 'rm -rf -- "$checkout"' EXIT
+
+python3 - "$manifest" "$repo_root" "$checkout" <<'PY'
 import hashlib
+import subprocess
 import sys
 import tomllib
 
-manifest_path, repo_root = sys.argv[1:3]
+manifest_path, repo_root, checkout = sys.argv[1:4]
 with open(manifest_path, "rb") as f:
     data = tomllib.load(f)
+with open(f"{repo_root}/Cargo.toml", "rb") as f:
+    cargo = tomllib.load(f)
+
+repo = data["leanvm"]["repo"]
+rev = data["leanvm"]["rev"]
+
+pinned = cargo["workspace"]["dependencies"]["leanvm"]
+if pinned.get("git") != repo or pinned.get("rev") != rev:
+    print("PIN MISMATCH: lean/MANIFEST.toml [leanvm] does not match the leanvm")
+    print("dependency in the root Cargo.toml.")
+    print(f"  MANIFEST.toml: {repo} @ {rev}")
+    print(f"  Cargo.toml:    {pinned.get('git')} @ {pinned.get('rev')}")
+    sys.exit(1)
+
+def git(*args):
+    return subprocess.run(
+        ["git", "-C", checkout, *args], check=True, capture_output=True
+    ).stdout
+
+git("init", "-q")
+git("remote", "add", "origin", repo)
+git("fetch", "-q", "--depth", "1", "origin", rev)
 
 mirrors = data.get("mirror", [])
 failures = []
 for entry in mirrors:
     rel_path = entry["source"]
-    with open(f"{repo_root}/{rel_path}", "rb") as f:
-        actual = hashlib.sha256(f.read()).hexdigest()
+    actual = hashlib.sha256(git("show", f"{rev}:{rel_path}")).hexdigest()
     if actual != entry["sha256"]:
         failures.append((rel_path, entry["sha256"], actual, entry["lean"]))
 
 if failures:
     print("DRIFT DETECTED — circuit source changed since lean/MANIFEST.toml was last")
     print("updated; the Lean model may no longer reflect the circuit it claims to model.")
+    print(f"(leanVM {repo} @ {rev})")
     print()
     for src, expected, actual, lean_files in failures:
         print(f"  {src}")
@@ -47,5 +78,5 @@ if failures:
     print("lean/MANIFEST.toml in the same commit.")
     sys.exit(1)
 
-print(f"OK: all {len(mirrors)} circuit source / Lean mirror pins match.")
+print(f"OK: all {len(mirrors)} circuit source / Lean mirror pins match (leanVM @ {rev[:12]}).")
 PY

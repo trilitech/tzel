@@ -10,11 +10,20 @@
 # It is a speed bump that forces re-review, not a security guarantee; cosmetic
 # edits trigger false alarms by design.
 #
+# The circuit sources live in the trilitech/leanVM fork. `source` paths are
+# relative to that repository, read at the commit in [leanvm]. That commit
+# must match the leanVM rev pinned in the root Cargo.toml; the drift check
+# fails if they differ.
+#
 # Only the [Impl] layer mirrors source files. The [Spec] layer is derived from
 # specs/spec.md and docs/whitepaper.tex and has no source correspondence.
 
+[leanvm]
+repo = "https://github.com/trilitech/leanVM"
+rev = "2cea683994eacb8fa21a882017cbf68d48612145"
+
 [[mirror]]
-source = "third_party/leanvm/programs/tzel/guest/src/lib.rs"
+source = "programs/tzel/guest/src/lib.rs"
 lean = [
   "lean/Tzel/Impl/Hashes.lean",
   "lean/Tzel/Impl/Merkle.lean",
@@ -32,7 +41,7 @@ lean = [
 sha256 = "50fe42c577fd2d58db05fc841e6e02bdb4f8d5b2967f46cc5b74dd96830f9be7"
 
 [[mirror]]
-source = "third_party/leanvm/programs/tzel/guest/src/main.rs"
+source = "programs/tzel/guest/src/main.rs"
 lean = [
   "lean/Tzel/Impl/Transfer.lean",   # transferPublicOutputs / transferCommitted
   "lean/Tzel/Impl/Unshield.lean",   # unshieldPublicOutputs
@@ -42,7 +51,7 @@ lean = [
 sha256 = "3b198ca4df96dfa2209435e80d9ac373711d1ccb8ebf966ed8f907a8d04e853f"
 
 [[mirror]]
-source = "third_party/leanvm/sdk/src/blake2s.rs"
+source = "sdk/src/blake2s.rs"
 lean = [
   "lean/Tzel/Impl/Blake2s.lean",    # compress, hash_prefix_with, Template::digest_prefix
 ]

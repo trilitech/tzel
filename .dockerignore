@@ -1,7 +1,5 @@
 # Build artifacts — built fresh inside the image.
 target/
-third_party/leanvm/target/
-third_party/leanvm/programs/tzel/guest/target/
 ocaml/_build/
 fuzz/target/
 tools/wasm-opscan/target/

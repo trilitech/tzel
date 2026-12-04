@@ -4,7 +4,7 @@ import Tzel.Spec.Hashes
 /-!
 # Impl.Hashes — the guest's felt hashes and constant-flow helpers
 
-Mirror of `third_party/leanvm/programs/tzel/guest/src/lib.rs`:
+Mirror of leanVM `programs/tzel/guest/src/lib.rs`:
 
 | Lean                | guest (`lib.rs`)                         |
 |---------------------|------------------------------------------|

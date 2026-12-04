@@ -37,7 +37,13 @@ jobs:
       - name: Run Rust unit tests
         run: |
           cargo test -p tzel-core --lib
-          cargo test -p tzel-host
+          # tzel-host (guest witness builders, pinned ELF digest) lives in the
+          # trilitech/leanVM fork; run its tests at the rev Cargo.toml pins.
+          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["dependencies"]["tzel-host"]["rev"])')
+          git init -q "$RUNNER_TEMP/leanVM"
+          git -C "$RUNNER_TEMP/leanVM" fetch -q --depth 1 https://github.com/trilitech/leanVM "$rev"
+          git -C "$RUNNER_TEMP/leanVM" checkout -q FETCH_HEAD
+          CARGO_TARGET_DIR="$PWD/target" cargo test --manifest-path "$RUNNER_TEMP/leanVM/Cargo.toml" -p tzel-host
           cargo test -p tzel-verifier --lib
           cargo test --lib -p tzel-services
           cargo test --test integration -p tzel-services

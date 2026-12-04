@@ -189,6 +189,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 [[package]]
 name = "bench"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 dependencies = [
  "libc",
  "primitives",
@@ -744,6 +745,7 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 [[package]]
 name = "fiat_shamir"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 dependencies = [
  "parallel",
  "primitives",
@@ -769,6 +771,7 @@ dependencies = [
 [[package]]
 name = "flock"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 dependencies = [
  "fiat_shamir",
  "parallel",
@@ -1306,6 +1309,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "leanvm"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 dependencies = [
  "fiat_shamir",
  "flock",
@@ -1321,6 +1325,7 @@ dependencies = [
 [[package]]
 name = "leanvm_guest"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 
 [[package]]
 name = "leb128fmt"
@@ -1586,6 +1591,7 @@ dependencies = [
 [[package]]
 name = "parallel"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 dependencies = [
  "libc",
 ]
@@ -1641,6 +1647,7 @@ dependencies = [
 [[package]]
 name = "pcs"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 dependencies = [
  "fiat_shamir",
  "parallel",
@@ -1716,6 +1723,7 @@ dependencies = [
 [[package]]
 name = "primitives"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 dependencies = [
  "parallel",
  "serde",
@@ -2943,6 +2951,7 @@ dependencies = [
 [[package]]
 name = "tzel-guest"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 dependencies = [
  "leanvm_guest",
  "thiserror 2.0.18",
@@ -2951,11 +2960,11 @@ dependencies = [
 [[package]]
 name = "tzel-host"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 dependencies = [
  "bench",
  "leanvm",
  "leanvm_guest",
- "proptest",
  "tzel-guest",
  "tzel-statement",
 ]
@@ -3030,6 +3039,7 @@ dependencies = [
 [[package]]
 name = "tzel-statement"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 dependencies = [
  "leanvm_guest",
 ]
@@ -3691,6 +3701,7 @@ dependencies = [
 [[package]]
 name = "zk"
 version = "0.1.0"
+source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
 dependencies = [
  "fiat_shamir",
  "pcs",

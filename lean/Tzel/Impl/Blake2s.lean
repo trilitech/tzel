@@ -8,7 +8,7 @@ Mirrors the word-level API the guest uses:
 * `compress h m t last` — the BLAKE2s compression on a chaining value of four
   little-endian u64 words and a block of eight u64 words; the guest's
   `exact::compress` (`lib.rs:187`) / `leanvm_guest::blake2s_compress`
-  (`third_party/leanvm/sdk/src/blake2s.rs:488`, portable version `:525`);
+  (leanVM `sdk/src/blake2s.rs:488`, portable version `:525`);
 * `hashPrefix len words` — plain (unkeyed, 32-byte digest) BLAKE2s-256 of the
   first `len` bytes of the little-endian encoding of `words`; this is
   `leanvm_guest::hash_prefix_with::<LEN>` (`blake2s.rs:286`) and

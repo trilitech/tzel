@@ -3,7 +3,7 @@ import Mathlib.Tactic
 /-!
 # Common.Felt — the guest's concrete felt representation
 
-The leanVM guest (`third_party/leanvm/programs/tzel/guest/src/lib.rs:12`)
+The leanVM guest (leanVM `programs/tzel/guest/src/lib.rs:12`)
 represents every 256-bit value (and every 251-bit TzEL felt) as
 `pub type Felt = [u64; 4]`: four little-endian 64-bit words.  The `Impl`
 layer uses exactly this representation, so it is executable and can be

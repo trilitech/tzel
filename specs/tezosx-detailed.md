@@ -9,7 +9,7 @@ References:
   (2026-12-03). Citations like `chains.rs:475` are relative to
   `etherlink/kernel_latest/kernel/src/` unless a crate is named.
 - This repo: `34d0379`. Citations like `guest lib.rs:45` mean
-  `third_party/leanvm/programs/tzel/guest/src/lib.rs`.
+  `programs/tzel/guest/src/lib.rs` in the trilitech/leanVM fork.
 - Conventions: MUST/SHOULD are normative for v1. **(inferred)** marks a
   statement I inferred and did not read in code. **TBD(`NAME`)** marks a
   constant to be fixed, usually by the phase-0 benchmarks.
