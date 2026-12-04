@@ -1034,22 +1034,19 @@ verification `TZEL_TICKS_VERIFY[kind]` (§9.1). The block loop reboots
 before any TzEL operation that would not fit the remaining run budget, so a
 run holds at most one verification.
 
-### 8.0 Native verifier substitution (node software, no protocol change)
+### 8.0 Proof verification: WASM only, a PVM primitive later
 
-The verifier stays ordinary WASM in the kernel and is the reference for
-disputes (tezosx.md §6.1). The fast execution paths replace it with native
-code:
+Revised 2026-12-04. The verifier stays ordinary WASM in the kernel, and
+every node runs it as is: the rollup node, the EVM nodes (including the
+sequencer's prevalidation) and the reference interpreter. The native
+substitution in the nodes' fast paths first planned here is dropped. Lower
+throughput is accepted: one verification per kernel run, about 1.6 s per
+proof under a WASM JIT.
 
-| Where | Change |
-|---|---|
-| Kernel (`tezosx-tzel-runtime`) | Put verification behind one exported, non-inlined WASM function, `tzel_verify(bundle_ptr, bundle_len, out_ptr) -> i32`, with a fixed memory contract: it reads only its input range and writes only its output range, and does no host calls. |
-| `src/lib_scoru_wasm/fast` (rollup node) and `etherlink/lib_wasm_runtime` (EVM node) | When the kernel module is compiled, look up `tzel_verify` and check a hash of its code against a list of known verifier builds. On a match, call the native leanVM verifier (Rust, linked into the node) instead, reproducing the same memory writes and return value. On no match, run the WASM as usual (slow but correct). |
-| Tests | Native and WASM agree on return value and output bytes, for valid proofs, each kind of malformed proof, and fuzzed bundles. Disagreement is a node bug that costs the operator its dispute bond, so it must be caught here. |
-| Debugger / replay | `octez-smart-rollup-wasm-debugger` keeps running the WASM: the reference behaviour. |
-
-Open: whether the code hash is taken over the WASM function body or the
-whole module (a kernel upgrade that does not touch the verifier should keep
-the fast path), and how the known-build list is shipped with the nodes.
+A STARK-verification host function in the PVM may come later. It is a
+protocol change: the reference interpreter and its proof of a step must
+support it, with a fixed tick cost. The kernel would then switch to it by
+upgrade, and the gas price of verification (§9.1) would drop to match.
 
 ### 8.1 EVM node (`etherlink/bin_node/lib_dev/`)
 
@@ -1109,19 +1106,16 @@ G_total(kind, N, P, n_cm, payout) =
 
 - **Unit.** TzEL gas is EVM gas: 1 TzEL gas = 1 EVM gas = 22 milligas
   (`tezosx-constants/src/lib.rs:41`).
-- **Verification is two numbers, not one** (tezosx.md §6.1). The WASM
-  verifier is the reference, but nodes run a native substitute, so its
-  real cost is native time (~420 ms), not its WASM ticks (21.2e9 for a
-  transfer, phase 0).
-  - **Tick budget.** The kernel's tick model charges each verification
-    `TZEL_TICKS_VERIFY[kind]`, its worst-case WASM tick count, against
-    the per-run budget (`MAX_TICKS`, `tick_model.rs:28`). A kernel run then
-    holds **at most one verification**, and the kernel reboots before the
-    next TzEL operation. This bounds dispute replay in the OCaml
-    interpreter. It is not charged to the user as gas.
-  - **Gas.** `TZEL_GAS_VERIFY_*` is priced from **native** verification
-    time, converted at the EVM's gas-per-second rate. It is not
-    `21.2e9 / 983 ≈ 21.6M` gas.
+- **Verification is priced at its WASM cost.** Every node runs the WASM
+  verifier (§8.0), so a verification costs its WASM ticks (21.2e9 for a
+  transfer, phase 0) everywhere.
+  - **Tick budget.** The kernel's tick model charges each verification its
+    worst-case WASM tick count against the per-run budget (`MAX_TICKS`,
+    `tick_model.rs:28`). A kernel run then holds **at most one
+    verification**, and the kernel reboots before the next TzEL operation.
+  - **Gas.** `TZEL_GAS_VERIFY_BASE` = 21.6M gas (`21.2e9 / 983`), so a
+    TzEL operation pays for the run it occupies, like an EVM transaction
+    of the same weight. The per-input part is TBD from benchmarks.
 - **Calibration.** The other `TZEL_GAS_*` values (apply, payload, payout)
   come from WASM ticks, divided by ticks per EVM gas. **(inferred)** That
   ratio is about `MAX_TICKS / max_gas_per_reboot = 30e9 / 30.5e6 ≈ 983`
@@ -1135,9 +1129,9 @@ G_total(kind, N, P, n_cm, payout) =
   `TZEL_TICKS_VERIFY + ticks for the rest of the operation <= MAX_TICKS`.
   Phase 0 shows the second holds for one proof (21.2e9 against 30e9).
 - **Throughput.** One TzEL operation per kernel run, so at most 1,000 per
-  input (the PVM's reboot limit). In wall time, ~0.42 s each on the
-  sequencer and nodes. A block may span reboots. Proof aggregation is the
-  route to more.
+  input (the PVM's reboot limit). In wall time, ~1.6 s each on the
+  sequencer and nodes running the WASM JIT. A block may span reboots.
+  Proof aggregation, then a PVM primitive (§8.0), are the routes to more.
 
 ### 9.2 Required burned fee
 
@@ -1150,8 +1144,8 @@ required_fee = ceil(G_total × base / 10^12)                    // mutez; 1 mute
 
 - **Burning.** `fee >= required_fee` is checked in step 2. The **whole**
   `fee` is burned: no refund, no tip, nothing to the sequencer.
-- **Examples** (**illustrative**, with `G_total = 20M` and `base = 1 gwei`):
-  - verification part: 0.02 tez;
+- **Examples** (**illustrative**, with `G_total = 22M` and `base = 1 gwei`):
+  - verification part: 0.022 tez;
   - blueprint bytes: about 600 B, so 2,400 mutez of DA (notes are on the
     DAL, paid by the publisher).
 - **DAL cost.** The DAL publisher pays for the payload (L1 publish
@@ -1300,7 +1294,7 @@ token assets. They should be formally reviewed and immutable.
 | Q6 | **State hash.** Decided: `tzel_ops_commitment` folds into `blueprint_hash`, TzEL gets its own state root, and TzEL hashes stay out of `valid_txs` (§4.5). |
 | Q7 | **Undecodable tag-2 transaction.** Follow existing behaviour: `transactions_from_bytes` propagates the decode error with `?` (`blueprint_storage.rs:629-640`, `:668`), as for an undecodable EVM or Michelson transaction. No TzEL-specific rule. |
 | Q8 | **Native-token accounting.** Revised: TzEL is its own ledger (burn on entry, mint on exit), as every Tezos X runtime is (§5.3). |
-| Q9 | **EVM-node verification.** Settled by tezosx.md §6.1: the node prevalidates with the same native verifier its fast path substitutes for the WASM one (§8.0). |
+| Q9 | **EVM-node verification.** Settled (revised 2026-12-04): the node prevalidates with the kernel's WASM verifier, as every node runs it (§8.0). |
 | Q10 | **Payload delivery.** Decided: in the sequencer's blueprint feed, DAL node as fallback; archive mode optional (§10.6). |
 | Q11 | **FA2 vault.** Confirm the Michelson internal-operation ordering and the gateway callback being same-operation. Do FA2 tokens with on-chain `get_balance` views justify measuring the balance delta, as for ERC-20? |
 | Q12 | **tz4 recipients.** Does `Contract::from_b58check` in Tezos X accept them, and can such accounts receive tez? |
