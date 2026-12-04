@@ -1130,14 +1130,20 @@ G_total(kind, N, P, n_cm, payout) =
     sooner: a corrupted byte at the end fails at 0.91e9, and a valid proof
     padded with trailing data up to the 2 MiB decompressed limit fails at
     1.21e9 at most. Altered public outputs fail at once.
+  - **Kernel build.** These figures are for the verifier built with full
+    LTO and one codegen unit. The kernel builds without LTO, and its
+    default of 16 codegen units makes verification 1.6 times dearer (2.38e9
+    honest, 2.62e9 worst case). The kernel therefore builds the verifier's
+    crates with one codegen unit each, which brings it to 1.52e9 honest and
+    1.63e9 worst case. The kernel is priced from that last figure.
   - **Tick budget.** The kernel charges each proof attempt `RUN_GAS` = 5M
     gas (~4.9e9 ticks) against the per-run budget (`MAX_TICKS` = 30e9,
     `tick_model.rs:28`). That covers the worst-case verification with a
     margin, and the rest of the operation. A kernel run then holds several
     verifications, and the per-run accounting decides when to reboot. A run
     that staged payloads (up to 4 x 1 MiB) verifies no proof.
-  - **Gas.** `TZEL_GAS_VERIFY_BASE` = 2.45M gas, about 1.5 times
-    `1.60e9 / 983`. A TzEL operation then pays for the ticks it uses, like
+  - **Gas.** `TZEL_GAS_VERIFY_BASE` = 2.5M gas, about 1.5 times
+    `1.63e9 / 983`. A TzEL operation then pays for the ticks it uses, like
     an EVM transaction of the same weight. The per-input part is TBD from
     benchmarks.
 - **Calibration.** The other `TZEL_GAS_*` values (apply, payload, payout)
@@ -1151,7 +1157,7 @@ G_total(kind, N, P, n_cm, payout) =
   must not be the cost of an honest proof.
 - **Hard constraints.** `G_total <= 30,000,000`, and
   `TZEL_TICKS_VERIFY + ticks for the rest of the operation <= MAX_TICKS`.
-  The second holds with room to spare: 1.60e9 against 30e9.
+  The second holds with room to spare: 1.63e9 against 30e9.
 - **Throughput.** A kernel run holds up to six TzEL operations at 5M gas
   each (30.5M gas per run). Verification is no longer the bound: a
   blueprint carries at most 4 TzEL operations (`MAX_PER_BLUEPRINT`, plus 4
@@ -1314,7 +1320,7 @@ token assets. They should be formally reviewed and immutable.
 | # | Question |
 |---|---|
 | Q1 | **Note carriage.** Decided: notes travel only in the DAL payload (§1.4). |
-| Q2 | **Phase-0 constants.** All `TZEL_GAS_*` values, `TZEL_TICKS_VERIFY` (measured: honest transfer 1.49e9 WASM instructions, worst case found 1.60e9; 21.2e9 before the carry-less multiply rewrite), ticks per page reveal, ticks per EVM gas, OCaml replay time of one verification (measured: over 14,000 s, timed out). |
+| Q2 | **Phase-0 constants.** All `TZEL_GAS_*` values, `TZEL_TICKS_VERIFY` (measured: honest transfer 1.49e9 WASM instructions, worst case found 1.60e9, 1.63e9 in the kernel build; 21.2e9 before the carry-less multiply rewrite), ticks per page reveal, ticks per EVM gas, OCaml replay time of one verification (measured: over 14,000 s, timed out). |
 | Q3 | **Root window.** Revised: forced operations are valid against any past root (`/roots/ever`), sequencer operations against the window (§3.4, §10.2). `TZEL_ROOT_WINDOW_BLOCKS` still TBD. |
 | Q4 | **Asset-to-runtime rule.** Decided: a token unshield must name a recipient in the token's own runtime (§7.4). |
 | Q5 | **Alias recipients.** Decided: tez unshields to an alias are `Invalid` (§7.3). |

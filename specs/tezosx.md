@@ -179,7 +179,8 @@ proof alone.
    70 ms). The worst case found is 1.60e9: a valid proof whose prover
    padded its tables up to the commitment's size cap. Invalid proofs fail
    sooner, at most 1.21e9 even with the decompressed proof padded to its
-   2 MiB limit. **Decision: the kernel's WASM verifier is the reference and
+   2 MiB limit. The kernel's own build costs 1.52e9 honest and 1.63e9
+   worst case (§9.1 of the detailed design). **Decision: the kernel's WASM verifier is the reference and
    is priced at its worst-case WASM cost; nodes may run a native build of
    it in their fast paths, as an optional node optimisation; no protocol
    change.**
@@ -212,7 +213,7 @@ proof alone.
    - Dispute cost: the reference OCaml interpreter
      (`octez-smart-rollup-wasm-debugger`) runs at under ~1.5M ticks/s. It
      took over 14,000 s on the old 21.2e9-instruction verifier without
-     finishing. At 1.6e9 per proof, replaying a disputed run takes the same
+     finishing. At 1.63e9 per proof, replaying a disputed run takes the same
      time as any full 30e9-tick EVM run today (~5.5 h or more), whatever
      number of proofs it holds. That is well inside the dispute window.
 2. **DAL budget.** A ~450 KiB ZK proof spans several DAL slots. Throughput
@@ -263,7 +264,7 @@ proof alone.
 | Tez accounting | TzEL is a ledger of its own, like each runtime: value is burned on entry and minted on exit (revised: no cross-runtime ledger exists to hold it) |
 | Payloads for observers | Shipped in the sequencer's blueprint feed, DAL as fallback; archiving optional |
 | Relayer fees | One `producer_fee` per proof, no kernel rule |
-| Proof verification | WASM verifier as reference, priced at its worst-case WASM cost (~1.6e9 ticks, with a margin); several proofs per kernel run; native substitution in node fast paths as an optional node optimisation; a PVM primitive later, as a protocol change |
+| Proof verification | WASM verifier as reference, priced at its worst-case WASM cost (~1.63e9 ticks in the kernel build, priced at 2.5M gas); several proofs per kernel run; native substitution in node fast paths as an optional node optimisation; a PVM primitive later, as a protocol change |
 
 ## Implementation status (2026-12-03)
 
