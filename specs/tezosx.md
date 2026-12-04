@@ -277,6 +277,12 @@ Branch `murbard@tzel-runtime` of `nomadic-labs/private/tezos` (not pushed):
   carry raw reveal requests would avoid even that, but would let anyone
   request data the rollup node cannot serve (an unknown preimage) and stall
   it.
+- **Deployment preconditions:** the rollup's DAL reveals must have been
+  active (protocol `dal_activation_level`) for more than the sequencer's
+  2,000-level payload age bound before TzEL is enabled, the rollup must
+  process blueprints within the DAL reveal window, and rollup operators
+  must run a DAL node serving the slots TzEL payloads use. The sequencer
+  needs `experimental_features.tzel_dal_node`.
 - **Not yet:** tokens (vaults, claims), the gateway's caller-identity
   change (§5.1 of the detailed spec, needed for vault deposits), tez
   unshields to Michelson contracts, and the native verifier substitution
