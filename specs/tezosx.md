@@ -174,30 +174,34 @@ proof alone.
 
 1. **Verification cost in the WASM PVM.** Measured (phase 0): one transfer
    verification is 21.2e9 WASM instructions (wasmtime fuel), ~1.6 s under a
-   WASM JIT and ~420 ms natively. **Decision (revised 2026-12-04): the
-   kernel's WASM verifier is all there is. No native substitution in the
-   nodes, and lower throughput is accepted; a STARK-verification primitive
-   in the PVM may come later.**
-   - The kernel keeps the leanVM verifier as ordinary WASM code, run as is by
-     the rollup node, the EVM nodes and the reference interpreter. In a
-     dispute, bisection narrows it to one ordinary tick, so L1 never sees the
-     proof.
-   - A native substitution in the nodes' fast paths (recognise the verifier
-     function, run native code instead) was considered and dropped: it would
-     make every node's commitments depend on node-side code that must agree
-     bit for bit with the WASM, outside any protocol rule.
-   - Accounting. The kernel charges each verification its WASM cost (~21e9
-     ticks) against the per-run budget (30e9), so a run holds **at most one
-     verification** and the kernel reboots after it. The burned fee prices
-     it the same way, about 21.6M gas (§9 of the detailed design).
-   - Throughput is one proof per kernel run, ~1.6 s of wall time per proof
-     on nodes running the WASM JIT. Proof aggregation, and later a PVM
-     primitive, are the routes to more.
-   - **Later: a PVM primitive.** A host function that verifies a STARK proof
-     natively, with a fixed tick cost, is a protocol change (the PVM's
-     reference interpreter and its proof of a step must support it). The
-     kernel would then call it instead of its WASM verifier, through a
-     kernel upgrade.
+   WASM JIT and ~420 ms natively. **Decision: the kernel's WASM verifier is
+   the reference and is priced at its WASM cost; nodes may later run a
+   native build of it in their fast paths, as a pure node optimisation; no
+   protocol change.**
+   - The kernel keeps the leanVM verifier as ordinary WASM code. That code is
+     the source of truth: in a dispute, the reference interpreter runs it and
+     bisection narrows it to one ordinary tick, so L1 never sees the proof.
+   - Tick accounting is honest and does not depend on any node: the kernel
+     charges each verification its real WASM cost (~21e9 ticks) against the
+     per-run budget (30e9), so a run holds **at most one verification** and
+     the kernel reboots after it. This bounds dispute replay.
+   - The burned fee prices verification the same way, about 21.6M gas
+     (§9 of the detailed design), whatever verifier a node runs.
+   - **Node optimisation (planned, not implemented).** The nodes' fast
+     execution paths (`src/lib_scoru_wasm/fast` for the rollup node,
+     `etherlink/lib_wasm_runtime` for the EVM node) may recognise the
+     verifier function (exported name plus a hash of its code) and run a
+     native build of it instead, cutting node time from ~1.6 s to ~0.42 s
+     per proof. It is sound because the WASM PVM pads every kernel run to
+     the same tick count and fast execution skips to the end of the run
+     (`src/lib_scoru_wasm/fast/vm.ml:79-91`): commitments depend only on
+     memory and durable storage, never on ticks inside a run. If the native
+     build ever disagreed with the WASM, the node running it would commit a
+     wrong state and lose its dispute bond; L1 is never at risk. Until then,
+     nodes run the WASM verifier.
+   - **Later: a PVM primitive.** A host function verifying STARK proofs with
+     a fixed tick cost is a protocol change. A kernel upgrade would then call
+     it and lower the verification price to match.
    - Dispute cost, measured: the reference OCaml interpreter
      (`octez-smart-rollup-wasm-debugger`) had not finished one transfer
      verification after 14,000 s (timed out), so it runs at under ~1.5M
@@ -252,7 +256,7 @@ proof alone.
 | Tez accounting | TzEL is a ledger of its own, like each runtime: value is burned on entry and minted on exit (revised: no cross-runtime ledger exists to hold it) |
 | Payloads for observers | Shipped in the sequencer's blueprint feed, DAL as fallback; archiving optional |
 | Relayer fees | One `producer_fee` per proof, no kernel rule |
-| Proof verification | Revised 2026-12-04: the kernel's WASM verifier only, no native substitution in the nodes; one proof per kernel run, priced at its WASM cost; a PVM primitive later, as a protocol change |
+| Proof verification | WASM verifier as reference, priced at its WASM cost; one proof per kernel run; native substitution in node fast paths as a later node optimisation; a PVM primitive later, as a protocol change |
 
 ## Implementation status (2026-12-03)
 
@@ -283,5 +287,5 @@ Branch `murbard@tzel-runtime` of `nomadic-labs/private/tezos` (not pushed):
   needs `experimental_features.tzel_dal_node`.
 - **Not yet:** tokens (vaults, claims), the gateway's caller-identity
   change (§5.1 of the detailed spec, needed for vault deposits) and tez
-  unshields to Michelson contracts. Proof verification stays the kernel's
-  WASM verifier until a PVM primitive exists (§6.1).
+  unshields to Michelson contracts, and the native verifier substitution
+  in the nodes' fast paths (§6.1; nodes currently run the WASM verifier).
