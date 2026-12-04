@@ -157,6 +157,17 @@ pub fn mul_wide(a: u64, b: u64) -> u128 {
 }
 
 /// The carry-less square of a 64-bit polynomial: bit `i` moves to bit `2i`.
+#[cfg_attr(
+    not(any(
+        all(target_arch = "x86_64", target_feature = "bmi2"),
+        all(target_arch = "aarch64", target_feature = "aes"),
+        all(target_arch = "x86_64", target_feature = "pclmulqdq")
+    )),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "The SIMD implementations require runtime intrinsics."
+    )
+)]
 #[inline]
 pub fn square_wide(a: u64) -> u128 {
     #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
@@ -164,9 +175,23 @@ pub fn square_wide(a: u64) -> u128 {
         // SAFETY: bmi2 is enabled at compile time.
         unsafe { x86_64::spread(a) }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    #[cfg(all(
+        not(all(target_arch = "x86_64", target_feature = "bmi2")),
+        any(
+            all(target_arch = "aarch64", target_feature = "aes"),
+            all(target_arch = "x86_64", target_feature = "pclmulqdq")
+        )
+    ))]
     {
         mul_wide(a, a)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "bmi2"),
+        all(target_arch = "aarch64", target_feature = "aes"),
+        all(target_arch = "x86_64", target_feature = "pclmulqdq")
+    )))]
+    {
+        software::square(a)
     }
 }
 
@@ -186,7 +211,12 @@ pub fn square_wide(a: u64) -> u128 {
 #[inline]
 pub const fn reduce(p: u128) -> u64 {
     // Split the product into its low and high words.
-    let (lo, hi) = (p as u64, (p >> 64) as u64);
+    reduce_words(p as u64, (p >> 64) as u64)
+}
+
+/// [`reduce`] on the product's `lo` and `hi` words, without forming a `u128`.
+#[inline]
+pub const fn reduce_words(lo: u64, hi: u64) -> u64 {
     // The bits of `hi * 0x1B` shifted past x^63, which wrap around as `spill * 0x1B`.
     let spill = (hi >> 63) ^ (hi >> 61) ^ (hi >> 60);
     // Fold `hi` and `spill` together: both are multiplied by the same constant.
@@ -352,9 +382,110 @@ pub mod x86_64 {
     }
 }
 
+/// Portable carry-less arithmetic for targets without PCLMULQDQ / PMULL (notably wasm32).
+///
+/// Built from 64-bit integer multiplies only, never `u128` shifts or 128-bit multiplies,
+/// which wasm32 lowers to helper calls. Constant time: no branches or lookups on the data.
+///
+/// The low half of a product is BearSSL's `bmul64` ("ghash_ctmul64"). Split each operand into
+/// its four bit classes `x_p = x & (0x1111.. << p)`. An integer product `x_p * y_q` has its true
+/// carry-less bits at positions `≡ p + q (mod 4)`: below bit 64 such a column sums at most 15
+/// ones, so its carries stay in the three positions above it, which belong to other classes,
+/// and never reach the next column of the same class. XOR the four products of each class
+/// and keep that class's bits.
+///
+/// The high half is the low half of the bit-reversed operands, reversed back: with `rev`
+/// the 64-bit reversal, `rev(a) * rev(b)` is the 127-bit reversal of `a * b`, so its low word
+/// holds bits 63..126 of `a * b` in reverse order.
+///
+/// Every step is GF(2)-linear in the class sums, so a sum of products can XOR its unmasked
+/// class sums and mask once ([`Classes`]).
 pub mod software {
-    /// Portable 64x64 carry-less product, used by fallback paths and as the reference.
+    /// The four bit-class masks: bits `≡ p (mod 4)`.
+    const M: [u64; 4] = [
+        0x1111_1111_1111_1111,
+        0x2222_2222_2222_2222,
+        0x4444_4444_4444_4444,
+        0x8888_8888_8888_8888,
+    ];
+
+    /// An operand split into its four bit classes, or the unmasked class sums of a product.
+    pub type Classes = [u64; 4];
+
+    /// `x` split into its four bit classes.
+    #[inline(always)]
+    pub const fn split(x: u64) -> Classes {
+        [x & M[0], x & M[1], x & M[2], x & M[3]]
+    }
+
+    /// XOR of two class vectors (split operands or class sums alike).
+    #[inline(always)]
+    pub const fn xor(a: Classes, b: Classes) -> Classes {
+        [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
+    }
+
+    /// The unmasked class sums of `x * y`: sum `c` XORs the integer products `x_p * y_q` with
+    /// `p + q ≡ c (mod 4)`. Only the bits of class `c` in sum `c` are meaningful.
+    #[inline(always)]
+    pub const fn bmul_raw(x: Classes, y: Classes) -> Classes {
+        const fn m(a: u64, b: u64) -> u64 {
+            a.wrapping_mul(b)
+        }
+        [
+            m(x[0], y[0]) ^ m(x[1], y[3]) ^ m(x[2], y[2]) ^ m(x[3], y[1]),
+            m(x[0], y[1]) ^ m(x[1], y[0]) ^ m(x[2], y[3]) ^ m(x[3], y[2]),
+            m(x[0], y[2]) ^ m(x[1], y[1]) ^ m(x[2], y[0]) ^ m(x[3], y[3]),
+            m(x[0], y[3]) ^ m(x[1], y[2]) ^ m(x[2], y[1]) ^ m(x[3], y[0]),
+        ]
+    }
+
+    /// Keep the meaningful bits of each class sum: the low 64 bits of the carry-less product.
+    #[inline(always)]
+    pub const fn bmul_finish(z: Classes) -> u64 {
+        (z[0] & M[0]) | (z[1] & M[1]) | (z[2] & M[2]) | (z[3] & M[3])
+    }
+
+    /// The high word from the class sums of the bit-reversed operands.
+    #[inline(always)]
+    pub const fn bmul_finish_rev(z: Classes) -> u64 {
+        bmul_finish(z).reverse_bits() >> 1
+    }
+
+    /// Portable 64x64 carry-less product as `[low, high]` words.
+    #[inline]
+    pub const fn clmul_words(a: u64, b: u64) -> [u64; 2] {
+        let lo = bmul_finish(bmul_raw(split(a), split(b)));
+        let hi = bmul_finish_rev(bmul_raw(split(a.reverse_bits()), split(b.reverse_bits())));
+        [lo, hi]
+    }
+
+    /// Portable 64x64 carry-less product.
+    #[inline]
     pub const fn clmul(a: u64, b: u64) -> u128 {
+        let [lo, hi] = clmul_words(a, b);
+        (hi as u128) << 64 | lo as u128
+    }
+
+    /// Bit `i` of a 32-bit value to bit `2i`.
+    #[inline(always)]
+    const fn spread32(x: u32) -> u64 {
+        let mut x = x as u64;
+        x = (x | x << 16) & 0x0000_FFFF_0000_FFFF;
+        x = (x | x << 8) & 0x00FF_00FF_00FF_00FF;
+        x = (x | x << 4) & 0x0F0F_0F0F_0F0F_0F0F;
+        x = (x | x << 2) & 0x3333_3333_3333_3333;
+        (x | x << 1) & 0x5555_5555_5555_5555
+    }
+
+    /// Portable carry-less square, `clmul(a, a)`: bit `i` moves to bit `2i`.
+    #[inline]
+    pub const fn square(a: u64) -> u128 {
+        (spread32((a >> 32) as u32) as u128) << 64 | spread32(a as u32) as u128
+    }
+
+    /// The previous schoolbook product, kept as an independent reference for the tests.
+    #[cfg(test)]
+    pub const fn clmul_schoolbook(a: u64, b: u64) -> u128 {
         let mut acc = 0u128;
         let mut i = 0;
         // Schoolbook: XOR in `b * x^i` for every set bit `i` of `a`.
@@ -387,7 +518,7 @@ mod tests {
 
     /// Reference product: schoolbook multiply, then bit-by-bit long division by the modulus.
     fn reference_mul(a: u64, b: u64) -> u64 {
-        let mut p = software::clmul(a, b);
+        let mut p = software::clmul_schoolbook(a, b);
         // Clear bits 127..64 from the top, each with one shifted copy of x^64 + 0x1B.
         for bit in (64..128).rev() {
             if (p >> bit) & 1 != 0 {
@@ -395,6 +526,46 @@ mod tests {
             }
         }
         p as u64
+    }
+
+    /// Operands with structured bit patterns: single bits, runs, class masks and alternations,
+    /// which load single columns of the integer products to their maxima.
+    fn structured_operands() -> Vec<u64> {
+        let mut v = vec![0, u64::MAX, R64, 0xAAAA_AAAA_AAAA_AAAA, 0x5555_5555_5555_5555];
+        for p in 0..4 {
+            v.push(0x1111_1111_1111_1111 << p);
+            v.push(!(0x1111_1111_1111_1111 << p));
+        }
+        for i in 0..64 {
+            v.push(1 << i);
+            v.push(u64::MAX << i);
+            v.push(u64::MAX >> i);
+            v.push(!(1u64 << i));
+        }
+        v
+    }
+
+    /// The integer-multiply product and the bit-spread square are bit-for-bit the old schoolbook.
+    #[test]
+    fn software_clmul_matches_schoolbook() {
+        let mut rng = Rng::new(17);
+        let structured = structured_operands();
+        let mut pairs: Vec<(u64, u64)> = structured
+            .iter()
+            .flat_map(|&a| structured.iter().map(move |&b| (a, b)))
+            .collect();
+        pairs.extend((0..200_000).map(|_| (rng.next_u64(), rng.next_u64())));
+        // Sparse against dense random operands.
+        pairs.extend((0..50_000).map(|_| {
+            let (a, b, m) = (rng.next_u64(), rng.next_u64(), rng.next_u64());
+            (a & m, b | m)
+        }));
+        for (a, b) in pairs {
+            let want = software::clmul_schoolbook(a, b);
+            assert_eq!(software::clmul(a, b), want, "{a:#x} * {b:#x}");
+            assert_eq!(software::clmul_words(a, b), [want as u64, (want >> 64) as u64]);
+            assert_eq!(software::square(a), software::clmul_schoolbook(a, a), "{a:#x}^2");
+        }
     }
 
     #[test]
@@ -420,6 +591,7 @@ mod tests {
             assert_eq!(mul_wide(a, b), software::clmul(a, b));
             // The bit spread is the carry-less square, and squaring is the self-product.
             assert_eq!(square_wide(a), software::clmul(a, a));
+            assert_eq!(software::square(a), software::clmul_schoolbook(a, a));
             assert_eq!(F64(a).square(), F64(reference_mul(a, a)));
         }
     }

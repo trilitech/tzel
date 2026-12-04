@@ -16,13 +16,8 @@
 //! A sum of products therefore accumulates after the y-fold and reduces once.
 
 use super::gf2_64::F64;
-#[cfg(not(any(
-    all(target_arch = "aarch64", target_feature = "aes"),
-    all(target_arch = "x86_64", target_feature = "pclmulqdq")
-)))]
-use super::gf2_64::mul_wide;
 #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-use super::gf2_64::{reduce, square_wide};
+use super::gf2_64::{reduce_words, square_wide};
 #[cfg(all(target_arch = "x86_64", target_feature = "vpclmulqdq", target_feature = "avx2"))]
 use core::mem::MaybeUninit;
 use core::ops::{Add, AddAssign, BitXor, BitXorAssign, Mul, MulAssign};
@@ -109,7 +104,7 @@ impl F192 {
             all(target_arch = "x86_64", target_feature = "pclmulqdq")
         )))]
         {
-            F192Unreduced::from_wide([self.c0, self.c1, self.c2].map(|c| mul_wide(c, k.0)))
+            software::mul_base_unreduced(self, k.0)
         }
     }
 
@@ -556,6 +551,12 @@ impl F192Unreduced {
         }
     }
 
+    /// Build from three 128-bit coefficients given as `[low, high]` words.
+    #[inline]
+    const fn from_words(coeffs: [[u64; 2]; 3]) -> Self {
+        Self { coeffs }
+    }
+
     /// Reduce each coefficient modulo the base polynomial.
     #[inline]
     pub fn reduce(self) -> F192 {
@@ -565,9 +566,7 @@ impl F192Unreduced {
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
         {
-            let [c0, c1, c2] = self
-                .coeffs
-                .map(|[lo, hi]| reduce(u128::from(hi) << 64 | u128::from(lo)));
+            let [c0, c1, c2] = self.coeffs.map(|[lo, hi]| reduce_words(lo, hi));
             F192 { c0, c1, c2 }
         }
     }
@@ -715,6 +714,30 @@ mod tests {
             assert_eq!(software::mul(a, b), F192::new(c[0], c[1], c[2]));
         }
         assert_eq!(F192::Y * F192::Y * F192::Y, F192::Y + F192::ONE);
+    }
+
+    /// The integer-multiply Karatsuba product is bit-for-bit the old bit-serial schoolbook, unreduced.
+    #[test]
+    fn software_matches_schoolbook() {
+        let mut rng = Rng::new(23);
+        let mut pairs = operand_pairs(9);
+        // Coefficients drawn from single bits, all-ones runs and bit-class masks.
+        let pick = |rng: &mut Rng| match rng.next_u32() % 4 {
+            0 => 1u64 << (rng.next_u32() % 64),
+            1 => u64::MAX << (rng.next_u32() % 64),
+            2 => 0x1111_1111_1111_1111 << (rng.next_u32() % 4),
+            _ => rng.next_u64(),
+        };
+        for _ in 0..20_000 {
+            let a = F192::new(pick(&mut rng), pick(&mut rng), pick(&mut rng));
+            let b = F192::new(pick(&mut rng), pick(&mut rng), pick(&mut rng));
+            pairs.push((a, b));
+        }
+        for (a, b) in pairs {
+            assert_eq!(software::mul_unreduced(a, b), software::mul_unreduced_schoolbook(a, b));
+            let want = software::mul_unreduced_schoolbook(a, F192::from(F64(b.c0)));
+            assert_eq!(software::mul_base_unreduced(a, b.c0), want);
+        }
     }
 
     #[test]
