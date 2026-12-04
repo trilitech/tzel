@@ -1029,17 +1029,19 @@ listed below.
 
 **Routing.** `RoutingDecision::Transitive` stays unreachable (§5.1).
 
-**Kernel tick model.** `kernel/src/tick_model.rs` charges each TzEL
-verification `TZEL_TICKS_VERIFY[kind]` (§9.1). The block loop reboots
+**Kernel tick model.** The kernel charges each TzEL proof attempt its
+worst-case cost against the run budget (§9.1). The block loop reboots
 before any TzEL operation that would not fit the remaining run budget, so a
-run holds at most one verification.
+run holds several verifications, as many as fit.
 
 ### 8.0 Native verifier substitution (node optimisation, no protocol change)
 
 The verifier stays ordinary WASM in the kernel and is the reference for
 disputes (tezosx.md §6.1). Tick accounting and the fee do not depend on
-this section: the kernel charges the WASM cost whatever a node runs. As a
-later optimisation, the fast execution paths may replace the verifier with
+this section: the kernel charges the WASM cost whatever a node runs. The
+WASM verifier takes ~92 ms under wasmtime (1.49e9 instructions for an
+honest proof), close to native speed, so this substitution is optional. As
+an optimisation, the fast execution paths may replace the verifier with
 native code:
 
 | Where | Change |
@@ -1117,17 +1119,27 @@ G_total(kind, N, P, n_cm, payout) =
 
 - **Unit.** TzEL gas is EVM gas: 1 TzEL gas = 1 EVM gas = 22 milligas
   (`tezosx-constants/src/lib.rs:41`).
-- **Verification is priced at its WASM cost** (21.2e9 ticks for a
-  transfer, phase 0), whatever verifier a node runs: the WASM verifier is
-  the reference, and a node's native substitution (§8.0) only saves that
-  node time.
-  - **Tick budget.** The kernel's tick model charges each verification its
-    worst-case WASM tick count against the per-run budget (`MAX_TICKS`,
-    `tick_model.rs:28`). A kernel run then holds **at most one
-    verification**, and the kernel reboots before the next TzEL operation.
-  - **Gas.** `TZEL_GAS_VERIFY_BASE` = 21.6M gas (`21.2e9 / 983`), so a
-    TzEL operation pays for the run it occupies, like an EVM transaction
-    of the same weight. The per-input part is TBD from benchmarks.
+- **Verification is priced at its worst-case WASM cost**, whatever
+  verifier a node runs: the WASM verifier is the reference, and a node's
+  native substitution (§8.0) only saves that node time.
+  - **Measured.** An honest proof takes 1.49e9 WASM instructions (wasmtime
+    fuel), ~92 ms under wasmtime. A rate-1 proof with five inputs takes
+    1.51e9. The worst case found is 1.60e9: a valid proof whose prover
+    padded every table up to the commitment's size cap (2^28 committed
+    words). Each doubling of the tables adds about 1%. Invalid proofs fail
+    sooner: a corrupted byte at the end fails at 0.91e9, and a valid proof
+    padded with trailing data up to the 2 MiB decompressed limit fails at
+    1.21e9 at most. Altered public outputs fail at once.
+  - **Tick budget.** The kernel charges each proof attempt `RUN_GAS` = 5M
+    gas (~4.9e9 ticks) against the per-run budget (`MAX_TICKS` = 30e9,
+    `tick_model.rs:28`). That covers the worst-case verification with a
+    margin, and the rest of the operation. A kernel run then holds several
+    verifications, and the per-run accounting decides when to reboot. A run
+    that staged payloads (up to 4 x 1 MiB) verifies no proof.
+  - **Gas.** `TZEL_GAS_VERIFY_BASE` = 2.45M gas, about 1.5 times
+    `1.60e9 / 983`. A TzEL operation then pays for the ticks it uses, like
+    an EVM transaction of the same weight. The per-input part is TBD from
+    benchmarks.
 - **Calibration.** The other `TZEL_GAS_*` values (apply, payload, payout)
   come from WASM ticks, divided by ticks per EVM gas. **(inferred)** That
   ratio is about `MAX_TICKS / max_gas_per_reboot = 30e9 / 30.5e6 ≈ 983`
@@ -1139,12 +1151,14 @@ G_total(kind, N, P, n_cm, payout) =
   must not be the cost of an honest proof.
 - **Hard constraints.** `G_total <= 30,000,000`, and
   `TZEL_TICKS_VERIFY + ticks for the rest of the operation <= MAX_TICKS`.
-  Phase 0 shows the second holds for one proof (21.2e9 against 30e9).
-- **Throughput.** One TzEL operation per kernel run, so at most 1,000 per
-  input (the PVM's reboot limit). In wall time, ~1.6 s each on nodes
-  running the WASM JIT, ~0.42 s with the native substitution (§8.0). A
-  block may span reboots. Proof aggregation, then a PVM primitive, are the
-  routes to more.
+  The second holds with room to spare: 1.60e9 against 30e9.
+- **Throughput.** A kernel run holds up to six TzEL operations at 5M gas
+  each (30.5M gas per run). Verification is no longer the bound: a
+  blueprint carries at most 4 TzEL operations (`MAX_PER_BLUEPRINT`, plus 4
+  forced ones), and staging their payloads takes a run of its own. In wall
+  time, a verification takes ~92 ms on nodes running the WASM JIT, about
+  the same natively. A block may span reboots. Proof aggregation, then a
+  PVM primitive, are the routes to more.
 
 ### 9.2 Required burned fee
 
@@ -1300,7 +1314,7 @@ token assets. They should be formally reviewed and immutable.
 | # | Question |
 |---|---|
 | Q1 | **Note carriage.** Decided: notes travel only in the DAL payload (§1.4). |
-| Q2 | **Phase-0 constants.** All `TZEL_GAS_*` values, `TZEL_TICKS_VERIFY` (honest transfer: 21.2e9 WASM instructions), ticks per page reveal, ticks per EVM gas, OCaml replay time of one verification (measured: over 14,000 s, timed out). |
+| Q2 | **Phase-0 constants.** All `TZEL_GAS_*` values, `TZEL_TICKS_VERIFY` (measured: honest transfer 1.49e9 WASM instructions, worst case found 1.60e9; 21.2e9 before the carry-less multiply rewrite), ticks per page reveal, ticks per EVM gas, OCaml replay time of one verification (measured: over 14,000 s, timed out). |
 | Q3 | **Root window.** Revised: forced operations are valid against any past root (`/roots/ever`), sequencer operations against the window (§3.4, §10.2). `TZEL_ROOT_WINDOW_BLOCKS` still TBD. |
 | Q4 | **Asset-to-runtime rule.** Decided: a token unshield must name a recipient in the token's own runtime (§7.4). |
 | Q5 | **Alias recipients.** Decided: tez unshields to an alias are `Invalid` (§7.3). |
