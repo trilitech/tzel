@@ -3,6 +3,7 @@
 pub mod canonical_wire;
 pub mod kem;
 pub mod kernel_wire;
+pub mod l1_address;
 pub mod lms;
 #[cfg(test)]
 mod lms_rfc8554_tc2;
@@ -18,7 +19,7 @@ pub use kem::{
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use tezos_smart_rollup_encoding::contract::Contract as TezosContract;
+use l1_address::{parse_l1_contract, L1Contract};
 
 // ═══════════════════════════════════════════════════════════════════════
 // Core types
@@ -80,7 +81,7 @@ pub fn derive_asset_id(ticketer: &str) -> F {
 /// user funds.
 ///
 /// Production callers that already produce canonical b58 strings
-/// (`TezosContract::to_base58_check()`, `COMPILE_TIME_FA2_BRIDGES`)
+/// (canonical b58check strings, `COMPILE_TIME_FA2_BRIDGES`)
 /// do not need to call this — it's an idempotent no-op for those
 /// inputs. The defensive value is at the system boundary.
 pub fn validate_l1_ticketer_canonical(ticketer: &str) -> Result<String, String> {
@@ -88,15 +89,15 @@ pub fn validate_l1_ticketer_canonical(ticketer: &str) -> Result<String, String> 
     if ticketer.is_empty() {
         return Err("L1 ticketer address must not be empty".into());
     }
-    let parsed = TezosContract::from_b58check(ticketer)
-        .map_err(|_| format!("invalid L1 ticketer (b58check parse failed): {}", ticketer))?;
+    let (parsed, canonical) = parse_l1_contract(ticketer)
+        .ok_or_else(|| format!("invalid L1 ticketer (b58check parse failed): {}", ticketer))?;
     // Reject Implicit (tz1/tz2/tz3) ticketers. A ticketer mints
     // and burns Tezos tickets, which only smart contracts (KT1) can
     // do — Tezos's protocol-level Transfer.sender is statically
     // typed `ContractKt1Hash`. Accepting an Implicit address here
     // would just produce an asset_id that the kernel could never
     // observe on the wire.
-    if !matches!(parsed, TezosContract::Originated(_)) {
+    if parsed != L1Contract::Originated {
         return Err(format!(
             "L1 ticketer must be an Originated (KT1) address; got Implicit: {}",
             ticketer,
@@ -107,7 +108,6 @@ pub fn validate_l1_ticketer_canonical(ticketer: &str) -> Result<String, String> 
     // raw parser might accept but the canonical kernel-side
     // comparison would later reject (e.g., differently-padded
     // legacy formats).
-    let canonical = parsed.to_b58check();
     if canonical != ticketer {
         return Err(format!(
             "L1 ticketer is not in canonical b58check form: got {}, canonical {}",
@@ -638,9 +638,9 @@ pub fn validate_l1_withdrawal_recipient(value: &str) -> Result<String, String> {
     if value.is_empty() {
         return Err("L1 withdrawal recipient must not be empty".into());
     }
-    TezosContract::from_b58check(value)
+    parse_l1_contract(value)
         .map(|_| value.to_string())
-        .map_err(|_| format!("invalid L1 withdrawal recipient: {}", value))
+        .ok_or_else(|| format!("invalid L1 withdrawal recipient: {}", value))
 }
 
 pub fn derive_nk_spend(nk: &F, d_j: &F) -> F {

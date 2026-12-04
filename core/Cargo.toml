@@ -16,7 +16,7 @@ rand_core_010 = { package = "rand_core", version = "0.10", default-features = fa
 zeroize = "1"
 serde = { version = "1", features = ["derive"] }
 tezos_data_encoding = "0.6"
-tezos-smart-rollup-encoding = "0.2.2"
+sha2 = "0.10"
 nom = "7"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -34,4 +34,3 @@ test-fa2-bridges = []
 
 [dev-dependencies]
 proptest = "1"
-sha2 = "0.10"
