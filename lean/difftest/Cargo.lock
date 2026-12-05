@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "leanvm_guest"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
+source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
 
 [[package]]
 name = "proc-macro2"
@@ -59,7 +59,7 @@ dependencies = [
 [[package]]
 name = "tzel-guest"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=2cea683994eacb8fa21a882017cbf68d48612145#2cea683994eacb8fa21a882017cbf68d48612145"
+source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
 dependencies = [
  "leanvm_guest",
  "thiserror",

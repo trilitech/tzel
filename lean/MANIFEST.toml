@@ -20,7 +20,7 @@
 
 [leanvm]
 repo = "https://github.com/trilitech/leanVM"
-rev = "2cea683994eacb8fa21a882017cbf68d48612145"
+rev = "5be051f947ec6199a5a59128c9322e97161e18fb"
 
 [[mirror]]
 source = "programs/tzel/guest/src/lib.rs"
