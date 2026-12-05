@@ -1,8 +1,7 @@
 use crate::{
-    EncryptedNote, NoteMemo, PaymentAddress, ENCRYPTED_NOTE_BYTES, F, ML_KEM768_CIPHERTEXT_BYTES,
+    EncryptedNote, NoteMemo, PaymentAddress, ENCRYPTED_NOTE_BYTES, F, KEM_CIPHERTEXT_BYTES,
     NOTE_AEAD_NONCE_BYTES, OUTGOING_RECOVERY_CT_BYTES,
 };
-use ml_kem::KeyExport;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 use tezos_data_encoding::enc::BinWriter;
@@ -19,9 +18,14 @@ use tezos_data_encoding::nom::NomReader;
 /// will compute a different cm than this fixture for the same
 /// inputs; bumping the version makes the wire change explicit
 /// rather than silent.
-pub const CANONICAL_WIRE_VERSION: u16 = 4;
+///
+/// v5: the memo/detection KEM is FrodoKEM-976-SHAKE instead of
+/// ML-KEM-768. Payment-address encapsulation keys grow from 1184 to
+/// 15632 bytes and note ciphertexts from 1088 to 15792 bytes, and the
+/// per-address keygen seeds use the "frodo-*" derivation tags.
+pub const CANONICAL_WIRE_VERSION: u16 = 5;
 pub const FELT252_BYTES: usize = 32;
-pub const ML_KEM768_ENCAPSULATION_KEY_BYTES: usize = 1184;
+pub use crate::KEM_ENCAPSULATION_KEY_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
 pub(crate) struct WireFelt {
@@ -47,18 +51,18 @@ pub(crate) struct WirePaymentAddress {
     pub(crate) auth_root: WireFelt,
     pub(crate) auth_pub_seed: WireFelt,
     pub(crate) nk_tag: WireFelt,
-    #[encoding(sized = "ML_KEM768_ENCAPSULATION_KEY_BYTES", bytes)]
+    #[encoding(sized = "KEM_ENCAPSULATION_KEY_BYTES", bytes)]
     pub(crate) ek_v: Vec<u8>,
-    #[encoding(sized = "ML_KEM768_ENCAPSULATION_KEY_BYTES", bytes)]
+    #[encoding(sized = "KEM_ENCAPSULATION_KEY_BYTES", bytes)]
     pub(crate) ek_d: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
 pub(crate) struct WireEncryptedNote {
-    #[encoding(sized = "ML_KEM768_CIPHERTEXT_BYTES", bytes)]
+    #[encoding(sized = "KEM_CIPHERTEXT_BYTES", bytes)]
     pub(crate) ct_d: Vec<u8>,
     pub(crate) tag: WireU16Le,
-    #[encoding(sized = "ML_KEM768_CIPHERTEXT_BYTES", bytes)]
+    #[encoding(sized = "KEM_CIPHERTEXT_BYTES", bytes)]
     pub(crate) ct_v: Vec<u8>,
     #[encoding(sized = "NOTE_AEAD_NONCE_BYTES", bytes)]
     pub(crate) nonce: Vec<u8>,
@@ -418,10 +422,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ml_kem_768_public_key_size_constant() {
-        let seed = [0u8; 64];
+    fn test_kem_public_key_size_constant() {
+        let seed = [0u8; crate::KEM_KEYGEN_SEED_BYTES];
         let (ek, _) = crate::kem_keygen_from_seed(&seed);
-        assert_eq!(ek.to_bytes().len(), ML_KEM768_ENCAPSULATION_KEY_BYTES);
+        assert_eq!(ek.to_bytes().len(), KEM_ENCAPSULATION_KEY_BYTES);
     }
 
     #[test]

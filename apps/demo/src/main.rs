@@ -6,8 +6,8 @@
 ///   - **Commitment tree T**: append-only Merkle tree of note commitments
 ///   - **Nullifier set NF_set**: prevents double-spend
 ///   - **Public balances**: simulates a token contract's ledger
-///   - **ML-KEM-768 memos**: post-quantum encrypted note discovery
-///   - **ML-KEM-768 detection**: fuzzy message detection with k-bit tags
+///   - **FrodoKEM-976 memos**: post-quantum encrypted note discovery
+///   - **FrodoKEM-976 detection**: fuzzy message detection with k-bit tags
 ///   - **Three-stage wallet scanning**: detect → decrypt → match address
 ///   - **Shield / Transfer / Unshield**: with value conservation checks
 ///
@@ -30,10 +30,9 @@
 /// - All hashing: BLAKE2s-256, 251-bit truncated, personalized IVs
 use blake2s_simd::Params;
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
-use ml_kem::kem::{Encapsulate, Kem, TryDecapsulate};
-use ml_kem::ml_kem_768;
 use rand::Rng as _;
 use std::collections::{HashMap, HashSet, VecDeque};
+use tzel_core::kem::{kem_keygen_from_seed, Dk, Ek, KEM_KEYGEN_SEED_BYTES};
 
 // ═══════════════════════════════════════════════════════════════════════
 // BLAKE2s hashing — uses blake2s_simd with native personalization
@@ -240,41 +239,39 @@ fn derive_ak(ask_base: &F, j: u32) -> F {
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// ML-KEM-768 encryption + detection (post-quantum)
+// FrodoKEM-976 encryption + detection (post-quantum)
 // ═══════════════════════════════════════════════════════════════════════
 //
-// Memos: sender encapsulates under the recipient's ML-KEM viewing key,
+// Memos: sender encapsulates under the recipient's FrodoKEM viewing key,
 // derives a symmetric key, and encrypts (v, rseed) with ChaCha20-Poly1305.
 //
-// Detection: sender encapsulates under a separate ML-KEM detection key,
+// Detection: sender encapsulates under a separate FrodoKEM detection key,
 // computes a k-bit tag from the shared secret. The detection server
-// decapsulates and checks the tag. ML-KEM's implicit rejection ensures
+// decapsulates and checks the tag. FrodoKEM's implicit rejection ensures
 // non-matching ciphertexts produce pseudorandom shared secrets, giving
 // a 2^(-k) false positive rate.
 
-type Ek = ml_kem_768::EncapsulationKey;
-type Dk = ml_kem_768::DecapsulationKey;
-
 fn kem_gen() -> (Ek, Dk) {
-    let (dk, ek) = ml_kem::MlKem768::generate_keypair();
-    (ek, dk)
+    let mut seed = [0u8; KEM_KEYGEN_SEED_BYTES];
+    rand::rng().fill(&mut seed[..]);
+    kem_keygen_from_seed(&seed)
 }
 
 /// An encrypted note posted on-chain alongside its commitment.
 ///
 /// On-chain layout per output note:
-///   ct_d:           1088 bytes  ML-KEM detection ciphertext
+///   ct_d:          15792 bytes  FrodoKEM detection ciphertext
 ///   tag:               2 bytes  k-bit detection tag
-///   ct_v:           1088 bytes  ML-KEM memo ciphertext
+///   ct_v:          15792 bytes  FrodoKEM memo ciphertext
 ///   nonce:            12 bytes  ChaCha20-Poly1305 nonce
 ///   encrypted_data: 1080 bytes  ChaCha20-Poly1305(v || rseed || user_memo) + 16-byte tag
 ///                  ────────────
-///                   3270 bytes  (~3.2 KB per output note)
+///                  32678 bytes  (~32 KB per output note)
 #[derive(Clone)]
 struct EncryptedNote {
-    ct_d: Vec<u8>,           // ML-KEM detection ciphertext (~1088 bytes)
+    ct_d: Vec<u8>,           // FrodoKEM detection ciphertext (15792 bytes)
     tag: u16,                // k-bit detection tag
-    ct_v: Vec<u8>,           // ML-KEM memo ciphertext (~1088 bytes)
+    ct_v: Vec<u8>,           // FrodoKEM memo ciphertext (15792 bytes)
     nonce: Vec<u8>,          // ChaCha20-Poly1305 nonce (12 bytes)
     encrypted_data: Vec<u8>, // AEAD(v:8 || rseed:32 || user_memo:1024) + 16 auth tag
 }
@@ -301,8 +298,8 @@ fn encrypt_note(
     ek_d: &Ek,
 ) -> EncryptedNote {
     // Detection: encapsulate under ek_d, compute k-bit tag from shared secret.
-    let (ct_d, ss_d): (ml_kem_768::Ciphertext, _) = ek_d.encapsulate();
-    let tag_hash = hash(ss_d.as_slice());
+    let (ct_d, ss_d) = ek_d.encapsulate_deterministic(&rand::rng().random());
+    let tag_hash = hash(&ss_d);
     let tag = u16::from_le_bytes([tag_hash[0], tag_hash[1]]) & ((1 << DETECT_K) - 1);
 
     // Build plaintext: v (8 bytes) || rseed (32 bytes) || user_memo (1024 bytes).
@@ -322,9 +319,9 @@ fn encrypt_note(
     }
     plaintext.extend_from_slice(&memo_padded);
 
-    // Encrypt with ChaCha20-Poly1305. Key from fresh ML-KEM encapsulation.
-    let (ct_v, ss_v): (ml_kem_768::Ciphertext, _) = ek_v.encapsulate();
-    let key = hash(ss_v.as_slice());
+    // Encrypt with ChaCha20-Poly1305. Key from fresh FrodoKEM encapsulation.
+    let (ct_v, ss_v) = ek_v.encapsulate_deterministic(&rand::rng().random());
+    let key = hash(&ss_v);
     let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
     let nonce = derive_note_aead_nonce(&key, &plaintext);
     let encrypted_data = cipher
@@ -332,9 +329,9 @@ fn encrypt_note(
         .unwrap();
 
     EncryptedNote {
-        ct_d: ct_d.to_vec(),
+        ct_d,
         tag,
-        ct_v: ct_v.to_vec(),
+        ct_v,
         nonce: nonce.to_vec(),
         encrypted_data,
     }
@@ -343,25 +340,21 @@ fn encrypt_note(
 /// Detection: fast check if this note MIGHT be for us.
 /// Returns true for real matches + ~2^(-k) false positives.
 fn detect(enc: &EncryptedNote, dk_d: &Dk) -> bool {
-    let Ok(ct) = ml_kem_768::Ciphertext::try_from(enc.ct_d.as_slice()) else {
+    // FrodoKEM implicit rejection: decapsulation always returns a shared secret,
+    // but for non-matching ciphertexts it's pseudorandom (not the real one).
+    let Some(ss) = dk_d.decapsulate(&enc.ct_d) else {
         return false;
     };
-    // ML-KEM implicit rejection: decapsulation always returns a shared secret,
-    // but for non-matching ciphertexts it's pseudorandom (not the real one).
-    let ss = dk_d
-        .try_decapsulate(&ct)
-        .expect("ML-KEM decaps is infallible");
-    let tag_hash = hash(ss.as_slice());
+    let tag_hash = hash(&ss);
     let computed = u16::from_le_bytes([tag_hash[0], tag_hash[1]]) & ((1 << DETECT_K) - 1);
     computed == enc.tag
 }
 
-/// Decrypt a note: recover (v, rseed, user_memo) from ML-KEM + AEAD layers.
+/// Decrypt a note: recover (v, rseed, user_memo) from FrodoKEM + AEAD layers.
 /// Returns None if decryption fails (wrong key or tampered ciphertext).
 fn decrypt_memo(enc: &EncryptedNote, dk_v: &Dk) -> Option<(u64, F, Vec<u8>)> {
-    let ct = ml_kem_768::Ciphertext::try_from(enc.ct_v.as_slice()).ok()?;
-    let ss = dk_v.try_decapsulate(&ct).ok()?;
-    let key = hash(ss.as_slice());
+    let ss = dk_v.decapsulate(&enc.ct_v)?;
+    let key = hash(&ss);
     let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
     let pt = cipher
         .decrypt(
@@ -518,9 +511,9 @@ struct Wallet {
     account: Account,
     addr_counter: u32,
     ek_v: Ek,
-    dk_v: Dk, // ML-KEM viewing keys (memo decryption)
+    dk_v: Dk, // FrodoKEM viewing keys (memo decryption)
     ek_d: Ek,
-    dk_d: Dk, // ML-KEM detection keys
+    dk_d: Dk, // FrodoKEM detection keys
     notes: Vec<Note>,
     scanned: usize, // memo scan cursor
 }
@@ -557,8 +550,8 @@ impl Wallet {
     }
 
     /// Three-stage scanning:
-    /// 1. Detection (ML-KEM decaps + tag check) — fast, ~1/1024 false positives
-    /// 2. Memo decryption (ML-KEM decaps + AEAD) — filters false positives
+    /// 1. Detection (FrodoKEM decaps + tag check) — fast, ~1/1024 false positives
+    /// 2. Memo decryption (FrodoKEM decaps + AEAD) — filters false positives
     /// 3. Address matching — find which diversified address owns this note
     fn scan(&mut self, chain: &Chain) {
         let (mut detected, mut decrypted) = (0usize, 0usize);
@@ -905,7 +898,7 @@ fn main() {
     let mut alice = Wallet::new();
     let mut bob = Wallet::new();
 
-    println!("=== TzEL v2 (PQ, ML-KEM-768, diversified addresses) ===\n");
+    println!("=== TzEL v2 (PQ, FrodoKEM-976, diversified addresses) ===\n");
 
     // 1. Fund Alice publicly.
     chain.fund("alice", 2000);

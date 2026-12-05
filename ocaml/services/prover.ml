@@ -47,7 +47,7 @@ type shield_note_witness = {
    `pubkey_hash` public output is recomputed inside the circuit from
    the recipient's `(auth_domain, auth_root, auth_pub_seed, blind)`
    tuple, and the entire request payload is signed with an in-circuit
-   WOTS+ signature under the recipient's auth tree. The witness exposes
+   LM-OTS signature under the recipient's auth tree. The witness exposes
    everything needed to rebuild both the recipient and producer
    commitments. *)
 type shield_witness = {
@@ -72,7 +72,7 @@ type spend_witness = {
   spw_commitment_path : Felt.t array;
   spw_key_idx : int;
   spw_auth_path : Felt.t array;
-  spw_wots_sig : Felt.t array;
+  spw_auth_sig : Felt.t array;
 }
 
 (* Output witness for transfer/unshield *)
@@ -140,7 +140,7 @@ let spend_witness_to_json w =
     "commitment_path", felt_array_to_json w.spw_commitment_path;
     "key_idx", `Int w.spw_key_idx;
     "auth_path", felt_array_to_json w.spw_auth_path;
-    "wots_sig", felt_array_to_json w.spw_wots_sig;
+    "auth_sig", felt_array_to_json w.spw_auth_sig;
   ]
 
 let output_witness_to_json w =

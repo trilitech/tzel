@@ -1,0 +1,137 @@
+# Lean model: status
+
+Snapshot of the Lean port (branch `multiasset-leanvm`). The model mirrors
+guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
+`3b198ca4…e853f` (see `MANIFEST.toml`).
+
+## Done
+
+* **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
+  whole theory and the `tzel-conformance` executable. There is no `sorry`,
+  `admit` or `native_decide`. Every headline theorem uses only `propext`,
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 37
+  theorems audited).
+* **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
+  felt type):
+  * hashes and notes;
+  * the Merkle and LMS trees, with binding;
+  * LM-OTS: chains, RFC `coef` and checksum, checksum and target-sum
+    no-dominance;
+  * the LMS and TzEL verifiers: completeness, RFC validity, binding, no
+    forward forgery;
+  * the per-input spend constraints, with nullifier determinism and no
+    double spend inside a transaction;
+  * the 2-accumulator ⇒ per-asset conservation lemma;
+  * `TransferPhi`, `UnshieldPhi` and `ShieldPhi`, with sighash binding,
+    pool binding, kernel-debit conservation and cross-circuit separation.
+* **Impl layer** (mirror of the current guest, executable):
+  * BLAKE2s;
+  * the felt hashes;
+  * the constant-flow helpers, proved equal to the branches they replace;
+  * `merkle_verify`, proved equivalent to the spec;
+  * byte-level `lmots_digits` and the checksum, proved equal to RFC
+    `coef`/`Cksm`;
+  * the constant-flow chain;
+  * `lms_verify`, proved equivalent to the spec (iff);
+  * `InputNoteWitness` / `OutputNoteWitness::verify`;
+  * `TransferHeader::verify`, `UnshieldHeader::verify` and
+    `ShieldTx::verify`, with the `main.rs` public-output layout.
+* **Circuit soundness:** `transfer_sound`, `unshield_sound` and
+  `shield_sound` are fully proved with no cryptographic assumption. For
+  every accepted witness, every conjunct of the safety predicate holds.
+* **Binding for the concrete guest** (`Impl/Soundness.lean`): no double
+  spend (inside a transaction, and nullifier determinism across
+  transactions), LMS no forward forgery, RFC validity, sighash binding,
+  cross-circuit separation, and pool binding. All are in hypothesis-free
+  "property ∨ hash break" form.
+* **Conformance:** `lake exe tzel-conformance` together with `difftest/`
+  (Rust, links the guest library) runs random and mutated inputs and
+  compares every result. The inputs cover:
+  * primitives;
+  * `lms_verify` with real signatures and mutations;
+  * `merkle_verify`;
+  * full valid shield / transfer / unshield witnesses, plus duplicate-input,
+    unbalanced and single-word-mutated variants.
+
+  Every `TzelError` variant reachable from these paths is exercised. A run
+  of 80 cases (~1.7k checks) takes a few seconds. All runs so far agree.
+* **Drift / CI:** `MANIFEST.toml` and `scripts/drift_check.sh`, and
+  `.github/workflows/lean.yml` (drift, build plus axiom audit plus smoke
+  vector, difftest).
+* **Rocq removed:** `coq/`, `ocaml/coq_driver/` and
+  `.github/workflows/coq.yml` are deleted. The rest of `ocaml/` still builds
+  with `dune build`.
+
+## Findings
+
+* **No missing circuit constraint.** Every safety property the spec asks
+  for is implied by the guest's checks:
+  * per-asset conservation for every asset;
+  * nullifier correctness;
+  * Merkle membership with the position range check;
+  * LMS authorization under the note's own key over the sighash of exactly
+    the committed public outputs;
+  * output commitment well-formedness, with the asset included;
+  * producer note is tez and positive;
+  * input count;
+  * disabled unshield change slots are fully zero;
+  * the shield pool key binds the signing tree;
+  * shield commitments open to the public amounts and asset.
+
+  The `u128` accumulators provably cannot wrap (at most 5 inputs, 4
+  outputs, values below 2^64).
+* **The guest checks more than the spec requires.** It rejects duplicate
+  nullifiers in-circuit, which the spec leaves to the kernel. It also
+  requires `v_pub > 0` for unshield.
+* **Sighash separation needs one more assumption than CR.** The fold is not
+  length-prefixed, so separating statements of different lengths (different
+  `N`, or transfer vs unshield) needs `TagFree`: no `H_sigh` output equals
+  one of the tag constants `0x01..0x04`. This is preimage resistance for
+  four fixed targets. It is cryptographically mild, but it is an assumption
+  the Rocq model did not state.
+* **Documentation drift** (not fixed here; protocol docs are out of scope):
+  * `specs/spec.md` §Transfer/§Unshield headings, `docs/whitepaper.tex`
+    §Transfer and the top-level `README.md` ("Spend up to 7 notes",
+    `N=7` benchmarks) say `1 ≤ N ≤ 7`. The guest has `MAX_INPUTS = 5`.
+  * `docs/whitepaper.tex` §Transfer still describes three outputs and an
+    `[…, cm_1, cm_2, cm_3, mh_1, mh_2, mh_3]` public vector. §Unshield
+    describes a single optional change note and omits `asset_pub` from the
+    public outputs. The guest has 4 outputs and two optional change slots,
+    and publishes `asset_pub`.
+  * `specs/spec.md` §Shield ("debits `v + fee` from `(X, pubkey_hash)`")
+    and the top-level README say an FA2 shield's public fee comes from the
+    FA2 pool. The whitepaper fee model and the kernel (`core/src/lib.rs`,
+    `core/src/kernel_wire.rs`) take `fee + producer_fee` from the tez pool.
+    The model follows the kernel.
+  * `specs/spec.md` §"Aggregated Deposit Pools" still says
+    `HashMap<pubkey_hash, u64>`. Pools are keyed by `(asset_id, pubkey_hash)`.
+  * The spec and whitepaper still refer to "Cairo" circuits in places.
+
+## Not done / deferred
+
+* **Hash byte layouts are tested, not proved.** These are BLAKE2s itself,
+  `phase6` / `header_word` versus the RFC 8554 byte strings, and the
+  felt-hash word packing. Differential testing against the guest covers
+  them. Proving them in Lean is possible (bit-vector lemmas without
+  `bv_decide`) but was not done.
+* **Completeness of the circuits is not proved.** That would be: the spec
+  predicate implies the guest accepts. Only `merkle_verify` and
+  `lms_verify` are proved in both directions. Circuit-level completeness is
+  covered empirically by the difftest's valid witnesses.
+* **Trace-shape (constant-flow) properties are not stated.**
+* **Kernel-side rules are only stated, not modelled.** These are root set,
+  nullifier set, `auth_domain`, registry, fee floor, and pool balances.
+  `shieldDebit` captures the kernel's shield pool-debit rule as a spec.
+* **Full EU-CMA security of LMS is not formalized** (as before).
+
+## Resumption checklist
+
+1. `cd lean && lake exe cache get && lake build`
+2. `./scripts/check_axioms.sh && ./scripts/drift_check.sh`
+3. `cargo run --release --manifest-path difftest/Cargo.toml -- "$PWD/.lake/build/bin/tzel-conformance" 300`
+4. On drift:
+   1. Read the guest diff.
+   2. Update the matching `Tzel/Impl/*` mirror (and `Conformance/Main.lean`
+      if a struct layout changed).
+   3. Re-run the proofs and the difftest.
+   4. Bump the SHA in `MANIFEST.toml` in the same commit.

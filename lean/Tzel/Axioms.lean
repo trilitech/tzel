@@ -1,0 +1,60 @@
+import Tzel
+
+/-!
+# Axiom audit
+
+`lake env lean Tzel/Axioms.lean` prints the axioms every headline theorem
+depends on.  `scripts/check_axioms.sh` (run in CI) fails unless each list is a
+subset of Lean's three standard axioms `propext`, `Classical.choice`,
+`Quot.sound` — in particular no `sorryAx` and no `Lean.ofReduceBool`
+(`native_decide`).  Cryptographic assumptions are never axioms: they are
+hypotheses (`Inj2 …`, `NoteCR …`, `TagFree …`) or appear as the `∨ …Break`
+disjunct of the `_or_break` theorems.
+-/
+
+open Tzel Tzel.Spec Tzel.Impl
+
+-- Circuit soundness (guest accepts ⇒ spec safety predicate), no crypto assumptions
+#print axioms transfer_sound
+#print axioms unshield_sound
+#print axioms shield_sound
+
+-- Refinements of the building blocks
+#print axioms merkleVerify_refines
+#print axioms lmsVerify_refines
+#print axioms lmotsDigits_toNat
+#print axioms chain_eq
+#print axioms cfChain_eq
+#print axioms ctEq_spec
+#print axioms assetClass_spec
+
+-- Binding properties for the guest (hypothesis-free, `∨ break` form)
+#print axioms transfer_distinct_positions_or_break
+#print axioms unshield_distinct_positions_or_break
+#print axioms nullifier_determinism_or_break
+#print axioms lms_no_forward_forgery_or_break
+#print axioms lmsVerify_rfc_valid
+#print axioms transfer_sighash_binding_or_break
+#print axioms cross_circuit_separation_or_break
+#print axioms shield_pool_binding_or_break
+
+-- Spec-level theorems (CR as injectivity hypotheses)
+#print axioms two_accumulator_conservation
+#print axioms merkle_binding
+#print axioms auth_binding
+#print axioms lmots_no_dominance
+#print axioms target_sum_no_dominance
+#print axioms lms_completeness
+#print axioms lms_soundness_reduces_to_lmots
+#print axioms tzel_lms_verify_implies_rfc
+#print axioms tzel_lms_no_forward_forgery
+#print axioms input_binding
+#print axioms nullifier_determinism
+#print axioms distinct_nf_distinct_pos
+#print axioms transfer_sighash_binding
+#print axioms unshield_sighash_binding
+#print axioms shield_sighash_binding
+#print axioms shield_pool_binding
+#print axioms shield_kernel_conservation
+#print axioms transfer_ne_unshield
+#print axioms pubkey_ne_sighashes

@@ -1,0 +1,58 @@
+# lean/MANIFEST.toml
+#
+# Drift-detection manifest: maps each modeled leanVM source file to its Lean
+# [Impl] mirror(s) and pins the source file's SHA-256. CI runs
+# lean/scripts/drift_check.sh, which re-hashes each source and fails if it
+# differs from the pin.
+#
+# Bumping a SHA is the explicit signal "the circuit source changed; the Lean
+# [Impl] mirror has been re-read and updated to match, and the proofs re-run".
+# It is a speed bump that forces re-review, not a security guarantee; cosmetic
+# edits trigger false alarms by design.
+#
+# The circuit sources live in the trilitech/leanVM fork. `source` paths are
+# relative to that repository, read at the commit in [leanvm]. That commit
+# must match the leanVM rev pinned in the root Cargo.toml; the drift check
+# fails if they differ.
+#
+# Only the [Impl] layer mirrors source files. The [Spec] layer is derived from
+# specs/spec.md and docs/whitepaper.tex and has no source correspondence.
+
+[leanvm]
+repo = "https://github.com/trilitech/leanVM"
+rev = "5be051f947ec6199a5a59128c9322e97161e18fb"
+
+[[mirror]]
+source = "programs/tzel/guest/src/lib.rs"
+lean = [
+  "lean/Tzel/Impl/Hashes.lean",
+  "lean/Tzel/Impl/Merkle.lean",
+  "lean/Tzel/Impl/Lmots.lean",
+  "lean/Tzel/Impl/Lms.lean",
+  "lean/Tzel/Impl/Spend.lean",
+  "lean/Tzel/Impl/Transfer.lean",
+  "lean/Tzel/Impl/Unshield.lean",
+  "lean/Tzel/Impl/Shield.lean",
+]
+# Re-read in full for the Lean port (multiasset, MAX_INPUTS = 5, transfer
+# N -> 4, optional unshield change slots, deposit-pool shield, LMS / LM-OTS
+# w = 2 / 133 chains / height 15 / target sum 180, constant-flow masks
+# ct_order / ct_route / asset_class).
+sha256 = "50fe42c577fd2d58db05fc841e6e02bdb4f8d5b2967f46cc5b74dd96830f9be7"
+
+[[mirror]]
+source = "programs/tzel/guest/src/main.rs"
+lean = [
+  "lean/Tzel/Impl/Transfer.lean",   # transferPublicOutputs / transferCommitted
+  "lean/Tzel/Impl/Unshield.lean",   # unshieldPublicOutputs
+  "lean/Tzel/Impl/Shield.lean",     # the 10 felts ShieldTx::verify returns
+  "lean/Conformance/Main.lean",     # witness word layout (read / read_slice)
+]
+sha256 = "3b198ca4df96dfa2209435e80d9ac373711d1ccb8ebf966ed8f907a8d04e853f"
+
+[[mirror]]
+source = "sdk/src/blake2s.rs"
+lean = [
+  "lean/Tzel/Impl/Blake2s.lean",    # compress, hash_prefix_with, Template::digest_prefix
+]
+sha256 = "ee3a8e79713a0578e06d95f9ab5e3ff3fe4874026b6312740e8d8710c2c141fc"
