@@ -373,8 +373,8 @@ returns `ExecutionResult::Invalid`, with no state change and no receipt.
 | Step | Check | Notes |
 |---|---|---|
 | 1 | Static | `version == 1`; `1 <= N <= 5`; nullifiers pairwise distinct; note count, order and `cm != 0` rules (§1.4); recipient grammar (§7.1); `v_pub > 0` for unshield (guest `lib.rs:931`); `producer_fee > 0` for shield. |
-| 2 | Fee | `fee >= required_fee(kind, N, tx_bytes, base_fee)` (§9). |
-| 3 | Gas fit | `G_total <= EVM_MAX_GAS_PER_TRANSACTION` (`tezosx-constants/src/lib.rs:31`). Fitting in the current kernel run is checked earlier by `can_fit_in_reboot` (`chains.rs:534`, new arm returning `G_total`). |
+| 2 | Fee | `fee >= required_fee(G_total, base_fee)` (§9.2). |
+| 3 | Gas fit | No per-transaction gas limit applies: `G_total` stands for ticks, not an EVM gas limit. The wire format bounds it instead. A payload is at most `MAX_PAYLOAD_BYTES` (1 MiB) and an operation spends at most `MAX_INPUTS` (5) notes, so `G_total` (`priced_gas`) is at most `MAX_OP_GAS` = 5,399,526 gas. A compile-time assert checks that `MAX_OP_GAS <= MAX_TZEL_RUN_GAS` (30,518,819, the run's tick budget in gas), so the costliest operation fits in a fresh run. Fitting in the current kernel run is checked earlier by `can_fit_in_reboot` (`chains.rs:534`, through `tzel::fits_in_run` with `G_total`). |
 | 4 | Asset / recipient | **Shield:** `asset_id == ASSET_TEZ`, or `asset_id` registered (§4.2 `assets/`). **Unshield:** if `asset_pub != ASSET_TEZ`, the asset is registered and `home_runtime(asset_pub) == runtime(recipient)` (§7.4). For a tez payout, the target is creditable (§7.3). |
 | 5 | Payload | `/tzel/staging/<payload_hash>` exists. A miss is a kernel or node bug: return `Err`, which aborts the block, not `Invalid`, to avoid silent divergence (§2.2). Decode `TzelPayload`; the notes come from it. Check note `cm` and `H_memo` (§1.4). |
 | 6 | State | **Transfer / unshield:** `root` valid in the window (§3.4); no `nf` in `/tzel/state/nf/`. **Shield:** `applied_shield[cm_new]` absent; pools cover the debits (§3.2). **Unshield:** `supply[asset_pub] >= v_pub`, and `supply[TEZ] >= fee (+ v_pub if tez)`. |
@@ -1172,7 +1172,8 @@ G_total(kind, N, P, n_cm, payout) =
   `TZEL_TICKS_VERIFY` MUST be the **worst case over adversarial inputs**:
   malformed proofs that fail late, and decompression bombs up to 2 MiB. They
   must not be the cost of an honest proof.
-- **Hard constraints.** `G_total <= 30,000,000`, and
+- **Hard constraints.** `G_total <= MAX_OP_GAS` = 5,399,526, which is at
+  most `MAX_TZEL_RUN_GAS` = 30,518,819 (§3.1 step 3), and
   `TZEL_TICKS_VERIFY + ticks for the rest of the operation <= MAX_TICKS`.
   The second holds with room to spare: 1.63e9 against 30e9.
 - **Throughput.** A kernel run holds five to six TzEL operations at
@@ -1189,16 +1190,23 @@ G_total(kind, N, P, n_cm, payout) =
 base         = sequencer path: block base_fee_per_gas (wei/gas)  (gas_price.rs:44-59; chains.rs:466-475)
                delayed path:   MINIMUM_BASE_FEE_PER_GAS = 1 gwei  (fees.rs:49)   — L1 already paid inclusion
 required_fee = ceil(G_total × base / 10^12)                    // mutez; 1 mutez = 10^12 wei
-             + (sequencer path only) tx_bytes × DA_FEE_PER_BYTE_MUTEZ   // 4 mutez/B (fees.rs:74); tx_bytes = |RLP(TzelTx)|
 ```
+
+- **No DA fee yet.** The kernel charges no fee per blueprint byte for
+  sequenced TzEL operations. EVM transactions pay one
+  (`DA_FEE_PER_BYTE_MUTEZ`, 4 mutez/B, `fees.rs:74`). A TzEL operation
+  puts about 600 bytes in the blueprint. The notes are not among them:
+  they travel in the DAL payload, and the DAL publisher pays for it. A fee
+  of `tx_bytes × DA_FEE_PER_BYTE_MUTEZ` on the sequencer path, with
+  `tx_bytes = |RLP(TzelTx)|`, is future work.
 
 - **Burning.** `fee >= required_fee` is checked in step 2. The **whole**
   `fee` is burned: no refund, no tip, nothing to the sequencer.
 - **Examples** (with `base = 1 gwei`):
   - a two-input transfer with a 1 MiB payload, `G_total` = 5,369,526:
     5,370 mutez;
-  - blueprint bytes: about 600 B, so 2,400 mutez of DA (notes are on the
-    DAL, paid by the publisher).
+  - blueprint bytes: about 600 B. A future DA fee at 4 mutez/B would add
+    2,400 mutez.
 - **DAL cost.** The DAL publisher pays for the payload (L1 publish
   operation plus DAL fees) and is paid by `producer_fee`.
 - **Mempool margin.** The base fee can rise between submission and
