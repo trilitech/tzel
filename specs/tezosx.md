@@ -181,7 +181,10 @@ proof alone.
    padded its tables up to the commitment's size cap. Invalid proofs fail
    sooner, at most 1.21e9 even with the decompressed proof padded to its
    2 MiB limit. The kernel's own build costs 1.52e9 honest and 1.63e9
-   worst case (§9.1 of the detailed design). **Decision: the kernel's WASM verifier is the reference and
+   worst case. The PVM charges about 6.6 ticks per WASM instruction on this
+   code (up to 8.4 on the start of verification), so in PVM ticks one
+   verification costs 1.007e10 honest and 1.087e10 worst case, measured
+   under the reference interpreter (§9.1 of the detailed design). **Decision: the kernel's WASM verifier is the reference and
    is priced at its worst-case WASM cost; nodes may run a native build of
    it in their fast paths, as an optional node optimisation; no protocol
    change.**
@@ -189,10 +192,10 @@ proof alone.
      the source of truth: in a dispute, the reference interpreter runs it and
      bisection narrows it to one ordinary tick, so L1 never sees the proof.
    - Tick accounting is honest and does not depend on any node: the kernel
-     charges each verification its worst-case WASM cost, with a margin,
-     against the per-run budget (30e9 ticks). Several proofs fit in one
-     kernel run; the per-run accounting decides when the kernel reboots.
-     This bounds dispute replay.
+     charges each verification its worst-case PVM tick cost, with a margin,
+     against the per-run budget (30e9 ticks). One proof fits in a kernel
+     run, with room for other transactions; the per-run accounting decides
+     when the kernel reboots. This bounds dispute replay.
    - The burned fee prices verification the same way, from the worst-case
      WASM cost with a margin (§9 of the detailed design), whatever verifier
      a node runs.
@@ -214,9 +217,9 @@ proof alone.
    - Dispute cost: the reference OCaml interpreter
      (`octez-smart-rollup-wasm-debugger`) runs at under ~1.5M ticks/s. It
      took over 14,000 s on the old 21.2e9-instruction verifier without
-     finishing. At 1.63e9 per proof, replaying a disputed run takes the same
-     time as any full 30e9-tick EVM run today (~5.5 h or more), whatever
-     number of proofs it holds. That is well inside the dispute window.
+     finishing. With one proof (about 1.1e10 ticks) per 30e9-tick run,
+     replaying a disputed run takes no longer than any full EVM run today
+     (~5.5 h or more). That is well inside the dispute window.
 2. **DAL budget.** A ~450 KiB ZK proof spans several DAL slots. Throughput
    is then bounded by DAL slots per level and by import ticks.
 3. **Unsigned operations and spam.** Prevalidating means a full verification
@@ -265,7 +268,7 @@ proof alone.
 | Tez accounting | TzEL is a ledger of its own, like each runtime: value is burned on entry and minted on exit (revised: no cross-runtime ledger exists to hold it) |
 | Payloads for observers | Shipped in the sequencer's blueprint feed, DAL as fallback; archiving optional |
 | Relayer fees | One `producer_fee` per proof, no kernel rule |
-| Proof verification | WASM verifier as reference, priced at its worst-case WASM cost (~1.63e9 ticks in the kernel build, priced within the 5M gas each proof attempt costs); several proofs per kernel run; native substitution in node fast paths as an optional node optimisation; a PVM primitive later, as a protocol change |
+| Proof verification | WASM verifier as reference, priced at its worst-case PVM tick cost (~1.09e10 ticks in the kernel build, priced within the 20M gas each proof attempt costs); one proof per kernel run; native substitution in node fast paths as an optional node optimisation; a PVM primitive later, as a protocol change |
 
 ## Implementation status (2026-12-03)
 
