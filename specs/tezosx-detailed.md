@@ -374,7 +374,7 @@ returns `ExecutionResult::Invalid`, with no state change and no receipt.
 |---|---|---|
 | 1 | Static | `version == 1`; `1 <= N <= 5`; nullifiers pairwise distinct; note count, order and `cm != 0` rules (§1.4); recipient grammar (§7.1); `v_pub > 0` for unshield (guest `lib.rs:931`); `producer_fee > 0` for shield. |
 | 2 | Fee | `fee >= required_fee(G_total, base_fee)` (§9.2). |
-| 3 | Gas fit | No per-transaction gas limit applies: `G_total` stands for ticks, not an EVM gas limit. The wire format bounds it instead. A payload is at most `MAX_PAYLOAD_BYTES` (1 MiB) and an operation spends at most `MAX_INPUTS` (5) notes, so `G_total` (`priced_gas`) is at most `MAX_OP_GAS` = 20,549,526 gas. A compile-time assert checks that `MAX_OP_GAS <= MAX_TZEL_RUN_GAS` (30,518,819, the run's tick budget in gas), so the costliest operation fits in a fresh run. Fitting in the current kernel run is checked earlier by `can_fit_in_reboot` (`chains.rs:534`, through `tzel::fits_in_run` with `G_total`). |
+| 3 | Gas fit | No per-transaction gas limit applies: `G_total` stands for ticks, not an EVM gas limit. The wire format bounds it instead. A payload is at most `MAX_PAYLOAD_BYTES` (1 MiB) and an operation spends at most `MAX_INPUTS` (5) notes, so `G_total` (`priced_gas`) is at most `MAX_OP_GAS` = 10,549,526 gas. A compile-time assert checks that `MAX_OP_GAS <= MAX_TZEL_RUN_GAS` (30,518,819, the run's tick budget in gas), so the costliest operation fits in a fresh run. Fitting in the current kernel run is checked earlier by `can_fit_in_reboot` (`chains.rs:534`, through `tzel::fits_in_run` with `G_total`). |
 | 4 | Asset / recipient | **Shield:** `asset_id == ASSET_TEZ`, or `asset_id` registered (§4.2 `assets/`). **Unshield:** if `asset_pub != ASSET_TEZ`, the asset is registered and `home_runtime(asset_pub) == runtime(recipient)` (§7.4). For a tez payout, the target is creditable (§7.3). |
 | 5 | Payload | `/tzel/staging/<payload_hash>` exists. A miss is a kernel or node bug: return `Err`, which aborts the block, not `Invalid`, to avoid silent divergence (§2.2). Decode `TzelPayload`; the notes come from it. Check note `cm` and `H_memo` (§1.4). |
 | 6 | State | **Transfer / unshield:** `root` valid in the window (§3.4); no `nf` in `/tzel/state/nf/`. **Shield:** `applied_shield[cm_new]` absent; pools cover the debits (§3.2). **Unshield:** `supply[asset_pub] >= v_pub`, and `supply[TEZ] >= fee (+ v_pub if tez)`. |
@@ -1140,12 +1140,18 @@ G_total(kind, N, P, n_cm, payout) =
     reference interpreter charges about 6.6 ticks per instruction on this
     code, and up to 8.4 on the transcript-heavy start of verification that
     invalid proofs stop in. Measured in PVM ticks with the kernel's build:
-    1.007e10 for an honest proof, 1.087e10 for the worst case found. The
-    costliest invalid input (2 MiB of trailing padding) is 9.7e8
-    instructions, below the valid worst case even at 8.4 ticks each. The
-    kernel is priced from `TZEL_TICKS_VERIFY` = 1.1e10.
-  - **Gas.** `TZEL_GAS_VERIFY_BASE` = 16.8M gas, about 1.5 times
-    `1.1e10 / 983`, is the worst-case verification. Each extra input adds
+    1.007e10 for an honest proof, 1.087e10 for the worst case found.
+  - **SIMD verifier.** The leanVM fork at 5be051f runs carry-less
+    multiplication and BLAKE2s on wasm integer SIMD (simd128) lanes, which
+    the PVM accepts, and avoids most bulk memory copies (about 45 ticks per
+    byte). Measured in PVM ticks with the kernel's build: 3.98e9 for an
+    honest proof, 4.33e9 for the worst case found (the padded valid proof),
+    4.29e9 for the costliest invalid input (2 MiB of high-entropy trailing
+    padding). The production kernel's call-depth guard
+    (`smart-rollup-instrument`) adds about 3%. The kernel is priced from
+    `TZEL_TICKS_VERIFY` = 4.6e9.
+  - **Gas.** `TZEL_GAS_VERIFY_BASE` = 7.1M gas, about 1.5 times
+    `4.6e9 / 983`, is the worst-case verification. Each extra input adds
     ~4e6 instructions of verification (1.490e9 with one input, 1.506e9 with
     five), about 2.6e7 ticks (~27k gas).
   - **What the kernel charges.** The kernel prices an operation at the gas
@@ -1154,21 +1160,21 @@ G_total(kind, N, P, n_cm, payout) =
 
     ```text
     G_total = payload_len / 3 + 1           // hashing and decoding the payload
-            + RUN_GAS                       // 20M: verification and the rest of apply
+            + RUN_GAS                       // 10M: verification and the rest of apply
             + TZEL_GAS_PER_INPUT × N        // 40k: verification and nullifier write
     ```
 
     `payload_len` is the length the operation's reference declares, so the
-    fee is known before the payload is fetched. `RUN_GAS` = 20M gas
-    (~1.97e10 ticks) covers the worst-case verification (16.8M gas) and the
+    fee is known before the payload is fetched. `RUN_GAS` = 10M gas
+    (~9.8e9 ticks) covers the worst-case verification (7.1M gas) and the
     rest of the operation (pool writes, payout) with a margin. It is
     recorded once the proof is attempted, valid or not; an operation
     refused by the cheaper checks before its proof records only its
     payload's gas. A TzEL operation then pays for the ticks it uses, like
     an EVM transaction of the same weight. A two-input transfer with a
-    1 MiB payload is 20,429,526 gas, 20,430 mutez at 1 gwei.
+    1 MiB payload is 10,429,526 gas, 10,430 mutez at 1 gwei.
   - **Tick budget.** The per-run budget is `MAX_TICKS` = 30e9
-    (`tick_model.rs:28`). A kernel run holds one verification, and the
+    (`tick_model.rs:28`). A kernel run holds two or three verifications, and the
     per-run accounting decides when to reboot. A run that staged payloads
     (up to 4 x 1 MiB) verifies no proof.
 - **Calibration.** The other `TZEL_GAS_*` values (apply, payload, payout)
@@ -1180,12 +1186,13 @@ G_total(kind, N, P, n_cm, payout) =
   `TZEL_TICKS_VERIFY` MUST be the **worst case over adversarial inputs**:
   malformed proofs that fail late, and decompression bombs up to 2 MiB. They
   must not be the cost of an honest proof.
-- **Hard constraints.** `G_total <= MAX_OP_GAS` = 20,549,526, which is at
+- **Hard constraints.** `G_total <= MAX_OP_GAS` = 10,549,526, which is at
   most `MAX_TZEL_RUN_GAS` = 30,518,819 (§3.1 step 3), and
   `TZEL_TICKS_VERIFY + ticks for the rest of the operation <= MAX_TICKS`.
-  The second holds: 1.1e10 against 30e9.
-- **Throughput.** A kernel run holds one TzEL operation (20.0-20.5M gas of
-  30.5M per run), and other transactions may follow it. A blueprint carries
+  The second holds: 4.6e9 against 30e9.
+- **Throughput.** A kernel run holds three small TzEL operations, or two
+  with the largest payload and most inputs (10.0-10.5M gas each, of 30.5M
+  per run). A blueprint carries
   at most 4 TzEL operations (`MAX_PER_BLUEPRINT`, plus 4 forced ones), and
   staging their payloads takes a run of its own. In wall time, a
   verification takes ~92 ms on nodes running the WASM JIT, about the same
@@ -1211,8 +1218,8 @@ required_fee = ceil(G_total × base / 10^12)                    // mutez; 1 mute
 - **Burning.** `fee >= required_fee` is checked in step 2. The **whole**
   `fee` is burned: no refund, no tip, nothing to the sequencer.
 - **Examples** (with `base = 1 gwei`):
-  - a two-input transfer with a 1 MiB payload, `G_total` = 20,429,526:
-    20,430 mutez;
+  - a two-input transfer with a 1 MiB payload, `G_total` = 10,429,526:
+    10,430 mutez;
   - blueprint bytes: about 600 B. A future DA fee at 4 mutez/B would add
     2,400 mutez.
 - **DAL cost.** The DAL publisher pays for the payload (L1 publish
@@ -1402,13 +1409,16 @@ before work starts:
 Verification work grows polynomially with the shape, so these caps bound
 it. The measurements agree:
 - the costliest input found is a valid proof padded to the size cap,
-  1.087e10 PVM ticks, about 8% above an honest proof (1.007e10);
-- invalid inputs fail sooner: the costliest, a valid proof padded with
-  trailing data to 2 MiB, takes 7.15e9.
+  4.33e9 PVM ticks, about 9% above an honest proof (3.98e9);
+- the costliest invalid input, a valid proof padded with high-entropy
+  trailing data to 2 MiB, takes 4.29e9: invalid inputs now cost about as
+  much as valid ones, so both must be measured.
 
 These figures were measured under the reference interpreter with the
-kernel's build profile. The kernel prices verification from 1.1e10 with a
-1.5x margin, and reserves about 1.8x for the whole operation (§9.1).
+kernel's build profile and the SIMD verifier (fork 5be051f); before it, the
+worst case was 1.087e10. The kernel prices verification from 4.6e9, which
+includes about 3% for the call-depth guard, with a 1.5x margin, and
+reserves about 2.1x for the whole operation (§9.1).
 
 **What must hold when the verifier changes.** Any change to the leanVM
 fork, `tzel-verifier`, the guest program or the kernel's build profile
