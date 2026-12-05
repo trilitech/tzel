@@ -19,9 +19,9 @@ let payment_address_wire_of_addr (addr : Tzel.Keys.address) =
   wire
 
 let deterministic_encrypted_note (addr : Tzel.Keys.address) ~v ~rseed ~memo ~detect_seed ~view_seed =
-  let (ss_d, ct_d) = Tzel.Mlkem.encaps_derand addr.ek_d (fixed_bytes detect_seed) in
+  let (ss_d, ct_d) = Tzel.Kem.encaps_derand addr.ek_d (fixed_bytes detect_seed) in
   let tag = Tzel.Detection.compute_tag ss_d in
-  let (ss_v, ct_v) = Tzel.Mlkem.encaps_derand addr.ek_v (fixed_bytes view_seed) in
+  let (ss_v, ct_v) = Tzel.Kem.encaps_derand addr.ek_v (fixed_bytes view_seed) in
   let (nonce, encrypted_data) = Tzel.Detection.encrypt_memo ~ss_v ~v ~rseed ~memo in
   let outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x00' in
   let enc : Tzel.Encoding.encrypted_note = { ct_d; tag; ct_v; nonce; encrypted_data; outgoing_ct } in
@@ -45,8 +45,8 @@ let derive_test_address keys j =
   let nk_spend = Tzel.Keys.derive_nk_spend keys d_j in
   let nk_tag = Tzel.Keys.derive_nk_tag nk_spend in
   let auth_root = test_auth_root d_j auth_pub_seed in
-  let (ek_v, dk_v) = Tzel.Mlkem.derive_view_keypair keys.view_root j in
-  let (ek_d, dk_d) = Tzel.Mlkem.derive_detect_keypair keys.detect_root j in
+  let (ek_v, dk_v) = Tzel.Kem.derive_view_keypair keys.view_root j in
+  let (ek_d, dk_d) = Tzel.Kem.derive_detect_keypair keys.detect_root j in
   { Tzel.Keys.index = j; d_j; auth_root; auth_pub_seed; nk_tag; nk_spend; ask_j;
     ek_v; dk_v; ek_d; dk_d }
 
@@ -125,6 +125,7 @@ let () =
 
   ignore (Tzel.Merkle.append_with_leaves tree transfer_note_1.cm);
   ignore (Tzel.Merkle.append_with_leaves tree transfer_note_2.cm);
+  ignore (Tzel.Merkle.append_with_leaves tree Tzel.Felt.zero);
   ignore (Tzel.Merkle.append_with_leaves tree transfer_note_3.cm);
   let root_after_transfer = Tzel.Merkle.root_with_leaves tree in
   let bob_nf = Tzel.Note.nullifier bob_addr0.nk_spend transfer_note_2.cm 3 in
@@ -237,7 +238,7 @@ let () =
             "amount", `Int 99_999;
           ];
         ];
-        "tree_size", `Int 6;
+        "tree_size", `Int 7;
         "nullifier_count", `Int 2;
       ];
       "fa2", `Assoc [

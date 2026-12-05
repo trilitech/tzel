@@ -38,14 +38,13 @@ export TZEL_TRAP_FULL_XMSS_REBUILDS=1
 # slow tests out of the default coverage/CI path.
 COMPONENTS=(
   "core|cargo test -p tzel-core --lib --no-run --message-format=json|$ROOT/core/src||measure"
-  "verifier|cargo +nightly-2025-07-14 test -p tzel-verifier --lib --no-run --message-format=json|$ROOT/verifier/src|+nightly-2025-07-14|measure"
+  "verifier|cargo test -p tzel-verifier --lib --no-run --message-format=json|$ROOT/verifier/src||measure"
   "services|cargo test --lib -p tzel-services --no-run --message-format=json|$ROOT/services/tzel/src||measure"
   "wallet|cargo test -p tzel-wallet-app --bin sp-client --no-run --message-format=json|$ROOT/apps/wallet/src||measure"
   "ledger|cargo test -p tzel-ledger-app --bin sp-ledger --no-run --message-format=json|$ROOT/apps/ledger/src||measure"
   "demo|cargo test -p tzel-demo --no-run --message-format=json|$ROOT/apps/demo/src||measure"
-  "rollup-kernel|cargo +nightly-2025-07-14 test -p tzel-rollup-kernel --lib --no-run --message-format=json|$ROOT/tezos/rollup-kernel/src|+nightly-2025-07-14|measure"
-  "reprover||$ROOT/services/reprover/src|+nightly-2025-07-14|no-unit-tests"
-  "prover-app||$ROOT/apps/prover/src|+nightly-2025-07-14|no-unit-tests"
+  "rollup-kernel|cargo test -p tzel-rollup-kernel --lib --no-run --message-format=json|$ROOT/tezos/rollup-kernel/src||measure"
+  "prover-app|cargo test -p tzel-prover-app --bin reprove --no-run --message-format=json|$ROOT/apps/prover/src||measure"
 )
 
 RUST_SUMMARY_JSON="$WORKDIR/rust-summary.jsonl"
@@ -208,31 +207,24 @@ mkdir -p "$OCAML_COVERAGE_DIR" "$OCAML_REPO_DIR/specs"
 cp -a "$ROOT/ocaml" "$OCAML_SRC_DIR"
 cp -a "$ROOT/specs/test_vectors" "$OCAML_REPO_DIR/specs/test_vectors"
 rm -rf "$OCAML_SRC_DIR/_build"
-python3 - "$OCAML_SRC_DIR/dune" "$OCAML_SRC_DIR/test/dune" "$ROOT/ocaml/vendor/mlkem-native/test/build" <<'PY'
+python3 - "$OCAML_SRC_DIR/dune" "$OCAML_SRC_DIR/test/dune" <<'PY'
 from pathlib import Path
 import sys
 
 root_dune = Path(sys.argv[1])
 test_dune = Path(sys.argv[2])
-mlkem_lib_dir = sys.argv[3]
 
 root_old = """(library
  (name tzel)
- (foreign_stubs (language c) (names blake2s_stubs mlkem_stubs))
- (c_library_flags
-  -Lvendor/mlkem-native/test/build
-  -lmlkem768)
- (libraries mirage-crypto hex cstruct yojson))
+ (foreign_stubs (language c) (names blake2s_stubs))
+ (libraries mirage-crypto hex cstruct yojson digestif))
 """
 root_new = """(library
  (name tzel)
- (foreign_stubs (language c) (names blake2s_stubs mlkem_stubs))
- (c_library_flags
-  -L{mlkem_lib_dir}
-  -lmlkem768)
- (libraries mirage-crypto hex cstruct yojson)
+ (foreign_stubs (language c) (names blake2s_stubs))
+ (libraries mirage-crypto hex cstruct yojson digestif)
  (preprocess (pps bisect_ppx)))
-""".format(mlkem_lib_dir=mlkem_lib_dir)
+"""
 
 test_old = """(test
  (name test_main)

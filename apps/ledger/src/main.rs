@@ -358,16 +358,16 @@ mod tests {
             auth_root: u64_to_felt(0x2000 + tag as u64),
             auth_pub_seed: u64_to_felt(0x3000 + tag as u64),
             nk_tag: u64_to_felt(0x4000 + tag as u64),
-            ek_v: vec![0x11; tzel_services::canonical_wire::ML_KEM768_ENCAPSULATION_KEY_BYTES],
-            ek_d: vec![0x22; tzel_services::canonical_wire::ML_KEM768_ENCAPSULATION_KEY_BYTES],
+            ek_v: vec![0x11; tzel_services::canonical_wire::KEM_ENCAPSULATION_KEY_BYTES],
+            ek_d: vec![0x22; tzel_services::canonical_wire::KEM_ENCAPSULATION_KEY_BYTES],
         }
     }
 
     fn dummy_note(tag: u16) -> EncryptedNote {
         EncryptedNote {
-            ct_d: vec![0xA5; ML_KEM768_CIPHERTEXT_BYTES],
+            ct_d: vec![0xA5; KEM_CIPHERTEXT_BYTES],
             tag,
-            ct_v: vec![0x5A; ML_KEM768_CIPHERTEXT_BYTES],
+            ct_v: vec![0x5A; KEM_CIPHERTEXT_BYTES],
             nonce: vec![0x33; NOTE_AEAD_NONCE_BYTES],
             encrypted_data: vec![0x11; ENCRYPTED_NOTE_BYTES],
             outgoing_ct: empty_outgoing_recovery_ct(),
