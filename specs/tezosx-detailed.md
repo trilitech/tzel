@@ -1347,6 +1347,96 @@ token assets. They should be formally reviewed and immutable.
 - Payout credits cannot overflow: u128 internally, and the target ledgers
   check overflow (`account_storage.rs:133-136`).
 
+### 10.9 Verification ticks and the refutation game
+
+Proof verification is the most expensive thing the kernel does, so its
+tick cost needs a bound. That bound protects two different things, and
+they need different levels of care.
+
+**1. Replay time in the reference interpreter (practical; errors are
+tolerable).** In a dispute, the honest node must produce PVM states at
+arbitrary ticks inside the disputed `kernel_run`. Fast execution cannot
+give intermediate states, so this runs on the reference interpreter, at
+about 2M ticks/s.
+- The kernel's budget per run, `MAX_TICKS` = 30e9 (`tick_model.rs`), keeps
+  that replay to about 4 hours, against a dispute window of about two
+  weeks.
+- An underestimate of the verification cost only lengthens replay. A
+  several-fold error stays well inside the window. For instance, the 6.6x
+  error found in December 2026, when WASM instructions were mistaken for
+  PVM ticks, would have meant about 9 hours at worst.
+- So measure in PVM ticks, add a margin, and do not chase precision.
+
+**2. The refutation game itself (structural; holds whatever the
+estimate).** The game cannot be broken by a tick limit:
+- Every `kernel_run` is padded to exactly `ticks_per_snapshot` = 5e13 PVM
+  ticks (`sc_rollup_wasm.ml`), whatever it really used.
+- A run that would exceed that is cut off deterministically: the PVM goes
+  to `Stuck Too_many_ticks` and waits for the next input. The dissection
+  rules handle an interrupted run explicitly (`check_dissection`). The
+  kernel loses that run's work, but refutation still works.
+- After 1,000 reboots on one input, the PVM forces a yield, again
+  deterministically.
+- A commitment's `number_of_ticks` is an int64. Since each run counts as a
+  full 5e13 ticks, that allows about 184,000 runs per commitment. This
+  depends on how many runs the kernel uses, not on how accurate its
+  estimates are. TzEL adds tens of runs per level at most (one per proof
+  and one per staged blueprint, at most `MAX_PER_BLUEPRINT` = 4 operations
+  per blueprint, plus the forced-operation limits).
+
+For TzEL to reach the 5e13 cap, one run would need about 1,700 times its
+30e9 budget. No measurement error gets there; only an **unbounded cost**
+would. So the property that matters is that verification cost is bounded
+by fixed caps, whatever the input.
+
+**Why the cost is bounded.** Every input-dependent quantity is capped
+before work starts:
+- the proof is at most 2 MiB decompressed, and the zstd window is capped at
+  2^21, so an oversized stream is refused before it is expanded
+  (`bundle.rs`);
+- the proof's shape is capped by the verifier: rate 1 to 4, committed size
+  at most 2^28 words (leanVM's `MAX_LOG_N`);
+- an operation spends at most `MAX_INPUTS` = 5 notes, and its payload is at
+  most `MAX_PAYLOAD_BYTES` = 1 MiB (§1.8).
+
+Verification work grows polynomially with the shape, so these caps bound
+it. The measurements agree:
+- the costliest input found is a valid proof padded to the size cap,
+  1.087e10 PVM ticks, about 8% above an honest proof (1.007e10);
+- invalid inputs fail sooner: the costliest, a valid proof padded with
+  trailing data to 2 MiB, takes 7.15e9.
+
+These figures were measured under the reference interpreter with the
+kernel's build profile. The kernel prices verification from 1.1e10 with a
+1.5x margin, and reserves about 1.8x for the whole operation (§9.1).
+
+**What must hold when the verifier changes.** Any change to the leanVM
+fork, `tzel-verifier`, the guest program or the kernel's build profile
+can move the cost: the build profile alone moved it 1.6x. Before such a
+change ships:
+1. **Bounds.** Every length or count the verifier reads from the proof is
+   checked against a fixed cap before it drives a loop or an allocation. A
+   new decoding path needs this review.
+2. **Worst cases in PVM ticks.** Re-measure the adversarial cases under the
+   reference interpreter with the kernel's profile:
+   - an honest proof;
+   - a valid proof padded to the size cap;
+   - the payload padded to 2 MiB;
+   - late corruption;
+   - altered public outputs.
+   Update `TICKS_VERIFY_WORST` and the gas constants if the worst case
+   moves. Measure with `octez-smart-rollup-wasm-debugger`, on a kernel
+   whose `kernel_run` verifies one embedded proof: `load inputs`, then
+   `profile --no-reboot`, which reports the `kernel_run` ticks.
+3. **Runs per level.** Keep the number of runs per level bounded, as
+   `MAX_PER_BLUEPRINT` and the forced-operation limits do now.
+
+A CI check can catch drift between measurements. The PVM charges a flat 6
+ticks per plain WASM instruction, plus a little for blocks and calls and
+about 45 ticks per byte of bulk-memory copy. So the wasmtime instruction
+count of the worst-case proofs, times about 7, is a usable proxy, as long
+as bulk copies stay rare.
+
 ---
 
 ## 11. Open questions
