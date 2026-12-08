@@ -19,14 +19,23 @@ These are **assumed**, not proved:
   exists that makes the guest accept with those public outputs (soundness).
   The proof reveals only the public outputs and the table heights (zero
   knowledge). We don't verify the zkVM, WHIR or the VEIL compiler for now.
-* **Primitives.** We assume:
-  * BLAKE2s is collision resistant, and a random oracle where a proof needs
-    one (the RFC 8554 analysis needs it);
-  * FrodoKEM-976 is IND-CCA2;
-  * ChaCha20-Poly1305 is a secure AEAD.
+* **BLAKE2s is a random oracle.** This is the only idealisation of the hash
+  (it is also the model of the RFC 8554 security analysis). Signature
+  security and collision resistance are *not* assumed: they are theorems in
+  this model (B4, and B6 below). Today's deterministic theorems end in
+  `∨ Forgery` / `∨ break` disjuncts. Those disjuncts are what the
+  random-oracle proofs bound.
+* **FrodoKEM-976 is IND-CCA2 and ChaCha20-Poly1305 is a secure AEAD.** These
+  are needed only for confidentiality (E1, E2). They are standard primitive
+  assumptions and cannot be proved.
 
-  Assumptions are hypotheses or `∨ break` disjuncts, never Lean axioms
-  (`scripts/check_axioms.sh` enforces this).
+  Assumptions are hypotheses, never Lean axioms (`scripts/check_axioms.sh`
+  enforces this).
+* **Classical vs quantum random oracle.** TzEL claims post-quantum security,
+  and the matching model is the quantum random-oracle model (QROM). We prove
+  in the classical ROM first. The QROM step is a separate, explicitly marked
+  item: it relies on published QROM analyses of hash-based signatures until
+  it can be formalised. We do not claim "post-quantum, proved" before then.
 * **Execution.** The kernel and wallet run the code we model. Proving that the
   code matches the model is the code-connection stage below.
 
@@ -64,7 +73,8 @@ on the spec, not yet for the guest or kernel; **todo** means not started.
 | B1 | An accepted spend carries a valid LMS signature, under the note's own key, over exactly this statement | done: soundness plus `*_sighash_binding_or_break` |
 | B2 | A note cannot be spent with the wrong nullifier key | done: `input_binding` (CR) |
 | B3 | LMS structural no-forward-forgery, and accepted ⇒ valid RFC 8554 signature | done |
-| B4 | LM-OTS / LMS are EU-CMA in the random-oracle model, as long as each one-time key signs once | todo: needs a probabilistic framework |
+| B4 | LM-OTS / LMS are EU-CMA in the random-oracle model, with a concrete bound, as long as each one-time key signs once. The proof follows Katz 2016 and accounts for the target-sum grinding of `C`. This is a theorem, not an assumption | todo: needs a probabilistic framework |
+| B6 | Collision resistance of every hash use, as a random-oracle bound (Pr ≤ q²/2^n). This discharges the `∨ break` disjuncts | todo |
 | B5 | Reusing a one-time key really is catastrophic (a forgery exists), so the wallet obligation is necessary | todo |
 
 ### C. The delegated prover cannot steal
@@ -117,10 +127,10 @@ the wallet code:
    RFC 8554 strings, word packing), which are only tested today.
 4. C5 leakage statements, and E6 as a trace-shape model.
 
-**Stage 2: game-based cryptography.** First try out VCV-io, a Lean 4 library
+**Stage 2: game-based cryptography.** The target is one bound per property, for example Pr[the prover redirects funds] ≤ ε(q). The only assumptions behind it are leanVM and the random oracle; the Stage 1 theorems are the reduction step. First try out VCV-io, a Lean 4 library
 for oracle computations and security games used by ArkLib. Check that it is
 compatible with our Lean/Mathlib versions. Then:
-1. B4: EU-CMA of LM-OTS, then LMS. Then C2.
+1. B4: EU-CMA of LM-OTS, then LMS. B6: random-oracle collision bounds. Then C2, and the end-to-end bounds for C1 and C4.
 2. E1, E2: note encryption confidentiality.
 3. E3, E4, E5: key-hierarchy separation and on-chain privacy.
 
