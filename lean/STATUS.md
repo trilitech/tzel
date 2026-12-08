@@ -39,6 +39,15 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Circuit soundness:** `transfer_sound`, `unshield_sound` and
   `shield_sound` are fully proved with no cryptographic assumption. For
   every accepted witness, every conjunct of the safety predicate holds.
+* **Circuit completeness** (`Impl/Completeness.lean`, ROADMAP A6):
+  `InputNoteWitness.verify_complete`, `shield_complete`, `transfer_complete`
+  and `unshield_complete`. A witness satisfying the spec predicate is
+  accepted, given only the array lengths (`WF`) and, for transfer and
+  unshield, the header's witness-only `n_inputs` equal to `N`. One gap:
+  the guest rejects unshield `v_pub = 0` (`PublicAmountZero`,
+  `unshield_rejects_zero_vpub`), which `UnshieldPhi` and spec.md allow, so
+  `unshield_complete` also assumes `v_pub ≠ 0`. The kernel and wallet refuse
+  `v_pub = 0` too; the spec should add the constraint.
 * **Binding for the concrete guest** (`Impl/Soundness.lean`): no double
   spend (inside a transaction, and nullifier determinism across
   transactions), LMS no forward forgery, RFC validity, sighash binding,
@@ -166,10 +175,10 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   felt-hash word packing. Differential testing against the guest covers
   them. Proving them in Lean is possible (bit-vector lemmas without
   `bv_decide`) but was not done.
-* **Completeness of the circuits is not proved.** That would be: the spec
-  predicate implies the guest accepts. Only `merkle_verify` and
-  `lms_verify` are proved in both directions. Circuit-level completeness is
-  covered empirically by the difftest's valid witnesses.
+* **Circuit completeness is proved for the Lean mirror of each `verify`
+  only** (see Done). The `main.rs` word-level witness reader is not
+  modelled, so that a well-typed honest witness decodes is covered only by
+  the difftest's valid witnesses.
 * **Trace-shape (constant-flow) properties are not stated.**
 * **Kernel-side rules are only stated, not modelled.** These are root set,
   nullifier set, `auth_domain`, registry, fee floor, and pool balances.

@@ -80,7 +80,7 @@ on the spec, not yet for the guest or kernel; **todo** means not started.
 | A3 | No note is spent twice across transactions | done (model): `Spec/Ledger.lean` `no_double_spend`. An input accepted against a root in the window with a fresh nullifier spends a live note at a never-spent position |
 | A4 | Over any sequence of operations, total private value per asset equals what was shielded minus what was unshielded and paid in fees | done (model, as the safety inequality): `no_inflation`. In every reachable state, pools plus unspent-note value ≤ supply, per asset |
 | A5 | Deposit pools never go negative, and a shield mints exactly what the pools are debited (including the FA2 tez producer fee) | done (model): pools are debited only when funded (kernel check), and `inv_shield` accounts the debit split of `PreparedShield::pool_debits` exactly |
-| A6 | Circuit completeness: an honest witness is accepted (users can't get stuck) | half: proved for `merkle_verify` and `lms_verify`; circuits only tested |
+| A6 | Circuit completeness: an honest witness is accepted (users can't get stuck) | done: `Impl/Completeness.lean`, `InputNoteWitness.verify_complete`, `shield_complete`, `transfer_complete`, `unshield_complete`. Extra hypotheses: array lengths and header `n_inputs = N`. Gap found: the guest rejects unshield `v_pub = 0`, which `UnshieldPhi`/spec.md allow (`unshield_rejects_zero_vpub`); the spec should add `v_pub > 0` |
 
 ### B. Spend authority and unforgeability
 
@@ -144,7 +144,7 @@ the wallet code:
    `kernel_root_eq_fullRoot`, `treeBinding_kernelRoot`). Open: the
    correspondence of the models to the Rust code (by review today, by
    extraction in Stage 3).
-3. A6 circuit completeness. Proofs of the byte-level hash layouts (BLAKE2s,
+3. ~~A6 circuit completeness.~~ Done. Proofs of the byte-level hash layouts (BLAKE2s,
    RFC 8554 strings, word packing), which are only tested today.
 4. C5 leakage statements, and E6 as a trace-shape model.
 

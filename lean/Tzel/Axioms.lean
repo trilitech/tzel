@@ -19,6 +19,13 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms unshield_sound
 #print axioms shield_sound
 
+-- Circuit completeness (spec predicate ⇒ guest accepts), ROADMAP A6
+#print axioms InputNoteWitness.verify_complete
+#print axioms shield_complete
+#print axioms transfer_complete
+#print axioms unshield_complete
+#print axioms unshield_rejects_zero_vpub
+
 -- Refinements of the building blocks
 #print axioms merkleVerify_refines
 #print axioms lmsVerify_refines

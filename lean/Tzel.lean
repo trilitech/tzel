@@ -26,3 +26,4 @@ import Tzel.Impl.Unshield
 import Tzel.Impl.Shield
 import Tzel.Impl.Soundness
 import Tzel.Impl.Delegation
+import Tzel.Impl.Completeness
