@@ -13,29 +13,45 @@ things.
 
 ## Trust boundary
 
-These are **assumed**, not proved:
+**Scope: we check that *we* didn't get it wrong, in the spec or in our
+implementation. Vendor code (leanVM, the primitive crates) is trusted for
+now.** So cryptographic primitives are trusted, and everything we built from
+them is proved.
+
+Trusted (hypotheses, never Lean axioms; `scripts/check_axioms.sh` enforces
+this):
 
 * **leanVM.** If the verifier accepts a proof for the pinned guest, a witness
   exists that makes the guest accept with those public outputs (soundness).
   The proof reveals only the public outputs and the table heights (zero
   knowledge). We don't verify the zkVM, WHIR or the VEIL compiler for now.
-* **BLAKE2s is a random oracle.** This is the only idealisation of the hash
-  (it is also the model of the RFC 8554 security analysis). Signature
-  security and collision resistance are *not* assumed: they are theorems in
-  this model (B4, and B6 below). Today's deterministic theorems end in
-  `∨ Forgery` / `∨ break` disjuncts. Those disjuncts are what the
-  random-oracle proofs bound.
-* **FrodoKEM-976 is IND-CCA2 and ChaCha20-Poly1305 is a secure AEAD.** These
-  are needed only for confidentiality (E1, E2). They are standard primitive
-  assumptions and cannot be proved.
+* **BLAKE2s** has the standard hash properties the proofs name: collision
+  and target-collision resistance, preimage resistance, undetectability as a
+  tweakable hash, and, only where a proof needs it, behaving as a random
+  oracle. Today's deterministic theorems end in `∨ break` disjuncts that
+  name exactly which property a counterexample would break.
+* **FrodoKEM-976 is IND-CCA2, and ChaCha20-Poly1305 is a secure AEAD.** We do
+  not reduce them to lattice hardness.
 
-  Assumptions are hypotheses, never Lean axioms (`scripts/check_axioms.sh`
-  enforces this).
-* **Classical vs quantum random oracle.** TzEL claims post-quantum security,
-  and the matching model is the quantum random-oracle model (QROM). We prove
-  in the classical ROM first. The QROM step is a separate, explicitly marked
-  item: it relies on published QROM analyses of hash-based signatures until
-  it can be formalised. We do not claim "post-quantum, proved" before then.
+Proved, not assumed: every *construction* on top of the primitives. That
+covers LMS / LM-OTS with the target-sum rule (B4), note encryption with its
+derived nonce (E1, E2), the key hierarchy (E3), the circuits and the kernel.
+
+**Implementations of primitives:** where we implement a primitive ourselves,
+the obligation is functional correctness against the standard algorithm, not
+a security proof. Today that is the in-circuit BLAKE2s (guest SDK
+`blake2s.rs`, mirrored in `Impl/Blake2s.lean`), to be proved equal to RFC
+7693. Native BLAKE2s, ChaCha20-Poly1305 and FrodoKEM come from published
+crates (`blake2s_simd`, `chacha20poly1305`, `frodo-kem = 0.1.0`). Those are
+vendor code and trusted for now. Any in-house reimplementation would get a
+correctness proof.
+
+**Quantum adversaries.** The signature route below (VCV-io's GXMSS theorem)
+is a standard-model reduction to hash properties, so no random oracle is
+needed. It gives post-quantum security if those hash properties hold against
+quantum adversaries *and* the reduction is quantum-safe (straight-line, no
+rewinding). That second condition must be checked, and stated, before we
+claim "post-quantum, proved".
 * **Execution.** The kernel and wallet run the code we model. Proving that the
   code matches the model is the code-connection stage below.
 
@@ -73,8 +89,8 @@ on the spec, not yet for the guest or kernel; **todo** means not started.
 | B1 | An accepted spend carries a valid LMS signature, under the note's own key, over exactly this statement | done: soundness plus `*_sighash_binding_or_break` |
 | B2 | A note cannot be spent with the wrong nullifier key | done: `input_binding` (CR) |
 | B3 | LMS structural no-forward-forgery, and accepted ⇒ valid RFC 8554 signature | done |
-| B4 | LM-OTS / LMS are EU-CMA in the random-oracle model, with a concrete bound, as long as each one-time key signs once. The proof follows Katz 2016 and accounts for the target-sum grinding of `C`. This is a theorem, not an assumption | todo: needs a probabilistic framework |
-| B6 | Collision resistance of every hash use, as a random-oracle bound (Pr ≤ q²/2^n). This discharges the `∨ break` disjuncts | todo |
+| B4 | LMS with the target-sum rule is (strongly) unforgeable, with a concrete bound in the hash properties, as long as each one-time key signs once. Plan: instantiate VCV-io's GXMSS unforgeability theorem (DKKW25, Theorem 1), with TzEL's LMS as the tweakable hash and the target-sum RFC digits as the incomparable encoding | todo |
+| B6 | The in-circuit BLAKE2s equals RFC 7693 (implementation correctness of a primitive) | todo |
 | B5 | Reusing a one-time key really is catastrophic (a forgery exists), so the wallet obligation is necessary | todo |
 
 ### C. The delegated prover cannot steal
@@ -127,10 +143,8 @@ the wallet code:
    RFC 8554 strings, word packing), which are only tested today.
 4. C5 leakage statements, and E6 as a trace-shape model.
 
-**Stage 2: game-based cryptography.** The target is one bound per property, for example Pr[the prover redirects funds] ≤ ε(q). The only assumptions behind it are leanVM and the random oracle; the Stage 1 theorems are the reduction step. First try out VCV-io, a Lean 4 library
-for oracle computations and security games used by ArkLib. Check that it is
-compatible with our Lean/Mathlib versions. Then:
-1. B4: EU-CMA of LM-OTS, then LMS. B6: random-oracle collision bounds. Then C2, and the end-to-end bounds for C1 and C4.
+**Stage 2: game-based cryptography,** with VCV-io (Lean 4 security games; its main branch pins our exact Mathlib). The target is one bound per property, for example Pr[the prover redirects funds] ≤ ε, with ε a sum of primitive advantages. The Stage 1 theorems are the reduction step. Then:
+1. B4 via GXMSS. Then C2, and the end-to-end bounds for C1 and C4.
 2. E1, E2: note encryption confidentiality.
 3. E3, E4, E5: key-hierarchy separation and on-chain privacy.
 
