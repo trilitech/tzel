@@ -198,4 +198,146 @@ theorem transfer_theft_bound_hash (P : NoteHashes F) (L : LmsHashes F) (junk : F
   (transfer_theft_bound P L junk sg K hcl hcr A).trans
     (tzel_lms_strong_unforgeability L junk sg K qs (reduction P A) (reduction_queryBound P hq))
 
+/-! ## Unshield and shield
+
+The proof above uses only one fact about the transfer: the circuit statement
+contains an LMS signature, accepted by the TzEL verifier under the owner's
+key, on the statement's sighash.  Unshield and shield have the same shape, so
+the bound is stated once for a generic claim and instantiated. -/
+
+/-- A generic claim: a message with an accepted owner signature on it. -/
+structure SigClaim (F : Type) where
+  msg : F
+  idx : Nat
+  sig : List F
+  sibs : List F
+
+/-- A circuit claim of any kind: the statement, its witness, and (for spends)
+the input spent under the owner's key. -/
+inductive Claim (F : Type) where
+  | transfer (pub : TransferPublic F) (w : TransferWitness F) (i : SpendInput F)
+  | unshield (pub : UnshieldPublic F) (w : UnshieldWitness F) (i : SpendInput F)
+  | shield (pub : ShieldPublic F) (w : ShieldWitness F)
+
+/-- The adversary wins with a claim: accepted by its circuit, authorized by
+the owner's key (a spent input under it, or a draw from a pool keyed by it),
+and its sighash never signed. -/
+def ClaimTheft (P : NoteHashes F) (L : LmsHashes F) (pk : PK F) (hist : History Ep F (Sig F)) :
+    Claim F → Prop
+  | .transfer pub w i => TransferPhi P L pub w ∧ i ∈ w.inputs ∧ i.authRoot = pk.root ∧
+      i.pubSeed = pk.seed ∧ ∀ ep m ans, hist ep = some (m, ans) → m ≠ transferSighash P pub
+  | .unshield pub w i => UnshieldPhi P L pub w ∧ i ∈ w.inputs ∧ i.authRoot = pk.root ∧
+      i.pubSeed = pk.seed ∧ ∀ ep m ans, hist ep = some (m, ans) → m ≠ unshieldSighash P pub
+  | .shield pub w => ShieldPhi P L pub w ∧ w.recipient.authRoot = pk.root ∧
+      w.recipient.pubSeed = pk.seed ∧ ∀ ep m ans, hist ep = some (m, ans) → m ≠ shieldSighash P pub
+
+/-- The signature a claim carries. -/
+def Claim.sigClaim (P : NoteHashes F) : Claim F → SigClaim F
+  | .transfer pub _ i => ⟨transferSighash P pub, i.authIdx, i.authSig, i.authSiblings⟩
+  | .unshield pub _ i => ⟨unshieldSighash P pub, i.authIdx, i.authSig, i.authSiblings⟩
+  | .shield pub w => ⟨shieldSighash P pub, w.authIdx, w.authSig, w.authSiblings⟩
+
+/-- Every claim theft carries an accepted owner signature on an unsigned message. -/
+theorem claimTheft_sig (P : NoteHashes F) (L : LmsHashes F) (pk : PK F) (hist : History Ep F (Sig F))
+    (c : Claim F) (h : ClaimTheft P L pk hist c) :
+    tzelLmsVerify L pk.seed (c.sigClaim P).idx (c.sigClaim P).msg (c.sigClaim P).sig
+        (c.sigClaim P).sibs pk.root ∧
+      ∀ ep m ans, hist ep = some (m, ans) → m ≠ (c.sigClaim P).msg := by
+  cases c with
+  | transfer pub w i =>
+    obtain ⟨hphi, hi, hr, hs, hns⟩ := h
+    have hv := (hphi.inputs_valid i hi).2.2
+    rw [hr, hs] at hv
+    exact ⟨hv, hns⟩
+  | unshield pub w i =>
+    obtain ⟨hphi, hi, hr, hs, hns⟩ := h
+    have hv := (hphi.inputs_valid i hi).2.2
+    rw [hr, hs] at hv
+    exact ⟨hv, hns⟩
+  | shield pub w =>
+    obtain ⟨hphi, hr, hs, hns⟩ := h
+    have hv := hphi.auth
+    rw [hr, hs] at hv
+    exact ⟨hv, hns⟩
+
+/-- A theft adversary producing claims of any kind. -/
+structure ClaimAdversary (F : Type) where
+  run : PK F → OracleComp (unifSpec + signingSpec Ep F (Sig F)) (Claim F)
+
+open scoped Classical in
+noncomputable def claimExperiment (P : NoteHashes F) (L : LmsHashes F)
+    (alg : SyncSignatureAlg ProbComp F (PK F) (GXMSS.SecretKey F F gH gV) (Sig F) Ep)
+    (A : ClaimAdversary F) : ProbComp Bool := do
+  let (pk, sk) ← alg.keygen
+  let (c, hist) ← alg.runWithSigningOracle sk (A.run pk) emptyHistory
+  pure (decide (ClaimTheft P L pk hist c))
+
+def claimExtract (P : NoteHashes F) (c : Claim F) : SyncSignatureAlg.Forgery Ep F (Sig F) :=
+  let s := c.sigClaim P
+  (epochOf s.idx, s.msg, toSig s.sig s.sibs)
+
+def claimReduction (P : NoteHashes F) (A : ClaimAdversary F) :
+    UnforgeableAdversary unifSpec (PK F) Ep F (Sig F) :=
+  ⟨fun pk => claimExtract P <$> A.run pk⟩
+
+theorem strongValid_of_claimTheft (P : NoteHashes F) (L : LmsHashes F) (junk : F → Tw → In F → F)
+    (sg : ProbComp F) (K : ℕ)
+    (hcl : ∀ Q, (L.coef Q).length = lmots_msg_digits) (hcr : ∀ Q, ∀ d ∈ L.coef Q, d ≤ 3)
+    (pk : PK F) (c : Claim F) (hist : History Ep F (Sig F)) (h : ClaimTheft P L pk hist c) :
+    (GXMSS.scheme (inst L junk sg) (enc L sg) K).strongValid (spec := unifSpec)
+      (pk, claimExtract P c, hist) = true := by
+  obtain ⟨hv, hns⟩ := claimTheft_sig P L pk hist c h
+  have hg := tzel_verify_gxmss L junk sg hcl hcr _ _ _ _ _ _ hv
+  have hep : epochOf (c.sigClaim P).idx = ⟨(c.sigClaim P).idx, hv.1⟩ := by
+    unfold epochOf
+    split
+    · rfl
+    · exact absurd hv.1 ‹_›
+  unfold strongValid
+  rw [Bool.and_eq_true]
+  refine ⟨?_, ?_⟩
+  · rw [scheme_verify]
+    dsimp only [claimExtract]
+    rw [hep]
+    exact hg
+  · unfold strongFresh
+    rw [decide_eq_true_eq]
+    intro he
+    exact hns _ _ _ he rfl
+
+/-- **Theft bound for all three circuits.** -/
+theorem claim_theft_bound (P : NoteHashes F) (L : LmsHashes F) (junk : F → Tw → In F → F)
+    (sg : ProbComp F) (K : ℕ)
+    (hcl : ∀ Q, (L.coef Q).length = lmots_msg_digits) (hcr : ∀ Q, ∀ d ∈ L.coef Q, d ≤ 3)
+    (A : ClaimAdversary F) :
+    𝒟[claimExperiment P L (GXMSS.scheme (inst L junk sg) (enc L sg) K) A] {true} ≤
+      (GXMSS.scheme (inst L junk sg) (enc L sg) K).strongUnforgeableAdvantage
+        ProbCompRuntime.probComp (claimReduction P A) := by
+  classical
+  let alg := GXMSS.scheme (inst L junk sg) (enc L sg) K
+  let base : ProbComp (PK F × Claim F × History Ep F (Sig F)) := do
+    let (pk, sk) ← alg.keygen
+    let (c, hist) ← alg.runWithSigningOracle sk (A.run pk) emptyHistory
+    pure (pk, c, hist)
+  have h1 : claimExperiment P L alg A =
+      (fun out : PK F × Claim F × History Ep F (Sig F) =>
+        decide (ClaimTheft P L out.1 out.2.2 out.2.1)) <$> base := by
+    simp only [claimExperiment, base, map_bind, map_pure]
+  have h2 : alg.strongUnforgeableExperiment (spec := unifSpec) (claimReduction P A) =
+      (fun out : PK F × Claim F × History Ep F (Sig F) =>
+        alg.strongValid (spec := unifSpec) (out.1, claimExtract P out.2.1, out.2.2)) <$> base := by
+    simp only [strongUnforgeableExperiment, interaction, claimReduction, base,
+      runWithSigningOracle_map', map_bind, map_pure, bind_map_left, Prod.map]
+    rfl
+  simp only [strongUnforgeableAdvantage, ProbCompRuntime.probComp_evalDist]
+  rw [h1, h2]
+  let _ : MeasurableSpace (PK F × Claim F × History Ep F (Sig F)) := ⊤
+  rw [evalDist_map _ Measurable.of_discrete, evalDist_map _ Measurable.of_discrete,
+    MeasureTheory.Measure.map_apply Measurable.of_discrete (MeasurableSet.singleton true),
+    MeasureTheory.Measure.map_apply Measurable.of_discrete (MeasurableSet.singleton true)]
+  apply MeasureTheory.measure_mono
+  intro out hout
+  simp only [Set.mem_preimage, Set.mem_singleton_iff, decide_eq_true_eq] at hout ⊢
+  exact strongValid_of_claimTheft P L junk sg K hcl hcr _ _ _ hout
+
 end Tzel.Spec.Theft

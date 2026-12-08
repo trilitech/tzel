@@ -102,3 +102,4 @@ open Tzel Tzel.Spec Tzel.Impl
 -- Pr[a delegated prover steals] <= LMS unforgeability bound (ROADMAP C1/C2 end to end)
 #print axioms Tzel.Spec.Theft.transfer_theft_bound
 #print axioms Tzel.Spec.Theft.transfer_theft_bound_hash
+#print axioms Tzel.Spec.Theft.claim_theft_bound
