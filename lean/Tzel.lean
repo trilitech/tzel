@@ -10,6 +10,7 @@ import Tzel.Spec.Unshield
 import Tzel.Spec.Shield
 import Tzel.Spec.Separation
 import Tzel.Spec.Delegation
+import Tzel.Spec.LmsGxmss
 import Tzel.Impl.Blake2s
 import Tzel.Impl.Hashes
 import Tzel.Impl.Merkle

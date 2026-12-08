@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 44
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 46
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -52,6 +52,15 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   an LMS signature under the owner's key on a message it never signed
   (`Forgery`), or a hash break. `statement_binding` shows that one sighash
   determines the statement across all three circuits.
+* **LMS unforgeability via GXMSS** (`Spec/LmsGxmss.lean`, ROADMAP B4).
+  TzEL's LMS is an instance of VCV-io's generalized XMSS: one tweakable hash
+  covers the RFC chain, leaf and interior-node hashes, and the encoding is
+  VCV-io's target-sum encoding over the RFC digits (target digit sum 219,
+  i.e. chain work 180). `tzel_verify_gxmss`: every signature the TzEL
+  verifier accepts is accepted by the GXMSS verifier.
+  `tzel_lms_strong_unforgeability`: DKKW25 Theorem 1 for this instance, a
+  concrete bound in hash-property advantages, with no random oracle. VCV-io
+  is pinned in `lakefile.toml`.
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
   compares every result. The inputs cover:

@@ -47,6 +47,10 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.unshield_no_redirect
 #print axioms Tzel.Spec.shield_no_redirect
 
+-- LMS is a GXMSS instance; strong unforgeability (ROADMAP B4)
+#print axioms Tzel.Spec.Gxmss.tzel_verify_gxmss
+#print axioms Tzel.Spec.Gxmss.tzel_lms_strong_unforgeability
+
 -- Spec-level theorems (CR as injectivity hypotheses)
 #print axioms two_accumulator_conservation
 #print axioms merkle_binding

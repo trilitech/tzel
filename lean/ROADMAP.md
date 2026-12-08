@@ -89,7 +89,7 @@ on the spec, not yet for the guest or kernel; **todo** means not started.
 | B1 | An accepted spend carries a valid LMS signature, under the note's own key, over exactly this statement | done: soundness plus `*_sighash_binding_or_break` |
 | B2 | A note cannot be spent with the wrong nullifier key | done: `input_binding` (CR) |
 | B3 | LMS structural no-forward-forgery, and accepted ⇒ valid RFC 8554 signature | done |
-| B4 | LMS with the target-sum rule is (strongly) unforgeable, with a concrete bound in the hash properties, as long as each one-time key signs once. Plan: instantiate VCV-io's GXMSS unforgeability theorem (DKKW25, Theorem 1), with TzEL's LMS as the tweakable hash and the target-sum RFC digits as the incomparable encoding | todo |
+| B4 | LMS with the target-sum rule is (strongly) unforgeable, with a concrete bound in the hash properties, as long as each one-time key signs once | half: `Spec/LmsGxmss.lean` builds the GXMSS instance (tweakable hash from the LMS hash sites, VCV-io's target-sum encoding over the RFC digits). `tzel_verify_gxmss` proves every TzEL-accepted signature is GXMSS-accepted, and `tzel_lms_strong_unforgeability` instantiates DKKW25 Theorem 1. Remaining: (1) RFC 8554 derives chain starts from `SEED` by a PRF, so move to VCV-io's PRF-derived GXMSS; (2) instantiate `junk` as a domain-separated BLAKE2s, and bound the instance's hash-property advantages by BLAKE2s's (the leaf is a two-hash composition); (3) turn the `Forgery` disjunct of C1 into a GXMSS adversary, giving C2 end to end |
 | B6 | The in-circuit BLAKE2s equals RFC 7693 (implementation correctness of a primitive) | todo |
 | B5 | Reusing a one-time key really is catastrophic (a forgery exists), so the wallet obligation is necessary | todo |
 
