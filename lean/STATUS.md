@@ -61,6 +61,13 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   `tzel_lms_strong_unforgeability`: DKKW25 Theorem 1 for this instance, a
   concrete bound in hash-property advantages, with no random oracle. VCV-io
   is pinned in `lakefile.toml`.
+* **LMS unforgeability with RFC 8554 key derivation** (`Spec/LmsGxmssPrf.lean`,
+  ROADMAP B4 (1)). `tzel_lms_strong_unforgeability_prf`: the same bound plus
+  one PRF advantage for the scheme whose `I`, chain starts
+  `x_q[i] = H(I || q || i || 0xff || SEED)` and grinding randomizers `C` are
+  derived from `ask` (VCV-io's PRF-derived GXMSS; verifier unchanged, so
+  `tzel_verify_gxmss` still applies). `tzel_honest_ots_eq`: the derived
+  signer's chain values are TzEL's `sign` from the derived `x_q[i]`.
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
   compares every result. The inputs cover:

@@ -38,9 +38,9 @@ The instance:
   `3·133 − 180 = 219`, i.e. exactly when the TzEL verifier's chain work is
   180.  The signer's grinding of `C` is GXMSS's retry loop.
 
-Out of scope here (next steps): GXMSS key generation samples the chain starts
+Out of scope here: GXMSS key generation samples the chain starts
 uniformly, while RFC 8554 derives them from `SEED` with a PRF (Appendix A).
-VCV-io's PRF-derived GXMSS variant covers that case.
+VCV-io's PRF-derived GXMSS variant covers that case: `Spec.LmsGxmssPrf`.
 -/
 
 namespace Tzel.Spec.Gxmss

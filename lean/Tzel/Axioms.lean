@@ -50,6 +50,8 @@ open Tzel Tzel.Spec Tzel.Impl
 -- LMS is a GXMSS instance; strong unforgeability (ROADMAP B4)
 #print axioms Tzel.Spec.Gxmss.tzel_verify_gxmss
 #print axioms Tzel.Spec.Gxmss.tzel_lms_strong_unforgeability
+#print axioms Tzel.Spec.GxmssPrf.tzel_lms_strong_unforgeability_prf
+#print axioms Tzel.Spec.GxmssPrf.tzel_honest_ots_eq
 
 -- Spec-level theorems (CR as injectivity hypotheses)
 #print axioms two_accumulator_conservation
