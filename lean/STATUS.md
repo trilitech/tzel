@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 37
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 44
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -44,6 +44,14 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   transactions), LMS no forward forgery, RFC validity, sighash binding,
   cross-circuit separation, and pool binding. All are in hypothesis-free
   "property ∨ hash break" form.
+* **Delegated prover cannot redirect funds** (`Spec/Delegation.lean`,
+  `Impl/Delegation.lean`). The owner signs only sighashes of statements it
+  intends (`SignsOnly`). Then every accepted transfer or unshield spending
+  one of the owner's notes, and every accepted shield drawing from the
+  owner's pool, has a public statement the owner intended. Otherwise there is
+  an LMS signature under the owner's key on a message it never signed
+  (`Forgery`), or a hash break. `statement_binding` shows that one sighash
+  determines the statement across all three circuits.
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
   compares every result. The inputs cover:

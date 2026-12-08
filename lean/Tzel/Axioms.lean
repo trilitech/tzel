@@ -38,6 +38,15 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms cross_circuit_separation_or_break
 #print axioms shield_pool_binding_or_break
 
+-- The delegated prover cannot redirect funds (ROADMAP C1, C3, C4)
+#print axioms transfer_no_redirect_or_break
+#print axioms unshield_no_redirect_or_break
+#print axioms shield_no_redirect_or_break
+#print axioms statement_binding
+#print axioms Tzel.Spec.transfer_no_redirect
+#print axioms Tzel.Spec.unshield_no_redirect
+#print axioms Tzel.Spec.shield_no_redirect
+
 -- Spec-level theorems (CR as injectivity hypotheses)
 #print axioms two_accumulator_conservation
 #print axioms merkle_binding

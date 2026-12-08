@@ -9,6 +9,7 @@ import Tzel.Spec.Transfer
 import Tzel.Spec.Unshield
 import Tzel.Spec.Shield
 import Tzel.Spec.Separation
+import Tzel.Spec.Delegation
 import Tzel.Impl.Blake2s
 import Tzel.Impl.Hashes
 import Tzel.Impl.Merkle
@@ -19,3 +20,4 @@ import Tzel.Impl.Transfer
 import Tzel.Impl.Unshield
 import Tzel.Impl.Shield
 import Tzel.Impl.Soundness
+import Tzel.Impl.Delegation

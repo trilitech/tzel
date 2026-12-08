@@ -1,0 +1,131 @@
+# Formal verification roadmap
+
+The goal is to verify all of TzEL. We get there in stages:
+
+1. Prove every security property on Lean models of TzEL.
+2. Keep the models matched to the code: first by drift checks and differential
+   tests, then by proof (code extracted from the Rust).
+3. Extend the models until they cover the whole system.
+
+`STATUS.md` records what is proved today. This file says what "all the
+properties" means, who the adversaries are, and the order in which we prove
+things.
+
+## Trust boundary
+
+These are **assumed**, not proved:
+
+* **leanVM.** If the verifier accepts a proof for the pinned guest, a witness
+  exists that makes the guest accept with those public outputs (soundness).
+  The proof reveals only the public outputs and the table heights (zero
+  knowledge). We don't verify the zkVM, WHIR or the VEIL compiler for now.
+* **Primitives.** We assume:
+  * BLAKE2s is collision resistant, and a random oracle where a proof needs
+    one (the RFC 8554 analysis needs it);
+  * FrodoKEM-976 is IND-CCA2;
+  * ChaCha20-Poly1305 is a secure AEAD.
+
+  Assumptions are hypotheses or `∨ break` disjuncts, never Lean axioms
+  (`scripts/check_axioms.sh` enforces this).
+* **Execution.** The kernel and wallet run the code we model. Proving that the
+  code matches the model is the code-connection stage below.
+
+## Adversaries
+
+| Adversary | Holds / controls |
+|---|---|
+| Any user | Arbitrary proofs and operations, their own keys |
+| Delegated prover (proving service) | The full witness of the transactions it proves: `nk_spend_j`, `auth_root_j`, the LMS signature, note openings, paths |
+| Relayer, sequencer, DAL publisher | Calldata in transit, ordering, inclusion |
+| Observer | Everything on chain |
+| Detection server | `dk_d_j` or `detect_root` |
+| Viewing-key holder | `incoming_seed`, `outgoing_seed`, or `(nk, incoming_seed)` |
+
+## Properties
+
+Status: **done** means proved in Lean; **model** means stated or proved only
+on the spec, not yet for the guest or kernel; **todo** means not started.
+
+### A. Ledger integrity (against any user)
+
+| # | Property | Status |
+|---|---|---|
+| A1 | No value is created in a transaction, per asset | done: `transfer_sound`, `unshield_sound`, `two_accumulator_conservation` |
+| A2 | No note is spent twice within a transaction | done: `*_distinct_positions_or_break` |
+| A3 | No note is spent twice across transactions | half: `nullifier_determinism_or_break`; the kernel's nullifier set is not modelled |
+| A4 | Over any sequence of operations, total private value per asset equals what was shielded minus what was unshielded and paid in fees | todo: needs the kernel ledger model |
+| A5 | Deposit pools never go negative, and a shield mints exactly what the pools are debited (including the FA2 tez producer fee) | model: `shield_kernel_conservation`; kernel todo |
+| A6 | Circuit completeness: an honest witness is accepted (users can't get stuck) | half: proved for `merkle_verify` and `lms_verify`; circuits only tested |
+
+### B. Spend authority and unforgeability
+
+| # | Property | Status |
+|---|---|---|
+| B1 | An accepted spend carries a valid LMS signature, under the note's own key, over exactly this statement | done: soundness plus `*_sighash_binding_or_break` |
+| B2 | A note cannot be spent with the wrong nullifier key | done: `input_binding` (CR) |
+| B3 | LMS structural no-forward-forgery, and accepted ⇒ valid RFC 8554 signature | done |
+| B4 | LM-OTS / LMS are EU-CMA in the random-oracle model, as long as each one-time key signs once | todo: needs a probabilistic framework |
+| B5 | Reusing a one-time key really is catastrophic (a forgery exists), so the wallet obligation is necessary | todo |
+
+### C. The delegated prover cannot steal
+
+| # | Property | Status |
+|---|---|---|
+| C1 | Every transaction the kernel accepts that spends one of the owner's notes has exactly a statement the owner intended: outputs, fee, recipient, `v_pub`, asset, memo hashes. Otherwise there is an LMS forgery under the owner's key or a hash break | done: `transfer_no_redirect_or_break`, `unshield_no_redirect_or_break` (`Impl/Delegation.lean`) |
+| C2 | The prover cannot spend any other note of the same address, and cannot reuse the authorization for different effects | half: C1 covers every note of the owner, so this reduces to "no forgery"; that needs B4 |
+| C3 | The prover cannot swap memo, detection or sender-recovery data | half: the memo hashes are part of the intended statement (C1); the kernel's calldata-vs-hash check is not modelled yet |
+| C4 | A shield prover cannot redirect a pool draw | done: `shield_no_redirect_or_break` |
+| C5 | What the prover *can* do, stated precisely: withhold (liveness), learn values, and learn spent state for that address | todo: stated as theorems about what the witness determines, so the leakage is explicit, not just in prose |
+
+### D. Relayer, sequencer and cross-deployment replay
+
+| # | Property | Status |
+|---|---|---|
+| D1 | A proof is never valid in another deployment (`auth_domain`) or for another circuit | done: `cross_circuit_separation_or_break`, domain in the sighash |
+| D2 | Replay in the same deployment is rejected by the nullifier set | todo: kernel model |
+| D3 | Calldata mutation in transit is rejected (`memo_ct_hash`) | todo: kernel model |
+
+### E. Confidentiality: nobody reads what we don't share
+
+| # | Property | Status |
+|---|---|---|
+| E1 | Memo confidentiality: without `dk_v_j`, the note ciphertext (`ct_v`, `encrypted_data`) reveals nothing about `(v, rseed, memo)`. This reduces to FrodoKEM IND-CCA2 and AEAD security, including the derived-nonce design | todo: probabilistic framework |
+| E2 | Sender-recovery ciphertexts are confidential without `outgoing_seed` (PRF assumption on `H_ovk`) | todo |
+| E3 | Capability separation matches spec.md §"Capability Levels": detection ⊂ incoming view ⊂ full view ⊂ spend. No viewing key gives spend authority or `nk` | todo: key-derivation model, H as PRF / random oracle |
+| E4 | A detection server learns only the tags, and cannot decrypt memos | todo |
+| E5 | On-chain unlinkability: the public outputs (commitments, nullifiers) reveal nothing about values, owners or which notes were spent, assuming leanVM zero knowledge | todo: commitment hiding and nullifier pseudorandomness in the random-oracle model |
+| E6 | Trace shape: every leanVM table height depends only on public data (the constant-flow property `zk_table_heights_are_independent_of_private_witness_values` tests) | todo: trace-shape model of the guest |
+
+### F. Wallet obligations (preconditions, made explicit)
+
+These are hypotheses of the theorems above. Each needs a matching check in
+the wallet code:
+
+* never sign twice with one LM-OTS index (B4, B5);
+* accept a note only after recomputing `cm` (spec.md §"Wallet Note
+  Acceptance");
+* canonicalize ticketer addresses before deriving `asset_id`.
+
+## Order of work
+
+**Stage 1: deterministic theorems on the existing model.**
+1. ~~C1, C3, C4 composition theorems for the three circuits.~~ Done.
+2. Kernel ledger model: nullifier set, root set, pools, fees, `memo_ct_hash`
+   check. Then A3, A4, A5, D2, D3 as invariants over any sequence of
+   operations.
+3. A6 circuit completeness. Proofs of the byte-level hash layouts (BLAKE2s,
+   RFC 8554 strings, word packing), which are only tested today.
+4. C5 leakage statements, and E6 as a trace-shape model.
+
+**Stage 2: game-based cryptography.** First try out VCV-io, a Lean 4 library
+for oracle computations and security games used by ArkLib. Check that it is
+compatible with our Lean/Mathlib versions. Then:
+1. B4: EU-CMA of LM-OTS, then LMS. Then C2.
+2. E1, E2: note encryption confidentiality.
+3. E3, E4, E5: key-hierarchy separation and on-chain privacy.
+
+**Stage 3: connect the models to the code.** Use Aeneas (Rust to Lean) on the
+guest `lib.rs`, which is `no_std` and mostly pure functions, and prove that
+the extracted code equals `Tzel/Impl`. This replaces "tested equal" with
+"proved equal". Then do the same for the kernel crates (`core/src`) against
+the ledger model, and for the wallet's key derivation and note encryption.
