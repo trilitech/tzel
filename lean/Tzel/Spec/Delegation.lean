@@ -159,4 +159,53 @@ theorem shield_no_redirect (hS : Inj2 P.sigh) (hT : TagFree P) (hU : Function.In
   rw [hr, hs] at hsig
   exact intended_or_forgery P L hS hT hU hso (.shield pub) trivial hsig
 
+/-! ## C3: posted note data is the owner's
+
+The kernel accepts a transaction's posted note data (detection and memo
+ciphertexts, tag, sender-recovery ciphertext) only if each output's data
+hashes to the `memo_ct_hash` in the proved statement
+(`tezosx-tzel-runtime` `decode_notes`, `tzel_core::memo_ct_hash`).  With C1,
+the statement is one the owner intended, so the posted data is what the
+owner encrypted, or `memo_ct_hash` has a collision. -/
+
+section Notes
+
+variable {B : Type}
+
+/-- **C3 for transfer.** `encOf p` is the note data the owner encrypted for
+an intended transfer `p` (so `(encOf p).map H = p.memos`); `posted` is what
+the kernel accepted (`posted.map H = pub.memos`). -/
+theorem transfer_notes_intended (hc : NoteCR P) (hS : Inj2 P.sigh) (hT : TagFree P)
+    {Signed : F → Prop} {Intended : Statement F → Prop} (hso : SignsOnly P Signed Intended)
+    {pub : TransferPublic F} {w : TransferWitness F} (hphi : TransferPhi P L pub w)
+    {i : SpendInput F} (hi : i ∈ w.inputs) (n : Note F) (sibs : List F)
+    (hown : merkleVerify P.merkle (n.cm P) pub.root sibs i.pos.toNat)
+    (H : B → F) (encOf : TransferPublic F → List B)
+    (hIntent : ∀ p, Intended (.transfer p) → (encOf p).map H = p.memos)
+    (posted : List B) (hK : posted.map H = pub.memos) :
+    posted = encOf pub ∨ Forgery L n.pubSeed n.authRoot Signed ∨ ¬ Function.Injective H := by
+  rcases transfer_no_redirect P L hc hS hT hso hphi hi n sibs hown with h | h
+  · by_cases hH : Function.Injective H
+    · exact Or.inl ((List.map_injective_iff.mpr hH) (hK.trans (hIntent pub h).symm))
+    · exact Or.inr (Or.inr hH)
+  · exact Or.inr (Or.inl h)
+
+omit [DecidableEq F] in
+/-- **C3 for shield.** -/
+theorem shield_notes_intended (hS : Inj2 P.sigh) (hT : TagFree P) (hU : Function.Injective P.ofU64)
+    {Signed : F → Prop} {Intended : Statement F → Prop} (hso : SignsOnly P Signed Intended)
+    {pub : ShieldPublic F} {w : ShieldWitness F} (hphi : ShieldPhi P L pub w)
+    {dom authRoot pubSeed blind : F} (hown : pub.pubkeyHash = pubkeyHash P dom authRoot pubSeed blind)
+    (H : B → F) (encOf : ShieldPublic F → List B)
+    (hIntent : ∀ p, Intended (.shield p) → (encOf p).map H = [p.memo, p.producerMemo])
+    (posted : List B) (hK : posted.map H = [pub.memo, pub.producerMemo]) :
+    posted = encOf pub ∨ Forgery L pubSeed authRoot Signed ∨ ¬ Function.Injective H := by
+  rcases shield_no_redirect P L hS hT hU hso hphi hown with h | h
+  · by_cases hH : Function.Injective H
+    · exact Or.inl ((List.map_injective_iff.mpr hH) (hK.trans (hIntent pub h).symm))
+    · exact Or.inr (Or.inr hH)
+  · exact Or.inr (Or.inl h)
+
+end Notes
+
 end Tzel.Spec

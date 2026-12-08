@@ -701,4 +701,98 @@ theorem no_double_spend (P : NoteHashes F) (L : LmsHashes F) (treeRoot : List F 
     toLive i ∈ s.live ∧ i.pos.toNat ∉ s.spent :=
   (spend_live P L treeRoot hc hnz htree (reachable_inv P L treeRoot hc hnz htree h) hv hroot hfresh).2
 
+/-! ## The kernel's tree root, and `TreeBinding`
+
+The kernel's commitment tree (`tezosx-tzel-runtime/src/state.rs`) is the
+perfect binary tree of depth `DEPTH` over the appended leaves, padded with
+`ZERO` (empty subtrees hash to `zero_hashes()`).  `fullRoot` is that root,
+computed level by level.  `treeBinding_fullRoot` discharges `TreeBinding`
+for it from collision resistance of the node hash alone.  (That the kernel's
+incremental frontier algorithm computes `fullRoot` is a property of its code,
+still to be proved.) -/
+
+section Tree
+
+variable (H : F → F → F)
+
+/-- Node `i` of level `k` (level 0 = leaves `f`). -/
+def lvl : Nat → (Nat → F) → Nat → F
+  | 0, f, i => f i
+  | k + 1, f, i => H (lvl k f (2 * i)) (lvl k f (2 * i + 1))
+
+/-- The sibling of node `x` on its level. -/
+def sib (x : Nat) : Nat := if x % 2 = 1 then x - 1 else x + 1
+
+/-- The honest authentication path of leaf `pos`, from level `k`, `d` levels up. -/
+def honestPath (f : Nat → F) (pos k : Nat) : Nat → List F
+  | 0 => []
+  | d + 1 => lvl H k f (sib (pos / 2 ^ k)) :: honestPath f pos (k + 1) d
+
+theorem merkleRoot_honest (f : Nat → F) (pos : Nat) :
+    ∀ d k, merkleRoot H (natToBits d (pos / 2 ^ k)) (honestPath H f pos k d) (lvl H k f (pos / 2 ^ k)) =
+      lvl H (k + d) f (pos / 2 ^ (k + d)) := by
+  intro d
+  induction d with
+  | zero => intro k; rfl
+  | succ d ih =>
+    intro k
+    have hdiv : pos / 2 ^ k / 2 = pos / 2 ^ (k + 1) := by rw [Nat.div_div_eq_div_mul, ← pow_succ]
+    simp only [natToBits, honestPath, merkleRoot_cons]
+    have hstep : merkleStep H (pos / 2 ^ k % 2 == 1) (lvl H k f (pos / 2 ^ k))
+        (lvl H k f (sib (pos / 2 ^ k))) = lvl H (k + 1) f (pos / 2 ^ (k + 1)) := by
+      simp only [merkleStep, sib, lvl, ← hdiv]
+      by_cases hp : pos / 2 ^ k % 2 = 1
+      · simp only [hp, beq_self_eq_true, ite_true]
+        congr 2 <;> omega
+      · have : (pos / 2 ^ k % 2 == 1) = false := by simp [hp]
+        simp only [this, Bool.false_eq_true, ite_false, hp]
+        congr 2 <;> omega
+    rw [hdiv, ← hdiv, hstep, hdiv, ih (k + 1)]
+    rw [show k + 1 + d = k + (d + 1) by omega]
+
+theorem honestPath_length (f : Nat → F) (pos : Nat) : ∀ d k, (honestPath H f pos k d).length = d := by
+  intro d; induction d with
+  | zero => intro k; rfl
+  | succ d ih => intro k; simp [honestPath, ih]
+
+/-- The kernel's root of a leaf list: depth `tree_depth`, padded with `zero`. -/
+def fullRoot (zero : F) (l : List F) : F := lvl H tree_depth (fun p => l.getD p zero) 0
+
+/-- **`TreeBinding` holds for the kernel's tree root**, given collision
+resistance of the node hash. -/
+theorem treeBinding_fullRoot (P : NoteHashes F) (hM : Inj2 P.merkle) :
+    TreeBinding P (fullRoot P.merkle P.zero) := by
+  intro l cm sibs pos hv
+  have hlt : pos < 2 ^ tree_depth := hv.2.1
+  have honest : merkleVerify P.merkle (l.getD pos P.zero) (fullRoot P.merkle P.zero l)
+      (honestPath P.merkle (fun p => l.getD p P.zero) pos 0 tree_depth) pos := by
+    refine ⟨honestPath_length _ _ _ _ _, hlt, ?_⟩
+    have := merkleRoot_honest P.merkle (fun p => l.getD p P.zero) pos tree_depth 0
+    rw [pow_zero, Nat.div_one, Nat.zero_add, Nat.div_eq_of_lt hlt] at this
+    exact this
+  have heq := merkleVerify_unique_leaf P.merkle hM _ _ _ _ _ _ hv honest
+  by_cases hp : pos < l.length
+  · left; rw [List.getElem?_eq_getElem hp, heq, List.getD_eq_getElem?_getD,
+      List.getElem?_eq_getElem hp]; rfl
+  · right; rw [heq, List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega)]; rfl
+
+end Tree
+
+/-- **No inflation, with the kernel's tree** (`TreeBinding` discharged). -/
+theorem no_inflation_fullRoot (P : NoteHashes F) (L : LmsHashes F)
+    (hc : NoteCR P) (hnz : CommitNonzero P)
+    {s : St F} (h : Reachable P L (fullRoot P.merkle P.zero) s) (a : F) :
+    poolSum s a + privSum s a ≤ s.supply a :=
+  no_inflation P L _ hc hnz (treeBinding_fullRoot P hc.merkle) h a
+
+/-- **No double spend, with the kernel's tree.** -/
+theorem no_double_spend_fullRoot (P : NoteHashes F) (L : LmsHashes F)
+    (hc : NoteCR P) (hnz : CommitNonzero P)
+    {s : St F} (h : Reachable P L (fullRoot P.merkle P.zero) s) {root sh : F} {i : SpendInput F}
+    (hv : InputValid P L root sh i)
+    (hroot : ∃ n ∈ s.rootLens, root = fullRoot P.merkle P.zero (s.leaves.take n))
+    (hfresh : i.nf ∉ s.nfs) :
+    toLive i ∈ s.live ∧ i.pos.toNat ∉ s.spent :=
+  no_double_spend P L _ hc hnz (treeBinding_fullRoot P hc.merkle) h hv hroot hfresh
+
 end Tzel.Spec.Ledger

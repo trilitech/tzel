@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 51
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 56
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -78,8 +78,13 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   unshields, the invariant holds. `no_inflation`: pools plus unspent-note
   value never exceed the supply, per asset. `no_double_spend`: an accepted
   input always spends a live, never-spent position. Assumptions are the
-  circuit statements, `NoteCR`, `CommitNonzero`, and `TreeBinding` (binding
-  of the kernel's tree root, still to be proved for its implementation).
+  circuit statements, `NoteCR` and `CommitNonzero`. `TreeBinding` is proved for
+  the perfect zero-padded tree the kernel maintains (`treeBinding_fullRoot`).
+  Not proved: that the incremental frontier code computes that root.
+* **Posted note data is the owner's** (`transfer_notes_intended`,
+  `shield_notes_intended`, ROADMAP C3/D3): with the kernel's
+  `memo_ct_hash` check, the accepted ciphertexts are the ones the owner
+  encrypted, unless there is a forgery or a `memo_ct_hash` collision.
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
   compares every result. The inputs cover:

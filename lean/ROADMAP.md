@@ -99,7 +99,7 @@ on the spec, not yet for the guest or kernel; **todo** means not started.
 |---|---|---|
 | C1 | Every transaction the kernel accepts that spends one of the owner's notes has exactly a statement the owner intended: outputs, fee, recipient, `v_pub`, asset, memo hashes. Otherwise there is an LMS forgery under the owner's key or a hash break | done: `transfer_no_redirect_or_break`, `unshield_no_redirect_or_break` (`Impl/Delegation.lean`) |
 | C2 | The prover cannot spend any other note of the same address, and cannot reuse the authorization for different effects | half: C1 covers every note of the owner, so this reduces to "no forgery"; that needs B4 |
-| C3 | The prover cannot swap memo, detection or sender-recovery data | half: the memo hashes are part of the intended statement (C1); the kernel's calldata-vs-hash check is not modelled yet |
+| C3 | The prover cannot swap memo, detection or sender-recovery data | done (spec): `transfer_notes_intended`, `shield_notes_intended`. The kernel accepts only posted data hashing to the statement's `memo_ct_hash`, and with C1 that statement is intended (unshield is analogous, not yet stated) |
 | C4 | A shield prover cannot redirect a pool draw | done: `shield_no_redirect_or_break` |
 | C5 | What the prover *can* do, stated precisely: withhold (liveness), learn values, and learn spent state for that address | todo: stated as theorems about what the witness determines, so the leakage is explicit, not just in prose |
 
@@ -109,7 +109,7 @@ on the spec, not yet for the guest or kernel; **todo** means not started.
 |---|---|---|
 | D1 | A proof is never valid in another deployment (`auth_domain`) or for another circuit | done: `cross_circuit_separation_or_break`, domain in the sighash |
 | D2 | Replay in the same deployment is rejected by the nullifier set | done (model): `no_double_spend` |
-| D3 | Calldata mutation in transit is rejected (`memo_ct_hash`) | todo: kernel model |
+| D3 | Calldata mutation in transit is rejected (`memo_ct_hash`) | done (spec): same theorems; the kernel check is the hypothesis `posted.map H = memos` (`decode_notes`) |
 
 ### E. Confidentiality: nobody reads what we don't share
 
@@ -136,11 +136,13 @@ the wallet code:
 
 **Stage 1: deterministic theorems on the existing model.**
 1. ~~C1, C3, C4 composition theorems for the three circuits.~~ Done.
-2. ~~Kernel ledger model~~ Done (`Spec/Ledger.lean`). Its open obligations:
-   `TreeBinding` (prove it for the incremental Merkle tree of
-   `tezosx-tzel-runtime/src/state.rs` from Merkle CR); the `memo_ct_hash`
-   calldata check (D3); and the correspondence of the model to the Rust
-   `apply` (by review today, by extraction in Stage 3).
+2. ~~Kernel ledger model~~ Done (`Spec/Ledger.lean`). `TreeBinding`
+   is proved for the perfect depth-48 zero-padded tree (`treeBinding_fullRoot`,
+   from Merkle CR), giving `no_inflation_fullRoot` and
+   `no_double_spend_fullRoot`. Open: that the kernel's incremental frontier
+   algorithm (`state.rs` `append_leaf`) computes `fullRoot`, and the
+   correspondence of the model to the Rust `apply` (by review today, by
+   extraction in Stage 3).
 3. A6 circuit completeness. Proofs of the byte-level hash layouts (BLAKE2s,
    RFC 8554 strings, word packing), which are only tested today.
 4. C5 leakage statements, and E6 as a trace-shape model.

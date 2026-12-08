@@ -78,3 +78,10 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.Ledger.reachable_inv
 #print axioms Tzel.Spec.Ledger.no_inflation
 #print axioms Tzel.Spec.Ledger.no_double_spend
+#print axioms Tzel.Spec.Ledger.treeBinding_fullRoot
+#print axioms Tzel.Spec.Ledger.no_inflation_fullRoot
+#print axioms Tzel.Spec.Ledger.no_double_spend_fullRoot
+
+-- Posted note data is the owner's (ROADMAP C3, D3)
+#print axioms Tzel.Spec.transfer_notes_intended
+#print axioms Tzel.Spec.shield_notes_intended
