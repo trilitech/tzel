@@ -104,3 +104,7 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.Theft.transfer_theft_bound_hash
 #print axioms Tzel.Spec.Theft.claim_theft_bound
 #print axioms Tzel.Impl.Theft.guest_theft_bound
+
+-- Ledger theorems for the concrete guest
+#print axioms Tzel.Impl.Ledger.guest_no_inflation
+#print axioms Tzel.Impl.Ledger.guest_no_double_spend
