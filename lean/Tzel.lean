@@ -27,3 +27,4 @@ import Tzel.Impl.Shield
 import Tzel.Impl.Soundness
 import Tzel.Impl.Delegation
 import Tzel.Impl.Completeness
+import Tzel.Impl.Theft

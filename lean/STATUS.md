@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 68
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 69
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -104,7 +104,8 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   signed] ≤ the strong-unforgeability advantage of an explicit GXMSS
   reduction (`transfer_theft_bound`), hence ≤ the six hash-property terms
   (`transfer_theft_bound_hash`); `claim_theft_bound` covers all three
-  circuits. The unshield payout and posted notes are
+  circuits, and `guest_theft_bound` states it for the concrete guest
+  (adversaries output guest inputs that `verify` accepts). The unshield payout and posted notes are
   bound to the owner's intent too (`unshield_payout_intended`).
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
