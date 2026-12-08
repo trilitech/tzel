@@ -707,9 +707,9 @@ The kernel's commitment tree (`tezosx-tzel-runtime/src/state.rs`) is the
 perfect binary tree of depth `DEPTH` over the appended leaves, padded with
 `ZERO` (empty subtrees hash to `zero_hashes()`).  `fullRoot` is that root,
 computed level by level.  `treeBinding_fullRoot` discharges `TreeBinding`
-for it from collision resistance of the node hash alone.  (That the kernel's
-incremental frontier algorithm computes `fullRoot` is a property of its code,
-still to be proved.) -/
+for it from collision resistance of the node hash alone.  That the kernel's
+incremental frontier algorithm computes `fullRoot` is proved in
+`Spec/Frontier.lean` (`kernel_root_eq_fullRoot`). -/
 
 section Tree
 

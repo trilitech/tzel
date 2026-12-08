@@ -80,7 +80,10 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   input always spends a live, never-spent position. Assumptions are the
   circuit statements, `NoteCR` and `CommitNonzero`. `TreeBinding` is proved for
   the perfect zero-padded tree the kernel maintains (`treeBinding_fullRoot`).
-  Not proved: that the incremental frontier code computes that root.
+  `Spec/Frontier.lean` models `state.rs` `append_leaf` (frontier, size, root,
+  generic in hash, empty leaf and depth) and proves it computes that root
+  (`appendAll_root`, `kernel_root_eq_fullRoot`), so `TreeBinding` holds for
+  the root the kernel stores (`treeBinding_kernelRoot`).
 * **Posted note data is the owner's** (`transfer_notes_intended`,
   `shield_notes_intended`, ROADMAP C3/D3): with the kernel's
   `memo_ct_hash` check, the accepted ciphertexts are the ones the owner

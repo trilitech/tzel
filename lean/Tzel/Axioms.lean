@@ -82,6 +82,11 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.Ledger.no_inflation_fullRoot
 #print axioms Tzel.Spec.Ledger.no_double_spend_fullRoot
 
+-- The kernel's incremental frontier tree computes `fullRoot` (ROADMAP A3-A5)
+#print axioms Tzel.Spec.Ledger.appendAll_root
+#print axioms Tzel.Spec.Ledger.kernel_root_eq_fullRoot
+#print axioms Tzel.Spec.Ledger.treeBinding_kernelRoot
+
 -- Posted note data is the owner's (ROADMAP C3, D3)
 #print axioms Tzel.Spec.transfer_notes_intended
 #print axioms Tzel.Spec.shield_notes_intended

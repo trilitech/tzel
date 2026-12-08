@@ -139,9 +139,10 @@ the wallet code:
 2. ~~Kernel ledger model~~ Done (`Spec/Ledger.lean`). `TreeBinding`
    is proved for the perfect depth-48 zero-padded tree (`treeBinding_fullRoot`,
    from Merkle CR), giving `no_inflation_fullRoot` and
-   `no_double_spend_fullRoot`. Open: that the kernel's incremental frontier
-   algorithm (`state.rs` `append_leaf`) computes `fullRoot`, and the
-   correspondence of the model to the Rust `apply` (by review today, by
+   `no_double_spend_fullRoot`. The kernel's incremental frontier algorithm
+   (`state.rs` `append_leaf`) computes `fullRoot` (`Spec/Frontier.lean`,
+   `kernel_root_eq_fullRoot`, `treeBinding_kernelRoot`). Open: the
+   correspondence of the models to the Rust code (by review today, by
    extraction in Stage 3).
 3. A6 circuit completeness. Proofs of the byte-level hash layouts (BLAKE2s,
    RFC 8554 strings, word packing), which are only tested today.
