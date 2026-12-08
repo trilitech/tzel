@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 46
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 51
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -68,6 +68,18 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   derived from `ask` (VCV-io's PRF-derived GXMSS; verifier unchanged, so
   `tzel_verify_gxmss` still applies). `tzel_honest_ots_eq`: the derived
   signer's chain values are TzEL's `sign` from the derived `x_q[i]`.
+* **Kernel ledger model** (`Spec/Ledger.lean`, ROADMAP A3–A5, D2). A
+  state machine for the ledger as the TezosX kernel runs it
+  (`tezosx-tzel-runtime/src/apply.rs` and `tzel_core::apply_*`): append-only
+  tree with a root window, nullifier set, `(asset, pubkey_hash)` pools, and
+  per-asset supply (deposits in; burned fees and payouts out). Ghost state
+  records live notes and spent positions. `reachable_inv`: from the empty
+  ledger, after any sequence of accepted deposits, shields, transfers and
+  unshields, the invariant holds. `no_inflation`: pools plus unspent-note
+  value never exceed the supply, per asset. `no_double_spend`: an accepted
+  input always spends a live, never-spent position. Assumptions are the
+  circuit statements, `NoteCR`, `CommitNonzero`, and `TreeBinding` (binding
+  of the kernel's tree root, still to be proved for its implementation).
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
   compares every result. The inputs cover:

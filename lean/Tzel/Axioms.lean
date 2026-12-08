@@ -73,3 +73,8 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms shield_kernel_conservation
 #print axioms transfer_ne_unshield
 #print axioms pubkey_ne_sighashes
+
+-- Kernel ledger: invariant over any run, no inflation, no double spend (ROADMAP A3-A5, D2)
+#print axioms Tzel.Spec.Ledger.reachable_inv
+#print axioms Tzel.Spec.Ledger.no_inflation
+#print axioms Tzel.Spec.Ledger.no_double_spend

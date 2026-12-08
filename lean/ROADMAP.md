@@ -77,9 +77,9 @@ on the spec, not yet for the guest or kernel; **todo** means not started.
 |---|---|---|
 | A1 | No value is created in a transaction, per asset | done: `transfer_sound`, `unshield_sound`, `two_accumulator_conservation` |
 | A2 | No note is spent twice within a transaction | done: `*_distinct_positions_or_break` |
-| A3 | No note is spent twice across transactions | half: `nullifier_determinism_or_break`; the kernel's nullifier set is not modelled |
-| A4 | Over any sequence of operations, total private value per asset equals what was shielded minus what was unshielded and paid in fees | todo: needs the kernel ledger model |
-| A5 | Deposit pools never go negative, and a shield mints exactly what the pools are debited (including the FA2 tez producer fee) | model: `shield_kernel_conservation`; kernel todo |
+| A3 | No note is spent twice across transactions | done (model): `Spec/Ledger.lean` `no_double_spend`. An input accepted against a root in the window with a fresh nullifier spends a live note at a never-spent position |
+| A4 | Over any sequence of operations, total private value per asset equals what was shielded minus what was unshielded and paid in fees | done (model, as the safety inequality): `no_inflation`. In every reachable state, pools plus unspent-note value ≤ supply, per asset |
+| A5 | Deposit pools never go negative, and a shield mints exactly what the pools are debited (including the FA2 tez producer fee) | done (model): pools are debited only when funded (kernel check), and `inv_shield` accounts the debit split of `PreparedShield::pool_debits` exactly |
 | A6 | Circuit completeness: an honest witness is accepted (users can't get stuck) | half: proved for `merkle_verify` and `lms_verify`; circuits only tested |
 
 ### B. Spend authority and unforgeability
@@ -108,7 +108,7 @@ on the spec, not yet for the guest or kernel; **todo** means not started.
 | # | Property | Status |
 |---|---|---|
 | D1 | A proof is never valid in another deployment (`auth_domain`) or for another circuit | done: `cross_circuit_separation_or_break`, domain in the sighash |
-| D2 | Replay in the same deployment is rejected by the nullifier set | todo: kernel model |
+| D2 | Replay in the same deployment is rejected by the nullifier set | done (model): `no_double_spend` |
 | D3 | Calldata mutation in transit is rejected (`memo_ct_hash`) | todo: kernel model |
 
 ### E. Confidentiality: nobody reads what we don't share
@@ -136,9 +136,11 @@ the wallet code:
 
 **Stage 1: deterministic theorems on the existing model.**
 1. ~~C1, C3, C4 composition theorems for the three circuits.~~ Done.
-2. Kernel ledger model: nullifier set, root set, pools, fees, `memo_ct_hash`
-   check. Then A3, A4, A5, D2, D3 as invariants over any sequence of
-   operations.
+2. ~~Kernel ledger model~~ Done (`Spec/Ledger.lean`). Its open obligations:
+   `TreeBinding` (prove it for the incremental Merkle tree of
+   `tezosx-tzel-runtime/src/state.rs` from Merkle CR); the `memo_ct_hash`
+   calldata check (D3); and the correspondence of the model to the Rust
+   `apply` (by review today, by extraction in Stage 3).
 3. A6 circuit completeness. Proofs of the byte-level hash layouts (BLAKE2s,
    RFC 8554 strings, word packing), which are only tested today.
 4. C5 leakage statements, and E6 as a trace-shape model.
