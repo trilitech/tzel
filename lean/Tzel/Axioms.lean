@@ -85,3 +85,8 @@ open Tzel Tzel.Spec Tzel.Impl
 -- Posted note data is the owner's (ROADMAP C3, D3)
 #print axioms Tzel.Spec.transfer_notes_intended
 #print axioms Tzel.Spec.shield_notes_intended
+#print axioms Tzel.Spec.unshield_payout_intended
+
+-- Pr[a delegated prover steals] <= LMS unforgeability bound (ROADMAP C1/C2 end to end)
+#print axioms Tzel.Spec.Theft.transfer_theft_bound
+#print axioms Tzel.Spec.Theft.transfer_theft_bound_hash

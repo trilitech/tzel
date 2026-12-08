@@ -206,6 +206,36 @@ theorem shield_notes_intended (hS : Inj2 P.sigh) (hT : TagFree P) (hU : Function
     · exact Or.inr (Or.inr hH)
   · exact Or.inr (Or.inl h)
 
+/-- **C1/C3 for unshield: the payout and the posted notes.** The kernel
+pays `v_pub` of `asset_pub` (both in the statement) to the recipient string
+`r` it parsed, after checking `pub.recipient = Hr r` (`hash(recipient)` in
+`apply.rs`); it accepts posted note data with `posted.map H = memosOf pub`
+(`memosOf` lists the hashes of the notes present: change slots with a
+non-zero commitment, then the fee note).  If the owner's intended unshields
+carry the recipient `recipOf u` and the note data `encOf u`, then the payout
+goes to the intended recipient and the posted notes are the intended ones,
+or there is a forgery, or a collision of `Hr` or `H`. -/
+theorem unshield_payout_intended (hc : NoteCR P) (hS : Inj2 P.sigh) (hT : TagFree P)
+    {Signed : F → Prop} {Intended : Statement F → Prop} (hso : SignsOnly P Signed Intended)
+    {pub : UnshieldPublic F} {w : UnshieldWitness F} (hphi : UnshieldPhi P L pub w)
+    {i : SpendInput F} (hi : i ∈ w.inputs) (n : Note F) (sibs : List F)
+    (hown : merkleVerify P.merkle (n.cm P) pub.root sibs i.pos.toNat)
+    {R : Type} (Hr : R → F) (recipOf : UnshieldPublic F → R)
+    (H : B → F) (memosOf : UnshieldPublic F → List F) (encOf : UnshieldPublic F → List B)
+    (hIntent : ∀ u, Intended (.unshield u) →
+      u.recipient = Hr (recipOf u) ∧ (encOf u).map H = memosOf u)
+    (r : R) (hr : pub.recipient = Hr r) (posted : List B) (hK : posted.map H = memosOf pub) :
+    (r = recipOf pub ∧ posted = encOf pub) ∨ Forgery L n.pubSeed n.authRoot Signed ∨
+      ¬ Function.Injective Hr ∨ ¬ Function.Injective H := by
+  rcases unshield_no_redirect P L hc hS hT hso hphi hi n sibs hown with h | h
+  · obtain ⟨h1, h2⟩ := hIntent pub h
+    by_cases hR : Function.Injective Hr
+    · by_cases hH : Function.Injective H
+      · exact Or.inl ⟨hR (hr.symm.trans h1), (List.map_injective_iff.mpr hH) (hK.trans h2.symm)⟩
+      · exact Or.inr (Or.inr (Or.inr hH))
+    · exact Or.inr (Or.inr (Or.inl hR))
+  · exact Or.inr (Or.inl h)
+
 end Notes
 
 end Tzel.Spec

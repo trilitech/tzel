@@ -12,6 +12,7 @@ import Tzel.Spec.Separation
 import Tzel.Spec.Delegation
 import Tzel.Spec.Ledger
 import Tzel.Spec.LmsGxmss
+import Tzel.Spec.Theft
 import Tzel.Spec.LmsGxmssPrf
 import Tzel.Impl.Blake2s
 import Tzel.Impl.Hashes

@@ -85,6 +85,14 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   `shield_notes_intended`, ROADMAP C3/D3): with the kernel's
   `memo_ct_hash` check, the accepted ciphertexts are the ones the owner
   encrypted, unless there is a forgery or a `memo_ct_hash` collision.
+* **Theft bound** (`Spec/Theft.lean`, ROADMAP C2). In a game where the
+  adversary gets the owner's LMS public key and a signing oracle that signs
+  any message it requests (one per one-time index), Pr[it outputs an
+  accepted transfer spending under the owner's key whose sighash was never
+  signed] ≤ the strong-unforgeability advantage of an explicit GXMSS
+  reduction (`transfer_theft_bound`), hence ≤ the six hash-property terms
+  (`transfer_theft_bound_hash`). The unshield payout and posted notes are
+  bound to the owner's intent too (`unshield_payout_intended`).
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
   compares every result. The inputs cover:
