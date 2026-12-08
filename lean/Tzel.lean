@@ -15,6 +15,7 @@ import Tzel.Spec.Frontier
 import Tzel.Spec.LmsGxmss
 import Tzel.Spec.Theft
 import Tzel.Spec.LmsGxmssPrf
+import Tzel.Spec.NoteEnc
 import Tzel.Impl.Blake2s
 import Tzel.Impl.Hashes
 import Tzel.Impl.Merkle

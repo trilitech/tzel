@@ -115,7 +115,7 @@ on the spec, not yet for the guest or kernel; **todo** means not started.
 
 | # | Property | Status |
 |---|---|---|
-| E1 | Memo confidentiality: without `dk_v_j`, the note ciphertext (`ct_v`, `encrypted_data`) reveals nothing about `(v, rseed, memo)`. This reduces to FrodoKEM IND-CCA2 and AEAD security, including the derived-nonce design | todo: probabilistic framework |
+| E1 | Memo confidentiality: without `dk_v_j`, the note ciphertext (`ct_v`, `encrypted_data`) reveals nothing about `(v, rseed, memo)`. This reduces to FrodoKEM IND-CCA2 and AEAD security, including the derived-nonce design | partial (`Spec/NoteEnc.lean`): one note, one-time IND-CPA ≤ KEM IND-CPA + KDF PRG + AEAD one-time IND-CPA + derived-nonce term (`noteEnc_ind_cpa_le`). Because the AEAD key is shared with `H_mnon`, the derived-nonce term is a joint BLAKE2s/ChaCha20 assumption, not implied by a PRF assumption. With domain-separated keys it is a plain PRF advantage (`noteEnc_split_ind_cpa_le`). Todo: IND-CCA, multi-note hybrid, random-oracle proof of the joint term |
 | E2 | Sender-recovery ciphertexts are confidential without `outgoing_seed` (PRF assumption on `H_ovk`) | todo |
 | E3 | Capability separation matches spec.md §"Capability Levels": detection ⊂ incoming view ⊂ full view ⊂ spend. No viewing key gives spend authority or `nk` | todo: key-derivation model, H as PRF / random oracle |
 | E4 | A detection server learns only the tags, and cannot decrypt memos | todo |

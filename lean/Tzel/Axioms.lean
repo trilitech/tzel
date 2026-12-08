@@ -108,3 +108,12 @@ open Tzel Tzel.Spec Tzel.Impl
 -- Ledger theorems for the concrete guest
 #print axioms Tzel.Impl.Ledger.guest_no_inflation
 #print axioms Tzel.Impl.Ledger.guest_no_double_spend
+
+-- Note-ciphertext confidentiality: IND-CPA <= KEM + KDF + AEAD + nonce terms (ROADMAP E1)
+#print axioms Tzel.Spec.NoteEnc.noteEnc_le_kem_dem
+#print axioms Tzel.Spec.NoteEnc.tzKem_ind_cpa_le
+#print axioms Tzel.Spec.NoteEnc.tzDem_ind_cpa_le
+#print axioms Tzel.Spec.NoteEnc.noteEnc_ind_cpa_le
+#print axioms Tzel.Spec.NoteEnc.nonceAdvantage_split
+#print axioms Tzel.Spec.NoteEnc.tzDem_split_ind_cpa_le
+#print axioms Tzel.Spec.NoteEnc.noteEnc_split_ind_cpa_le

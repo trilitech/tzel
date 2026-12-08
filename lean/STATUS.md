@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 71
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 78
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -112,6 +112,22 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   the spec ledger (via the soundness theorems), so `guest_no_inflation` and
   `guest_no_double_spend` hold, or a note-hash collision or a zero
   commitment exists.
+* **Note-ciphertext confidentiality** (`Spec/NoteEnc.lean`, ROADMAP E1).
+  The note encryption is modelled abstractly: KEM, KDF `H`, nonce function
+  `H_mnon` and AEAD. It is built with VCV-io's `composeWithDEM`. The one-time
+  IND-CPA advantage of `(ct_v, nonce, encrypted_data)` is at most two terms (KEM
+  IND-CPA + 2·PRG advantage of the KDF), one for each KEM reduction, + AEAD one-time IND-CPA + 2·the
+  derived-nonce advantage, each for a named reduction
+  (`noteEnc_ind_cpa_le`). The derived-nonce term is a *joint* assumption,
+  because TzEL keys ChaCha20-Poly1305 and `H_mnon` with the same `key`. A
+  PRF assumption on `H_mnon` plus AEAD security does not imply it; the
+  module docstring gives a counterexample with contrived primitives. This
+  is a gap in the proof, not an attack on the real primitives. With
+  domain-separated keys (`kdf ss = (H_nonce ss, H_aead ss)`), the term
+  equals a plain PRF advantage, and the whole bound uses standard
+  assumptions only (`nonceAdvantage_split`, `noteEnc_split_ind_cpa_le`).
+  Not covered: IND-CCA, many notes (a hybrid), `ct_d`/`tag`, `outgoing_ct`,
+  and the hiding of `cm`.
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
   compares every result. The inputs cover:
