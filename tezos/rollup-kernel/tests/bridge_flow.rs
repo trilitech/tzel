@@ -1209,3 +1209,95 @@ fn sample_l1_source() -> PublicKeyHash {
 fn sample_rollup_address() -> SmartRollupAddress {
     SmartRollupAddress::from_b58check("sr1UNDWPUYVeomgG15wn5jSw689EJ4RNnVQa").unwrap()
 }
+
+/// A batch with a real aggregated root, delivered through the DAL: the
+/// fixture's transfer twice (a 2-to-1 then 4-to-1 tree, padded to two
+/// leaves). The root verifies; the first member applies, the second spends
+/// the same nullifier and fails on its own. A batch whose member differs
+/// from what the root proves applies nothing.
+#[cfg(feature = "aggregation")]
+#[test]
+#[ignore = "proves an aggregation tree: run with \
+    CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo test --release --features aggregation -- --ignored"]
+fn verified_batch_applies_members_independently() {
+    use tzel_core::kernel_wire::{KernelBatchReq, KernelBatchShape};
+
+    let fixture = verified_bridge_fixture();
+    let mut host = TestHost::default();
+    configure_verified_bridge(&mut host, fixture);
+    apply_fixture_deposit(&mut host, fixture, 2);
+    apply_fixture_shield(&mut host, fixture, 3);
+    assert!(matches!(read_last_result(&host).unwrap(), KernelResult::Shield(_)));
+
+    let transfer = kernel_transfer_req_from_fixture(&fixture.transfer);
+    let proof = transfer.proof.clone();
+    let shape = KernelBatchShape {
+        leaf_stub: tzel_verifier::aggregate::leaf_stub_of_proof_bytes(&proof.proof_bytes).unwrap(),
+        arity_0: 2,
+        arity: 4,
+        tree_rate_log: 2,
+    };
+    let leaf = (proof.proof_bytes.as_slice(), proof.output_preimage.as_slice());
+    let (root, padding) = tzel_verifier::aggregate::aggregate(&shape, &[leaf, leaf]).unwrap();
+    assert_eq!(padding, 0);
+    let mut member = transfer.clone();
+    member.proof.proof_bytes.clear();
+    let batch = |members: Vec<KernelTransferReq>| {
+        encode_kernel_inbox_message(&KernelInboxMessage::Batch(KernelBatchReq {
+            shape: shape.clone(),
+            padding,
+            root: root.clone(),
+            members: members.into_iter().map(KernelInboxMessage::Transfer).collect(),
+        }))
+        .unwrap()
+    };
+    let deliver = |host: &mut TestHost, payload: &[u8], level: i32| {
+        let pointer = KernelDalPayloadPointer {
+            kind: KernelDalPayloadKind::Batch,
+            chunks: vec![install_test_dal_payload(host, 200 + level, 0, 4096, payload.len(), payload)],
+            payload_len: payload.len() as u64,
+            payload_hash: hash(payload),
+        };
+        host.push_input(level, 0, encode_external_kernel_message(KernelInboxMessage::DalPointer(pointer)));
+        run_with_host(host);
+    };
+
+    // A member altered after proving: the root proves other outputs.
+    let mut altered = member.clone();
+    altered.proof.output_preimage[5][0] ^= 1;
+    deliver(&mut host, &batch(vec![member.clone(), altered]), 4);
+    match read_last_result(&host).unwrap() {
+        KernelResult::Error { message } => {
+            assert!(message.contains("batch root verification FAILED"), "{message}")
+        }
+        other => panic!("altered batch must fail whole, got {other:?}"),
+    }
+    assert_eq!(read_ledger(&host).unwrap().tree.leaves.len(), 2);
+
+    deliver(&mut host, &batch(vec![member.clone(), member]), 5);
+    match read_last_result(&host).unwrap() {
+        KernelResult::Batch(results) => {
+            assert_eq!(results.len(), 2);
+            match &results[0] {
+                KernelResult::Transfer(resp) => {
+                    assert_eq!((resp.index_1, resp.index_4), (2, 5))
+                }
+                other => panic!("first member must apply, got {other:?}"),
+            }
+            match &results[1] {
+                KernelResult::Error { message } => {
+                    assert!(message.contains("already spent"), "{message}")
+                }
+                other => panic!("second member double-spends, got {other:?}"),
+            }
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    let ledger = read_ledger(&host).unwrap();
+    assert_eq!(ledger.tree.leaves.len(), 6);
+    assert!(ledger.nullifiers.contains(&fixture.transfer.nullifiers[0]));
+
+    // The ledger goes on: the fixture's unshield spends the transfer's output.
+    apply_fixture_unshield(&mut host, fixture, 6);
+    assert!(matches!(read_last_result(&host).unwrap(), KernelResult::Unshield(_)));
+}

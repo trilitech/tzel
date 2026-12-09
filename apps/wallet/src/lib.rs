@@ -2765,6 +2765,9 @@ fn kernel_message_kind(message: &KernelInboxMessage) -> RollupSubmissionKind {
         KernelInboxMessage::DalPointer(_) => {
             unreachable!("wallet should not submit raw DAL pointer messages")
         }
+        KernelInboxMessage::Batch(_) => {
+            unreachable!("wallet should not submit batches; the operator forms them")
+        }
     }
 }
 
@@ -2792,7 +2795,8 @@ fn build_receipt(submission: &RollupSubmission) -> RollupSubmissionReceipt {
         // the slot is attested — see RollupSubmissionReceipt docs.
         pending_dal: matches!(
             submission.status,
-            RollupSubmissionStatus::PendingDal
+            RollupSubmissionStatus::PendingBatch
+                | RollupSubmissionStatus::PendingDal
                 | RollupSubmissionStatus::CommitmentIncluded
                 | RollupSubmissionStatus::Attested
         ),
@@ -2957,6 +2961,7 @@ fn format_rollup_submission(submission: &RollupSubmission) -> String {
     };
     let status = match submission.status {
         RollupSubmissionStatus::SubmittedToL1 => "submitted_to_l1",
+        RollupSubmissionStatus::PendingBatch => "pending_batch",
         RollupSubmissionStatus::PendingDal => "pending_dal",
         RollupSubmissionStatus::CommitmentIncluded => "commitment_included",
         RollupSubmissionStatus::Attested => "attested",

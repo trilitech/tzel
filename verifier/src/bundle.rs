@@ -20,7 +20,7 @@ pub const MAX_DECOMPRESSED_PROOF_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DECOMPRESSED_WINDOW_LOG: u32 = 21;
 const _: () = assert!(1usize << MAX_DECOMPRESSED_WINDOW_LOG == MAX_DECOMPRESSED_PROOF_BYTES);
 
-fn leanvm_program() -> &'static leanvm::Program {
+pub(crate) fn leanvm_program() -> &'static leanvm::Program {
     static PROGRAM: std::sync::OnceLock<leanvm::Program> = std::sync::OnceLock::new();
     PROGRAM.get_or_init(|| {
         leanvm::Program::from_elf(tzel_statement::ELF).expect("compiled-in tzel.elf must be valid")
@@ -69,30 +69,37 @@ impl ProofBundle {
     }
 
     pub fn verify(&self) -> Result<()> {
-        use std::io::Read;
-        let mut decoder = zstd::stream::read::Decoder::new(&self.proof_bytes[..])
-            .map_err(|e| anyhow!("zstd decoder init: {e}"))?;
-        // The history window never needs to exceed the largest accepted
-        // output (2 MiB = 2^21, also the window of level-3 frames): a frame
-        // asking for more is refused instead of allocating up to the
-        // decoder's default 128 MiB.
-        decoder
-            .window_log_max(MAX_DECOMPRESSED_WINDOW_LOG)
-            .map_err(|e| anyhow!("zstd decoder window: {e}"))?;
-        let mut proof_bytes = Vec::new();
-        decoder
-            .take((MAX_DECOMPRESSED_PROOF_BYTES + 1) as u64)
-            .read_to_end(&mut proof_bytes)
-            .map_err(|e| anyhow!("zstd decompress: {e}"))?;
-        if proof_bytes.len() > MAX_DECOMPRESSED_PROOF_BYTES {
-            return Err(anyhow!(
-                "zstd decompressed proof exceeds maximum size ({} bytes)",
-                MAX_DECOMPRESSED_PROOF_BYTES
-            ));
-        }
-        let raw_leanvm_proof = proof_bytes
-            .strip_prefix(LEANVM_PROOF_MAGIC)
-            .ok_or_else(|| anyhow!("circuit verification FAILED: missing LVM1 proof header"))?;
-        self.verify_leanvm(raw_leanvm_proof)
+        let raw_leanvm_proof = decompress_leanvm_proof(&self.proof_bytes)?;
+        self.verify_leanvm(&raw_leanvm_proof)
     }
+}
+
+/// The raw leanVM proof inside a TzEL proof's bytes: zstd-decompressed, with
+/// the `LVM1` header removed.
+pub(crate) fn decompress_leanvm_proof(proof_bytes: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut decoder = zstd::stream::read::Decoder::new(proof_bytes)
+        .map_err(|e| anyhow!("zstd decoder init: {e}"))?;
+    // The history window never needs to exceed the largest accepted
+    // output (2 MiB = 2^21, also the window of level-3 frames): a frame
+    // asking for more is refused instead of allocating up to the
+    // decoder's default 128 MiB.
+    decoder
+        .window_log_max(MAX_DECOMPRESSED_WINDOW_LOG)
+        .map_err(|e| anyhow!("zstd decoder window: {e}"))?;
+    let mut proof_bytes = Vec::new();
+    decoder
+        .take((MAX_DECOMPRESSED_PROOF_BYTES + 1) as u64)
+        .read_to_end(&mut proof_bytes)
+        .map_err(|e| anyhow!("zstd decompress: {e}"))?;
+    if proof_bytes.len() > MAX_DECOMPRESSED_PROOF_BYTES {
+        return Err(anyhow!(
+            "zstd decompressed proof exceeds maximum size ({} bytes)",
+            MAX_DECOMPRESSED_PROOF_BYTES
+        ));
+    }
+    let raw = proof_bytes
+        .strip_prefix(LEANVM_PROOF_MAGIC)
+        .ok_or_else(|| anyhow!("circuit verification FAILED: missing LVM1 proof header"))?;
+    Ok(raw.to_vec())
 }

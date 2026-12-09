@@ -1,7 +1,7 @@
 # Proof aggregation: design note and first benchmark
 
-Status: exploration, December 2026. No kernel change yet. This note answers
-the questions that decide whether to build it.
+Status: December 2026. Benchmarked, and implemented in the operator and the
+standalone kernel behind a feature flag (see Implementation).
 
 ## Idea
 
@@ -128,12 +128,84 @@ is 131.6 KB for a transfer (4 notes), 98.7 KB for a fully-changed unshield
 After aggregation, notes are about 95% of the bytes. The next byte lever is
 note size: the two FrodoKEM ciphertexts are about 31 KB of each note's 32.9 KB.
 
+## Implementation (standalone rollup)
+
+The operator and the standalone rollup kernel in this repository aggregate
+end to end. The kernel path is behind a cargo feature, off by default,
+because a root does not fit one PVM kernel run yet (see Go/no-go).
+
+**Wire.** A new inbox message, `Batch` (tag 7), and a DAL payload kind,
+`batch` (tag 5). The wire version is unchanged: the tags are new, and old
+messages decode as before.
+- `shape`: a *leaf stub*, then `arity_0`, `arity` and the tree rate. A stub
+  is a leaf proof cut after the scalars announcing its shape: header,
+  length, then `N_TABLES + 1` scalars, a few hundred bytes. leanVM reads a
+  leaf shape only from a proof, and a verifier of the root holds no leaf
+  proof. A wrong stub only makes the root fail.
+- `padding`: a tree takes `arity_0 · arity^d` leaves. The operator repeats
+  the last leaf to fill it, and the kernel repeats the last output. The
+  repeated transaction is applied once.
+- `root`: the tree proof.
+- `members`: up to 64 shields, transfers or unshields, each a full message
+  whose proof carries its output preimage and no proof bytes.
+
+A batch payload may be up to 12 MiB; single payloads stay at 512 KiB.
+
+**Kernel** (`tzel-rollup-kernel`, feature `aggregation`):
+1. Check each member's preimage names its circuit's program.
+2. Verify the root once against the members' outputs, padded.
+3. Apply each member with the single-proof code, minus the proof check. A
+   member that fails a state check gets an error result and the others
+   apply. A root that fails rejects the batch whole.
+4. The result is `Batch`: one result per member.
+
+A batch counts as one private transaction for the per-level fee step-up,
+since it costs one verification. Its members pay the fee required when the
+batch starts. Without the feature, a batch is refused with "proof
+aggregation is not enabled".
+
+**Operator** (`tzel-operator --aggregate`):
+- **Admission.** A shield, transfer or unshield goes through the usual fee
+  policy (point c), then its proof is verified, so an invalid leaf can't
+  make a batch unprovable. It is queued as `pending_batch` under a key
+  made of rollup, circuit and leaf stub.
+- **Forming batches.** Each reconciler tick forms the batches that are
+  due, outside the advance lock, so submissions keep flowing while it
+  proves. A key's queue is due once it holds `--aggregate-max-batch`
+  transactions (default 32, at most 64) or its oldest has waited
+  `--aggregate-max-wait-secs` (default 30; the wallet polls for 180 s).
+- **Proving.** The tree is 2-to-1 then 4-to-1 at rate 2^-2, the benchmarked
+  one. Trees are built once per shape and kept.
+- **Publishing.** The batch is one submission of kind `batch`, published
+  through the existing DAL chunking and pointer path.
+- **Fallbacks.** A due queue of one is published alone. If proving fails,
+  each member is published alone.
+- **Status.** A member's `GET` reports its batch's status, chunks and
+  operation hash. Clients can't submit a batch.
+
+**Tests.**
+- The verifier proves a tree over real transfer proofs and refuses
+  reordered, altered, truncated and corrupted inputs.
+- The kernel applies a DAL-delivered batch with a real root over the
+  checked-in fixture: the first member applies, its duplicate fails alone,
+  and an altered member fails the whole batch.
+- The operator forms a verified batch from queued fixture transfers, and
+  publishes a lone transaction alone after the wait.
+- The tests that prove trees run in release builds only:
+  `cargo test --release`, plus
+  `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true ... --features aggregation
+  -- --ignored` for the kernel one.
+
+TezosX has no such publisher: there the sequencer takes operations whose
+payloads users already put on the DAL. Aggregation there needs a publisher
+role, or a sequencer that aggregates, which is a separate design.
+
 ## Next steps
 
 1. Prototype the preprocessed commitment for the tree's fixed polynomials in
    the fork. Re-measure root verification. Target: under 1.6e9 instructions.
 2. Confirm with a PVM run: ticks for one root, against the 6.8 ratio.
-3. Serialize a verifying key so the kernel does not run `Tree::new`.
-4. Only then design the kernel path: an aggregated operation carrying the
-   root, the `k` statements and their notes; per-transaction state checks;
-   the fee and gas model.
+3. Serialize a verifying key so the kernel does not run `Tree::new` (it now
+   builds the tree on every batch).
+4. Then turn on the kernel's `aggregation` feature, and re-tune the fee
+   curve for batches.

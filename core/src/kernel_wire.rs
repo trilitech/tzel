@@ -42,6 +42,15 @@ const MAX_ENCODED_PROOF_WIRE_BYTES: usize =
 const MAX_ENCODED_NULLIFIER_LIST_BYTES: usize = 256 * 1024;
 const MAX_TRANSFER_PAYLOAD_BYTES: usize =
     (5 * 32) + MAX_ENCODED_PROOF_WIRE_BYTES + (4 * MAX_ENCODED_NOTE_WIRE_BYTES) + 65536;
+/// Largest encoded batch (`KernelInboxMessage::Batch`): its members' notes
+/// and statements, and one root proof.
+pub const MAX_BATCH_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
+/// Most transactions in a batch.
+pub const MAX_BATCH_MEMBERS: usize = 64;
+/// Largest batch root proof.
+const MAX_BATCH_ROOT_BYTES: usize = 1024 * 1024;
+const MAX_BATCH_LEAF_STUB_BYTES: usize = 4096;
+const MAX_BATCH_RESULT_BYTES: usize = 512 * 1024;
 const MAX_UNSHIELD_PAYLOAD_BYTES: usize =
     (5 * 32) + MAX_ENCODED_PROOF_WIRE_BYTES + (3 * MAX_ENCODED_NOTE_WIRE_BYTES) + 65536;
 
@@ -149,6 +158,36 @@ pub enum KernelDalPayloadKind {
     Shield,
     Transfer,
     Unshield,
+    Batch,
+}
+
+/// The shape of a batch's aggregation tree (`specs/aggregation.md`).
+///
+/// `leaf_stub` is a leaf proof cut after the scalars that announce its shape
+/// (table heights and rate): a verifier of the root holds no leaf proof, and
+/// leanVM reads a leaf shape only from a proof. Then the first level's and the
+/// higher nodes' arities, and the tree proofs' rate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KernelBatchShape {
+    pub leaf_stub: Vec<u8>,
+    pub arity_0: u8,
+    pub arity: u8,
+    pub tree_rate_log: u8,
+}
+
+/// Transactions whose proofs are aggregated into one tree proof.
+///
+/// Each member is a shield, transfer or unshield whose proof carries its
+/// output preimage and no proof bytes. `root` proves every member's proof,
+/// then the last member's `padding` more times, in order. The kernel checks
+/// the root once, then applies each member on its own: a member failing a
+/// state check is dropped and the others still apply.
+#[derive(Debug, Clone)]
+pub struct KernelBatchReq {
+    pub shape: KernelBatchShape,
+    pub padding: u32,
+    pub root: Vec<u8>,
+    pub members: Vec<KernelInboxMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +213,7 @@ pub enum KernelInboxMessage {
     Transfer(KernelTransferReq),
     Unshield(KernelUnshieldReq),
     DalPointer(KernelDalPayloadPointer),
+    Batch(KernelBatchReq),
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +223,8 @@ pub enum KernelResult {
     Shield(ShieldResp),
     Transfer(TransferResp),
     Unshield(UnshieldResp),
+    /// One result per batch member, in order.
+    Batch(Vec<KernelResult>),
     Error { message: String },
 }
 
@@ -307,6 +349,8 @@ enum WireKernelDalPayloadKind {
     ConfigureVerifier,
     #[encoding(tag = 4)]
     ConfigureBridge,
+    #[encoding(tag = 5)]
+    Batch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
@@ -369,6 +413,20 @@ enum WireKernelInboxMessage {
     Unshield(WireKernelUnshieldReq),
     #[encoding(tag = 6)]
     DalPointer(WireKernelDalPayloadPointer),
+    #[encoding(tag = 7)]
+    Batch(WireKernelBatchReq),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
+struct WireKernelBatchReq {
+    #[encoding(dynamic = "MAX_BATCH_PAYLOAD_BYTES", bytes)]
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
+struct WireKernelBatchResult {
+    #[encoding(dynamic = "MAX_BATCH_RESULT_BYTES", bytes)]
+    bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
@@ -390,6 +448,8 @@ enum WireKernelResult {
     Transfer(WireTransferResp),
     #[encoding(tag = 4)]
     Unshield(WireUnshieldResp),
+    #[encoding(tag = 5)]
+    Batch(WireKernelBatchResult),
     #[encoding(tag = 255)]
     Error(WireErrorMessage),
 }
@@ -421,6 +481,9 @@ pub fn encode_kernel_inbox_message(message: &KernelInboxMessage) -> Result<Vec<u
             }
             KernelInboxMessage::DalPointer(pointer) => {
                 WireKernelInboxMessage::DalPointer(kernel_dal_payload_pointer_to_wire(pointer)?)
+            }
+            KernelInboxMessage::Batch(req) => {
+                WireKernelInboxMessage::Batch(kernel_batch_req_to_wire(req)?)
             }
         },
     })
@@ -454,6 +517,9 @@ pub fn decode_kernel_inbox_message(bytes: &[u8]) -> Result<KernelInboxMessage, S
         WireKernelInboxMessage::DalPointer(pointer) => Ok(KernelInboxMessage::DalPointer(
             kernel_dal_payload_pointer_from_wire(pointer)?,
         )),
+        WireKernelInboxMessage::Batch(req) => {
+            Ok(KernelInboxMessage::Batch(kernel_batch_req_from_wire(req)?))
+        }
     }
 }
 
@@ -469,6 +535,9 @@ pub fn encode_kernel_result(result: &KernelResult) -> Result<Vec<u8>, String> {
             }
             KernelResult::Unshield(resp) => {
                 WireKernelResult::Unshield(unshield_resp_to_wire(resp)?)
+            }
+            KernelResult::Batch(results) => {
+                WireKernelResult::Batch(batch_result_to_wire(results)?)
             }
             KernelResult::Error { message } => WireKernelResult::Error(WireErrorMessage {
                 message: message.clone(),
@@ -495,6 +564,9 @@ pub fn decode_kernel_result(bytes: &[u8]) -> Result<KernelResult, String> {
         }
         WireKernelResult::Unshield(resp) => {
             Ok(KernelResult::Unshield(unshield_resp_from_wire(resp)?))
+        }
+        WireKernelResult::Batch(results) => {
+            Ok(KernelResult::Batch(batch_result_from_wire(results)?))
         }
         WireKernelResult::Error(err) => Ok(KernelResult::Error {
             message: err.message,
@@ -700,6 +772,7 @@ fn kernel_dal_payload_kind_to_wire(kind: &KernelDalPayloadKind) -> WireKernelDal
         KernelDalPayloadKind::Shield => WireKernelDalPayloadKind::Shield,
         KernelDalPayloadKind::Transfer => WireKernelDalPayloadKind::Transfer,
         KernelDalPayloadKind::Unshield => WireKernelDalPayloadKind::Unshield,
+        KernelDalPayloadKind::Batch => WireKernelDalPayloadKind::Batch,
     }
 }
 
@@ -712,6 +785,7 @@ fn kernel_dal_payload_kind_from_wire(
         WireKernelDalPayloadKind::Shield => KernelDalPayloadKind::Shield,
         WireKernelDalPayloadKind::Transfer => KernelDalPayloadKind::Transfer,
         WireKernelDalPayloadKind::Unshield => KernelDalPayloadKind::Unshield,
+        WireKernelDalPayloadKind::Batch => KernelDalPayloadKind::Batch,
     })
 }
 
@@ -785,6 +859,163 @@ fn kernel_dal_payload_pointer_from_wire(
         payload_hash: wire_to_felt(wire.payload_hash)?,
         payload_len: wire_to_u64(wire.payload_len)?,
     })
+}
+
+fn put_u32_be(bytes: &mut Vec<u8>, value: usize, label: &str) -> Result<(), String> {
+    let value = u32::try_from(value).map_err(|_| format!("{label} does not fit in u32"))?;
+    bytes.extend_from_slice(&value.to_be_bytes());
+    Ok(())
+}
+
+fn take_u8(bytes: &mut &[u8], label: &str) -> Result<u8, String> {
+    Ok(take_bytes(bytes, 1, label)?[0])
+}
+
+/// A batch member: a shield, transfer or unshield whose proof has no bytes.
+fn check_batch_member(member: &KernelInboxMessage) -> Result<(), String> {
+    let proof = match member {
+        KernelInboxMessage::Shield(req) => &req.proof,
+        KernelInboxMessage::Transfer(req) => &req.proof,
+        KernelInboxMessage::Unshield(req) => &req.proof,
+        _ => return Err("batch members must be shield, transfer or unshield".into()),
+    };
+    if !proof.proof_bytes.is_empty() {
+        return Err("batch member carries proof bytes; the batch root proves it".into());
+    }
+    Ok(())
+}
+
+/// The batch body:
+///
+/// ```text
+/// | stub_len: u32 | leaf_stub | arity_0: u8 | arity: u8 | tree_rate_log: u8 |
+/// | padding: u32 | root_len: u32 | root | n_members: u32 | (len: u32 | encoded member message)* |
+/// ```
+///
+/// Integers are big endian; each member is a full inbox message envelope.
+fn kernel_batch_req_to_wire(req: &KernelBatchReq) -> Result<WireKernelBatchReq, String> {
+    if req.members.is_empty() || req.members.len() > MAX_BATCH_MEMBERS {
+        return Err(format!(
+            "batch must have 1 to {} members, got {}",
+            MAX_BATCH_MEMBERS,
+            req.members.len()
+        ));
+    }
+    if req.root.len() > MAX_BATCH_ROOT_BYTES {
+        return Err("batch root proof too large".into());
+    }
+    let shape = &req.shape;
+    if shape.leaf_stub.len() > MAX_BATCH_LEAF_STUB_BYTES {
+        return Err("batch leaf stub too large".into());
+    }
+    let mut bytes = Vec::new();
+    put_u32_be(&mut bytes, shape.leaf_stub.len(), "batch leaf stub length")?;
+    bytes.extend_from_slice(&shape.leaf_stub);
+    bytes.extend_from_slice(&[
+        shape.arity_0,
+        shape.arity,
+        shape.tree_rate_log,
+    ]);
+    bytes.extend_from_slice(&req.padding.to_be_bytes());
+    put_u32_be(&mut bytes, req.root.len(), "batch root length")?;
+    bytes.extend_from_slice(&req.root);
+    put_u32_be(&mut bytes, req.members.len(), "batch member count")?;
+    for member in &req.members {
+        check_batch_member(member)?;
+        let encoded = encode_kernel_inbox_message(member)?;
+        put_u32_be(&mut bytes, encoded.len(), "batch member length")?;
+        bytes.extend_from_slice(&encoded);
+    }
+    if bytes.len() > MAX_BATCH_PAYLOAD_BYTES {
+        return Err(format!(
+            "batch too large for kernel wire: {} > {}",
+            bytes.len(),
+            MAX_BATCH_PAYLOAD_BYTES
+        ));
+    }
+    Ok(WireKernelBatchReq { bytes })
+}
+
+fn kernel_batch_req_from_wire(wire: WireKernelBatchReq) -> Result<KernelBatchReq, String> {
+    let mut rest = wire.bytes.as_slice();
+    let stub_len = take_u32_be_len(&mut rest, "batch leaf stub length")?;
+    if stub_len > MAX_BATCH_LEAF_STUB_BYTES {
+        return Err("batch leaf stub too large".into());
+    }
+    let leaf_stub = take_bytes(&mut rest, stub_len, "batch leaf stub")?.to_vec();
+    let shape = KernelBatchShape {
+        leaf_stub,
+        arity_0: take_u8(&mut rest, "batch arity_0")?,
+        arity: take_u8(&mut rest, "batch arity")?,
+        tree_rate_log: take_u8(&mut rest, "batch tree rate")?,
+    };
+    let padding = take_u32_be_len(&mut rest, "batch padding")? as u32;
+    let root_len = take_u32_be_len(&mut rest, "batch root length")?;
+    if root_len > MAX_BATCH_ROOT_BYTES {
+        return Err("batch root proof too large".into());
+    }
+    let root = take_bytes(&mut rest, root_len, "batch root")?.to_vec();
+    let n_members = take_u32_be_len(&mut rest, "batch member count")?;
+    if n_members == 0 || n_members > MAX_BATCH_MEMBERS {
+        return Err(format!(
+            "batch must have 1 to {} members, got {}",
+            MAX_BATCH_MEMBERS, n_members
+        ));
+    }
+    let mut members = Vec::with_capacity(n_members);
+    for _ in 0..n_members {
+        let len = take_u32_be_len(&mut rest, "batch member length")?;
+        let member = decode_kernel_inbox_message(take_bytes(&mut rest, len, "batch member")?)?;
+        check_batch_member(&member)?;
+        members.push(member);
+    }
+    if !rest.is_empty() {
+        return Err("trailing bytes after batch".into());
+    }
+    Ok(KernelBatchReq {
+        shape,
+        padding,
+        root,
+        members,
+    })
+}
+
+fn batch_result_to_wire(results: &[KernelResult]) -> Result<WireKernelBatchResult, String> {
+    let mut bytes = Vec::new();
+    put_u32_be(&mut bytes, results.len(), "batch result count")?;
+    for result in results {
+        if matches!(result, KernelResult::Batch(_)) {
+            return Err("nested batch result".into());
+        }
+        let encoded = encode_kernel_result(result)?;
+        put_u32_be(&mut bytes, encoded.len(), "batch result length")?;
+        bytes.extend_from_slice(&encoded);
+    }
+    if bytes.len() > MAX_BATCH_RESULT_BYTES {
+        return Err("batch result too large".into());
+    }
+    Ok(WireKernelBatchResult { bytes })
+}
+
+fn batch_result_from_wire(wire: WireKernelBatchResult) -> Result<Vec<KernelResult>, String> {
+    let mut rest = wire.bytes.as_slice();
+    let n = take_u32_be_len(&mut rest, "batch result count")?;
+    if n > MAX_BATCH_MEMBERS {
+        return Err("too many batch results".into());
+    }
+    let mut results = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = take_u32_be_len(&mut rest, "batch result length")?;
+        let result = decode_kernel_result(take_bytes(&mut rest, len, "batch result")?)?;
+        if matches!(result, KernelResult::Batch(_)) {
+            return Err("nested batch result".into());
+        }
+        results.push(result);
+    }
+    if !rest.is_empty() {
+        return Err("trailing bytes after batch result".into());
+    }
+    Ok(results)
 }
 
 fn program_hashes_to_wire(hashes: &ProgramHashes) -> WireProgramHashes {

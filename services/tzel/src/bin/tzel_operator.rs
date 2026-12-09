@@ -23,8 +23,8 @@ use tzel_core::{
     kernel_wire::{
         decode_kernel_inbox_message, encode_kernel_inbox_message, kernel_bridge_config_sighash,
         kernel_verifier_config_sighash, KernelDalChunkPointer, KernelDalPayloadKind,
-        KernelDalPayloadPointer, KernelInboxMessage, KERNEL_BRIDGE_CONFIG_KEY_INDEX,
-        KERNEL_VERIFIER_CONFIG_KEY_INDEX,
+        KernelBatchReq, KernelBatchShape, KernelDalPayloadPointer, KernelInboxMessage,
+        KERNEL_BRIDGE_CONFIG_KEY_INDEX, KERNEL_VERIFIER_CONFIG_KEY_INDEX, MAX_BATCH_MEMBERS,
     },
     operator_api::{
         RollupDalChunk, RollupSubmission, RollupSubmissionKind, RollupSubmissionStatus,
@@ -80,6 +80,19 @@ struct Cli {
     /// multiple operators sharing the same DAL node.
     #[arg(long, value_parser = parse_dal_slot_range)]
     dal_slot_range: Option<std::ops::Range<u16>>,
+    /// Aggregate shields, transfers and unshields: queue them, prove one
+    /// leanVM tree over the queued proofs, and publish them as one batch
+    /// (specs/aggregation.md). The rollup kernel must be built with its
+    /// `aggregation` feature.
+    #[arg(long)]
+    aggregate: bool,
+    /// Most transactions in one batch.
+    #[arg(long, default_value_t = 32)]
+    aggregate_max_batch: usize,
+    /// Longest a queued transaction waits for a full batch before the
+    /// operator publishes what it has (alone, if nothing else came).
+    #[arg(long, default_value_t = 30)]
+    aggregate_max_wait_secs: u64,
 }
 
 fn parse_dal_slot_range(s: &str) -> Result<std::ops::Range<u16>, String> {
@@ -127,9 +140,61 @@ struct OperatorConfig {
     /// Validated against `number_of_slots` at publish time.
     dal_slot_range: Option<std::ops::Range<u16>>,
     octez_client_timeout: Duration,
+    /// Proof aggregation, when enabled (`--aggregate`).
+    aggregation: Option<AggregationPolicy>,
     id_counter: AtomicU64,
     slot_counter: AtomicU64,
     reconcile_cursor: AtomicU64,
+}
+
+/// How the operator batches transactions (`--aggregate`).
+#[derive(Debug, Clone)]
+struct AggregationPolicy {
+    max_batch: usize,
+    max_wait: Duration,
+    /// First-level and higher node arities, and the tree proofs' rate:
+    /// 2-to-1 then 4-to-1 at rate 2^-2, the benchmarked tree
+    /// (specs/aggregation.md).
+    arity_0: u8,
+    arity: u8,
+    tree_rate_log: u8,
+}
+
+impl AggregationPolicy {
+    fn new(max_batch: usize, max_wait: Duration) -> Result<Self, String> {
+        if !(2..=MAX_BATCH_MEMBERS).contains(&max_batch) {
+            return Err(format!(
+                "--aggregate-max-batch must be between 2 and {}",
+                MAX_BATCH_MEMBERS
+            ));
+        }
+        Ok(Self {
+            max_batch,
+            max_wait,
+            arity_0: 2,
+            arity: 4,
+            tree_rate_log: 2,
+        })
+    }
+}
+
+/// Where a submission stands in aggregation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "role", rename_all = "snake_case")]
+enum BatchMeta {
+    /// A queued transaction: the batch it can join (`key`: same rollup,
+    /// circuit and leaf shape), when it was queued, and once batched, its
+    /// batch.
+    Member {
+        key: String,
+        #[serde(with = "tzel_core::hex_bytes")]
+        leaf_stub: Vec<u8>,
+        queued_at_ms: u64,
+        #[serde(default)]
+        batch_id: Option<String>,
+    },
+    /// A batch the operator formed, and its members in order.
+    Batch { members: Vec<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +248,8 @@ struct StoredSubmission {
     payload: Option<Vec<u8>>,
     #[serde(default)]
     chunk_meta: Vec<ChunkMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<BatchMeta>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -319,6 +386,17 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .into(),
         );
     }
+    let aggregation = if cli.aggregate {
+        if cli.dal_node_endpoint.is_none() {
+            return Err("--aggregate requires a DAL node endpoint".into());
+        }
+        Some(AggregationPolicy::new(
+            cli.aggregate_max_batch,
+            Duration::from_secs(cli.aggregate_max_wait_secs),
+        )?)
+    } else {
+        None
+    };
     let state_dir = PathBuf::from(&cli.state_dir);
     std::fs::create_dir_all(submissions_dir(&state_dir))
         .map_err(|e| format!("create state dir: {}", e))?;
@@ -338,6 +416,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             dal_fee_policy,
             dal_slot_range: cli.dal_slot_range,
             octez_client_timeout: OCTEZ_CLIENT_TIMEOUT,
+            aggregation,
             id_counter: AtomicU64::new(0),
             slot_counter: AtomicU64::new(0),
             reconcile_cursor: AtomicU64::new(0),
@@ -462,6 +541,7 @@ fn kernel_message_matches_submission_kind(
                 RollupSubmissionKind::Unshield,
                 KernelInboxMessage::Unshield(_)
             )
+            | (RollupSubmissionKind::Batch, KernelInboxMessage::Batch(_))
     )
 }
 
@@ -655,7 +735,8 @@ fn enforce_dal_fee_policy(
         }
         KernelInboxMessage::ConfigureVerifier(_)
         | KernelInboxMessage::ConfigureBridge(_)
-        | KernelInboxMessage::DalPointer(_) => {
+        | KernelInboxMessage::DalPointer(_)
+        | KernelInboxMessage::Batch(_) => {
             Err("operator only publishes shield, transfer, and unshield payloads to DAL".into())
         }
     }
@@ -670,6 +751,18 @@ async fn reconcile_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
+        if config.aggregation.is_some() {
+            // Proving a batch takes seconds: outside the advance lock, so
+            // submissions keep flowing. Only this loop touches queued
+            // members; submissions only add new ones.
+            let config_for_batches = config.clone();
+            match tokio::task::spawn_blocking(move || form_batches(&config_for_batches)).await {
+                Err(err) => eprintln!("batcher join error: {}", err),
+                Ok(Err(err)) => eprintln!("batcher: {}", err),
+                Ok(Ok(0)) => {}
+                Ok(Ok(n)) => eprintln!("batcher: formed {} batch(es)", n),
+            }
+        }
         let _guard = advance_lock.lock().await;
         let config_for_reconcile = config.clone();
         match tokio::task::spawn_blocking(move || {
@@ -697,6 +790,12 @@ async fn submit_rollup_message(
     Json(req): Json<SubmitRollupMessageReq>,
 ) -> Result<Json<SubmitRollupMessageResp>, (StatusCode, String)> {
     require_bearer_auth(&headers, &state.config)?;
+    if req.kind == RollupSubmissionKind::Batch {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "batches are formed by the operator, not submitted".into(),
+        ));
+    }
     let _guard = state.advance_lock.lock().await;
     let config = state.config.clone();
     let submission = tokio::task::spawn_blocking(move || process_submission(&config, req))
@@ -731,9 +830,48 @@ async fn get_rollup_submission(
         )
     })?
     .map_err(map_load_submission_err)?;
-    Ok(Json(SubmitRollupMessageResp {
-        submission: stored.submission,
-    }))
+    let submission = tokio::task::spawn_blocking(move || member_view(&config.state_dir, stored))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("load batch task failed: {}", e),
+            )
+        })?;
+    Ok(Json(SubmitRollupMessageResp { submission }))
+}
+
+/// A batched member reports its batch's progress: status, DAL chunks and
+/// the pointer's operation hash. Its id, kind and payload stay its own.
+fn member_view(state_dir: &Path, stored: StoredSubmission) -> RollupSubmission {
+    let mut submission = stored.submission;
+    let Some(BatchMeta::Member {
+        batch_id: Some(batch_id),
+        ..
+    }) = stored.batch
+    else {
+        return submission;
+    };
+    match load_stored_submission(state_dir, &batch_id) {
+        Ok(batch) => {
+            let b = batch.submission;
+            submission.status = b.status;
+            submission.transport = b.transport;
+            submission.operation_hash = b.operation_hash;
+            submission.dal_chunks = b.dal_chunks;
+            submission.commitment = b.commitment;
+            submission.published_level = b.published_level;
+            submission.slot_index = b.slot_index;
+            submission.detail = Some(match b.detail {
+                Some(detail) => format!("in batch {}: {}", batch_id, detail),
+                None => format!("in batch {}", batch_id),
+            });
+        }
+        Err(err) => {
+            submission.detail = Some(format!("in batch {}: {}", batch_id, err));
+        }
+    }
+    submission
 }
 
 fn map_load_submission_err(err: String) -> (StatusCode, String) {
@@ -857,6 +995,7 @@ fn process_submission(
         },
         payload: Some(req.payload.clone()),
         chunk_meta: vec![],
+        batch: None,
     };
 
     if targeted_bytes.len() <= config.direct_max_message_bytes {
@@ -921,6 +1060,21 @@ fn process_submission(
     if submission_kind_requires_dal_fee_policy(req.kind) {
         enforce_dal_fee_policy(config, &message)?;
     }
+    if config.aggregation.is_some() && submission_kind_requires_dal_fee_policy(req.kind) {
+        // A queued proof is checked now: an invalid leaf would make the
+        // whole batch unprovable.
+        let (key, leaf_stub) = batch_key(&req.rollup_address, &message)?;
+        stored.submission.status = RollupSubmissionStatus::PendingBatch;
+        stored.submission.detail = Some("Queued for aggregation".into());
+        stored.batch = Some(BatchMeta::Member {
+            key,
+            leaf_stub,
+            queued_at_ms: now_ms(),
+            batch_id: None,
+        });
+        persist_submission(config, &stored)?;
+        return Ok(stored.submission);
+    }
     stored.submission.detail = Some("Accepted for DAL publication".into());
     persist_submission(config, &stored)?;
 
@@ -940,6 +1094,201 @@ fn process_submission(
             Err(err)
         }
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Verify a transaction's proof and name the batches it can join: same
+/// rollup, same circuit, same leaf shape. Returns the key and the leaf stub.
+fn batch_key(rollup_address: &str, message: &KernelInboxMessage) -> Result<(String, Vec<u8>), String> {
+    let (proof, circuit) = tzel_verifier::batch_member_proof(message)?;
+    tzel_verifier::DirectProofVerifier::verified_leanvm(false)
+        .validate_kernel(proof, circuit)
+        .map_err(|e| format!("proof rejected before aggregation: {}", e))?;
+    let leaf_stub = tzel_verifier::aggregate::leaf_stub_of_proof_bytes(&proof.proof_bytes)
+        .map_err(|e| format!("leaf shape: {}", e))?;
+    let mut key = Vec::new();
+    key.extend_from_slice(rollup_address.as_bytes());
+    key.push(0);
+    key.extend_from_slice(circuit.name().as_bytes());
+    key.push(0);
+    key.extend_from_slice(&leaf_stub);
+    Ok((hex::encode(hash(&key)), leaf_stub))
+}
+
+/// Form the batches that are due: a group of queued transactions with one
+/// key is due once it holds `max_batch` of them or its oldest has waited
+/// `max_wait`. A due group of one is published alone. Returns the number of
+/// batches formed.
+fn form_batches(config: &OperatorConfig) -> Result<usize, String> {
+    let Some(policy) = config.aggregation.as_ref() else {
+        return Ok(0);
+    };
+    let mut groups: std::collections::BTreeMap<String, Vec<StoredSubmission>> =
+        std::collections::BTreeMap::new();
+    for path in submission_paths(&config.state_dir)? {
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(stored) = load_stored_submission(&config.state_dir, id) else {
+            continue;
+        };
+        if stored.submission.status != RollupSubmissionStatus::PendingBatch {
+            continue;
+        }
+        if let Some(BatchMeta::Member {
+            key,
+            batch_id: None,
+            ..
+        }) = &stored.batch
+        {
+            groups.entry(key.clone()).or_default().push(stored);
+        }
+    }
+    let now = now_ms();
+    let max_wait_ms = policy.max_wait.as_millis() as u64;
+    let mut formed = 0;
+    for (_, mut queue) in groups {
+        // Submission ids order by arrival.
+        queue.sort_by(|a, b| a.submission.id.cmp(&b.submission.id));
+        while !queue.is_empty() {
+            let oldest = match &queue[0].batch {
+                Some(BatchMeta::Member { queued_at_ms, .. }) => *queued_at_ms,
+                _ => now,
+            };
+            if queue.len() < policy.max_batch && now.saturating_sub(oldest) < max_wait_ms {
+                break;
+            }
+            let take: Vec<StoredSubmission> =
+                queue.drain(..queue.len().min(policy.max_batch)).collect();
+            if take.len() == 1 {
+                publish_alone(config, take.into_iter().next().expect("one"), "no other transaction to aggregate with")?;
+                continue;
+            }
+            match build_batch(config, policy, &take) {
+                Ok(batch) => {
+                    persist_submission(config, &batch)?;
+                    for mut member in take {
+                        if let Some(BatchMeta::Member { batch_id, .. }) = &mut member.batch {
+                            *batch_id = Some(batch.submission.id.clone());
+                        }
+                        // The batch carries the member's statement and notes.
+                        member.payload = None;
+                        member.submission.detail = Some(format!("in batch {}", batch.submission.id));
+                        persist_submission(config, &member)?;
+                    }
+                    formed += 1;
+                }
+                Err(err) => {
+                    eprintln!("batcher: aggregation failed, publishing alone: {}", err);
+                    for member in take {
+                        publish_alone(config, member, &format!("aggregation failed: {}", err))?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(formed)
+}
+
+/// Hand a queued transaction to the single-proof DAL path; the reconciler
+/// publishes it.
+fn publish_alone(config: &OperatorConfig, mut member: StoredSubmission, why: &str) -> Result<(), String> {
+    member.batch = None;
+    member.submission.status = RollupSubmissionStatus::PendingDal;
+    member.submission.detail = Some(format!("Accepted for DAL publication ({})", why));
+    persist_submission(config, &member)
+}
+
+/// Prove one tree over the members' proofs and build the batch submission.
+fn build_batch(
+    config: &OperatorConfig,
+    policy: &AggregationPolicy,
+    members: &[StoredSubmission],
+) -> Result<StoredSubmission, String> {
+    let first = &members[0];
+    let leaf_stub = match &first.batch {
+        Some(BatchMeta::Member { leaf_stub, .. }) => leaf_stub.clone(),
+        _ => return Err("not a queued member".into()),
+    };
+    let shape = KernelBatchShape {
+        leaf_stub,
+        arity_0: policy.arity_0,
+        arity: policy.arity,
+        tree_rate_log: policy.tree_rate_log,
+    };
+    let mut messages = Vec::with_capacity(members.len());
+    for member in members {
+        let payload = member
+            .payload
+            .as_deref()
+            .ok_or_else(|| format!("member {} has no payload", member.submission.id))?;
+        messages.push(decode_kernel_inbox_message(payload)?);
+    }
+    let leaves = messages
+        .iter()
+        .map(|m| {
+            tzel_verifier::batch_member_proof(m)
+                .map(|(p, _)| (p.proof_bytes.as_slice(), p.output_preimage.as_slice()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let started = Instant::now();
+    let (root, padding) =
+        tzel_verifier::aggregate::aggregate(&shape, &leaves).map_err(|e| e.to_string())?;
+    let prove_secs = started.elapsed().as_secs_f64();
+    let members_wire = messages
+        .into_iter()
+        .map(strip_proof_bytes)
+        .collect::<Result<Vec<_>, String>>()?;
+    let n = members_wire.len();
+    let payload = encode_kernel_inbox_message(&KernelInboxMessage::Batch(KernelBatchReq {
+        shape,
+        padding,
+        root,
+        members: members_wire,
+    }))?;
+    Ok(StoredSubmission {
+        submission: RollupSubmission {
+            id: next_submission_id(config),
+            kind: RollupSubmissionKind::Batch,
+            rollup_address: first.submission.rollup_address.clone(),
+            status: RollupSubmissionStatus::PendingDal,
+            transport: RollupSubmissionTransport::Dal,
+            operation_hash: None,
+            dal_chunks: vec![],
+            commitment: None,
+            published_level: None,
+            slot_index: None,
+            payload_hash: Some(hex::encode(hash(&payload))),
+            payload_len: payload.len(),
+            detail: Some(format!(
+                "Batch of {} transactions (+{} padding), proved in {:.1} s",
+                n, padding, prove_secs
+            )),
+        },
+        payload: Some(payload),
+        chunk_meta: vec![],
+        batch: Some(BatchMeta::Batch {
+            members: members.iter().map(|m| m.submission.id.clone()).collect(),
+        }),
+    })
+}
+
+/// A batch member: the transaction with its output preimage and no proof
+/// bytes, which the batch root replaces.
+fn strip_proof_bytes(mut message: KernelInboxMessage) -> Result<KernelInboxMessage, String> {
+    match &mut message {
+        KernelInboxMessage::Shield(req) => req.proof.proof_bytes.clear(),
+        KernelInboxMessage::Transfer(req) => req.proof.proof_bytes.clear(),
+        KernelInboxMessage::Unshield(req) => req.proof.proof_bytes.clear(),
+        _ => return Err("batch members must be shield, transfer or unshield".into()),
+    }
+    Ok(message)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1958,6 +2307,7 @@ fn dal_pointer_from_submission(
         RollupSubmissionKind::Shield => KernelDalPayloadKind::Shield,
         RollupSubmissionKind::Transfer => KernelDalPayloadKind::Transfer,
         RollupSubmissionKind::Unshield => KernelDalPayloadKind::Unshield,
+        RollupSubmissionKind::Batch => KernelDalPayloadKind::Batch,
     };
     let payload_hash_hex = submission
         .payload_hash
@@ -2297,6 +2647,7 @@ mod tests {
             dal_fee_policy: None,
             dal_slot_range: None,
             octez_client_timeout: OCTEZ_CLIENT_TIMEOUT,
+            aggregation: None,
             id_counter: AtomicU64::new(0),
             slot_counter: AtomicU64::new(0),
             reconcile_cursor: AtomicU64::new(0),
@@ -2495,6 +2846,176 @@ mod tests {
         }
     }
 
+    /// The checked-in transfer with a real zero-knowledge proof, as a kernel
+    /// message.
+    fn fixture_transfer_message() -> KernelInboxMessage {
+        #[derive(Deserialize)]
+        struct Fixture {
+            transfer: tzel_core::TransferReq,
+        }
+        let fixture: Fixture = serde_json::from_str(include_str!(
+            "../../../../tezos/rollup-kernel/testdata/verified_bridge_flow.json"
+        ))
+        .unwrap();
+        let t = fixture.transfer;
+        let tzel_core::Proof::Stark {
+            proof_bytes,
+            output_preimage,
+        } = t.proof
+        else {
+            panic!("fixture proof must be a STARK");
+        };
+        KernelInboxMessage::Transfer(tzel_core::kernel_wire::KernelTransferReq {
+            root: t.root,
+            nullifiers: t.nullifiers,
+            fee: t.fee,
+            cm_1: t.cm_1,
+            cm_2: t.cm_2,
+            cm_3: t.cm_3,
+            cm_4: t.cm_4,
+            enc_1: t.enc_1,
+            enc_2: t.enc_2,
+            enc_3: t.enc_3,
+            enc_4: t.enc_4,
+            proof: tzel_core::kernel_wire::KernelStarkProof {
+                proof_bytes,
+                output_preimage,
+            },
+        })
+    }
+
+    const BATCH_ROLLUP: &str = "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP";
+
+    /// A transfer queued for aggregation, as `process_submission` stores it.
+    fn queue_member(config: &OperatorConfig, message: &KernelInboxMessage, queued_at_ms: u64) -> String {
+        let payload = encode_kernel_inbox_message(message).unwrap();
+        let (key, leaf_stub) = batch_key(BATCH_ROLLUP, message).unwrap();
+        let id = next_submission_id(config);
+        let stored = StoredSubmission {
+            submission: RollupSubmission {
+                id: id.clone(),
+                kind: RollupSubmissionKind::Transfer,
+                rollup_address: BATCH_ROLLUP.into(),
+                status: RollupSubmissionStatus::PendingBatch,
+                transport: RollupSubmissionTransport::Dal,
+                operation_hash: None,
+                dal_chunks: vec![],
+                commitment: None,
+                published_level: None,
+                slot_index: None,
+                payload_hash: Some(hex::encode(hash(&payload))),
+                payload_len: payload.len(),
+                detail: Some("Queued for aggregation".into()),
+            },
+            payload: Some(payload),
+            chunk_meta: vec![],
+            batch: Some(BatchMeta::Member {
+                key,
+                leaf_stub,
+                queued_at_ms,
+                batch_id: None,
+            }),
+        };
+        persist_submission(config, &stored).unwrap();
+        id
+    }
+
+    fn aggregating_config(max_batch: usize, max_wait: Duration) -> OperatorConfig {
+        let client = make_client_script("exit 1");
+        let mut config = config_with_client(&client.path().join("octez-client"));
+        config.aggregation = Some(AggregationPolicy::new(max_batch, max_wait).unwrap());
+        config
+    }
+
+    #[test]
+    fn batch_key_rejects_a_tampered_proof() {
+        let mut message = fixture_transfer_message();
+        if let KernelInboxMessage::Transfer(req) = &mut message {
+            req.proof.output_preimage[5][0] ^= 1;
+        }
+        let err = batch_key(BATCH_ROLLUP, &message).unwrap_err();
+        assert!(err.contains("proof rejected before aggregation"), "{err}");
+    }
+
+    #[test]
+    fn a_lone_transaction_is_published_alone_after_the_wait() {
+        let config = aggregating_config(8, Duration::from_secs(30));
+        let message = fixture_transfer_message();
+        let fresh = queue_member(&config, &message, now_ms());
+        assert_eq!(form_batches(&config).unwrap(), 0);
+        assert_eq!(
+            load_submission(&config.state_dir, &fresh).unwrap().status,
+            RollupSubmissionStatus::PendingBatch
+        );
+        let config = OperatorConfig {
+            aggregation: Some(AggregationPolicy::new(8, Duration::ZERO).unwrap()),
+            ..config
+        };
+        assert_eq!(form_batches(&config).unwrap(), 0);
+        let stored = load_stored_submission(&config.state_dir, &fresh).unwrap();
+        assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingDal);
+        assert!(stored.batch.is_none());
+        assert!(stored.payload.is_some());
+    }
+
+    /// Two queued transfers fill a batch of two: the operator proves a tree
+    /// over them and stores one batch submission whose payload the verifier
+    /// accepts; each member then reports the batch's progress.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "proves an aggregation tree: run with cargo test --release"
+    )]
+    fn a_full_queue_becomes_one_verified_batch() {
+        let config = aggregating_config(2, Duration::from_secs(3600));
+        let message = fixture_transfer_message();
+        let a = queue_member(&config, &message, now_ms());
+        let b = queue_member(&config, &message, now_ms());
+        assert_eq!(form_batches(&config).unwrap(), 1);
+
+        let member = load_stored_submission(&config.state_dir, &a).unwrap();
+        let Some(BatchMeta::Member {
+            batch_id: Some(batch_id),
+            ..
+        }) = &member.batch
+        else {
+            panic!("member must name its batch: {:?}", member.batch);
+        };
+        let batch_id = batch_id.clone();
+        assert!(member.payload.is_none());
+        let batch = load_stored_submission(&config.state_dir, &batch_id).unwrap();
+        assert_eq!(batch.submission.kind, RollupSubmissionKind::Batch);
+        assert_eq!(batch.submission.status, RollupSubmissionStatus::PendingDal);
+        assert_eq!(
+            batch.batch,
+            Some(BatchMeta::Batch {
+                members: vec![a.clone(), b.clone()]
+            })
+        );
+        let payload = batch.payload.clone().unwrap();
+        assert_eq!(batch.submission.payload_hash, Some(hex::encode(hash(&payload))));
+        let KernelInboxMessage::Batch(req) = decode_kernel_inbox_message(&payload).unwrap() else {
+            panic!("batch payload must decode to a batch");
+        };
+        assert_eq!(req.members.len(), 2);
+        tzel_verifier::DirectProofVerifier::verified_leanvm(false)
+            .validate_batch(&req)
+            .expect("the batch root verifies");
+        // Two notes-carrying transfers and one root: well under two proofs.
+        let single = encode_kernel_inbox_message(&message).unwrap().len();
+        assert!(payload.len() < 2 * single, "{} vs 2 x {}", payload.len(), single);
+
+        let view = member_view(&config.state_dir, member);
+        assert_eq!(view.id, a);
+        assert_eq!(view.kind, RollupSubmissionKind::Transfer);
+        assert_eq!(view.status, RollupSubmissionStatus::PendingDal);
+        assert!(view.detail.unwrap().contains(batch_id.as_str()));
+        assert_eq!(
+            dal_pointer_from_submission(&batch.submission).unwrap().kind,
+            KernelDalPayloadKind::Batch
+        );
+    }
+
     fn sample_submit_req() -> SubmitRollupMessageReq {
         SubmitRollupMessageReq {
             kind: RollupSubmissionKind::ConfigureBridge,
@@ -2565,6 +3086,7 @@ mod tests {
             submission,
             payload,
             chunk_meta,
+            batch: None,
         }
     }
 

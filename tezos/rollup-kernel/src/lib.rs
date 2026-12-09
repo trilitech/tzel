@@ -54,6 +54,8 @@ pub const MAX_INPUT_BYTES: usize = 16 * 1024;
 pub const MAX_LEDGER_STATE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESULT_ERROR_MESSAGE_BYTES: usize = 4096;
 const MAX_DAL_PAYLOAD_BYTES: usize = 512 * 1024;
+/// A batch carries its members' notes: up to 64 transactions.
+const MAX_DAL_BATCH_PAYLOAD_BYTES: usize = tzel_core::kernel_wire::MAX_BATCH_PAYLOAD_BYTES;
 
 #[cfg(not(feature = "proof-verifier"))]
 #[derive(Debug, Clone)]
@@ -69,6 +71,14 @@ impl DirectProofVerifier {
         &self,
         _proof: &tzel_core::kernel_wire::KernelStarkProof,
         _circuit: tzel_core::CircuitKind,
+    ) -> Result<(), String> {
+        Err("kernel built without proof verifier support".into())
+    }
+
+    #[allow(dead_code)]
+    fn validate_batch(
+        &self,
+        _batch: &tzel_core::kernel_wire::KernelBatchReq,
     ) -> Result<(), String> {
         Err("kernel built without proof verifier support".into())
     }
@@ -181,6 +191,9 @@ pub trait Host {
 struct DurableLedgerState<'a, H: Host> {
     host: &'a mut H,
     zero_hashes: Vec<F>,
+    /// Inside a batch: members do not step up the per-level fee, the batch
+    /// counts once (`apply_batch`).
+    in_batch: bool,
 }
 
 impl<'a, H: Host> DurableLedgerState<'a, H> {
@@ -189,7 +202,11 @@ impl<'a, H: Host> DurableLedgerState<'a, H> {
         for i in 0..DEPTH {
             zero_hashes.push(hash_merkle(&zero_hashes[i], &zero_hashes[i]));
         }
-        let mut state = Self { host, zero_hashes };
+        let mut state = Self {
+            host,
+            zero_hashes,
+            in_batch: false,
+        };
         state.ensure_initialized()?;
         Ok(state)
     }
@@ -413,6 +430,9 @@ impl<H: Host> LedgerState for DurableLedgerState<'_, H> {
     }
 
     fn note_private_tx_applied(&mut self) {
+        if self.in_batch {
+            return;
+        }
         let Some(current_level) = read_i32(self.host, PATH_LAST_INPUT_LEVEL) else {
             return;
         };
@@ -976,6 +996,7 @@ fn dal_payload_kind_name(kind: &KernelDalPayloadKind) -> &'static str {
         KernelDalPayloadKind::Shield => "shield",
         KernelDalPayloadKind::Transfer => "transfer",
         KernelDalPayloadKind::Unshield => "unshield",
+        KernelDalPayloadKind::Batch => "batch",
     }
 }
 
@@ -991,10 +1012,14 @@ fn fetch_kernel_message_from_dal<H: Host>(
     if payload_len == 0 {
         return Err("DAL payload length must be non-zero".into());
     }
-    if payload_len > MAX_DAL_PAYLOAD_BYTES {
+    let max_payload_len = match pointer.kind {
+        KernelDalPayloadKind::Batch => MAX_DAL_BATCH_PAYLOAD_BYTES,
+        _ => MAX_DAL_PAYLOAD_BYTES,
+    };
+    if payload_len > max_payload_len {
         return Err(format!(
             "DAL payload too large: {} > {}",
-            payload_len, MAX_DAL_PAYLOAD_BYTES
+            payload_len, max_payload_len
         ));
     }
 
@@ -1101,7 +1126,8 @@ fn fetch_kernel_message_from_dal<H: Host>(
         | (KernelDalPayloadKind::ConfigureBridge, KernelInboxMessage::ConfigureBridge(_))
         | (KernelDalPayloadKind::Shield, KernelInboxMessage::Shield(_))
         | (KernelDalPayloadKind::Transfer, KernelInboxMessage::Transfer(_))
-        | (KernelDalPayloadKind::Unshield, KernelInboxMessage::Unshield(_)) => Ok(message),
+        | (KernelDalPayloadKind::Unshield, KernelInboxMessage::Unshield(_))
+        | (KernelDalPayloadKind::Batch, KernelInboxMessage::Batch(_)) => Ok(message),
         (_, KernelInboxMessage::DalPointer(_)) => {
             Err("nested DAL pointer messages are not supported".into())
         }
@@ -1146,8 +1172,32 @@ fn apply_kernel_message<H: Host>(
             authenticate_bridge_config(&config)?;
             configure_bridge(ledger, &config.config).map(|_| KernelResult::Configured)
         }
+        KernelInboxMessage::Shield(_)
+        | KernelInboxMessage::Transfer(_)
+        | KernelInboxMessage::Unshield(_) => apply_transaction(ledger, message, false),
+        KernelInboxMessage::Batch(batch) => apply_batch(ledger, batch),
+        KernelInboxMessage::DalPointer(pointer) => {
+            let nested = fetch_kernel_message_from_dal(ledger.host, &pointer)?;
+            if matches!(nested, KernelInboxMessage::DalPointer(_)) {
+                return Err("nested DAL pointer messages are not supported".into());
+            }
+            apply_kernel_message(ledger, nested)
+        }
+    }
+}
+
+/// Apply a shield, transfer or unshield. `proven` means its proof was
+/// already checked, as a member of a verified batch.
+fn apply_transaction<H: Host>(
+    ledger: &mut DurableLedgerState<'_, H>,
+    message: KernelInboxMessage,
+    proven: bool,
+) -> Result<KernelResult, String> {
+    match message {
         KernelInboxMessage::Shield(req) => {
-            validate_transition_proof(ledger.host, &req.proof, tzel_core::CircuitKind::Shield)?;
+            if !proven {
+                validate_transition_proof(ledger.host, &req.proof, tzel_core::CircuitKind::Shield)?;
+            }
             let req = host_shield_req_for_transition(&req);
             let prepared = prepare_shield(ledger, &req)?;
             let commit = prepare_durable_shield_commit(ledger, &prepared)?;
@@ -1156,12 +1206,24 @@ fn apply_kernel_message<H: Host>(
             )))
         }
         KernelInboxMessage::Transfer(req) => {
-            validate_transition_proof(ledger.host, &req.proof, tzel_core::CircuitKind::Transfer)?;
+            if !proven {
+                validate_transition_proof(
+                    ledger.host,
+                    &req.proof,
+                    tzel_core::CircuitKind::Transfer,
+                )?;
+            }
             let req = host_transfer_req_for_transition(&req);
             apply_transfer(ledger, &req).map(KernelResult::Transfer)
         }
         KernelInboxMessage::Unshield(req) => {
-            validate_transition_proof(ledger.host, &req.proof, tzel_core::CircuitKind::Unshield)?;
+            if !proven {
+                validate_transition_proof(
+                    ledger.host,
+                    &req.proof,
+                    tzel_core::CircuitKind::Unshield,
+                )?;
+            }
             let req = host_unshield_req_for_transition(&req);
             let prepared = prepare_unshield(ledger, &req)?;
             let outbox = prepare_unshield_outbox(ledger, &prepared)?;
@@ -1171,14 +1233,51 @@ fn apply_kernel_message<H: Host>(
                 ledger, commit,
             )))
         }
-        KernelInboxMessage::DalPointer(pointer) => {
-            let nested = fetch_kernel_message_from_dal(ledger.host, &pointer)?;
-            if matches!(nested, KernelInboxMessage::DalPointer(_)) {
-                return Err("nested DAL pointer messages are not supported".into());
-            }
-            apply_kernel_message(ledger, nested)
-        }
+        _ => Err("not a shield, transfer or unshield".into()),
     }
+}
+
+/// Apply a batch (`specs/aggregation.md`): check its root once, then apply
+/// each member on its own. A member failing a state check gets an error
+/// result and the others still apply; the root says nothing about state.
+///
+/// The batch counts as one private transaction for the per-level fee: its
+/// members pay the fee required when it starts.
+///
+/// Built only with the `aggregation` feature. Verifying a root costs more
+/// than one kernel run allows on the PVM until the tree verifier commits to
+/// its fixed tables (`specs/aggregation.md`, "Go/no-go").
+#[cfg(feature = "aggregation")]
+fn apply_batch<H: Host>(
+    ledger: &mut DurableLedgerState<'_, H>,
+    batch: tzel_core::kernel_wire::KernelBatchReq,
+) -> Result<KernelResult, String> {
+    validate_batch_proof(ledger.host, &batch)?;
+    ledger.in_batch = true;
+    let mut results = Vec::with_capacity(batch.members.len());
+    let mut applied = false;
+    for member in batch.members {
+        let result = apply_transaction(ledger, member, true);
+        applied |= result.is_ok();
+        results.push(result.unwrap_or_else(|message| {
+            let message = bounded_error_message(message);
+            ledger_debug(ledger.host, &format!("batch member failed: {}", message));
+            KernelResult::Error { message }
+        }));
+    }
+    ledger.in_batch = false;
+    if applied {
+        ledger.note_private_tx_applied();
+    }
+    Ok(KernelResult::Batch(results))
+}
+
+#[cfg(not(feature = "aggregation"))]
+fn apply_batch<H: Host>(
+    _ledger: &mut DurableLedgerState<'_, H>,
+    _batch: tzel_core::kernel_wire::KernelBatchReq,
+) -> Result<KernelResult, String> {
+    Err("proof aggregation is not enabled in this kernel".into())
 }
 
 fn prepare_unshield_outbox<H: Host>(
@@ -1973,6 +2072,27 @@ fn validate_transition_proof<H: Host>(
     }
     let verifier = load_verifier(host)?;
     verifier.validate_kernel(proof, circuit)
+}
+
+#[cfg(all(feature = "aggregation", not(any(test, tzel_insecure_sandbox))))]
+fn validate_batch_proof<H: Host>(
+    host: &H,
+    batch: &tzel_core::kernel_wire::KernelBatchReq,
+) -> Result<(), String> {
+    load_verifier(host)?.validate_batch(batch)
+}
+
+/// Tests and the sandbox skip a batch whose root is the skip marker, like a
+/// single proof.
+#[cfg(all(feature = "aggregation", any(test, tzel_insecure_sandbox)))]
+fn validate_batch_proof<H: Host>(
+    host: &H,
+    batch: &tzel_core::kernel_wire::KernelBatchReq,
+) -> Result<(), String> {
+    if batch.root == b"kernel-test-skip-verify" {
+        return Ok(());
+    }
+    load_verifier(host)?.validate_batch(batch)
 }
 
 /// Install the verifier configuration. **One-shot, no reconfiguration**:
@@ -2843,6 +2963,156 @@ mod tests {
         assert!(!host
             .store
             .contains_key(b"/tzel/v1/state/ledger.json".as_slice()));
+    }
+
+    /// A batch member: a transfer with one nullifier, its public outputs as
+    /// the preimage, and no proof bytes.
+    fn batch_transfer_member(root: F, nf: F, seed: u8) -> KernelInboxMessage {
+        let address = sample_payment_address();
+        let enc = |v: u64, s: u8| sample_encrypted_note(&address, v, [s; 32], b"batch");
+        let cm = |v: u64, s: u8| sample_commitment(&address, v, [s; 32]);
+        let (enc_1, enc_2, enc_3, enc_4) = (enc(5, seed), enc(6, seed + 1), enc(7, seed + 2), enc(1, seed + 3));
+        let (cm_1, cm_2, cm_3, cm_4) = (cm(5, seed), cm(6, seed + 1), cm(7, seed + 2), cm(1, seed + 3));
+        let output_preimage = vec![
+            default_auth_domain(),
+            root,
+            nf,
+            tzel_core::u64_to_felt(MIN_TX_FEE),
+            cm_1,
+            cm_2,
+            cm_3,
+            cm_4,
+            memo_ct_hash(&enc_1),
+            memo_ct_hash(&enc_2),
+            memo_ct_hash(&enc_3),
+            memo_ct_hash(&enc_4),
+        ];
+        KernelInboxMessage::Transfer(KernelTransferReq {
+            root,
+            nullifiers: vec![nf],
+            fee: MIN_TX_FEE,
+            cm_1,
+            cm_2,
+            cm_3,
+            cm_4,
+            enc_1,
+            enc_2,
+            enc_3,
+            enc_4,
+            proof: KernelStarkProof {
+                proof_bytes: vec![],
+                output_preimage,
+            },
+        })
+    }
+
+    fn sample_batch(members: Vec<KernelInboxMessage>) -> tzel_core::kernel_wire::KernelBatchReq {
+        tzel_core::kernel_wire::KernelBatchReq {
+            shape: tzel_core::kernel_wire::KernelBatchShape {
+                leaf_stub: vec![],
+                arity_0: 2,
+                arity: 4,
+                tree_rate_log: 2,
+            },
+            padding: 0,
+            root: b"kernel-test-skip-verify".to_vec(),
+            members,
+        }
+    }
+
+    /// A batch applies each member on its own: a member spending an already
+    /// spent nullifier fails, the others apply, and the batch steps the
+    /// per-level fee counter once.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn applies_batch_members_independently() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let batch = sample_batch(vec![
+            batch_transfer_member(root, sample_felt(0xA1), 0x40),
+            batch_transfer_member(root, sample_felt(0xA1), 0x50),
+            batch_transfer_member(root, sample_felt(0xA2), 0x60),
+        ]);
+        let message = encode_external_kernel_message(&KernelInboxMessage::Batch(batch));
+        host.inputs.push_back(InputMessage {
+            level: 5,
+            id: 0,
+            payload: message,
+        });
+        run_with_host(&mut host);
+
+        match read_last_result(&host).unwrap() {
+            KernelResult::Batch(results) => {
+                assert_eq!(results.len(), 3);
+                assert!(matches!(results[0], KernelResult::Transfer(_)), "{:?}", results[0]);
+                match &results[1] {
+                    KernelResult::Error { message } => {
+                        assert!(message.contains("already spent"), "{message}")
+                    }
+                    other => panic!("double spend must fail, got {other:?}"),
+                }
+                assert!(matches!(results[2], KernelResult::Transfer(_)), "{:?}", results[2]);
+            }
+            other => panic!("unexpected result: {:?} | debug: {}", other, host.debug),
+        }
+        let ledger = read_ledger(&host).unwrap();
+        assert_eq!(ledger.tree.leaves.len(), 8);
+        assert!(ledger.nullifiers.contains(&sample_felt(0xA1)));
+        assert!(ledger.nullifiers.contains(&sample_felt(0xA2)));
+        assert_eq!(read_private_tx_count_in_current_level(&host), 1);
+    }
+
+    /// A batch whose member preimage does not match its fields applies
+    /// nothing for that member.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn batch_member_must_match_its_preimage() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let mut member = batch_transfer_member(root, sample_felt(0xB1), 0x70);
+        if let KernelInboxMessage::Transfer(req) = &mut member {
+            req.fee += 1;
+        }
+        let message =
+            encode_external_kernel_message(&KernelInboxMessage::Batch(sample_batch(vec![member])));
+        host.inputs.push_back(InputMessage {
+            level: 5,
+            id: 0,
+            payload: message,
+        });
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Batch(results) => match &results[0] {
+                KernelResult::Error { message } => assert!(message.contains("fee"), "{message}"),
+                other => panic!("mismatched member must fail, got {other:?}"),
+            },
+            other => panic!("unexpected result: {:?}", other),
+        }
+        assert!(read_ledger(&host).unwrap().tree.leaves.is_empty());
+        assert_eq!(read_private_tx_count_in_current_level(&host), 0);
+    }
+
+    #[cfg(not(feature = "aggregation"))]
+    #[test]
+    fn rejects_batches_without_the_aggregation_feature() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let batch = sample_batch(vec![batch_transfer_member(root, sample_felt(0xC1), 0x10)]);
+        let message = encode_external_kernel_message(&KernelInboxMessage::Batch(batch));
+        host.inputs.push_back(InputMessage {
+            level: 5,
+            id: 0,
+            payload: message,
+        });
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => assert!(message.contains("not enabled"), "{message}"),
+            other => panic!("unexpected result: {:?}", other),
+        }
+        assert!(read_ledger(&host).unwrap().tree.leaves.is_empty());
     }
 
     #[test]
