@@ -54,8 +54,14 @@ pub const MAX_INPUT_BYTES: usize = 16 * 1024;
 pub const MAX_LEDGER_STATE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESULT_ERROR_MESSAGE_BYTES: usize = 4096;
 const MAX_DAL_PAYLOAD_BYTES: usize = 512 * 1024;
-/// A batch carries its members' notes: up to 64 transactions.
-const MAX_DAL_BATCH_PAYLOAD_BYTES: usize = tzel_core::kernel_wire::MAX_BATCH_PAYLOAD_BYTES;
+/// A batch carries its members' notes: up to 64 transactions. The wire caps
+/// the batch body; the envelope around it adds a few bytes. A kernel without
+/// aggregation keeps the single-payload limit, so it never reveals a large
+/// batch only to refuse it.
+#[cfg(feature = "aggregation")]
+const MAX_DAL_BATCH_PAYLOAD_BYTES: usize = tzel_core::kernel_wire::MAX_BATCH_PAYLOAD_BYTES + 64;
+#[cfg(not(feature = "aggregation"))]
+const MAX_DAL_BATCH_PAYLOAD_BYTES: usize = MAX_DAL_PAYLOAD_BYTES;
 
 #[cfg(not(feature = "proof-verifier"))]
 #[derive(Debug, Clone)]
@@ -3113,6 +3119,179 @@ mod tests {
             other => panic!("unexpected result: {:?}", other),
         }
         assert!(read_ledger(&host).unwrap().tree.leaves.is_empty());
+    }
+
+    fn push_message(host: &mut MockHost, level: i32, message: &KernelInboxMessage) {
+        let id = host.inputs.len() as i32;
+        host.inputs.push_back(InputMessage {
+            level,
+            id,
+            payload: encode_external_kernel_message(message),
+        });
+    }
+
+    fn batch_member_errors(result: &KernelResult) -> Vec<Option<String>> {
+        match result {
+            KernelResult::Batch(results) => results
+                .iter()
+                .map(|r| match r {
+                    KernelResult::Error { message } => Some(message.clone()),
+                    _ => None,
+                })
+                .collect(),
+            other => panic!("expected a batch result, got {other:?}"),
+        }
+    }
+
+    /// A root that does not verify rejects the whole batch: no member
+    /// applies, the fee counter does not move, and a later batch applies.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn a_batch_whose_root_fails_applies_nothing() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let mut bad = sample_batch(vec![
+            batch_transfer_member(root, sample_felt(0xD1), 0x10),
+            batch_transfer_member(root, sample_felt(0xD2), 0x20),
+        ]);
+        bad.root = b"not a tree proof".to_vec();
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(bad));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { .. } => {}
+            other => panic!("a bad root must reject the batch, got {other:?}"),
+        }
+        let ledger = read_ledger(&host).unwrap();
+        assert!(ledger.tree.leaves.is_empty());
+        assert!(!ledger.nullifiers.contains(&sample_felt(0xD1)));
+        assert_eq!(read_private_tx_count_in_current_level(&host), 0);
+
+        // The same members, under a root that verifies, still apply.
+        let good = sample_batch(vec![
+            batch_transfer_member(root, sample_felt(0xD1), 0x10),
+            batch_transfer_member(root, sample_felt(0xD2), 0x20),
+        ]);
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(good));
+        run_with_host(&mut host);
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert_eq!(errors, vec![None, None], "{}", host.debug);
+        assert_eq!(read_ledger(&host).unwrap().tree.leaves.len(), 8);
+        assert_eq!(read_private_tx_count_in_current_level(&host), 1);
+    }
+
+    /// Each batch steps the per-level fee counter once, and its members are
+    /// priced at the fee required when the batch starts: once the level's
+    /// base allowance is used, minimum-fee members fail.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn batches_step_the_level_fee_once_each() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        for (i, nf) in [0xE1u8, 0xE2].into_iter().enumerate() {
+            let batch = sample_batch(vec![
+                batch_transfer_member(root, sample_felt(nf), 0x10 + 0x20 * i as u8),
+                batch_transfer_member(root, sample_felt(nf + 0x10), 0x18 + 0x20 * i as u8),
+            ]);
+            push_message(&mut host, 5, &KernelInboxMessage::Batch(batch));
+            run_with_host(&mut host);
+            let errors = batch_member_errors(&read_last_result(&host).unwrap());
+            assert_eq!(errors, vec![None, None], "batch {i}: {}", host.debug);
+            assert_eq!(read_private_tx_count_in_current_level(&host), i as u64 + 1);
+        }
+        assert!(
+            tzel_core::required_tx_fee_for_private_tx_count(2) > MIN_TX_FEE,
+            "the test assumes the base allowance is two private transactions"
+        );
+        let third = sample_batch(vec![batch_transfer_member(root, sample_felt(0xE3), 0x70)]);
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(third));
+        run_with_host(&mut host);
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        let message = errors[0].as_ref().expect("an underpaying member must fail");
+        assert!(message.contains("fee"), "{message}");
+        assert_eq!(read_private_tx_count_in_current_level(&host), 2);
+        assert!(!read_ledger(&host).unwrap().nullifiers.contains(&sample_felt(0xE3)));
+    }
+
+    /// Install `message` as a DAL payload and point at it with `kind`.
+    fn push_dal_pointer(
+        host: &mut MockHost,
+        level: i32,
+        kind: KernelDalPayloadKind,
+        message: &KernelInboxMessage,
+    ) {
+        let payload = tzel_core::kernel_wire::encode_kernel_inbox_message(message).unwrap();
+        let slots: Vec<(i32, u8)> = (0..payload.len().div_ceil(131072))
+            .map(|i| (101, i as u8))
+            .collect();
+        let chunks = install_mock_dal_payload_chunks(host, &slots, 4096, 131072, &payload);
+        let pointer = KernelDalPayloadPointer {
+            kind,
+            chunks,
+            payload_len: payload.len() as u64,
+            payload_hash: hash(&payload),
+        };
+        push_message(host, level, &KernelInboxMessage::DalPointer(pointer));
+    }
+
+    /// A batch arrives through the DAL only under the batch kind, and only
+    /// that kind may exceed the single-transaction payload limit.
+    #[test]
+    fn a_dal_batch_needs_the_batch_kind() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        // Five transfers: past the single-payload limit.
+        let members: Vec<KernelInboxMessage> = (0..5u8)
+            .map(|i| batch_transfer_member(root, sample_felt(0xF0 + i), 0x10 * (i + 1)))
+            .collect();
+        let batch = KernelInboxMessage::Batch(sample_batch(members));
+        assert!(
+            tzel_core::kernel_wire::encode_kernel_inbox_message(&batch).unwrap().len()
+                > MAX_DAL_PAYLOAD_BYTES
+        );
+
+        push_dal_pointer(&mut host, 16, KernelDalPayloadKind::Transfer, &batch);
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => assert!(message.contains("too large"), "{message}"),
+            other => panic!("a large payload under a transfer kind must fail, got {other:?}"),
+        }
+
+        let single = batch_transfer_member(root, sample_felt(0xF9), 0x90);
+        let mut small = sample_batch(vec![single.clone()]);
+        small.root = b"kernel-test-skip-verify".to_vec();
+        push_dal_pointer(&mut host, 16, KernelDalPayloadKind::Transfer, &KernelInboxMessage::Batch(small));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => assert!(message.contains("kind mismatch"), "{message}"),
+            other => panic!("a batch under a transfer kind must fail, got {other:?}"),
+        }
+        // A plain transfer under the batch kind is refused too, so a pointer's
+        // kind always names what the kernel applies.
+        push_dal_pointer(&mut host, 16, KernelDalPayloadKind::Batch, &single);
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => assert!(message.contains("kind mismatch"), "{message}"),
+            other => panic!("a transfer under the batch kind must fail, got {other:?}"),
+        }
+        assert!(read_ledger(&host).unwrap().tree.leaves.is_empty());
+
+        push_dal_pointer(&mut host, 16, KernelDalPayloadKind::Batch, &batch);
+        run_with_host(&mut host);
+        let result = read_last_result(&host).unwrap();
+        #[cfg(feature = "aggregation")]
+        {
+            assert_eq!(batch_member_errors(&result), vec![None; 5], "{}", host.debug);
+            assert_eq!(read_ledger(&host).unwrap().tree.leaves.len(), 20);
+        }
+        // Without aggregation, a large batch is refused before it is revealed.
+        #[cfg(not(feature = "aggregation"))]
+        match result {
+            KernelResult::Error { message } => assert!(message.contains("too large"), "{message}"),
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]

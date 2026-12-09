@@ -1129,6 +1129,7 @@ fn form_batches(config: &OperatorConfig) -> Result<usize, String> {
     let Some(policy) = config.aggregation.as_ref() else {
         return Ok(0);
     };
+    settle_batched_members(config)?;
     let mut groups: std::collections::BTreeMap<String, Vec<StoredSubmission>> =
         std::collections::BTreeMap::new();
     for path in submission_paths(&config.state_dir)? {
@@ -1172,15 +1173,13 @@ fn form_batches(config: &OperatorConfig) -> Result<usize, String> {
             }
             match build_batch(config, policy, &take) {
                 Ok(batch) => {
+                    // The batch is written first and lists its members, so
+                    // a crash before every member is marked is repaired by
+                    // `settle_batched_members` on the next tick, instead of
+                    // the unmarked members being batched a second time.
                     persist_submission(config, &batch)?;
-                    for mut member in take {
-                        if let Some(BatchMeta::Member { batch_id, .. }) = &mut member.batch {
-                            *batch_id = Some(batch.submission.id.clone());
-                        }
-                        // The batch carries the member's statement and notes.
-                        member.payload = None;
-                        member.submission.detail = Some(format!("in batch {}", batch.submission.id));
-                        persist_submission(config, &member)?;
+                    for member in take {
+                        mark_batched(config, member, &batch.submission.id)?;
                     }
                     formed += 1;
                 }
@@ -1194,6 +1193,80 @@ fn form_batches(config: &OperatorConfig) -> Result<usize, String> {
         }
     }
     Ok(formed)
+}
+
+/// Mark a queued member as carried by `batch_id`. Its payload is kept until
+/// the batch is submitted, so it can still be published alone if the batch
+/// fails.
+fn mark_batched(config: &OperatorConfig, mut member: StoredSubmission, batch_id: &str) -> Result<(), String> {
+    if let Some(BatchMeta::Member { batch_id: slot, .. }) = &mut member.batch {
+        *slot = Some(batch_id.to_string());
+    }
+    member.submission.detail = Some(format!("in batch {}", batch_id));
+    persist_submission(config, &member)
+}
+
+/// Bring batched members in line with their batches:
+/// - a queued member that a batch already lists (a crash between writing the
+///   batch and its members) is marked as that batch's;
+/// - a member whose batch failed is published alone, from its kept payload;
+/// - a member whose batch is gone is queued again;
+/// - a member whose batch reached L1 drops its payload: the batch carries it.
+fn settle_batched_members(config: &OperatorConfig) -> Result<(), String> {
+    let mut members = Vec::new();
+    let mut listed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for path in submission_paths(&config.state_dir)? {
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(stored) = load_stored_submission(&config.state_dir, id) else {
+            continue;
+        };
+        match &stored.batch {
+            Some(BatchMeta::Batch { members: ids }) => {
+                for member in ids {
+                    listed.insert(member.clone(), stored.submission.id.clone());
+                }
+            }
+            Some(BatchMeta::Member { .. })
+                if stored.submission.status == RollupSubmissionStatus::PendingBatch =>
+            {
+                members.push(stored)
+            }
+            _ => {}
+        }
+    }
+    for mut member in members {
+        let Some(BatchMeta::Member { batch_id, .. }) = &mut member.batch else {
+            continue;
+        };
+        let Some(id) = batch_id.clone() else {
+            if let Some(batch) = listed.get(&member.submission.id) {
+                let batch = batch.clone();
+                mark_batched(config, member, &batch)?;
+            }
+            continue;
+        };
+        match load_stored_submission(&config.state_dir, &id) {
+            Ok(batch) => match batch.submission.status {
+                RollupSubmissionStatus::Failed if member.payload.is_some() => {
+                    publish_alone(config, member, &format!("batch {} failed", id))?;
+                }
+                RollupSubmissionStatus::SubmittedToL1 if member.payload.is_some() => {
+                    member.payload = None;
+                    persist_submission(config, &member)?;
+                }
+                _ => {}
+            },
+            Err(err) if err.contains("No such file") && member.payload.is_some() => {
+                *batch_id = None;
+                member.submission.detail = Some(format!("batch {} is gone; queued again", id));
+                persist_submission(config, &member)?;
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Hand a queued transaction to the single-proof DAL path; the reconciler
@@ -2982,7 +3055,8 @@ mod tests {
             panic!("member must name its batch: {:?}", member.batch);
         };
         let batch_id = batch_id.clone();
-        assert!(member.payload.is_none());
+        // Kept until the batch reaches L1, for the fallback if it fails.
+        assert!(member.payload.is_some());
         let batch = load_stored_submission(&config.state_dir, &batch_id).unwrap();
         assert_eq!(batch.submission.kind, RollupSubmissionKind::Batch);
         assert_eq!(batch.submission.status, RollupSubmissionStatus::PendingDal);
@@ -3014,6 +3088,169 @@ mod tests {
             dal_pointer_from_submission(&batch.submission).unwrap().kind,
             KernelDalPayloadKind::Batch
         );
+    }
+
+    /// A batch submission that lists `members`, at `status`, as if formed by
+    /// the operator; no proving.
+    fn fake_batch(config: &OperatorConfig, members: &[String], status: RollupSubmissionStatus) -> String {
+        let id = next_submission_id(config);
+        let stored = StoredSubmission {
+            submission: RollupSubmission {
+                id: id.clone(),
+                kind: RollupSubmissionKind::Batch,
+                rollup_address: BATCH_ROLLUP.into(),
+                status,
+                transport: RollupSubmissionTransport::Dal,
+                operation_hash: None,
+                dal_chunks: vec![],
+                commitment: None,
+                published_level: None,
+                slot_index: None,
+                payload_hash: None,
+                payload_len: 0,
+                detail: None,
+            },
+            payload: Some(vec![0]),
+            chunk_meta: vec![],
+            batch: Some(BatchMeta::Batch {
+                members: members.to_vec(),
+            }),
+        };
+        persist_submission(config, &stored).unwrap();
+        id
+    }
+
+    fn batch_of(config: &OperatorConfig, id: &str) -> Option<String> {
+        match load_stored_submission(&config.state_dir, id).unwrap().batch {
+            Some(BatchMeta::Member { batch_id, .. }) => batch_id,
+            other => panic!("not a member: {other:?}"),
+        }
+    }
+
+    fn set_batch_of(config: &OperatorConfig, id: &str, batch: Option<&str>) {
+        let mut stored = load_stored_submission(&config.state_dir, id).unwrap();
+        if let Some(BatchMeta::Member { batch_id, .. }) = &mut stored.batch {
+            *batch_id = batch.map(str::to_string);
+        }
+        persist_submission(config, &stored).unwrap();
+    }
+
+    /// A crash after the batch is written but before its members are marked:
+    /// the next tick marks them as the batch's, and does not batch them again.
+    #[test]
+    fn members_left_unmarked_by_a_crash_join_their_batch() {
+        let config = aggregating_config(2, Duration::ZERO);
+        let message = fixture_transfer_message();
+        let a = queue_member(&config, &message, 0);
+        let b = queue_member(&config, &message, 0);
+        let batch = fake_batch(&config, &[a.clone(), b.clone()], RollupSubmissionStatus::PendingDal);
+        set_batch_of(&config, &a, Some(&batch)); // only the first was marked
+
+        assert_eq!(form_batches(&config).unwrap(), 0);
+        for id in [&a, &b] {
+            assert_eq!(batch_of(&config, id).as_deref(), Some(batch.as_str()));
+            let stored = load_stored_submission(&config.state_dir, id).unwrap();
+            assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
+            assert!(stored.payload.is_some());
+        }
+        let batches = submission_paths(&config.state_dir)
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.file_stem()?.to_str().map(str::to_string))
+            .filter(|id| {
+                load_stored_submission(&config.state_dir, id).unwrap().submission.kind
+                    == RollupSubmissionKind::Batch
+            })
+            .count();
+        assert_eq!(batches, 1);
+    }
+
+    /// The members of a batch that failed are published alone, from the
+    /// payloads they kept.
+    #[test]
+    fn members_of_a_failed_batch_are_published_alone() {
+        let config = aggregating_config(8, Duration::from_secs(3600));
+        let message = fixture_transfer_message();
+        let a = queue_member(&config, &message, 0);
+        let b = queue_member(&config, &message, 0);
+        let batch = fake_batch(&config, &[a.clone(), b.clone()], RollupSubmissionStatus::Failed);
+        set_batch_of(&config, &a, Some(&batch));
+        set_batch_of(&config, &b, Some(&batch));
+
+        assert_eq!(form_batches(&config).unwrap(), 0);
+        for id in [&a, &b] {
+            let stored = load_stored_submission(&config.state_dir, id).unwrap();
+            assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingDal);
+            assert!(stored.batch.is_none());
+            assert_eq!(
+                stored.payload.as_deref(),
+                Some(encode_kernel_inbox_message(&message).unwrap().as_slice())
+            );
+            assert!(stored.submission.detail.unwrap().contains("failed"));
+        }
+    }
+
+    /// A member drops its payload once its batch is on L1, and a member whose
+    /// batch file is gone is queued again.
+    #[test]
+    fn batched_members_follow_their_batch() {
+        let config = aggregating_config(8, Duration::from_secs(3600));
+        let message = fixture_transfer_message();
+        let landed = queue_member(&config, &message, now_ms());
+        let orphan = queue_member(&config, &message, now_ms());
+        let batch = fake_batch(&config, &[landed.clone()], RollupSubmissionStatus::SubmittedToL1);
+        set_batch_of(&config, &landed, Some(&batch));
+        set_batch_of(&config, &orphan, Some("sub-gone"));
+
+        assert_eq!(form_batches(&config).unwrap(), 0);
+        let stored = load_stored_submission(&config.state_dir, &landed).unwrap();
+        assert!(stored.payload.is_none());
+        assert_eq!(batch_of(&config, &landed).as_deref(), Some(batch.as_str()));
+        let view = member_view(&config.state_dir, stored);
+        assert_eq!(view.status, RollupSubmissionStatus::SubmittedToL1);
+
+        assert_eq!(batch_of(&config, &orphan), None);
+        let stored = load_stored_submission(&config.state_dir, &orphan).unwrap();
+        assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
+        assert!(stored.payload.is_some());
+    }
+
+    /// Transactions of different groups (rollup, circuit, leaf shape) are
+    /// never batched together: each due group of one is published alone.
+    #[test]
+    fn different_groups_are_not_batched_together() {
+        let config = aggregating_config(2, Duration::ZERO);
+        let message = fixture_transfer_message();
+        let a = queue_member(&config, &message, 0);
+        let b = queue_member(&config, &message, 0);
+        let mut stored = load_stored_submission(&config.state_dir, &b).unwrap();
+        if let Some(BatchMeta::Member { key, .. }) = &mut stored.batch {
+            key.push_str("-other-shape");
+        }
+        persist_submission(&config, &stored).unwrap();
+
+        assert_eq!(form_batches(&config).unwrap(), 0);
+        for id in [&a, &b] {
+            let stored = load_stored_submission(&config.state_dir, id).unwrap();
+            assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingDal);
+            assert!(stored.batch.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_cannot_submit_a_batch() {
+        let state = app_state_with_config(config_with_client(Path::new("/bin/true")));
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, "Bearer test-token".parse().unwrap());
+        let req = SubmitRollupMessageReq {
+            kind: RollupSubmissionKind::Batch,
+            ..sample_submit_req()
+        };
+        let err = submit_rollup_message(State(state), headers, Json(req))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("formed by the operator"), "{}", err.1);
     }
 
     fn sample_submit_req() -> SubmitRollupMessageReq {

@@ -227,6 +227,92 @@ mod tests {
         (bytes, preimage)
     }
 
+    /// The checked-in fixture transfer's proof bytes and preimage.
+    fn fixture_transfer() -> (Vec<u8>, Vec<RawF>) {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            transfer: tzel_core::TransferReq,
+        }
+        let fixture: Fixture = serde_json::from_str(include_str!(
+            "../../tezos/rollup-kernel/testdata/verified_bridge_flow.json"
+        ))
+        .unwrap();
+        let tzel_core::Proof::Stark {
+            proof_bytes,
+            output_preimage,
+        } = fixture.transfer.proof
+        else {
+            panic!("fixture proof must be a STARK");
+        };
+        (proof_bytes, output_preimage)
+    }
+
+    fn fixture_shape() -> KernelBatchShape {
+        KernelBatchShape {
+            leaf_stub: leaf_stub_of_proof_bytes(&fixture_transfer().0).unwrap(),
+            arity_0: 2,
+            arity: 4,
+            tree_rate_log: 2,
+        }
+    }
+
+    #[test]
+    fn a_stub_is_small_and_announces_its_proofs_shape() {
+        let (bytes, _) = fixture_transfer();
+        let raw = decompress_leanvm_proof(&bytes).unwrap();
+        let stub = leaf_stub(&raw).unwrap();
+        assert_eq!(stub.len(), PROOF_HEADER + 8 + SCALAR_BYTES * (N_TABLES + 1));
+        assert!(stub.len() < 1024);
+        let proof = Proof::from_bytes(&raw).unwrap();
+        assert_eq!(leaf_shape_of_stub(&stub).unwrap(), LeafShape::of(&proof).unwrap());
+    }
+
+    /// Shapes a submitter controls are refused before a tree is built:
+    /// arities out of range, a rate leanVM does not have, and a stub that is
+    /// cut short, has trailing bytes, or is not a proof.
+    #[test]
+    fn out_of_range_batch_shapes_are_refused() {
+        let good = fixture_shape();
+        assert!(tree_shape(&good).is_ok());
+        for (arity_0, arity) in [(0, 4), (MAX_BATCH_ARITY + 1, 4), (2, 0), (2, 1), (2, MAX_BATCH_ARITY + 1)] {
+            let shape = KernelBatchShape { arity_0, arity, ..good.clone() };
+            assert!(tree_shape(&shape).is_err(), "arities {arity_0}, {arity}");
+        }
+        for rate in [0u8, 64, 255] {
+            let shape = KernelBatchShape { tree_rate_log: rate, ..good.clone() };
+            assert!(tree_shape(&shape).is_err(), "rate 2^-{rate}");
+        }
+        let stubs: Vec<Vec<u8>> = vec![
+            vec![],
+            good.leaf_stub[..good.leaf_stub.len() - 1].to_vec(),
+            good.leaf_stub[..PROOF_HEADER + 8].to_vec(),
+            [good.leaf_stub.as_slice(), &[0]].concat(),
+            vec![0; good.leaf_stub.len()],
+        ];
+        for (i, leaf_stub) in stubs.into_iter().enumerate() {
+            let shape = KernelBatchShape { leaf_stub, ..good.clone() };
+            assert!(tree_shape(&shape).is_err(), "stub {i}");
+        }
+    }
+
+    /// Padding and member counts are checked before any tree is built or
+    /// root decoded.
+    #[test]
+    fn batch_sizes_are_checked_before_verifying() {
+        let (_, preimage) = fixture_transfer();
+        let shape = fixture_shape();
+        let err = verify_batch(&shape, b"root", &[], 0).unwrap_err();
+        assert!(err.to_string().contains("empty batch"), "{err}");
+        let err = verify_batch(&shape, b"root", &[&preimage], MAX_BATCH_LEAVES as u32).unwrap_err();
+        assert!(err.to_string().contains("leaves"), "{err}");
+        let err = verify_batch(&shape, b"root", &[&preimage], u32::MAX).unwrap_err();
+        assert!(err.to_string().contains("leaves"), "{err}");
+        // A preimage that is not a whole statement is refused.
+        let err = verify_batch(&shape, b"root", &[&preimage[..1]], 1).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(verify_batch(&shape, b"not a root", &[&preimage], 1).is_err());
+    }
+
     #[test]
     fn tree_sizes() {
         assert_eq!(tree_leaves_for(1, 2, 4), Some(2));

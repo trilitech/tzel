@@ -149,7 +149,10 @@ messages decode as before.
 - `members`: up to 64 shields, transfers or unshields, each a full message
   whose proof carries its output preimage and no proof bytes.
 
-A batch payload may be up to 12 MiB; single payloads stay at 512 KiB.
+A batch payload may be up to 12 MiB; single payloads stay at 512 KiB. A
+kernel built without aggregation keeps 512 KiB for batches too, so it never
+reveals a large payload only to refuse it. A batch member that is itself a
+batch is refused before its body is decoded, so decoding never recurses.
 
 **Kernel** (`tzel-rollup-kernel`, feature `aggregation`):
 1. Check each member's preimage names its circuit's program.
@@ -179,7 +182,13 @@ aggregation is not enabled".
 - **Publishing.** The batch is one submission of kind `batch`, published
   through the existing DAL chunking and pointer path.
 - **Fallbacks.** A due queue of one is published alone. If proving fails,
-  each member is published alone.
+  each member is published alone. Members keep their payloads until their
+  batch reaches L1: if the batch's publication fails, each member is
+  published alone.
+- **Crashes.** The batch is written before its members are marked, and it
+  lists them. On the next tick, a member that a batch lists but that is not
+  yet marked joins that batch instead of being batched again; a member whose
+  batch is missing is queued again.
 - **Status.** A member's `GET` reports its batch's status, chunks and
   operation hash. Clients can't submit a batch.
 
@@ -195,6 +204,23 @@ aggregation is not enabled".
   `cargo test --release`, plus
   `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true ... --features aggregation
   -- --ignored` for the kernel one.
+
+**Open points** (from the implementation review):
+- **The submitter picks the tree shape.** The kernel builds the tree of
+  whatever leaf stub, arities and rate a batch names, before checking its
+  root. With trees built per batch (next steps, 3), anyone can make the
+  kernel spend a tree build on a junk batch. The verifying keys should be
+  pinned: the kernel accepts only the shapes it holds keys for, one per
+  (circuit, input count).
+- **Fee step-up.** A batch counts as one private transaction, for any
+  number of members. That matches its verification cost, but the step-up
+  also limits state growth per level (notes, nullifiers), which grows with
+  the members. Charging per member, or per member above some count, is a
+  decision to make before enabling the feature.
+- **Proving blocks the reconciler.** Batches are proved inside the
+  reconcile loop, outside the submission lock, so new submissions are
+  accepted but DAL publication of others waits while a batch proves
+  (about 18 s for 32). Proving should move to its own task.
 
 TezosX has no such publisher: there the sequencer takes operations whose
 payloads users already put on the DAL. Aggregation there needs a publisher
