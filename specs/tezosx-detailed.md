@@ -64,7 +64,7 @@ Encoding rules:
 - `u8`, `u16`, `u32` and `u64` are RLP unsigned integers: big-endian, minimal,
   with zero as the empty string.
 - `felt` is a 32-byte RLP string holding the felt252 in **little-endian**
-  order (spec.md "Felt252 Representation"). It MUST be canonical: bits 251
+  order (spec.md "Felt Representation"). It MUST be canonical: bits 251
   and above are zero.
 - `bytes32` is a 32-byte RLP string.
 - A decoder MUST reject trailing data, a list of the wrong length, a
