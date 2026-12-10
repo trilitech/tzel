@@ -335,6 +335,11 @@ impl<H: Host> LedgerState for DurableLedgerState<'_, H> {
     }
 
     fn required_tx_fee(&self) -> Result<u64, String> {
+        // A batch is priced as a whole (`apply_batch`): each member pays at
+        // least the minimum.
+        if self.in_batch {
+            return Ok(tzel_core::MIN_TX_FEE);
+        }
         Ok(required_tx_fee_for_private_tx_count(
             self.current_private_tx_count_in_level()?,
         ))
@@ -877,7 +882,12 @@ pub fn read_required_tx_fee<H: Host>(host: &H) -> u64 {
 pub fn read_last_input<H: Host>(host: &H) -> Option<InputMessage> {
     let stats = read_stats(host);
     let len = usize::try_from(stats.last_input_len?).ok()?;
-    let payload = host.read_store(PATH_LAST_INPUT_PAYLOAD, len)?;
+    // An empty payload is stored as no value (an empty write deletes).
+    let payload = if len == 0 {
+        Vec::new()
+    } else {
+        host.read_store(PATH_LAST_INPUT_PAYLOAD, len)?
+    };
     Some(InputMessage {
         level: stats.last_input_level?,
         id: stats.last_input_id?,
@@ -994,7 +1004,11 @@ pub fn read_verifier_config<H: Host>(host: &H) -> Result<Option<KernelVerifierCo
 }
 
 pub fn read_last_result<H: Host>(host: &H) -> Option<KernelResult> {
-    let bytes = host.read_store(PATH_LAST_RESULT, MAX_INPUT_BYTES)?;
+    // A batch result can be far longer than an input.
+    let bytes = host.read_store(
+        PATH_LAST_RESULT,
+        tzel_core::kernel_wire::MAX_BATCH_RESULT_BYTES + 64,
+    )?;
     decode_kernel_result(&bytes).ok()
 }
 
@@ -1261,6 +1275,26 @@ fn apply_batch<H: Host>(
     ledger: &mut DurableLedgerState<'_, H>,
     batch: tzel_core::kernel_wire::KernelBatchReq,
 ) -> Result<KernelResult, String> {
+    // A batch costs one verification, so it is priced as one private
+    // transaction: its members' fees together must cover the fee required
+    // now, and each member must pay at least the minimum. Checked before the
+    // root, which is the expensive part.
+    let required = ledger.required_tx_fee()?;
+    let total = batch.members.iter().try_fold(0u64, |total, member| {
+        let fee = match member {
+            KernelInboxMessage::Shield(req) => req.fee,
+            KernelInboxMessage::Transfer(req) => req.fee,
+            KernelInboxMessage::Unshield(req) => req.fee,
+            _ => return Err("batch members must be shield, transfer or unshield".to_string()),
+        };
+        Ok(total.saturating_add(fee))
+    })?;
+    if total < required {
+        return Err(format!(
+            "batch fees {} below the fee required for one private transaction, {}",
+            total, required
+        ));
+    }
     validate_batch_proof(ledger.host, &batch)?;
     ledger.in_batch = true;
     let mut results = Vec::with_capacity(batch.members.len());
@@ -2201,9 +2235,62 @@ fn read_i32<H: Host>(host: &H, path: &[u8]) -> Option<i32> {
     Some(i32::from_le_bytes(bytes.try_into().ok()?))
 }
 
+/// The PVM's raw durable-storage calls, as the kernel uses them. Each moves
+/// at most `STORE_CHUNK_BYTES`; a write overwrites bytes at an offset without
+/// truncating; a read at or past the end of a value fails. A negative
+/// return is an error.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+trait RawStore {
+    fn read(&self, path: &[u8], offset: usize, dst: &mut [u8]) -> i32;
+    fn write(&mut self, path: &[u8], offset: usize, src: &[u8]) -> i32;
+    fn delete_value(&mut self, path: &[u8]) -> i32;
+}
+
+/// The most bytes one `store_read` or `store_write` call moves.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+const STORE_CHUNK_BYTES: usize = 2048;
+
+/// Read up to `max_bytes` of a value, in chunks. `None` if absent.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+fn chunked_read(raw: &impl RawStore, path: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut value = Vec::new();
+    loop {
+        let want = STORE_CHUNK_BYTES.min(max_bytes - value.len());
+        let mut buffer = vec![0u8; want];
+        let read = raw.read(path, value.len(), &mut buffer);
+        if read < 0 {
+            // Absent; or, past the first chunk, ended exactly at a chunk
+            // boundary.
+            return if value.is_empty() { None } else { Some(value) };
+        }
+        let len = usize::try_from(read).ok()?;
+        value.extend_from_slice(&buffer[..len]);
+        if len < want || value.len() == max_bytes || want == 0 {
+            return Some(value);
+        }
+    }
+}
+
+/// Replace a value: delete the old one (so a shorter or empty value keeps
+/// none of its bytes), then write in chunks. An empty value deletes the key.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+fn chunked_write(raw: &mut impl RawStore, path: &[u8], value: &[u8]) -> Result<(), ()> {
+    // Fails only when there is no value, which is fine.
+    raw.delete_value(path);
+    for (index, chunk) in value.chunks(STORE_CHUNK_BYTES).enumerate() {
+        if raw.write(path, index * STORE_CHUNK_BYTES, chunk) < 0 {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_arch = "wasm32")]
 mod wasm_host {
-    use super::{run_with_host, DalParameters, Host, InputMessage, MAX_INPUT_BYTES};
+    use super::{
+        chunked_read, chunked_write, run_with_host, DalParameters, Host, InputMessage, RawStore,
+        MAX_INPUT_BYTES,
+    };
 
     #[repr(C)]
     struct ReadInputMessageInfo {
@@ -2244,8 +2331,22 @@ mod wasm_host {
         ) -> i32;
     }
 
-    /// The most bytes one `store_read` or `store_write` call moves.
-    const STORE_CHUNK_BYTES: usize = 2048;
+    /// The PVM's durable-storage host functions.
+    struct Pvm;
+
+    impl RawStore for Pvm {
+        fn read(&self, path: &[u8], offset: usize, dst: &mut [u8]) -> i32 {
+            unsafe { store_read(path.as_ptr(), path.len(), offset, dst.as_mut_ptr(), dst.len()) }
+        }
+
+        fn write(&mut self, path: &[u8], offset: usize, src: &[u8]) -> i32 {
+            unsafe { store_write(path.as_ptr(), path.len(), offset, src.as_ptr(), src.len()) }
+        }
+
+        fn delete_value(&mut self, path: &[u8]) -> i32 {
+            unsafe { store_delete_value(path.as_ptr(), path.len()) }
+        }
+    }
 
     pub struct WasmHost;
 
@@ -2268,57 +2369,13 @@ mod wasm_host {
             })
         }
 
-        /// Read up to `max_bytes` of a value. The host returns at most
-        /// `STORE_CHUNK_BYTES` per call, so longer values are read in chunks.
         fn read_store(&self, path: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-            let mut value = Vec::new();
-            loop {
-                let want = STORE_CHUNK_BYTES.min(max_bytes - value.len());
-                let mut buffer = vec![0u8; want];
-                let read = unsafe {
-                    store_read(
-                        path.as_ptr(),
-                        path.len(),
-                        value.len(),
-                        buffer.as_mut_ptr(),
-                        buffer.len(),
-                    )
-                };
-                if read < 0 {
-                    // Absent; or, past the first chunk, ended exactly at a
-                    // chunk boundary.
-                    return if value.is_empty() { None } else { Some(value) };
-                }
-                let len = usize::try_from(read).ok()?;
-                value.extend_from_slice(&buffer[..len]);
-                if len < want || value.len() == max_bytes || want == 0 {
-                    return Some(value);
-                }
-            }
+            chunked_read(&Pvm, path, max_bytes)
         }
 
-        /// Replace a value. The host's `store_write` overwrites bytes at an
-        /// offset without truncating, and takes at most `STORE_CHUNK_BYTES`
-        /// per call: delete the old value first, so a shorter or empty
-        /// value does not keep the old one's bytes, then write in chunks.
-        /// An empty value deletes the key.
         fn write_store(&mut self, path: &[u8], value: &[u8]) {
-            // Fails only when there is no value, which is fine.
-            unsafe { store_delete_value(path.as_ptr(), path.len()) };
-            for (index, chunk) in value.chunks(STORE_CHUNK_BYTES).enumerate() {
-                let rc = unsafe {
-                    store_write(
-                        path.as_ptr(),
-                        path.len(),
-                        index * STORE_CHUNK_BYTES,
-                        chunk.as_ptr(),
-                        chunk.len(),
-                    )
-                };
-                if rc < 0 {
-                    self.write_debug("tzel-rollup-kernel: store_write failed\n");
-                    return;
-                }
+            if chunked_write(&mut Pvm, path, value).is_err() {
+                self.write_debug("tzel-rollup-kernel: store_write failed\n");
             }
         }
 
@@ -3154,6 +3211,80 @@ mod tests {
         assert_eq!(read_private_tx_count_in_current_level(&host), 0);
     }
 
+    /// A batch may mix circuits: a shield and a transfer apply together,
+    /// the shield draining its pool (deleted, not left at its old balance).
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn a_batch_mixes_shields_and_transfers() {
+        let mut host = MockHost::default();
+        install_test_bridge(&mut host);
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+
+        let address = sample_payment_address();
+        let (v, producer_fee) = (50u64, 1u64);
+        let client_rseed = sample_felt(0x61);
+        let client_enc = sample_encrypted_note(&address, v, client_rseed, b"batch shield");
+        let client_cm = sample_commitment(&address, v, client_rseed);
+        let producer_rseed = sample_felt(0x62);
+        let producer_enc = sample_encrypted_note(&address, producer_fee, producer_rseed, b"dal");
+        let producer_cm = sample_commitment(&address, producer_fee, producer_rseed);
+        let pubkey_hash = tzel_core::deposit_pubkey_hash(
+            &default_auth_domain(),
+            &address.auth_root,
+            &address.auth_pub_seed,
+            &sample_felt(0x63),
+        );
+        {
+            let mut state = DurableLedgerState::new(&mut host).unwrap();
+            apply_deposit(
+                &mut state,
+                &ASSET_TEZ,
+                &deposit_recipient_string(&pubkey_hash),
+                v + producer_fee + MIN_TX_FEE,
+            )
+            .unwrap();
+        }
+        let shield = KernelInboxMessage::Shield(KernelShieldReq {
+            asset_id: ASSET_TEZ,
+            pubkey_hash,
+            fee: MIN_TX_FEE,
+            producer_fee,
+            v,
+            proof: KernelStarkProof {
+                proof_bytes: vec![],
+                output_preimage: vec![
+                    default_auth_domain(),
+                    pubkey_hash,
+                    tzel_core::u64_to_felt(v),
+                    tzel_core::u64_to_felt(MIN_TX_FEE),
+                    tzel_core::u64_to_felt(producer_fee),
+                    client_cm,
+                    producer_cm,
+                    memo_ct_hash(&client_enc),
+                    memo_ct_hash(&producer_enc),
+                    ASSET_TEZ,
+                ],
+            },
+            client_cm,
+            client_enc,
+            producer_cm,
+            producer_enc,
+        });
+        let transfer = batch_transfer_member(root, sample_felt(0x64), 0x40);
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(sample_batch(vec![shield, transfer])));
+        run_with_host(&mut host);
+
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert_eq!(errors, vec![None, None], "{}", host.debug);
+        let ledger = read_ledger(&host).unwrap();
+        assert_eq!(ledger.tree.leaves.len(), 6);
+        assert!(ledger.nullifiers.contains(&sample_felt(0x64)));
+        assert!(host.store.contains_key(&applied_shield_path(&client_cm)));
+        assert_eq!(host.read_store(&deposit_balance_path(&ASSET_TEZ, &pubkey_hash), 8), None);
+        assert_eq!(read_private_tx_count_in_current_level(&host), 1);
+    }
+
     #[cfg(not(feature = "aggregation"))]
     #[test]
     fn rejects_batches_without_the_aggregation_feature() {
@@ -3235,8 +3366,8 @@ mod tests {
     }
 
     /// Each batch steps the per-level fee counter once, and its members are
-    /// priced at the fee required when the batch starts: once the level's
-    /// base allowance is used, minimum-fee members fail.
+    /// priced as one private transaction: its members' fees together must
+    /// cover the fee required when it starts.
     #[cfg(feature = "aggregation")]
     #[test]
     fn batches_step_the_level_fee_once_each() {
@@ -3254,18 +3385,32 @@ mod tests {
             assert_eq!(errors, vec![None, None], "batch {i}: {}", host.debug);
             assert_eq!(read_private_tx_count_in_current_level(&host), i as u64 + 1);
         }
-        assert!(
-            tzel_core::required_tx_fee_for_private_tx_count(2) > MIN_TX_FEE,
-            "the test assumes the base allowance is two private transactions"
-        );
+        let required = tzel_core::required_tx_fee_for_private_tx_count(2);
+        assert_eq!(required, 2 * MIN_TX_FEE, "the test assumes a base allowance of two");
+
+        // One minimum-fee member does not cover one verification at the
+        // stepped-up fee: the batch is refused whole, before its root.
         let third = sample_batch(vec![batch_transfer_member(root, sample_felt(0xE3), 0x70)]);
         push_message(&mut host, 5, &KernelInboxMessage::Batch(third));
         run_with_host(&mut host);
-        let errors = batch_member_errors(&read_last_result(&host).unwrap());
-        let message = errors[0].as_ref().expect("an underpaying member must fail");
-        assert!(message.contains("fee"), "{message}");
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => assert!(message.contains("batch fees"), "{message}"),
+            other => panic!("an underpaying batch must be refused, got {other:?}"),
+        }
         assert_eq!(read_private_tx_count_in_current_level(&host), 2);
         assert!(!read_ledger(&host).unwrap().nullifiers.contains(&sample_felt(0xE3)));
+
+        // Two minimum-fee members together do: the batch applies, and its
+        // members are held only to the minimum.
+        let fourth = sample_batch(vec![
+            batch_transfer_member(root, sample_felt(0xE4), 0x80),
+            batch_transfer_member(root, sample_felt(0xE5), 0x90),
+        ]);
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(fourth));
+        run_with_host(&mut host);
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert_eq!(errors, vec![None, None], "{}", host.debug);
+        assert_eq!(read_private_tx_count_in_current_level(&host), 3);
     }
 
     /// Install `message` as a DAL payload and point at it with `kind`.
@@ -3346,6 +3491,126 @@ mod tests {
             KernelResult::Error { message } => assert!(message.contains("too large"), "{message}"),
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    /// A store with the PVM's durable-storage semantics: at most
+    /// `STORE_CHUNK_BYTES` per call, writes that never truncate, reads at or
+    /// past the end that fail.
+    #[derive(Default)]
+    struct FakePvmStore {
+        values: HashMap<Vec<u8>, Vec<u8>>,
+    }
+
+    impl RawStore for FakePvmStore {
+        fn read(&self, path: &[u8], offset: usize, dst: &mut [u8]) -> i32 {
+            let Some(value) = self.values.get(path) else {
+                return -1;
+            };
+            if offset >= value.len() && !(offset == 0 && value.is_empty()) {
+                return -1;
+            }
+            let n = dst.len().min(STORE_CHUNK_BYTES).min(value.len() - offset);
+            dst[..n].copy_from_slice(&value[offset..offset + n]);
+            n as i32
+        }
+
+        fn write(&mut self, path: &[u8], offset: usize, src: &[u8]) -> i32 {
+            if src.len() > STORE_CHUNK_BYTES {
+                return -1;
+            }
+            let value = self.values.entry(path.to_vec()).or_default();
+            if offset > value.len() {
+                return -1;
+            }
+            let end = offset + src.len();
+            if end > value.len() {
+                value.resize(end, 0);
+            }
+            value[offset..end].copy_from_slice(src);
+            0
+        }
+
+        fn delete_value(&mut self, path: &[u8]) -> i32 {
+            if self.values.remove(path).is_some() {
+                0
+            } else {
+                -1
+            }
+        }
+    }
+
+    /// On the PVM a plain write never shortens a value: what the chunked
+    /// writer exists to avoid.
+    #[test]
+    fn a_raw_pvm_write_does_not_truncate() {
+        let mut raw = FakePvmStore::default();
+        raw.write(b"/k", 0, &[1; 8]);
+        raw.write(b"/k", 0, &[]);
+        assert_eq!(chunked_read(&raw, b"/k", 64), Some(vec![1; 8]));
+        raw.write(b"/k", 0, &[2; 3]);
+        assert_eq!(chunked_read(&raw, b"/k", 64), Some([vec![2; 3], vec![1; 5]].concat()));
+    }
+
+    #[test]
+    fn chunked_writes_replace_values_of_any_length() {
+        let mut raw = FakePvmStore::default();
+        let long: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        chunked_write(&mut raw, b"/k", &long).unwrap();
+        assert_eq!(chunked_read(&raw, b"/k", 10_000), Some(long.clone()));
+        // A read stops at `max_bytes`.
+        assert_eq!(chunked_read(&raw, b"/k", 3000), Some(long[..3000].to_vec()));
+        // A shorter value keeps none of the longer one's bytes.
+        chunked_write(&mut raw, b"/k", &[7; 10]).unwrap();
+        assert_eq!(chunked_read(&raw, b"/k", 10_000), Some(vec![7; 10]));
+        // An empty value deletes the key.
+        chunked_write(&mut raw, b"/k", &[]).unwrap();
+        assert_eq!(chunked_read(&raw, b"/k", 10_000), None);
+        assert_eq!(chunked_read(&raw, b"/absent", 8), None);
+    }
+
+    /// A value ending exactly at a chunk boundary reads back whole.
+    #[test]
+    fn chunked_reads_handle_chunk_boundaries() {
+        let mut raw = FakePvmStore::default();
+        for len in [1, STORE_CHUNK_BYTES - 1, STORE_CHUNK_BYTES, STORE_CHUNK_BYTES + 1, 2 * STORE_CHUNK_BYTES] {
+            let value = vec![0x5a; len];
+            chunked_write(&mut raw, b"/k", &value).unwrap();
+            assert_eq!(chunked_read(&raw, b"/k", 4 * STORE_CHUNK_BYTES), Some(value), "len {len}");
+            assert_eq!(chunked_read(&raw, b"/k", len), Some(vec![0x5a; len]), "len {len}, exact max");
+        }
+    }
+
+    /// A long batch result (many long errors) is stored and read back whole.
+    #[test]
+    fn a_long_batch_result_reads_back_whole() {
+        let mut host = MockHost::default();
+        let results: Vec<KernelResult> = (0..64)
+            .map(|i| KernelResult::Error {
+                message: format!("{i}: {}", "x".repeat(MAX_RESULT_ERROR_MESSAGE_BYTES - 8)),
+            })
+            .collect();
+        let encoded = encode_kernel_result(&KernelResult::Batch(results)).unwrap();
+        assert!(encoded.len() > MAX_INPUT_BYTES);
+        host.write_store(PATH_LAST_RESULT, &encoded);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Batch(results) => assert_eq!(results.len(), 64),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// An empty input payload is stored as no value, and reads back empty.
+    #[test]
+    fn an_empty_last_input_reads_back_empty() {
+        let mut host = MockHost::default();
+        host.inputs.push_back(InputMessage {
+            level: 3,
+            id: 0,
+            payload: vec![],
+        });
+        run_with_host(&mut host);
+        let input = read_last_input(&host).expect("the last input is recorded");
+        assert!(input.payload.is_empty());
+        assert_eq!(input.level, 3);
     }
 
     /// The durable keys the operator reads are the ones the kernel writes,

@@ -71,7 +71,8 @@ pub const MAX_BATCH_MEMBERS: usize = 64;
 /// Largest batch root proof.
 const MAX_BATCH_ROOT_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_LEAF_STUB_BYTES: usize = 4096;
-const MAX_BATCH_RESULT_BYTES: usize = 512 * 1024;
+/// Largest encoded batch result (its members' results).
+pub const MAX_BATCH_RESULT_BYTES: usize = 512 * 1024;
 const MAX_UNSHIELD_PAYLOAD_BYTES: usize =
     (5 * 32) + MAX_ENCODED_PROOF_WIRE_BYTES + (3 * MAX_ENCODED_NOTE_WIRE_BYTES) + 65536;
 

@@ -178,9 +178,9 @@ impl AggregationPolicy {
             max_batch,
             max_wait,
             rollup_node_endpoint: None,
-            arity_0: 2,
-            arity: 4,
-            tree_rate_log: 2,
+            arity_0: tzel_verifier::aggregate::BATCH_ARITY_0,
+            arity: tzel_verifier::aggregate::BATCH_ARITY,
+            tree_rate_log: tzel_verifier::aggregate::BATCH_TREE_RATE_LOG,
         })
     }
 }
@@ -1095,10 +1095,19 @@ fn process_submission(
     if submission_kind_requires_dal_fee_policy(req.kind) {
         enforce_dal_fee_policy(config, &message)?;
     }
-    if config.aggregation.is_some() && submission_kind_requires_dal_fee_policy(req.kind) {
+    let batchable = if config.aggregation.is_some()
+        && submission_kind_requires_dal_fee_policy(req.kind)
+    {
         // A queued proof is checked now: an invalid leaf would make the
         // whole batch unprovable.
         let (key, leaf_stub) = batch_key(&req.rollup_address, &message)?;
+        // A valid proof of a shape the kernel does not aggregate goes the
+        // single-proof way.
+        tzel_verifier::aggregate::is_canonical_leaf_stub(&leaf_stub).then_some((key, leaf_stub))
+    } else {
+        None
+    };
+    if let Some((key, leaf_stub)) = batchable {
         stored.submission.status = RollupSubmissionStatus::PendingBatch;
         stored.submission.detail = Some("Queued for aggregation".into());
         stored.batch = Some(BatchMeta::Member {
@@ -1477,8 +1486,13 @@ fn build_batch(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let started = Instant::now();
-    let (root, padding) =
-        tzel_verifier::aggregate::aggregate(&shape, &leaves).map_err(|e| e.to_string())?;
+    // A panic while proving fails this batch (its members are then published
+    // alone) instead of leaving the group queued forever.
+    let (root, padding) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tzel_verifier::aggregate::aggregate(&shape, &leaves)
+    }))
+    .map_err(|_| "aggregation panicked".to_string())?
+    .map_err(|e| e.to_string())?;
     let prove_secs = started.elapsed().as_secs_f64();
     let members_wire = messages
         .into_iter()

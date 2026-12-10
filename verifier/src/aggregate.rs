@@ -26,9 +26,6 @@ use tzel_core::F as RawF;
 
 use crate::bundle::{decompress_leanvm_proof, leanvm_program};
 
-/// Largest `arity_0` and `arity` a batch may declare: they size the node
-/// circuits a verifier builds.
-pub const MAX_BATCH_ARITY: u8 = 8;
 
 /// Most leaves a batch's tree may have, padding included.
 pub const MAX_BATCH_LEAVES: usize = 128;
@@ -100,12 +97,7 @@ fn leaf_shape_of_stub(stub: &[u8]) -> Result<LeafShape> {
 }
 
 fn tree_shape(shape: &KernelBatchShape) -> Result<TreeShape> {
-    if shape.arity_0 == 0 || shape.arity_0 > MAX_BATCH_ARITY {
-        return Err(anyhow!("batch arity_0 {} out of range", shape.arity_0));
-    }
-    if shape.arity < 2 || shape.arity > MAX_BATCH_ARITY {
-        return Err(anyhow!("batch arity {} out of range", shape.arity));
-    }
+    check_batch_shape(shape)?;
     Ok(TreeShape {
         leaf: leaf_shape_of_stub(&shape.leaf_stub)?,
         arity_0: shape.arity_0 as usize,
@@ -113,6 +105,52 @@ fn tree_shape(shape: &KernelBatchShape) -> Result<TreeShape> {
         rate: Rate::new(shape.tree_rate_log).map_err(|e| anyhow!("tree rate: {e}"))?,
         claims: None,
     })
+}
+
+/// The tree every batch uses: 2-to-1, then 4-to-1, at rate 2^-2, the
+/// benchmarked tree (`specs/aggregation.md`).
+pub const BATCH_ARITY_0: u8 = 2;
+pub const BATCH_ARITY: u8 = 4;
+pub const BATCH_TREE_RATE_LOG: u8 = 2;
+
+/// The leaf shapes a batch may have: the stubs of zero-knowledge TzEL proofs
+/// at rate `MIN`, for every circuit and input count (heights rounded to
+/// powers of two make several share one). A verifier builds a tree only for
+/// these, so a batch cannot make it build a tree of the submitter's choosing.
+/// A proof of another shape is published alone. Regenerate with
+/// `print_canonical_leaf_stubs` when the guest or leanVM changes.
+const CANONICAL_LEAF_STUBS: [&str; 6] = [
+    "4c564d5a010020010000000000000e00000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000d0000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000090000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000",
+    "4c564d5a010020010000000000000e00000000000000000000000000000000000000000000000b00000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000d0000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000090000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000",
+    "4c564d5a010020010000000000000f00000000000000000000000000000000000000000000000b00000000000000000000000000000000000000000000000900000000000000000000000000000000000000000000000d00000000000000000000000000000000000000000000000d00000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000",
+    "4c564d5a010020010000000000000f00000000000000000000000000000000000000000000000b00000000000000000000000000000000000000000000000900000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000b0000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000",
+    "4c564d5a010020010000000000001000000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000900000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000b0000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000",
+    "4c564d5a010020010000000000001000000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000f00000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000b0000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000",
+];
+
+/// Whether `stub` is one of the canonical leaf shapes.
+pub fn is_canonical_leaf_stub(stub: &[u8]) -> bool {
+    let stub = hex::encode(stub);
+    CANONICAL_LEAF_STUBS.contains(&stub.as_str())
+}
+
+/// A batch's tree must be the pinned one, over a canonical leaf shape.
+/// Checked before any tree is built.
+pub fn check_batch_shape(shape: &KernelBatchShape) -> Result<()> {
+    if (shape.arity_0, shape.arity, shape.tree_rate_log)
+        != (BATCH_ARITY_0, BATCH_ARITY, BATCH_TREE_RATE_LOG)
+    {
+        return Err(anyhow!(
+            "batch tree {}-to-1, {}-to-1 at rate 2^-{} is not the pinned tree",
+            shape.arity_0,
+            shape.arity,
+            shape.tree_rate_log
+        ));
+    }
+    if !is_canonical_leaf_stub(&shape.leaf_stub) {
+        return Err(anyhow!("batch leaf shape is not a canonical TzEL proof shape"));
+    }
+    Ok(())
 }
 
 /// The number of leaves of the smallest tree of these arities holding `n`.
@@ -132,9 +170,13 @@ pub fn tree_leaves_for(n: usize, arity_0: usize, arity: usize) -> Option<usize> 
 fn tree_for(shape: &KernelBatchShape) -> Result<Arc<Tree<'static>>> {
     static TREES: OnceLock<Mutex<HashMap<KernelBatchShape, Arc<Tree<'static>>>>> = OnceLock::new();
     let trees = TREES.get_or_init(|| Mutex::new(HashMap::new()));
+    // Only canonical shapes reach here (`tree_shape`), so the cache holds at
+    // most one tree per canonical leaf shape. A panic elsewhere while the
+    // lock was held leaves the map intact, so a poisoned lock is reused.
+    check_batch_shape(shape)?;
     if let Some(tree) = trees
         .lock()
-        .map_err(|_| anyhow!("tree cache poisoned"))?
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(shape)
     {
         return Ok(tree.clone());
@@ -144,7 +186,7 @@ fn tree_for(shape: &KernelBatchShape) -> Result<Arc<Tree<'static>>> {
     );
     trees
         .lock()
-        .map_err(|_| anyhow!("tree cache poisoned"))?
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(shape.clone(), tree.clone());
     Ok(tree)
 }
@@ -168,6 +210,7 @@ fn padded_outputs(preimages: &[&[RawF]], padding: u32) -> Result<Vec<Output>> {
 /// a root proof, padding to the tree's size. Returns the root's bytes and the
 /// padding.
 pub fn aggregate(shape: &KernelBatchShape, leaves: &[(&[u8], &[RawF])]) -> Result<(Vec<u8>, u32)> {
+    check_batch_shape(shape)?;
     let n = leaves.len();
     let size = tree_leaves_for(n, shape.arity_0 as usize, shape.arity as usize)
         .filter(|&s| s <= MAX_BATCH_LEAVES)
@@ -197,6 +240,7 @@ pub fn verify_batch(
     preimages: &[&[RawF]],
     padding: u32,
 ) -> Result<()> {
+    check_batch_shape(shape)?;
     let outputs = padded_outputs(preimages, padding)?;
     let root = TreeProof::from_bytes(root).map_err(|e| anyhow!("deserialize root: {e}"))?;
     let tree = tree_for(shape)?;
@@ -267,32 +311,52 @@ mod tests {
         assert_eq!(leaf_shape_of_stub(&stub).unwrap(), LeafShape::of(&proof).unwrap());
     }
 
-    /// Shapes a submitter controls are refused before a tree is built:
-    /// arities out of range, a rate leanVM does not have, and a stub that is
-    /// cut short, has trailing bytes, or is not a proof.
+    /// Shapes a submitter controls are refused before a tree is built: any
+    /// tree but the pinned one, and any leaf stub that is not canonical
+    /// (cut short, extended, altered, or not a proof).
     #[test]
-    fn out_of_range_batch_shapes_are_refused() {
+    fn only_the_pinned_tree_over_canonical_leaves_is_accepted() {
         let good = fixture_shape();
+        assert!(check_batch_shape(&good).is_ok());
         assert!(tree_shape(&good).is_ok());
-        for (arity_0, arity) in [(0, 4), (MAX_BATCH_ARITY + 1, 4), (2, 0), (2, 1), (2, MAX_BATCH_ARITY + 1)] {
+        for (arity_0, arity) in [(0, 4), (1, 4), (9, 4), (2, 0), (2, 1), (2, 2), (2, 9), (4, 4), (8, 8)] {
             let shape = KernelBatchShape { arity_0, arity, ..good.clone() };
+            assert!(check_batch_shape(&shape).is_err(), "arities {arity_0}, {arity}");
             assert!(tree_shape(&shape).is_err(), "arities {arity_0}, {arity}");
         }
-        for rate in [0u8, 64, 255] {
+        for rate in [0u8, 1, 3, 64, 255] {
             let shape = KernelBatchShape { tree_rate_log: rate, ..good.clone() };
-            assert!(tree_shape(&shape).is_err(), "rate 2^-{rate}");
+            assert!(check_batch_shape(&shape).is_err(), "rate 2^-{rate}");
         }
+        let mut flipped = good.leaf_stub.clone();
+        *flipped.last_mut().unwrap() ^= 1;
         let stubs: Vec<Vec<u8>> = vec![
             vec![],
             good.leaf_stub[..good.leaf_stub.len() - 1].to_vec(),
             good.leaf_stub[..PROOF_HEADER + 8].to_vec(),
             [good.leaf_stub.as_slice(), &[0]].concat(),
             vec![0; good.leaf_stub.len()],
+            flipped,
         ];
         for (i, leaf_stub) in stubs.into_iter().enumerate() {
             let shape = KernelBatchShape { leaf_stub, ..good.clone() };
+            assert!(check_batch_shape(&shape).is_err(), "stub {i}");
             assert!(tree_shape(&shape).is_err(), "stub {i}");
         }
+    }
+
+    /// The canonical stubs are distinct zero-knowledge leaf shapes, and the
+    /// checked-in fixture's proof has one of them.
+    #[test]
+    fn canonical_stubs_are_distinct_zero_knowledge_shapes() {
+        let mut shapes = Vec::new();
+        for stub in CANONICAL_LEAF_STUBS {
+            let shape = leaf_shape_of_stub(&hex::decode(stub).unwrap()).unwrap();
+            assert!(shape.is_zero_knowledge());
+            assert!(!shapes.contains(&shape), "duplicate canonical shape");
+            shapes.push(shape);
+        }
+        assert!(is_canonical_leaf_stub(&fixture_shape().leaf_stub));
     }
 
     /// Padding and member counts are checked before any tree is built or
@@ -311,6 +375,40 @@ mod tests {
         let err = verify_batch(&shape, b"root", &[&preimage[..1]], 1).unwrap_err();
         assert!(!err.to_string().is_empty());
         assert!(verify_batch(&shape, b"not a root", &[&preimage], 1).is_err());
+    }
+
+    /// The leaf stub of a fresh zero-knowledge proof of `run`.
+    fn stub_of_run(run: &tzel_host::Run) -> Vec<u8> {
+        let program = leanvm::Program::from_elf(tzel_host::ELF).expect("valid tzel.elf");
+        let proven = leanvm::Prover::new(Rate::MIN)
+            .zero_knowledge(leanvm::Randomness::Os)
+            .prove(&program, &run.advice)
+            .expect("proves");
+        leaf_stub(&proven.proof.to_bytes()).unwrap()
+    }
+
+    /// Prints the canonical leaf stubs: `cargo test --release -p tzel-verifier
+    /// print_canonical_leaf_stubs -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "proves 21 transactions; run by hand to regenerate CANONICAL_LEAF_STUBS"]
+    fn print_canonical_leaf_stubs() {
+        let tez: [u64; 4] = [0; 4];
+        let fa2: [u64; 4] = [9, 0, 0, 0];
+        let print = |label: String, stub: Vec<u8>| println!("STUB {label}: {}", hex::encode(stub));
+        for (label, asset) in [("tez", tez), ("fa2", fa2)] {
+            let (_, run) = tzel_host::build_exact_shield(asset);
+            print(format!("shield {label}"), stub_of_run(&run));
+        }
+        for n in 1..=5 {
+            // A mixed-asset spend needs a tez input and an FA2 input.
+            let mixes: &[bool] = if n == 1 { &[false] } else { &[false, true] };
+            for &mixed in mixes {
+                let (_, _, run) = tzel_host::build_exact_transfer_salted(n, mixed, 3);
+                print(format!("transfer n={n} mixed={mixed}"), stub_of_run(&run));
+                let (_, _, run) = tzel_host::build_exact_unshield_salted(n, mixed, 3);
+                print(format!("unshield n={n} mixed={mixed}"), stub_of_run(&run));
+            }
+        }
     }
 
     #[test]

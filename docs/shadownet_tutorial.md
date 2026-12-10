@@ -72,6 +72,16 @@ re-originated.
 If you originated your own rollup, substitute your own `sr1…` / `KT1…`
 values for the canonical ones above.
 
+> **Known kernel bug, fixed in commit `0c13e3a` (re-originate).** Kernels
+> built before that commit, including the one deployed at the address
+> above, write durable storage without truncating. When a shield drains a
+> deposit pool, the pool keeps its old balance and can be shielded from
+> again, which mints value from nothing. Results longer than 2048 bytes
+> also fail to store. A kernel upgrade alone does not repair a pool that is
+> already stale: the old kernel's state no longer tells a stale balance
+> from a real one. Re-originate the rollup with a kernel built from
+> `0c13e3a` or later, and treat balances on the old rollup as untrusted.
+
 > **Withdrawal period:** Shadownet's refutation (challenge) window is long.
 > `smart_rollup_challenge_window_in_blocks` is `201600` at a 6-second block
 > time, so an unshield's L1 outbox transfer only becomes executable
