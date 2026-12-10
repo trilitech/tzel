@@ -55,9 +55,6 @@ const MAX_DAL_CHUNK_POINTERS: usize = 256;
 /// Encoded size of one chunk pointer: an 8-byte level, a 1-byte slot index
 /// and an 8-byte length.
 const DAL_CHUNK_POINTER_BYTES: usize = 17;
-/// The `dynamic` bound counts bytes, not items: bounding the list by
-/// `MAX_DAL_CHUNK_POINTERS` alone admitted only 15 pointers.
-const MAX_DAL_POINTER_LIST_BYTES: usize = MAX_DAL_CHUNK_POINTERS * DAL_CHUNK_POINTER_BYTES;
 const MAX_DAL_CHUNK_LIST_BYTES: usize = 64 * 1024;
 const MAX_ENCODED_NOTE_WIRE_BYTES: usize = (KEM_CIPHERTEXT_BYTES * 2)
     + NOTE_AEAD_NONCE_BYTES
@@ -77,6 +74,9 @@ pub const MAX_BATCH_MEMBERS: usize = 64;
 /// Largest batch root proof.
 const MAX_BATCH_ROOT_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_LEAF_STUB_BYTES: usize = 4096;
+/// Most padding leaves: a tree holds at most 128 leaves; the verifier checks
+/// the exact count.
+const MAX_BATCH_PADDING: u32 = 128;
 /// Largest encoded batch result (its members' results).
 pub const MAX_BATCH_RESULT_BYTES: usize = 512 * 1024;
 const MAX_UNSHIELD_PAYLOAD_BYTES: usize =
@@ -392,7 +392,10 @@ struct WireKernelDalChunkPointer {
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
 struct WireKernelDalChunkList {
-    #[encoding(dynamic = "MAX_DAL_POINTER_LIST_BYTES")]
+    // On a list, `dynamic` length-prefixes each item and bounds it in bytes;
+    // the list is bounded by its `WireEncodedDalChunkList` wrapper and by
+    // the explicit `MAX_DAL_CHUNK_POINTERS` checks.
+    #[encoding(dynamic = "DAL_CHUNK_POINTER_BYTES")]
     items: Vec<WireKernelDalChunkPointer>,
 }
 
@@ -956,6 +959,9 @@ fn kernel_batch_req_to_wire(req: &KernelBatchReq) -> Result<WireKernelBatchReq, 
     if shape.leaf_stub.len() > MAX_BATCH_LEAF_STUB_BYTES {
         return Err("batch leaf stub too large".into());
     }
+    if req.padding > MAX_BATCH_PADDING {
+        return Err(format!("batch padding {} too large", req.padding));
+    }
     let mut bytes = Vec::new();
     put_u32_be(&mut bytes, shape.leaf_stub.len(), "batch leaf stub length")?;
     bytes.extend_from_slice(&shape.leaf_stub);
@@ -994,8 +1000,7 @@ fn kernel_batch_req_from_wire(wire: WireKernelBatchReq) -> Result<KernelBatchReq
         tree_rate_log: take_u8(&mut rest, "batch tree rate")?,
     };
     let padding = take_u32_be_len(&mut rest, "batch padding")?;
-    // A tree holds at most 128 leaves; the verifier checks the exact count.
-    if padding > 128 {
+    if padding > MAX_BATCH_PADDING as usize {
         return Err(format!("batch padding {} too large", padding));
     }
     let padding = padding as u32;

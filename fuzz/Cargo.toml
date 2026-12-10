@@ -54,5 +54,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "kernel_inbox_structured"
+path = "fuzz_targets/kernel_inbox_structured.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = []
