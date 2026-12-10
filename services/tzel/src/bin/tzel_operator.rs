@@ -454,6 +454,15 @@ async fn run(cli: Cli) -> Result<(), String> {
     let tick = Duration::from_secs(cli.reconcile_interval_secs.max(1));
     if state.config.aggregation.is_some() {
         tokio::spawn(batch_loop(state.config.clone(), tick));
+    } else {
+        match drain_queued_members(&state.config) {
+            Ok(0) => {}
+            Ok(n) => eprintln!(
+                "aggregation is off: published {} member(s) queued by an earlier run alone",
+                n
+            ),
+            Err(err) => eprintln!("aggregation is off: draining queued members: {}", err),
+        }
     }
     tokio::spawn(reconcile_loop(
         state.config.clone(),
@@ -498,10 +507,30 @@ fn require_bearer_auth(
     let Some(token) = auth.strip_prefix("Bearer ") else {
         return Err((StatusCode::UNAUTHORIZED, "expected Bearer token".into()));
     };
-    if token != config.bearer_token {
+    if !constant_time_eq(token.as_bytes(), config.bearer_token.as_bytes()) {
         return Err((StatusCode::UNAUTHORIZED, "invalid bearer token".into()));
     }
     Ok(())
+}
+
+/// Compare without stopping at the first differing byte, so response time
+/// does not reveal how much of a guessed token is right.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Submission ids are the operator's own (`sub-<ms>-<seq>`, batches too).
+/// Anything else from a URL could name a path outside the submissions
+/// directory, so it is not looked up.
+fn is_submission_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn load_dal_fee_policy(
@@ -859,6 +888,9 @@ async fn get_rollup_submission(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<SubmitRollupMessageResp>, (StatusCode, String)> {
     require_bearer_auth(&headers, &state.config)?;
+    if !is_submission_id(&id) {
+        return Err((StatusCode::NOT_FOUND, format!("no submission {:?}", id)));
+    }
     let config = state.config.clone();
     let stored = tokio::task::spawn_blocking({
         let config = config.clone();
@@ -1285,6 +1317,34 @@ fn form_batches(config: &OperatorConfig) -> Result<usize, String> {
     Ok(formed)
 }
 
+/// Run without `--aggregate`, publish alone every member an earlier,
+/// aggregating run left queued or in a batch: nothing else would ever move
+/// them. A member its batch already applied is refused by the kernel when
+/// published again (spent nullifier or applied shield), so the cost of not
+/// knowing is one extra DAL publication, never a lost transaction.
+fn drain_queued_members(config: &OperatorConfig) -> Result<usize, String> {
+    let mut drained = 0;
+    for path in submission_paths(&config.state_dir)? {
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(stored) = load_stored_submission(&config.state_dir, id) else {
+            continue;
+        };
+        if stored.submission.status != RollupSubmissionStatus::PendingBatch
+            || stored.payload.is_none()
+            || !matches!(stored.batch, Some(BatchMeta::Member { .. }))
+        {
+            continue;
+        }
+        match publish_alone(config, stored, "aggregation is off") {
+            Ok(()) => drained += 1,
+            Err(err) => eprintln!("drain: member {}: {}", id, err),
+        }
+    }
+    Ok(drained)
+}
+
 /// Mark a queued member as carried by `batch_id`. Its payload is kept until
 /// the batch is submitted, so it can still be published alone if the batch
 /// fails.
@@ -1330,14 +1390,28 @@ fn settle_batched_members(config: &OperatorConfig, rollup: &dyn RollupView) -> R
     // fails, landed members wait for the next tick, so an unreachable
     // rollup node costs one timeout per tick, not one per member.
     let mut rollup_head: Option<Option<i32>> = None;
+    // One member's error (an unreadable payload, a failed write) is logged
+    // and skipped: it must not stop batching and settling for the others.
+    macro_rules! or_skip {
+        ($id:expr, $e:expr) => {
+            match $e {
+                Ok(value) => value,
+                Err(err) => {
+                    eprintln!("batcher: member {}: {}", $id, err);
+                    continue;
+                }
+            }
+        };
+    }
     for mut member in members {
+        let member_id = member.submission.id.clone();
         let Some(BatchMeta::Member { batch_id, .. }) = &mut member.batch else {
             continue;
         };
         let Some(id) = batch_id.clone() else {
             if let Some(batch) = listed.get(&member.submission.id) {
                 let batch = batch.clone();
-                mark_batched(config, member, &batch)?;
+                or_skip!(member_id, mark_batched(config, member, &batch));
             }
             continue;
         };
@@ -1345,7 +1419,7 @@ fn settle_batched_members(config: &OperatorConfig, rollup: &dyn RollupView) -> R
             if member.payload.is_some() {
                 *batch_id = None;
                 member.submission.detail = Some(format!("batch {} is gone; queued again", id));
-                persist_submission(config, &member)?;
+                or_skip!(member_id, persist_submission(config, &member));
             }
             continue;
         }
@@ -1354,7 +1428,7 @@ fn settle_batched_members(config: &OperatorConfig, rollup: &dyn RollupView) -> R
         };
         match batch.submission.status {
             RollupSubmissionStatus::Failed if member.payload.is_some() => {
-                publish_alone(config, member, &format!("batch {} failed", id))?;
+                or_skip!(member_id, publish_alone(config, member, &format!("batch {} failed", id)));
             }
             RollupSubmissionStatus::SubmittedToL1 if member.payload.is_some() => {
                 let head = *rollup_head.get_or_insert_with(|| match rollup.head_level() {
@@ -1367,7 +1441,7 @@ fn settle_batched_members(config: &OperatorConfig, rollup: &dyn RollupView) -> R
                 let Some(head) = head else {
                     continue;
                 };
-                if !settle_landed_member(config, rollup, head, member, &id)? {
+                if !or_skip!(member_id, settle_landed_member(config, rollup, head, member, &id)) {
                     // A rollup read failed: the others wait for the next tick.
                     rollup_head = Some(None);
                 }
@@ -1518,6 +1592,27 @@ fn publish_alone(config: &OperatorConfig, mut member: StoredSubmission, why: &st
     persist_submission(config, &member)
 }
 
+/// Most DAL chunks a batch may need. One pointer carries at most 256 chunk
+/// references and must fit an inbox message (about 17 bytes per chunk), so
+/// a batch past this would never publish and would hold its members
+/// forever. At the protocol's slot size the largest batch needs about 100.
+const MAX_BATCH_DAL_CHUNKS: usize = 128;
+
+/// Refuse a batch that `--dal-max-chunk-bytes` would split into more chunks
+/// than one pointer carries; its members are then published alone.
+fn check_batch_fits_one_pointer(config: &OperatorConfig, payload_len: usize) -> Result<(), String> {
+    if let Some(chunk) = config.dal_max_chunk_bytes {
+        let chunks = payload_len.div_ceil(chunk.max(1));
+        if chunks > MAX_BATCH_DAL_CHUNKS {
+            return Err(format!(
+                "batch of {} bytes needs {} DAL chunks of {} bytes, over {}",
+                payload_len, chunks, chunk, MAX_BATCH_DAL_CHUNKS
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Prove one tree over the members' proofs and build the batch submission.
 fn build_batch(
     config: &OperatorConfig,
@@ -1570,6 +1665,7 @@ fn build_batch(
         root,
         members: members_wire,
     }))?;
+    check_batch_fits_one_pointer(config, payload.len())?;
     Ok(StoredSubmission {
         submission: RollupSubmission {
             id: next_submission_id(config),
@@ -2886,7 +2982,15 @@ fn write_temp_payload(bytes: &[u8]) -> Result<PathBuf, String> {
             .map_err(|e| format!("system clock error: {}", e))?
             .as_nanos()
     ));
-    std::fs::write(&path, bytes).map_err(|e| format!("write payload file: {}", e))?;
+    // Create it fresh: in a shared temp dir, an existing file or symlink at
+    // this name is someone else's, not ours to write through.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("create payload file: {}", e))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("write payload file: {}", e))?;
     Ok(path)
 }
 
@@ -3620,6 +3724,73 @@ mod tests {
             member_view(&config.state_dir, stored).status,
             RollupSubmissionStatus::PendingDal
         );
+    }
+
+    #[test]
+    fn only_operator_ids_are_looked_up() {
+        assert!(is_submission_id("sub-1796909478210-0002"));
+        for bad in ["", "../secret", "/etc/passwd", "a/b", "sub.json", &"a".repeat(65)] {
+            assert!(!is_submission_id(bad), "{bad}");
+        }
+        assert!(constant_time_eq(b"token", b"token"));
+        assert!(!constant_time_eq(b"token", b"tokem"));
+        assert!(!constant_time_eq(b"token", b"token2"));
+    }
+
+    /// A batch that a small `--dal-max-chunk-bytes` would split past one
+    /// pointer is refused when built.
+    #[test]
+    fn a_batch_must_fit_one_dal_pointer() {
+        let mut config = aggregating_config(8, Duration::from_secs(3600));
+        assert!(check_batch_fits_one_pointer(&config, 12 << 20).is_ok());
+        config.dal_max_chunk_bytes = Some(4096);
+        assert!(check_batch_fits_one_pointer(&config, 4096 * MAX_BATCH_DAL_CHUNKS).is_ok());
+        let err = check_batch_fits_one_pointer(&config, 4096 * MAX_BATCH_DAL_CHUNKS + 1).unwrap_err();
+        assert!(err.contains("DAL chunks"), "{err}");
+
+        // A pointer to that many chunks, at the widest field values, fits
+        // a direct inbox message with room for the external framing.
+        let pointer = tzel_core::kernel_wire::KernelDalPayloadPointer {
+            kind: tzel_core::kernel_wire::KernelDalPayloadKind::Batch,
+            chunks: (0..MAX_BATCH_DAL_CHUNKS)
+                .map(|i| tzel_core::kernel_wire::KernelDalChunkPointer {
+                    published_level: u64::MAX,
+                    slot_index: i as u8,
+                    payload_len: u64::MAX,
+                })
+                .collect(),
+            payload_len: u64::MAX,
+            payload_hash: [0xFF; 32],
+        };
+        let encoded = encode_kernel_inbox_message(&KernelInboxMessage::DalPointer(pointer)).unwrap();
+        assert!(encoded.len() + 64 <= DEFAULT_DIRECT_MAX_MESSAGE_BYTES, "{}", encoded.len());
+    }
+
+    /// An operator restarted without `--aggregate` publishes alone every
+    /// member left queued or in a batch, and leaves settled ones alone.
+    #[test]
+    fn without_aggregation_queued_members_are_published_alone() {
+        let config = aggregating_config(8, Duration::from_secs(3600));
+        let message = fixture_transfer_message();
+        let queued = queue_member(&config, &message, now_ms());
+        let in_batch = queue_member(&config, &message, now_ms());
+        let batch = fake_batch(&config, &[in_batch.clone()], RollupSubmissionStatus::Attested);
+        set_batch_of(&config, &in_batch, Some(&batch));
+        let settled = queue_member(&config, &message, now_ms());
+        let mut stored = load_stored_submission(&config.state_dir, &settled).unwrap();
+        stored.payload = None;
+        persist_submission(&config, &stored).unwrap();
+
+        assert_eq!(drain_queued_members(&config).unwrap(), 2);
+        for id in [&queued, &in_batch] {
+            let stored = load_stored_submission(&config.state_dir, id).unwrap();
+            assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingDal);
+            assert!(stored.batch.is_none());
+            assert!(stored.payload.is_some());
+        }
+        let stored = load_stored_submission(&config.state_dir, &settled).unwrap();
+        assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
+        assert_eq!(drain_queued_members(&config).unwrap(), 0);
     }
 
     /// A member waiting for a batch shows clients `pending_dal`, a status

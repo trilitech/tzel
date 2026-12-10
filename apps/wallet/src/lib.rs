@@ -1761,6 +1761,9 @@ const HTTP_JSON_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// other status is a real answer and is returned at once.
 const HTTP_GET_ATTEMPTS: usize = 3;
 const HTTP_GET_RETRY_DELAYS_MS: [u64; HTTP_GET_ATTEMPTS - 1] = [250, 1000];
+const HTTP_GET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Generous: `get_json` also fetches feed pages of up to `HTTP_JSON_MAX_BYTES`.
+const HTTP_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn http_get_is_transient(err: &ureq::Error) -> bool {
     match err {
@@ -1796,6 +1799,14 @@ fn http_get_retrying(
         if let Some(token) = bearer_token {
             req = req.header("Authorization", &format!("Bearer {}", token));
         }
+        // ureq's default agent has no timeouts: a host that drops packets
+        // would hold each attempt for the OS connect timeout (minutes).
+        // A timeout is not retried.
+        let req = req
+            .config()
+            .timeout_connect(Some(HTTP_GET_CONNECT_TIMEOUT))
+            .timeout_global(Some(HTTP_GET_TIMEOUT))
+            .build();
         match req.call() {
             Err(e) if attempt + 1 < HTTP_GET_ATTEMPTS && http_get_is_transient(&e) => {
                 std::thread::sleep(std::time::Duration::from_millis(
@@ -2896,30 +2907,17 @@ fn submit_kernel_message_via_operator(
     // labelled `dal_chunks_attested`. We now poll until the operator
     // reports a terminal status, so the surrounding `operator_done`
     // event reflects what actually happened on-chain.
+    // An aggregating operator answers `pending_dal` (queued for a batch, or
+    // about to be published alone); poll from there too, so a later
+    // `failed` is seen and the phase events follow what happened.
     if matches!(
         submission.status,
-        RollupSubmissionStatus::CommitmentIncluded
+        RollupSubmissionStatus::PendingDal | RollupSubmissionStatus::CommitmentIncluded
     ) {
-        // Tell the daemon (and the UI) we crossed into the
-        // "DAL chunks published, waiting for committee" phase. The
-        // pointer fields are the breadcrumbs an operator/dev needs to
-        // correlate the submission with an L1 block + DAL slot.
-        // Use the underlying emitter directly: the `phase_event!`
-        // macro is defined further down in the file and Rust's
-        // top-down macro resolution would not see it from here.
-        emit_phase_event(
-            "commitment_included",
-            serde_json::json!({
-                "submission_id": submission.id.clone(),
-                "transport": format_transport(submission.transport),
-                "slot_index": submission.slot_index,
-                "published_level": submission.published_level,
-                "operation_hash": submission.operation_hash.clone(),
-                "dal_chunks": submission.dal_chunks.len() as u32,
-            }),
-        );
-
-        match wait_for_operator_terminal(base, operator_bearer_token, &submission.id) {
+        if submission.status == RollupSubmissionStatus::CommitmentIncluded {
+            emit_commitment_included(&submission);
+        }
+        match wait_for_operator_terminal(base, operator_bearer_token, &submission) {
             Ok(final_submission) => submission = final_submission,
             Err(err) => {
                 // Polling timeout / transient HTTP error: the
@@ -2934,6 +2932,15 @@ fn submit_kernel_message_via_operator(
                 );
             }
         }
+    }
+    // The operator gave up on it: nothing will apply, so the caller must
+    // not hold its input notes as pending spends.
+    if submission.status == RollupSubmissionStatus::Failed {
+        return Err(format!(
+            "operator marked submission {} as failed: {}",
+            submission.id,
+            submission.detail.as_deref().unwrap_or("<no detail>")
+        ));
     }
 
     Ok(build_receipt(&submission))
@@ -2955,28 +2962,52 @@ fn format_transport(t: RollupSubmissionTransport) -> &'static str {
 /// `Attested -> SubmittedToL1` atomically inside one reconciler tick
 /// and the wallet may never see it. We still keep the emission so the
 /// schema is forward-compatible if the operator ever splits the two.
+/// Tell the daemon (and the UI) we crossed into the "DAL chunks
+/// published, waiting for committee" phase. The pointer fields are the
+/// breadcrumbs an operator/dev needs to correlate the submission with an
+/// L1 block + DAL slot.
+fn emit_commitment_included(submission: &RollupSubmission) {
+    emit_phase_event(
+        "commitment_included",
+        serde_json::json!({
+            "submission_id": submission.id.clone(),
+            "transport": format_transport(submission.transport),
+            "slot_index": submission.slot_index,
+            "published_level": submission.published_level,
+            "operation_hash": submission.operation_hash.clone(),
+            "dal_chunks": submission.dal_chunks.len() as u32,
+        }),
+    );
+}
+
+/// Poll until the operator reports a terminal status: `SubmittedToL1` or
+/// `Failed`, both returned as `Ok`. `Err` means polling stopped (timeout or
+/// HTTP error) with the outcome unknown.
 fn wait_for_operator_terminal(
     base: &str,
     bearer_token: Option<&str>,
-    submission_id: &str,
+    first: &RollupSubmission,
 ) -> Result<RollupSubmission, String> {
+    let submission_id = first.id.as_str();
     let started = std::time::Instant::now();
+    let mut emitted_included = first.status == RollupSubmissionStatus::CommitmentIncluded;
     let mut emitted_attested = false;
     loop {
         std::thread::sleep(OPERATOR_POLL_INTERVAL);
         let resp = load_operator_submission(base, bearer_token, submission_id)?;
         let submission = resp.submission;
+        if !emitted_included
+            && matches!(
+                submission.status,
+                RollupSubmissionStatus::CommitmentIncluded | RollupSubmissionStatus::Attested
+            )
+        {
+            emitted_included = true;
+            emit_commitment_included(&submission);
+        }
         match submission.status {
-            RollupSubmissionStatus::SubmittedToL1 => return Ok(submission),
-            RollupSubmissionStatus::Failed => {
-                return Err(format!(
-                    "operator marked submission {} as failed: {}",
-                    submission_id,
-                    submission
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| "<no detail>".into())
-                ));
+            RollupSubmissionStatus::SubmittedToL1 | RollupSubmissionStatus::Failed => {
+                return Ok(submission)
             }
             RollupSubmissionStatus::Attested if !emitted_attested => {
                 emitted_attested = true;
@@ -3158,6 +3189,7 @@ fn sync_concurrency() -> Result<usize, String> {
 fn build_concurrent_http_client(concurrency: usize) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .pool_max_idle_per_host(concurrency.saturating_mul(2))
+        .connect_timeout(HTTP_GET_CONNECT_TIMEOUT)
         // The rollup node has occasionally been observed to take >5 s on a
         // single durable read under load; 30 s matches the ureq default
         // and keeps the failure mode "loud error" rather than "silent retry
@@ -16632,6 +16664,80 @@ mod http_and_path_tests {
             }
         });
         (format!("http://{addr}"), count)
+    }
+
+    /// An operator that answers each connection with the next status in
+    /// `statuses` (the last one repeats), as a `SubmitRollupMessageResp`.
+    fn scripted_operator(statuses: Vec<RollupSubmissionStatus>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 65536];
+                let _ = stream.read(&mut buf);
+                let status = statuses[n.min(statuses.len() - 1)];
+                let body = serde_json::to_string(&SubmitRollupMessageResp {
+                    submission: RollupSubmission {
+                        id: "sub-1".into(),
+                        kind: RollupSubmissionKind::Transfer,
+                        rollup_address: "sr1test".into(),
+                        status,
+                        transport: RollupSubmissionTransport::Dal,
+                        operation_hash: None,
+                        dal_chunks: vec![],
+                        commitment: None,
+                        published_level: None,
+                        slot_index: None,
+                        payload_hash: None,
+                        payload_len: 1,
+                        detail: Some("in batch sub-0".into()),
+                    },
+                })
+                .unwrap();
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn submit_to(url: &str) -> Result<RollupSubmissionReceipt, String> {
+        submit_kernel_message_via_operator(
+            url,
+            None,
+            "sr1test",
+            RollupSubmissionKind::Transfer,
+            vec![1],
+        )
+    }
+
+    /// An aggregating operator answers `pending_dal`; the wallet polls on
+    /// to the terminal status instead of returning at once.
+    #[test]
+    fn a_pending_dal_answer_is_polled_to_the_end() {
+        use RollupSubmissionStatus::*;
+        let url = scripted_operator(vec![PendingDal, Attested, SubmittedToL1]);
+        let receipt = submit_to(&url).unwrap();
+        assert_eq!(receipt.final_status, Some(SubmittedToL1));
+        assert!(!receipt.pending_dal);
+    }
+
+    /// A submission the operator gives up on is an error, so its inputs are
+    /// not held as pending spends.
+    #[test]
+    fn a_failed_submission_is_an_error() {
+        use RollupSubmissionStatus::*;
+        let url = scripted_operator(vec![PendingDal, Failed]);
+        let err = submit_to(&url).unwrap_err();
+        assert!(err.contains("failed"), "{err}");
+        let url = scripted_operator(vec![Failed]);
+        assert!(submit_to(&url).is_err());
     }
 
     #[test]

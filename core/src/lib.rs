@@ -26,6 +26,9 @@ use l1_address::{parse_l1_contract, L1Contract};
 // ═══════════════════════════════════════════════════════════════════════
 
 pub type F = [u8; 32];
+/// Most notes a transfer or unshield can spend (the circuits' input count).
+pub const MAX_NULLIFIERS_PER_TX: usize = 5;
+
 pub const ZERO: F = [0u8; 32];
 
 /// Canonical tez asset tag. The multiasset commitment scheme binds an
@@ -2518,7 +2521,7 @@ pub fn apply_transfer<S: LedgerState>(
         return Err(format!("fee below minimum: {} < {}", req.fee, required_fee));
     }
     let n = req.nullifiers.len();
-    if n == 0 || n > 5 {
+    if n == 0 || n > MAX_NULLIFIERS_PER_TX {
         return Err("bad nullifier count".into());
     }
     req.enc_1
@@ -2642,7 +2645,7 @@ pub fn prepare_unshield<S: LedgerState>(
         return Err(format!("fee below minimum: {} < {}", req.fee, required_fee));
     }
     let n = req.nullifiers.len();
-    if n == 0 || n > 5 {
+    if n == 0 || n > MAX_NULLIFIERS_PER_TX {
         return Err("bad nullifier count".into());
     }
     match (req.cm_change == ZERO, req.enc_change.as_ref()) {

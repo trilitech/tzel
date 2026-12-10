@@ -820,7 +820,13 @@ fn bounded_error_message(message: impl Into<String>) -> String {
     if message.len() > MAX_RESULT_ERROR_MESSAGE_BYTES {
         let suffix = "... [truncated]";
         let keep = MAX_RESULT_ERROR_MESSAGE_BYTES.saturating_sub(suffix.len());
-        message.truncate(keep);
+        // Cut on a character boundary: `truncate` panics inside a
+        // multi-byte character, and error text can carry user strings.
+        let mut cut = keep.min(message.len());
+        while !message.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        message.truncate(cut);
         message.push_str(suffix);
     }
     message
@@ -1149,11 +1155,25 @@ fn fetch_kernel_message_from_dal<H: Host>(
         (_, KernelInboxMessage::DalPointer(_)) => {
             Err("nested DAL pointer messages are not supported".into())
         }
+        // Name the decoded kind; formatting the message itself would copy
+        // up to the whole payload, user strings included, into the error.
         _ => Err(format!(
-            "DAL payload kind mismatch: pointer declared {}, decoded {:?}",
+            "DAL payload kind mismatch: pointer declared {}, decoded {}",
             dal_payload_kind_name(&pointer.kind),
-            message
+            kernel_message_kind_name(&message)
         )),
+    }
+}
+
+fn kernel_message_kind_name(message: &KernelInboxMessage) -> &'static str {
+    match message {
+        KernelInboxMessage::ConfigureVerifier(_) => "configure_verifier",
+        KernelInboxMessage::ConfigureBridge(_) => "configure_bridge",
+        KernelInboxMessage::Shield(_) => "shield",
+        KernelInboxMessage::Transfer(_) => "transfer",
+        KernelInboxMessage::Unshield(_) => "unshield",
+        KernelInboxMessage::DalPointer(_) => "dal_pointer",
+        KernelInboxMessage::Batch(_) => "batch",
     }
 }
 
@@ -1288,7 +1308,7 @@ fn apply_batch<H: Host>(
             .into_iter()
             .all(|applied| applied)
     {
-        return Err("batch replay: every member is already applied".into());
+        return Err("batch replay: no member can apply".into());
     }
     validate_batch_proof(ledger.host, &batch)?;
     ledger.in_batch = true;
@@ -1310,15 +1330,19 @@ fn apply_batch<H: Host>(
     Ok(KernelResult::Batch(results))
 }
 
-/// Whether the rollup already holds this member's marker, so applying it
-/// again must fail: a shield whose commitment is applied, or a spend with a
-/// nullifier already spent.
+/// Whether applying this member must fail because the rollup already holds
+/// its marker (a shield whose commitment is applied, a spend with a
+/// nullifier already spent), or because its nullifier count is out of range
+/// (checked first, so a member with a huge list costs no durable reads).
 #[cfg(feature = "aggregation")]
 fn batch_member_already_applied<H: Host>(
     ledger: &DurableLedgerState<'_, H>,
     member: &KernelInboxMessage,
 ) -> Result<bool, String> {
     let spent = |nullifiers: &[F]| -> Result<bool, String> {
+        if nullifiers.is_empty() || nullifiers.len() > tzel_core::MAX_NULLIFIERS_PER_TX {
+            return Ok(true);
+        }
         for nf in nullifiers {
             if ledger.has_nullifier(nf)? {
                 return Ok(true);
@@ -3451,6 +3475,39 @@ mod tests {
         member
     }
 
+    /// A member whose proof names another circuit's program is refused on
+    /// the real batch path before the root is looked at, and nothing
+    /// applies. (Other tests use the skip marker, which bypasses this.)
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn a_member_proved_by_another_circuit_rejects_the_batch() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let honest = with_wrapped_preimage(batch_transfer_member(root, sample_felt(0xC1), 0x10));
+        let mut forged = with_wrapped_preimage(batch_transfer_member(root, sample_felt(0xC2), 0x20));
+        if let KernelInboxMessage::Transfer(req) = &mut forged {
+            req.proof.output_preimage[2] = tzel_core::ProgramHashes::leanvm().shield;
+        }
+        let mut batch = sample_batch(vec![honest, forged]);
+        batch.shape.leaf_stub = tzel_verifier::aggregate::canonical_leaf_stubs().remove(0);
+        batch.root = b"not a tree proof".to_vec();
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(batch));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(
+                    message.contains("invalid output_preimage for transfer circuit"),
+                    "{message}"
+                );
+            }
+            other => panic!("a forged member must reject the batch, got {other:?}"),
+        }
+        let ledger = read_ledger(&host).unwrap();
+        assert!(ledger.tree.leaves.is_empty());
+        assert!(!ledger.nullifiers.contains(&sample_felt(0xC1)));
+    }
+
     /// A root that does not verify rejects the whole batch: no member
     /// applies, the fee counter does not move, and a later batch applies.
     /// The members' statements are well formed (program hash, canonical
@@ -3524,6 +3581,23 @@ mod tests {
             other => panic!("a replay must be refused, got {other:?}"),
         }
         assert_eq!(read_ledger(&host).unwrap().tree.leaves.len(), leaves);
+
+        // A member with more nullifiers than any circuit spends cannot
+        // apply: refused the same way, without reading them.
+        let mut oversized = batch_transfer_member(root, sample_felt(0xA4), 0x40);
+        if let KernelInboxMessage::Transfer(req) = &mut oversized {
+            req.nullifiers = (0..1000u32).map(|i| sample_felt(i as u8)).collect();
+        }
+        let mut junk = sample_batch(vec![oversized]);
+        junk.root = b"not a tree proof".to_vec();
+        push_message(&mut host, 6, &KernelInboxMessage::Batch(junk));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(message.contains("batch replay"), "{message}")
+            }
+            other => panic!("a batch that cannot apply must be refused, got {other:?}"),
+        }
 
         // One fresh member is enough to reach the proof check.
         let mut mixed = sample_batch(vec![
@@ -3605,6 +3679,55 @@ mod tests {
         assert!(errors[1].as_deref().unwrap_or("").contains("fee"), "{:?}", errors[1]);
         assert!(!read_ledger(&host).unwrap().nullifiers.contains(&sample_felt(0xD3)));
         assert_eq!(read_private_tx_count_in_current_level(&host), 2);
+    }
+
+    /// Error text is cut on a character boundary: a cut inside a multi-byte
+    /// character used to panic, trapping the kernel.
+    #[test]
+    fn a_long_error_is_cut_on_a_character_boundary() {
+        for pad in 0..4 {
+            let message = "a".repeat(MAX_RESULT_ERROR_MESSAGE_BYTES - 20 + pad) + &"é".repeat(100);
+            let cut = bounded_error_message(message);
+            assert!(cut.len() <= MAX_RESULT_ERROR_MESSAGE_BYTES, "{}", cut.len());
+            assert!(cut.ends_with("... [truncated]"));
+        }
+    }
+
+    /// A DAL payload whose kind differs from the pointer's is refused by
+    /// name, without copying the payload (user strings included) into the
+    /// error, and without trapping on non-ASCII text.
+    #[test]
+    fn a_dal_kind_mismatch_names_the_kind() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let address = sample_payment_address();
+        let mut req = sample_kernel_unshield_req(
+            root,
+            (0..24u8).map(sample_felt).collect(),
+            1,
+            &"é".repeat(64),
+            ZERO,
+            None,
+            ZERO,
+            None,
+            sample_commitment(&address, 1, [3; 32]),
+            sample_encrypted_note(&address, 1, [3; 32], b"dal"),
+        );
+        req.proof = KernelStarkProof {
+            proof_bytes: vec![],
+            output_preimage: vec![],
+        };
+        let message = KernelInboxMessage::Unshield(req);
+        push_dal_pointer(&mut host, 16, KernelDalPayloadKind::Transfer, &message);
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(message.contains("decoded unshield"), "{message}");
+                assert!(message.len() < 200, "{message}");
+            }
+            other => panic!("a kind mismatch must be refused, got {other:?}"),
+        }
     }
 
     /// Install `message` as a DAL payload and point at it with `kind`.
