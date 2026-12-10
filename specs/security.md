@@ -115,6 +115,15 @@ each needs a design decision. Proof aggregation has its own list in
   spends. It cannot redirect funds (the in-circuit signature binds outputs).
 - **Operator state grows without bound:** submission files are never
   deleted, and both operator loops read every file on every tick.
+- **Raw-preimage fallback in core:** `transition_public_outputs` treats an
+  output preimage without a bootloader header as raw public outputs. It is
+  unreachable in verified mode (the verifier requires the header first), and
+  kernel unit tests rely on it; any new caller that skips the verifier must
+  not. `wrapped_public_outputs` has no fallback.
+- **Guest binary provenance:** the program hashes are tags the guest
+  commits, not a hash of its binary. Soundness rests on the verifier's
+  compiled-in `tzel.elf` being built from the audited guest source; a
+  reproducible build check would close this.
 
 ## Additional Cryptographic Assumptions and Review Burden
 

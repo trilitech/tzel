@@ -1735,7 +1735,13 @@ fn post_json_with_bearer<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
         .timeout_global(Some(OPERATOR_POST_TIMEOUT))
         .build()
         .send_json(serde_json::to_value(body).unwrap())
-        .map_err(|e| format!("HTTP error: {}", e))?;
+        .map_err(|e| {
+            if post_outcome_unknown(&e) {
+                format!("{}{}", POST_OUTCOME_UNKNOWN, e)
+            } else {
+                format!("HTTP error: {}", e)
+            }
+        })?;
     let status = resp.status();
     if status != 200 {
         let body = resp.into_body().read_to_string().unwrap_or_default();
@@ -1768,6 +1774,29 @@ const HTTP_GET_ATTEMPTS: usize = 3;
 const HTTP_GET_RETRY_DELAYS_MS: [u64; HTTP_GET_ATTEMPTS - 1] = [250, 1000];
 const HTTP_GET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const OPERATOR_POST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// Prefix of a POST error after which the request may have been acted on:
+/// the operator may still publish the transaction.
+const POST_OUTCOME_UNKNOWN: &str = "no answer from the operator (outcome unknown): ";
+
+/// Whether a POST failed after the request could have reached the server:
+/// a timeout past connecting, or a connection dropped mid-exchange.
+fn post_outcome_unknown(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Timeout(kind) => {
+            !matches!(kind, ureq::Timeout::Resolve | ureq::Timeout::Connect)
+        }
+        // A refused or unreachable connection never carried the request.
+        ureq::Error::Io(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::AddrNotAvailable
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+        ),
+        _ => false,
+    }
+}
 /// Generous: `get_json` also fetches feed pages of up to `HTTP_JSON_MAX_BYTES`.
 const HTTP_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -2898,7 +2927,7 @@ fn submit_kernel_message_via_operator(
     payload: Vec<u8>,
 ) -> Result<RollupSubmissionReceipt, String> {
     let base = operator_url.trim_end_matches('/');
-    let resp: SubmitRollupMessageResp = post_json_with_bearer(
+    let resp: SubmitRollupMessageResp = match post_json_with_bearer(
         &format!("{}/v1/rollup/submissions", base),
         &SubmitRollupMessageReq {
             kind,
@@ -2906,7 +2935,27 @@ fn submit_kernel_message_via_operator(
             payload,
         },
         operator_bearer_token,
-    )?;
+    ) {
+        Ok(resp) => resp,
+        // The operator may still publish it. Reporting a failure would let
+        // the user retry with other notes after the next sync and pay
+        // twice; reporting it pending keeps its inputs reserved until their
+        // nullifiers show up on the rollup.
+        Err(err) if err.starts_with(POST_OUTCOME_UNKNOWN) => {
+            eprintln!("warning: {err}; treating the transaction as pending");
+            return Ok(RollupSubmissionReceipt {
+                output: err,
+                operation_hash: None,
+                submission_id: None,
+                pending_dal: true,
+                transport: None,
+                final_status: None,
+                slot_index: None,
+                published_level: None,
+            });
+        }
+        Err(err) => return Err(err),
+    };
     let mut submission = resp.submission;
 
     // Synchronous POST returns SubmittedToL1 for the DirectInbox path
@@ -2931,8 +2980,8 @@ fn submit_kernel_message_via_operator(
         if submission.status == RollupSubmissionStatus::CommitmentIncluded {
             emit_commitment_included(&submission);
         }
-        match wait_for_operator_terminal(base, operator_bearer_token, &submission) {
-            Ok(final_submission) => submission = final_submission,
+        match wait_for_operator_terminal(base, operator_bearer_token, &mut submission) {
+            Ok(()) => {}
             Err(err) => {
                 // Polling timeout / transient HTTP error: the
                 // submission is still progressing operator-side, but
@@ -2994,22 +3043,25 @@ fn emit_commitment_included(submission: &RollupSubmission) {
     );
 }
 
-/// Poll until the operator reports a terminal status: `SubmittedToL1` or
-/// `Failed`, both returned as `Ok`. `Err` means polling stopped (timeout or
-/// HTTP error) with the outcome unknown.
+/// Poll until the operator reports a terminal status, `SubmittedToL1` or
+/// `Failed` (both `Ok`), keeping `latest` at the last status seen. `Err`
+/// means polling stopped (timeout or HTTP error) with the outcome unknown;
+/// `latest` then holds the last status the operator reported.
 fn wait_for_operator_terminal(
     base: &str,
     bearer_token: Option<&str>,
-    first: &RollupSubmission,
-) -> Result<RollupSubmission, String> {
-    let submission_id = first.id.as_str();
+    latest: &mut RollupSubmission,
+) -> Result<(), String> {
+    let submission_id = latest.id.clone();
+    let submission_id = submission_id.as_str();
     let started = std::time::Instant::now();
-    let mut emitted_included = first.status == RollupSubmissionStatus::CommitmentIncluded;
+    let mut emitted_included = latest.status == RollupSubmissionStatus::CommitmentIncluded;
     let mut emitted_attested = false;
     loop {
         std::thread::sleep(OPERATOR_POLL_INTERVAL);
         let resp = load_operator_submission(base, bearer_token, submission_id)?;
         let submission = resp.submission;
+        *latest = submission.clone();
         if !emitted_included
             && matches!(
                 submission.status,
@@ -3021,7 +3073,7 @@ fn wait_for_operator_terminal(
         }
         match submission.status {
             RollupSubmissionStatus::SubmittedToL1 | RollupSubmissionStatus::Failed => {
-                return Ok(submission)
+                return Ok(())
             }
             RollupSubmissionStatus::Attested if !emitted_attested => {
                 emitted_attested = true;
@@ -16752,6 +16804,26 @@ mod http_and_path_tests {
         assert!(err.contains("failed"), "{err}");
         let url = scripted_operator(vec![Failed]);
         assert!(submit_to(&url).is_err());
+    }
+
+    /// An operator that drops the connection after reading the request may
+    /// still publish it: the submission is reported pending (its inputs stay
+    /// reserved), not failed.
+    #[test]
+    fn a_dropped_submission_is_pending_not_failed() {
+        let (url, _) = scripted_server(vec![Reply::Drop], "");
+        let receipt = submit_to(&url).unwrap();
+        assert!(receipt.pending_dal);
+        assert_eq!(receipt.final_status, None);
+        assert!(receipt.output.contains("outcome unknown"), "{}", receipt.output);
+
+        // Nothing listening: the request never left, so it is an error.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(submit_to(&format!("http://127.0.0.1:{port}")).is_err());
+
+        assert!(post_outcome_unknown(&ureq::Error::Timeout(ureq::Timeout::Global)));
+        assert!(!post_outcome_unknown(&ureq::Error::Timeout(ureq::Timeout::Connect)));
+        assert!(!post_outcome_unknown(&ureq::Error::StatusCode(502)));
     }
 
     #[test]

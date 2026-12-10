@@ -93,8 +93,9 @@ struct Cli {
     /// operator publishes what it has (alone, if nothing else came).
     #[arg(long, default_value_t = 30)]
     aggregate_max_wait_secs: u64,
-    /// The rollup node of the target rollup, read to check that a batched
-    /// transaction was applied (required with --aggregate).
+    /// The rollup node of the target rollup. Admission refuses transactions
+    /// it shows already applied; with --aggregate (which requires it) it is
+    /// also read to check that batched transactions were applied.
     #[arg(long)]
     rollup_node_endpoint: Option<String>,
 }
@@ -146,6 +147,9 @@ struct OperatorConfig {
     octez_client_timeout: Duration,
     /// Proof aggregation, when enabled (`--aggregate`).
     aggregation: Option<AggregationPolicy>,
+    /// The target rollup's node (`--rollup-node-endpoint`): admission refuses
+    /// transactions it shows already applied.
+    rollup_node_endpoint: Option<String>,
     id_counter: AtomicU64,
     slot_counter: AtomicU64,
     reconcile_cursor: AtomicU64,
@@ -444,6 +448,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             dal_slot_range: cli.dal_slot_range,
             octez_client_timeout: OCTEZ_CLIENT_TIMEOUT,
             aggregation,
+            rollup_node_endpoint: cli.rollup_node_endpoint.clone(),
             id_counter: AtomicU64::new(0),
             slot_counter: AtomicU64::new(0),
             reconcile_cursor: AtomicU64::new(0),
@@ -725,6 +730,48 @@ fn decode_and_validate_submission_payload(
     Ok(message)
 }
 
+/// Refuse a transaction the operator would pay to publish for nothing: an
+/// exact copy of one it already holds (not failed), or one the rollup node
+/// shows applied (any marker present: an applied shield or a spent
+/// nullifier, which only the same transaction could have produced, since
+/// the proof binds them). An unreachable rollup node does not block
+/// admission; the kernel refuses replays anyway.
+fn refuse_replay(
+    config: &OperatorConfig,
+    message: &KernelInboxMessage,
+    payload_hash: &str,
+) -> Result<(), String> {
+    for path in submission_paths(&config.state_dir).unwrap_or_default() {
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(stored) = load_stored_submission(&config.state_dir, id) else {
+            continue;
+        };
+        if stored.submission.payload_hash.as_deref() == Some(payload_hash)
+            && stored.submission.status != RollupSubmissionStatus::Failed
+        {
+            return Err(format!("duplicate of submission {}", id));
+        }
+    }
+    if let Some(endpoint) = &config.rollup_node_endpoint {
+        let rollup = HttpRollupView {
+            endpoint: endpoint.clone(),
+        };
+        for key in applied_markers(message)? {
+            match rollup.has_key(&key) {
+                Ok(true) => return Err("transaction already applied on the rollup".into()),
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("admission: cannot read the rollup: {}", err);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Proof bytes that make tests skip `verify_transaction_for_publication`,
 /// for tests about later steps (fee policy, publication).
 #[cfg(test)]
@@ -746,29 +793,76 @@ fn verify_transaction_for_publication(message: &KernelInboxMessage) -> Result<()
         .validate_kernel(proof, circuit)
         .map_err(|e| format!("proof rejected: {}", e))?;
     let outputs = |len: usize| tzel_core::wrapped_public_outputs(&proof.output_preimage, len);
-    // Output layouts (core `prepare_*`): shield has 10 outputs; a transfer
-    // spending n notes has n + 11; an unshield, n + 12.
-    let bound = match message {
+    let felt = tzel_core::u64_to_felt;
+    let memo = |enc: &Option<EncryptedNote>| enc.as_ref().map(tzel_core::memo_ct_hash).unwrap_or(tzel_core::ZERO);
+    // Every request field must be the one the proof outputs (core
+    // `prepare_*` layouts), so a valid proof cannot carry other fields: the
+    // kernel would refuse it after the operator had paid to publish it.
+    // Only auth_domain (output 0) is left to the kernel, which knows it.
+    // Shield: 10 outputs. Transfer spending n notes: n + 11. Unshield: n + 12.
+    let mismatch = match message {
         KernelInboxMessage::Shield(req) => {
             let out = outputs(10)?;
-            out[4] == tzel_core::u64_to_felt(req.producer_fee)
-                && out[6] == req.producer_cm
-                && out[8] == tzel_core::memo_ct_hash(&req.producer_enc)
+            [
+                ("pubkey_hash", out[1] == req.pubkey_hash),
+                ("v", out[2] == felt(req.v)),
+                ("fee", out[3] == felt(req.fee)),
+                ("producer_fee", out[4] == felt(req.producer_fee)),
+                ("client_cm", out[5] == req.client_cm),
+                ("producer_cm", out[6] == req.producer_cm),
+                ("client memo", out[7] == tzel_core::memo_ct_hash(&req.client_enc)),
+                ("producer memo", out[8] == tzel_core::memo_ct_hash(&req.producer_enc)),
+                ("asset_id", out[9] == req.asset_id),
+            ]
+            .into_iter()
+            .find(|(_, ok)| !ok)
         }
         KernelInboxMessage::Transfer(req) => {
             let n = req.nullifiers.len();
             let out = outputs(n + 11)?;
-            out[n + 6] == req.cm_4 && out[n + 10] == tzel_core::memo_ct_hash(&req.enc_4)
+            let f = 2 + n;
+            [
+                ("root", out[1] == req.root),
+                ("nullifiers", out[2..f] == req.nullifiers[..]),
+                ("fee", out[f] == felt(req.fee)),
+                ("cm_1", out[f + 1] == req.cm_1),
+                ("cm_2", out[f + 2] == req.cm_2),
+                ("cm_3", out[f + 3] == req.cm_3),
+                ("cm_4", out[f + 4] == req.cm_4),
+                ("memo_1", out[f + 5] == tzel_core::memo_ct_hash(&req.enc_1)),
+                ("memo_2", out[f + 6] == tzel_core::memo_ct_hash(&req.enc_2)),
+                ("memo_3", out[f + 7] == tzel_core::memo_ct_hash(&req.enc_3)),
+                ("memo_4", out[f + 8] == tzel_core::memo_ct_hash(&req.enc_4)),
+            ]
+            .into_iter()
+            .find(|(_, ok)| !ok)
         }
         KernelInboxMessage::Unshield(req) => {
             let n = req.nullifiers.len();
             let out = outputs(n + 12)?;
-            out[n + 10] == req.cm_fee && out[n + 11] == tzel_core::memo_ct_hash(&req.enc_fee)
+            let f = 2 + n;
+            // Hashed as core hashes it: validated and trimmed.
+            let recipient = tzel_core::validate_l1_withdrawal_recipient(&req.recipient)?;
+            [
+                ("root", out[1] == req.root),
+                ("nullifiers", out[2..f] == req.nullifiers[..]),
+                ("v_pub", out[f] == felt(req.v_pub)),
+                ("fee", out[f + 2] == felt(req.fee)),
+                ("recipient", out[f + 3] == hash(recipient.as_bytes())),
+                ("cm_change", out[f + 4] == req.cm_change),
+                ("memo_change", out[f + 5] == memo(&req.enc_change)),
+                ("cm_change_2", out[f + 6] == req.cm_change_2),
+                ("memo_change_2", out[f + 7] == memo(&req.enc_change_2)),
+                ("cm_fee", out[f + 8] == req.cm_fee),
+                ("memo_fee", out[f + 9] == tzel_core::memo_ct_hash(&req.enc_fee)),
+            ]
+            .into_iter()
+            .find(|(_, ok)| !ok)
         }
         _ => return Err("not a transaction".into()),
     };
-    if !bound {
-        return Err("DAL fee note does not match the proof's outputs".into());
+    if let Some((field, _)) = mismatch {
+        return Err(format!("request {} does not match the proof's outputs", field));
     }
     Ok(())
 }
@@ -1131,6 +1225,7 @@ fn process_submission(
     let message = decode_and_validate_submission_payload(req.kind, &req.payload)?;
     if submission_kind_requires_dal_fee_policy(req.kind) {
         verify_transaction_for_publication(&message)?;
+        refuse_replay(config, &message, &hex::encode(hash(&req.payload)))?;
     }
     let id = next_submission_id(config);
     let targeted_bytes = encode_targeted_rollup_message(&req.rollup_address, &req.payload)?;
@@ -1708,6 +1803,17 @@ fn build_batch(
                 .map(|(p, _)| (p.proof_bytes.as_slice(), p.output_preimage.as_slice()))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // The members alone already set a lower bound on the payload: refuse a
+    // batch that cannot fit one DAL pointer before spending the proving.
+    let members_only: usize = messages
+        .iter()
+        .map(|m| {
+            strip_proof_bytes(m.clone())
+                .and_then(|m| encode_kernel_inbox_message(&m))
+                .map(|bytes| bytes.len())
+        })
+        .sum::<Result<usize, String>>()?;
+    check_batch_fits_one_pointer(config, members_only)?;
     let started = Instant::now();
     // A panic while proving fails this batch (its members are then published
     // alone) instead of leaving the group queued forever.
@@ -3133,6 +3239,7 @@ mod tests {
             dal_slot_range: None,
             octez_client_timeout: OCTEZ_CLIENT_TIMEOUT,
             aggregation: None,
+            rollup_node_endpoint: None,
             id_counter: AtomicU64::new(0),
             slot_counter: AtomicU64::new(0),
             reconcile_cursor: AtomicU64::new(0),
@@ -3496,6 +3603,13 @@ mod tests {
         }
         let err = submit(&swapped);
         assert!(err.contains("does not match the proof"), "{err}");
+        // Not only the fee note: any field the proof outputs.
+        let mut swapped = fixture_transfer_message();
+        if let KernelInboxMessage::Transfer(req) = &mut swapped {
+            req.cm_1[0] ^= 1;
+        }
+        let err = submit(&swapped);
+        assert!(err.contains("request cm_1 does not match"), "{err}");
         let mut swapped = fixture_transfer_message();
         if let KernelInboxMessage::Transfer(req) = &mut swapped {
             req.enc_4 = req.enc_1.clone();
@@ -3519,6 +3633,41 @@ mod tests {
             stored.detail.as_deref().unwrap_or("").contains("DAL node endpoint"),
             "{stored:?}"
         );
+    }
+
+    /// Admission refuses a copy of a transaction it already holds (unless
+    /// that one failed), and one the rollup node shows applied.
+    #[test]
+    fn admission_refuses_replays() {
+        let message = fixture_transfer_message();
+        let payload_hash = hex::encode(hash(&encode_kernel_inbox_message(&message).unwrap()));
+
+        let mut config = aggregating_config(8, Duration::from_secs(3600));
+        assert!(refuse_replay(&config, &message, &payload_hash).is_ok());
+        let held = queue_member(&config, &message, now_ms());
+        let err = refuse_replay(&config, &message, &payload_hash).unwrap_err();
+        assert!(err.contains(&held), "{err}");
+        let mut stored = load_stored_submission(&config.state_dir, &held).unwrap();
+        stored.submission.status = RollupSubmissionStatus::Failed;
+        persist_submission(&config, &stored).unwrap();
+        assert!(refuse_replay(&config, &message, &payload_hash).is_ok());
+
+        let KernelInboxMessage::Transfer(req) = &message else { unreachable!() };
+        let marker = tzel_core::kernel_wire::durable_paths::nullifier(&req.nullifiers[0]);
+        let route = |value: &str| {
+            HashMap::from([(
+                format!("/global/block/finalized/durable/wasm_2_0_0/value?key={marker}"),
+                (200, value.to_string()),
+            )])
+        };
+        config.rollup_node_endpoint = Some(spawn_mock_http_server(route("null")));
+        assert!(refuse_replay(&config, &message, &payload_hash).is_ok());
+        config.rollup_node_endpoint = Some(spawn_mock_http_server(route("\"01\"")));
+        let err = refuse_replay(&config, &message, &payload_hash).unwrap_err();
+        assert!(err.contains("already applied"), "{err}");
+        // An unreachable rollup node does not block admission.
+        config.rollup_node_endpoint = Some("http://127.0.0.1:1".into());
+        assert!(refuse_replay(&config, &message, &payload_hash).is_ok());
     }
 
     /// A payload too small for DAL is validated before it is injected
