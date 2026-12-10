@@ -991,7 +991,12 @@ fn kernel_batch_req_from_wire(wire: WireKernelBatchReq) -> Result<KernelBatchReq
         arity: take_u8(&mut rest, "batch arity")?,
         tree_rate_log: take_u8(&mut rest, "batch tree rate")?,
     };
-    let padding = take_u32_be_len(&mut rest, "batch padding")? as u32;
+    let padding = take_u32_be_len(&mut rest, "batch padding")?;
+    // A tree holds at most 128 leaves; the verifier checks the exact count.
+    if padding > 128 {
+        return Err(format!("batch padding {} too large", padding));
+    }
+    let padding = padding as u32;
     let root_len = take_u32_be_len(&mut rest, "batch root length")?;
     if root_len > MAX_BATCH_ROOT_BYTES {
         return Err("batch root proof too large".into());
@@ -2760,6 +2765,14 @@ mod tests {
         stub[..4].copy_from_slice(&(MAX_BATCH_LEAF_STUB_BYTES as u32 + 1).to_be_bytes());
         assert!(decode_kernel_inbox_message(&batch_envelope(stub)).unwrap_err().contains("stub"));
         let stub_len = sample_batch(vec![]).shape.leaf_stub.len();
+        // Padding past the largest tree is refused at decode.
+        let padding_at = 4 + stub_len + 3;
+        for (padding, ok) in [(128u32, true), (129, false), (u32::MAX, false)] {
+            let mut padded = body.clone();
+            padded[padding_at..padding_at + 4].copy_from_slice(&padding.to_be_bytes());
+            let decoded = decode_kernel_inbox_message(&batch_envelope(padded));
+            assert_eq!(decoded.is_ok(), ok, "padding {padding}");
+        }
         let root_at = 4 + stub_len + 3 + 4;
         let mut root = body;
         root[root_at..root_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());

@@ -128,6 +128,14 @@ const CANONICAL_LEAF_STUBS: [&str; 6] = [
     "4c564d5a010020010000000000001000000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000f00000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000b0000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000",
 ];
 
+/// The canonical leaf stubs.
+pub fn canonical_leaf_stubs() -> Vec<Vec<u8>> {
+    CANONICAL_LEAF_STUBS
+        .iter()
+        .map(|stub| hex::decode(stub).expect("canonical stubs are hex"))
+        .collect()
+}
+
 /// Whether `stub` is one of the canonical leaf shapes.
 pub fn is_canonical_leaf_stub(stub: &[u8]) -> bool {
     let stub = hex::encode(stub);
@@ -199,10 +207,20 @@ fn padded_outputs(preimages: &[&[RawF]], padding: u32) -> Result<Vec<Output>> {
         .map(|p| leaf_output(p))
         .collect::<Result<Vec<_>>>()?;
     let last = *outputs.last().ok_or_else(|| anyhow!("empty batch"))?;
-    if outputs.len() + padding as usize > MAX_BATCH_LEAVES {
-        return Err(anyhow!("batch has more than {MAX_BATCH_LEAVES} leaves"));
+    // The members and their padding fill the pinned tree exactly. In u64:
+    // on wasm32 a usize sum with an attacker's padding would wrap.
+    let size = tree_leaves_for(outputs.len(), BATCH_ARITY_0 as usize, BATCH_ARITY as usize)
+        .filter(|&size| size <= MAX_BATCH_LEAVES)
+        .ok_or_else(|| anyhow!("batch has more than {MAX_BATCH_LEAVES} leaves"))?;
+    if outputs.len() as u64 + u64::from(padding) != size as u64 {
+        return Err(anyhow!(
+            "batch of {} members needs padding {}, not {}",
+            outputs.len(),
+            size - outputs.len(),
+            padding
+        ));
     }
-    outputs.extend(std::iter::repeat_n(last, padding as usize));
+    outputs.extend(std::iter::repeat_n(last, size - outputs.len()));
     Ok(outputs)
 }
 
@@ -367,9 +385,19 @@ mod tests {
         let shape = fixture_shape();
         let err = verify_batch(&shape, b"root", &[], 0).unwrap_err();
         assert!(err.to_string().contains("empty batch"), "{err}");
-        let err = verify_batch(&shape, b"root", &[&preimage], MAX_BATCH_LEAVES as u32).unwrap_err();
-        assert!(err.to_string().contains("leaves"), "{err}");
-        let err = verify_batch(&shape, b"root", &[&preimage], u32::MAX).unwrap_err();
+        // One member fills the 2-leaf tree with padding 1, and no other.
+        for padding in [0, 2, 7, MAX_BATCH_LEAVES as u32, u32::MAX] {
+            let err = verify_batch(&shape, b"root", &[&preimage], padding).unwrap_err();
+            assert!(err.to_string().contains("needs padding 1"), "{padding}: {err}");
+        }
+        // Three members fill the 8-leaf tree with padding 5.
+        let three: [&[RawF]; 3] = [&preimage, &preimage, &preimage];
+        let err = verify_batch(&shape, b"root", &three, 1).unwrap_err();
+        assert!(err.to_string().contains("needs padding 5"), "{err}");
+        assert!(padded_outputs(&three, 5).unwrap().len() == 8);
+        // More members than the largest tree holds.
+        let many: Vec<&[RawF]> = (0..MAX_BATCH_LEAVES + 1).map(|_| preimage.as_slice()).collect();
+        let err = verify_batch(&shape, b"root", &many, 0).unwrap_err();
         assert!(err.to_string().contains("leaves"), "{err}");
         // A preimage that is not a whole statement is refused.
         let err = verify_batch(&shape, b"root", &[&preimage[..1]], 1).unwrap_err();
@@ -390,7 +418,7 @@ mod tests {
     /// Prints the canonical leaf stubs: `cargo test --release -p tzel-verifier
     /// print_canonical_leaf_stubs -- --ignored --nocapture`.
     #[test]
-    #[ignore = "proves 21 transactions; run by hand to regenerate CANONICAL_LEAF_STUBS"]
+    #[ignore = "proves 56 transactions; run by hand to regenerate CANONICAL_LEAF_STUBS"]
     fn print_canonical_leaf_stubs() {
         let tez: [u64; 4] = [0; 4];
         let fa2: [u64; 4] = [9, 0, 0, 0];
@@ -399,14 +427,18 @@ mod tests {
             let (_, run) = tzel_host::build_exact_shield(asset);
             print(format!("shield {label}"), stub_of_run(&run));
         }
+        // Several witnesses per configuration: a shape that varied with the
+        // witness would show up as an extra stub.
         for n in 1..=5 {
             // A mixed-asset spend needs a tez input and an FA2 input.
             let mixes: &[bool] = if n == 1 { &[false] } else { &[false, true] };
             for &mixed in mixes {
-                let (_, _, run) = tzel_host::build_exact_transfer_salted(n, mixed, 3);
-                print(format!("transfer n={n} mixed={mixed}"), stub_of_run(&run));
-                let (_, _, run) = tzel_host::build_exact_unshield_salted(n, mixed, 3);
-                print(format!("unshield n={n} mixed={mixed}"), stub_of_run(&run));
+                for salt in [1, 3, 7] {
+                    let (_, _, run) = tzel_host::build_exact_transfer_salted(n, mixed, salt);
+                    print(format!("transfer n={n} mixed={mixed} salt={salt}"), stub_of_run(&run));
+                    let (_, _, run) = tzel_host::build_exact_unshield_salted(n, mixed, salt);
+                    print(format!("unshield n={n} mixed={mixed} salt={salt}"), stub_of_run(&run));
+                }
             }
         }
     }

@@ -335,11 +335,6 @@ impl<H: Host> LedgerState for DurableLedgerState<'_, H> {
     }
 
     fn required_tx_fee(&self) -> Result<u64, String> {
-        // A batch is priced as a whole (`apply_batch`): each member pays at
-        // least the minimum.
-        if self.in_batch {
-            return Ok(tzel_core::MIN_TX_FEE);
-        }
         Ok(required_tx_fee_for_private_tx_count(
             self.current_private_tx_count_in_level()?,
         ))
@@ -1275,26 +1270,11 @@ fn apply_batch<H: Host>(
     ledger: &mut DurableLedgerState<'_, H>,
     batch: tzel_core::kernel_wire::KernelBatchReq,
 ) -> Result<KernelResult, String> {
-    // A batch costs one verification, so it is priced as one private
-    // transaction: its members' fees together must cover the fee required
-    // now, and each member must pay at least the minimum. Checked before the
-    // root, which is the expensive part.
-    let required = ledger.required_tx_fee()?;
-    let total = batch.members.iter().try_fold(0u64, |total, member| {
-        let fee = match member {
-            KernelInboxMessage::Shield(req) => req.fee,
-            KernelInboxMessage::Transfer(req) => req.fee,
-            KernelInboxMessage::Unshield(req) => req.fee,
-            _ => return Err("batch members must be shield, transfer or unshield".to_string()),
-        };
-        Ok(total.saturating_add(fee))
-    })?;
-    if total < required {
-        return Err(format!(
-            "batch fees {} below the fee required for one private transaction, {}",
-            total, required
-        ));
-    }
+    // Each member pays the fee required when the batch starts: the batch
+    // counts once toward the per-level step-up (one verification), so the
+    // required fee does not move while it applies. A rule on the members'
+    // total would count members that then fail (a duplicate with an
+    // inflated fee field), so each member pays its own way.
     validate_batch_proof(ledger.host, &batch)?;
     ledger.in_batch = true;
     let mut results = Vec::with_capacity(batch.members.len());
@@ -3085,6 +3065,11 @@ mod tests {
     /// A batch member: a transfer with one nullifier, its public outputs as
     /// the preimage, and no proof bytes.
     fn batch_transfer_member(root: F, nf: F, seed: u8) -> KernelInboxMessage {
+        batch_transfer_member_paying(root, nf, seed, MIN_TX_FEE)
+    }
+
+    /// `batch_transfer_member` paying `fee`.
+    fn batch_transfer_member_paying(root: F, nf: F, seed: u8, fee: u64) -> KernelInboxMessage {
         let address = sample_payment_address();
         let enc = |v: u64, s: u8| sample_encrypted_note(&address, v, [s; 32], b"batch");
         let cm = |v: u64, s: u8| sample_commitment(&address, v, [s; 32]);
@@ -3094,7 +3079,7 @@ mod tests {
             default_auth_domain(),
             root,
             nf,
-            tzel_core::u64_to_felt(MIN_TX_FEE),
+            tzel_core::u64_to_felt(fee),
             cm_1,
             cm_2,
             cm_3,
@@ -3107,7 +3092,7 @@ mod tests {
         KernelInboxMessage::Transfer(KernelTransferReq {
             root,
             nullifiers: vec![nf],
-            fee: MIN_TX_FEE,
+            fee,
             cm_1,
             cm_2,
             cm_3,
@@ -3285,6 +3270,85 @@ mod tests {
         assert_eq!(read_private_tx_count_in_current_level(&host), 1);
     }
 
+    /// A batch member: an unshield of `v_pub` with one nullifier, one change
+    /// note and the fee note, its public outputs as the preimage, and no
+    /// proof bytes.
+    #[cfg_attr(not(feature = "aggregation"), allow(dead_code))]
+    fn batch_unshield_member(root: F, nf: F, v_pub: u64, seed: u8) -> KernelInboxMessage {
+        let address = sample_payment_address();
+        let enc_change = sample_encrypted_note(&address, 7, [seed; 32], b"change");
+        let cm_change = sample_commitment(&address, 7, [seed; 32]);
+        let enc_fee = sample_encrypted_note(&address, 1, [seed + 1; 32], b"dal");
+        let cm_fee = sample_commitment(&address, 1, [seed + 1; 32]);
+        let mut req = sample_kernel_unshield_req(
+            root,
+            vec![nf],
+            v_pub,
+            sample_l1_receiver(),
+            cm_change,
+            Some(enc_change.clone()),
+            ZERO,
+            None,
+            cm_fee,
+            enc_fee.clone(),
+        );
+        req.proof = KernelStarkProof {
+            proof_bytes: vec![],
+            output_preimage: vec![
+                default_auth_domain(),
+                root,
+                nf,
+                tzel_core::u64_to_felt(v_pub),
+                ASSET_TEZ,
+                tzel_core::u64_to_felt(MIN_TX_FEE),
+                hash(sample_l1_receiver().as_bytes()),
+                cm_change,
+                memo_ct_hash(&enc_change),
+                ZERO,
+                ZERO,
+                cm_fee,
+                memo_ct_hash(&enc_fee),
+            ],
+        };
+        KernelInboxMessage::Unshield(req)
+    }
+
+    /// An unshield applies as a batch member and emits its withdrawal; an
+    /// unshield that fails in the same batch (its nullifier already spent)
+    /// emits none.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn a_batch_applies_unshields_and_emits_their_withdrawals() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        install_test_bridge(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let batch = sample_batch(vec![
+            batch_unshield_member(root, sample_felt(0x71), 33, 0x20),
+            batch_unshield_member(root, sample_felt(0x71), 44, 0x30),
+            batch_transfer_member(root, sample_felt(0x72), 0x40),
+        ]);
+        push_message(&mut host, 6, &KernelInboxMessage::Batch(batch));
+        run_with_host(&mut host);
+
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert!(errors[0].is_none(), "{:?} | {}", errors[0], host.debug);
+        assert!(errors[1].as_deref().unwrap_or("").contains("already spent"), "{:?}", errors[1]);
+        assert!(errors[2].is_none(), "{:?}", errors[2]);
+        let ledger = read_ledger(&host).unwrap();
+        assert_eq!(
+            ledger.withdrawals,
+            vec![WithdrawalRecord {
+                asset_id: ASSET_TEZ,
+                recipient: sample_l1_receiver().into(),
+                amount: 33,
+            }]
+        );
+        assert_eq!(host.outputs.len(), 1);
+        // Two unshield notes and four transfer notes.
+        assert_eq!(ledger.tree.leaves.len(), 6);
+    }
+
     #[cfg(not(feature = "aggregation"))]
     #[test]
     fn rejects_batches_without_the_aggregation_feature() {
@@ -3315,6 +3379,7 @@ mod tests {
         });
     }
 
+    #[cfg_attr(not(feature = "aggregation"), allow(dead_code))]
     fn batch_member_errors(result: &KernelResult) -> Vec<Option<String>> {
         match result {
             KernelResult::Batch(results) => results
@@ -3328,23 +3393,50 @@ mod tests {
         }
     }
 
+    /// `member` with its preimage as the prover emits it: the bootloader
+    /// task wrapping (task count, size, program hash, output count).
+    #[cfg(feature = "aggregation")]
+    fn with_wrapped_preimage(mut member: KernelInboxMessage) -> KernelInboxMessage {
+        let KernelInboxMessage::Transfer(req) = &mut member else {
+            panic!("a transfer");
+        };
+        let outputs = std::mem::take(&mut req.proof.output_preimage);
+        let mut wrapped = vec![
+            tzel_core::u64_to_felt(1),
+            tzel_core::u64_to_felt(outputs.len() as u64 + 3),
+            tzel_core::ProgramHashes::leanvm().transfer,
+            tzel_core::u64_to_felt(outputs.len() as u64),
+        ];
+        wrapped.extend(outputs);
+        req.proof.output_preimage = wrapped;
+        member
+    }
+
     /// A root that does not verify rejects the whole batch: no member
     /// applies, the fee counter does not move, and a later batch applies.
+    /// The members' statements are well formed (program hash, canonical
+    /// leaf shape), so the refusal is the root's.
     #[cfg(feature = "aggregation")]
     #[test]
     fn a_batch_whose_root_fails_applies_nothing() {
         let mut host = MockHost::default();
         install_test_verifier(&mut host);
         let root = read_ledger(&host).unwrap().tree.root();
-        let mut bad = sample_batch(vec![
-            batch_transfer_member(root, sample_felt(0xD1), 0x10),
-            batch_transfer_member(root, sample_felt(0xD2), 0x20),
-        ]);
+        let members = || {
+            vec![
+                with_wrapped_preimage(batch_transfer_member(root, sample_felt(0xD1), 0x10)),
+                with_wrapped_preimage(batch_transfer_member(root, sample_felt(0xD2), 0x20)),
+            ]
+        };
+        let mut bad = sample_batch(members());
+        bad.shape.leaf_stub = tzel_verifier::aggregate::canonical_leaf_stubs().remove(0);
         bad.root = b"not a tree proof".to_vec();
         push_message(&mut host, 5, &KernelInboxMessage::Batch(bad));
         run_with_host(&mut host);
         match read_last_result(&host).unwrap() {
-            KernelResult::Error { .. } => {}
+            KernelResult::Error { message } => {
+                assert!(message.contains("deserialize root"), "{message}")
+            }
             other => panic!("a bad root must reject the batch, got {other:?}"),
         }
         let ledger = read_ledger(&host).unwrap();
@@ -3353,11 +3445,7 @@ mod tests {
         assert_eq!(read_private_tx_count_in_current_level(&host), 0);
 
         // The same members, under a root that verifies, still apply.
-        let good = sample_batch(vec![
-            batch_transfer_member(root, sample_felt(0xD1), 0x10),
-            batch_transfer_member(root, sample_felt(0xD2), 0x20),
-        ]);
-        push_message(&mut host, 5, &KernelInboxMessage::Batch(good));
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(sample_batch(members())));
         run_with_host(&mut host);
         let errors = batch_member_errors(&read_last_result(&host).unwrap());
         assert_eq!(errors, vec![None, None], "{}", host.debug);
@@ -3365,9 +3453,10 @@ mod tests {
         assert_eq!(read_private_tx_count_in_current_level(&host), 1);
     }
 
-    /// Each batch steps the per-level fee counter once, and its members are
-    /// priced as one private transaction: its members' fees together must
-    /// cover the fee required when it starts.
+    /// Each batch steps the per-level fee counter once, and each member pays
+    /// the fee required when its batch starts: once the level's base
+    /// allowance is used, minimum-fee members fail, and a member paying more
+    /// does not cover another.
     #[cfg(feature = "aggregation")]
     #[test]
     fn batches_step_the_level_fee_once_each() {
@@ -3388,29 +3477,46 @@ mod tests {
         let required = tzel_core::required_tx_fee_for_private_tx_count(2);
         assert_eq!(required, 2 * MIN_TX_FEE, "the test assumes a base allowance of two");
 
-        // One minimum-fee member does not cover one verification at the
-        // stepped-up fee: the batch is refused whole, before its root.
-        let third = sample_batch(vec![batch_transfer_member(root, sample_felt(0xE3), 0x70)]);
+        let third = sample_batch(vec![
+            batch_transfer_member_paying(root, sample_felt(0xE3), 0x70, 10 * MIN_TX_FEE),
+            batch_transfer_member(root, sample_felt(0xE4), 0x80),
+        ]);
         push_message(&mut host, 5, &KernelInboxMessage::Batch(third));
         run_with_host(&mut host);
-        match read_last_result(&host).unwrap() {
-            KernelResult::Error { message } => assert!(message.contains("batch fees"), "{message}"),
-            other => panic!("an underpaying batch must be refused, got {other:?}"),
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert!(errors[0].is_none(), "{:?}", errors[0]);
+        assert!(errors[1].as_deref().unwrap_or("").contains("fee"), "{:?}", errors[1]);
+        assert_eq!(read_private_tx_count_in_current_level(&host), 3);
+        assert!(!read_ledger(&host).unwrap().nullifiers.contains(&sample_felt(0xE4)));
+    }
+
+    /// Members that fail do not pay for others: a duplicate with an inflated
+    /// fee field (its preimage unchanged) fails, and the minimum-fee member
+    /// it would have "covered" still pays the stepped-up fee on its own.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn failing_members_do_not_pay_for_others() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        for nf in [0xD1u8, 0xD2] {
+            let batch = sample_batch(vec![batch_transfer_member(root, sample_felt(nf), nf)]);
+            push_message(&mut host, 5, &KernelInboxMessage::Batch(batch));
+            run_with_host(&mut host);
         }
         assert_eq!(read_private_tx_count_in_current_level(&host), 2);
-        assert!(!read_ledger(&host).unwrap().nullifiers.contains(&sample_felt(0xE3)));
-
-        // Two minimum-fee members together do: the batch applies, and its
-        // members are held only to the minimum.
-        let fourth = sample_batch(vec![
-            batch_transfer_member(root, sample_felt(0xE4), 0x80),
-            batch_transfer_member(root, sample_felt(0xE5), 0x90),
-        ]);
-        push_message(&mut host, 5, &KernelInboxMessage::Batch(fourth));
+        let cheap = batch_transfer_member(root, sample_felt(0xD3), 0x30);
+        let mut inflated = cheap.clone();
+        if let KernelInboxMessage::Transfer(req) = &mut inflated {
+            req.fee = u64::MAX;
+        }
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(sample_batch(vec![cheap, inflated])));
         run_with_host(&mut host);
         let errors = batch_member_errors(&read_last_result(&host).unwrap());
-        assert_eq!(errors, vec![None, None], "{}", host.debug);
-        assert_eq!(read_private_tx_count_in_current_level(&host), 3);
+        assert!(errors[0].as_deref().unwrap_or("").contains("fee below minimum"), "{:?}", errors[0]);
+        assert!(errors[1].as_deref().unwrap_or("").contains("fee"), "{:?}", errors[1]);
+        assert!(!read_ledger(&host).unwrap().nullifiers.contains(&sample_felt(0xD3)));
+        assert_eq!(read_private_tx_count_in_current_level(&host), 2);
     }
 
     /// Install `message` as a DAL payload and point at it with `kind`.

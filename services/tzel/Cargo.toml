@@ -52,3 +52,6 @@ tezos-smart-rollup-encoding = "0.2.2"
 nom = "7"
 
 [dev-dependencies]
+# Real proofs in the aggregation routing tests; same revision as the verifier.
+leanvm = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
+tzel-host = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
