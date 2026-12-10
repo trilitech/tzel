@@ -70,6 +70,52 @@ The multiasset upgrade introduced several asset-specific invariants. Three CRITI
 
 - **`validate_l1_ticketer_canonical` for boundary inputs:** any caller reading a ticketer string from an untrusted source (CLI, JSON, env var) MUST route through this validator before calling `derive_asset_id`. It trims whitespace, requires KT1 (Originated), and runs b58check parse + re-emit to reject non-canonical encodings. Without canonicalization, a paste with a trailing newline produces a divergent `asset_id` and silently strands user funds.
 
+## Known Open Issues
+
+Found in audits of the `multiasset-leanvm` branch and not yet fixed, because
+each needs a design decision. Proof aggregation has its own list in
+`specs/aggregation.md`.
+
+- **No per-run work bound in the kernel:** `run_with_host` handles a whole
+  inbox level in one `kernel_run`, and a proof verification is costly. If a
+  level carries more proofs than one run's tick budget allows, the run traps
+  and the rest of that level's inbox is lost, ticket deposits included, whose
+  L1 tickets are then stranded. A trap inside an unshield commit after
+  `write_output` would also leave the withdrawal emitted with its nullifiers
+  unwritten. Replays are now refused before verification (spent nullifier,
+  applied shield, nullifier count), which removes the cheap way to force
+  verifications, but organic load can still exceed the budget. The fix is to
+  count work and reboot (`reboot` flag, inbox position kept in durable
+  storage) before the budget runs out; it needs PVM tick measurements first.
+- **Config signatures are not bound to a rollup:** the verifier and bridge
+  config sighashes cover a tag and the config, not the rollup address. A
+  signed config can be replayed into another rollup built with the same admin
+  keys before its admin acts, pinning the wrong one-shot config there.
+  Binding the rollup address changes the admin signing format.
+- **Failed durable writes are logged, not fatal:** `write_store` logs a
+  failed `store_write` and continues, while commit paths assume writes cannot
+  fail. No attacker-controlled trigger is known (paths and sizes are bounded).
+- **Rejected deposits strand the L1 ticket:** a deposit with a bad recipient,
+  one sent before the verifier is configured, or one that would overflow a
+  pool is refused, but the rollup already holds the ticket and there is no
+  refund path.
+- **Wallet sync trusts the rollup node's head:** notes whose nullifiers a
+  node reports are dropped and the scan cursor only moves forward, so an L1
+  reorganization or a lying node can hide live notes until the cursor is
+  reset by hand. A lying node can also feed decryptable fake notes, which
+  then fail to spend. Syncing against the finalized block and adding a
+  rescan command would address it.
+- **Operator attestation is checked by slot, not commitment:** if another
+  publisher's commitment wins the operator's slot in the same block, the
+  operator may treat its chunk as attested and publish a pointer to foreign
+  data. The kernel then rejects the payload on its hash, so the transaction
+  is lost from the operator's queue, not misapplied.
+- **The proving service sees the full witness:** a delegated prover learns
+  the nullifier key of the addresses it proves for, and can link their future
+  spends. It cannot redirect funds (the in-circuit signature binds outputs).
+- **Operator state grows without bound:** submission files are never
+  deleted, and both operator loops read every file on every tick.
+
 ## Additional Cryptographic Assumptions and Review Burden
 
 - **KEM failure is primarily a privacy failure:** memo confidentiality, recipient privacy, and detection degrade if FrodoKEM breaks; spend authority does not directly derive from the KEM. FrodoKEM was chosen over ML-KEM because it relies on unstructured LWE rather than module lattices, at roughly 14× the ciphertext and key size.

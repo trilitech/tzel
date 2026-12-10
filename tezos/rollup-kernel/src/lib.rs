@@ -1231,6 +1231,14 @@ fn apply_transaction<H: Host>(
     message: KernelInboxMessage,
     proven: bool,
 ) -> Result<KernelResult, String> {
+    // A replayed or otherwise doomed transaction is refused before its
+    // proof is verified, the costly step. (Batch members were checked
+    // together by `apply_batch`; they still fail in the apply below.)
+    if !proven {
+        if let Some(reason) = transaction_cannot_apply(ledger, &message)? {
+            return Err(reason);
+        }
+    }
     match message {
         KernelInboxMessage::Shield(req) => {
             if !proven {
@@ -1303,10 +1311,10 @@ fn apply_batch<H: Host>(
         && batch
             .members
             .iter()
-            .map(|member| batch_member_already_applied(ledger, member))
+            .map(|member| transaction_cannot_apply(ledger, member))
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
-            .all(|applied| applied)
+            .all(|reason| reason.is_some())
     {
         return Err("batch replay: no member can apply".into());
     }
@@ -1330,31 +1338,37 @@ fn apply_batch<H: Host>(
     Ok(KernelResult::Batch(results))
 }
 
-/// Whether applying this member must fail because the rollup already holds
-/// its marker (a shield whose commitment is applied, a spend with a
-/// nullifier already spent), or because its nullifier count is out of range
-/// (checked first, so a member with a huge list costs no durable reads).
-#[cfg(feature = "aggregation")]
-fn batch_member_already_applied<H: Host>(
+/// Why applying this transaction must fail, found with a few durable reads
+/// and no proof work: a shield whose commitment is already applied, a spend
+/// with a nullifier already spent, or a nullifier count out of range
+/// (checked first, so a huge list costs no reads). Used before the proof
+/// check, so a replayed transaction or batch costs no verification; `None`
+/// does not mean it will apply.
+fn transaction_cannot_apply<H: Host>(
     ledger: &DurableLedgerState<'_, H>,
-    member: &KernelInboxMessage,
-) -> Result<bool, String> {
-    let spent = |nullifiers: &[F]| -> Result<bool, String> {
+    message: &KernelInboxMessage,
+) -> Result<Option<String>, String> {
+    let spent = |nullifiers: &[F]| -> Result<Option<String>, String> {
         if nullifiers.is_empty() || nullifiers.len() > tzel_core::MAX_NULLIFIERS_PER_TX {
-            return Ok(true);
+            return Ok(Some("bad nullifier count".into()));
         }
         for nf in nullifiers {
             if ledger.has_nullifier(nf)? {
-                return Ok(true);
+                return Ok(Some(format!(
+                    "nullifier {} already spent",
+                    tzel_core::short(nf)
+                )));
             }
         }
-        Ok(false)
+        Ok(None)
     };
-    match member {
-        KernelInboxMessage::Shield(req) => ledger.has_applied_shield(&req.client_cm),
+    match message {
+        KernelInboxMessage::Shield(req) => Ok(ledger
+            .has_applied_shield(&req.client_cm)?
+            .then(|| format!("shield replay: cm {} already applied", hex::encode(req.client_cm)))),
         KernelInboxMessage::Transfer(req) => spent(&req.nullifiers),
         KernelInboxMessage::Unshield(req) => spent(&req.nullifiers),
-        _ => Ok(false),
+        _ => Ok(None),
     }
 }
 
@@ -2794,8 +2808,10 @@ mod tests {
         let KernelResult::Error { message } = read_last_result(&host).unwrap() else {
             panic!("expected error result");
         };
-        assert!(message.len() <= MAX_RESULT_ERROR_MESSAGE_BYTES);
-        assert!(message.contains("truncated"));
+        // Decode errors name byte offsets, not the input, so even a
+        // maximal garbage message gives a short error.
+        assert!(message.len() <= 1024, "{} bytes", message.len());
+        assert!(!message.contains("170, 170"), "{message}");
     }
 
     #[test]
@@ -3679,6 +3695,38 @@ mod tests {
         assert!(errors[1].as_deref().unwrap_or("").contains("fee"), "{:?}", errors[1]);
         assert!(!read_ledger(&host).unwrap().nullifiers.contains(&sample_felt(0xD3)));
         assert_eq!(read_private_tx_count_in_current_level(&host), 2);
+    }
+
+    /// A replayed single transaction is refused before its proof is looked
+    /// at: the replay carries a proof that would not verify, and the error
+    /// is the spent nullifier, not the proof.
+    #[test]
+    fn a_replayed_transfer_is_refused_before_its_proof() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let mut transfer = batch_transfer_member(root, sample_felt(0xB1), 0x10);
+        if let KernelInboxMessage::Transfer(req) = &mut transfer {
+            req.proof.proof_bytes = b"kernel-test-skip-verify".to_vec();
+        }
+        push_message(&mut host, 5, &transfer);
+        run_with_host(&mut host);
+        assert!(
+            matches!(read_last_result(&host).unwrap(), KernelResult::Transfer(_)),
+            "{}",
+            host.debug
+        );
+        if let KernelInboxMessage::Transfer(req) = &mut transfer {
+            req.proof.proof_bytes = b"not a proof".to_vec();
+        }
+        push_message(&mut host, 6, &transfer);
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(message.contains("already spent"), "{message}")
+            }
+            other => panic!("a replay must be refused, got {other:?}"),
+        }
     }
 
     /// Error text is cut on a character boundary: a cut inside a multi-byte

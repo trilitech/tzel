@@ -1536,6 +1536,26 @@ fn parse_cairo_array_public_outputs(task_public_outputs: &[F]) -> Result<&[F], S
     Ok(public_outputs)
 }
 
+/// A proof's public outputs, from a bootloader-wrapped preimage only (the
+/// form every verified proof has), checked to be `expected_output_len`
+/// long. For callers outside the ledger, such as the operator binding a
+/// request's fields to its proof.
+pub fn wrapped_public_outputs(
+    output_preimage: &[F],
+    expected_output_len: usize,
+) -> Result<&[F], String> {
+    let parsed = parse_single_task_output_preimage(output_preimage)?;
+    let public_outputs = parse_cairo_array_public_outputs(parsed.public_outputs)?;
+    if public_outputs.len() != expected_output_len {
+        return Err(format!(
+            "public output length mismatch: {} != {}",
+            public_outputs.len(),
+            expected_output_len
+        ));
+    }
+    Ok(public_outputs)
+}
+
 fn transition_public_outputs(
     output_preimage: &[F],
     expected_output_len: usize,

@@ -1725,9 +1725,14 @@ fn post_json_with_bearer<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     // friendlyError-mapped technical-details panel. Without this, an
     // operator 502 looked like "HTTP error: http status: 502" with no
     // way to know what actually failed (kernel decode? auth? upstream?).
+    // Generous global limit: the operator publishes small payloads before
+    // answering, one block per DAL chunk. Without one, a stalled operator
+    // hung the wallet (holding its lock) forever. The POST is not retried.
     let resp = req
         .config()
         .http_status_as_error(false)
+        .timeout_connect(Some(HTTP_GET_CONNECT_TIMEOUT))
+        .timeout_global(Some(OPERATOR_POST_TIMEOUT))
         .build()
         .send_json(serde_json::to_value(body).unwrap())
         .map_err(|e| format!("HTTP error: {}", e))?;
@@ -1762,6 +1767,7 @@ const HTTP_JSON_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const HTTP_GET_ATTEMPTS: usize = 3;
 const HTTP_GET_RETRY_DELAYS_MS: [u64; HTTP_GET_ATTEMPTS - 1] = [250, 1000];
 const HTTP_GET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const OPERATOR_POST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 /// Generous: `get_json` also fetches feed pages of up to `HTTP_JSON_MAX_BYTES`.
 const HTTP_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -2820,7 +2826,15 @@ fn write_temp_rollup_message_file(bytes: &[u8]) -> Result<std::path::PathBuf, St
             .map_err(|e| format!("system clock error: {}", e))?
             .as_nanos()
     ));
-    std::fs::write(&path, bytes).map_err(|e| format!("write rollup message file: {}", e))?;
+    // Create it fresh: in a shared temp dir, an existing file or symlink at
+    // this name is someone else's, not ours to write through.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("create rollup message file: {}", e))?;
+    std::io::Write::write_all(&mut file, bytes)
+        .map_err(|e| format!("write rollup message file: {}", e))?;
     Ok(path)
 }
 

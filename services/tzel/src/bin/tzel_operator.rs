@@ -725,6 +725,54 @@ fn decode_and_validate_submission_payload(
     Ok(message)
 }
 
+/// Proof bytes that make tests skip `verify_transaction_for_publication`,
+/// for tests about later steps (fee policy, publication).
+#[cfg(test)]
+const OPERATOR_TEST_SKIP_VERIFY: &[u8] = b"operator-test-skip-verify";
+
+/// Verify a transaction's proof and check that its DAL fee note is the one
+/// the proof commits to. Without this the operator would publish, at its
+/// own expense, garbage proofs carrying a valid fee note (which the kernel
+/// then rejects), or an old proof with a fee note swapped in. The kernel
+/// checks every field against the proof again; this covers only what the
+/// operator relies on before publishing.
+fn verify_transaction_for_publication(message: &KernelInboxMessage) -> Result<(), String> {
+    let (proof, circuit) = tzel_verifier::batch_member_proof(message)?;
+    #[cfg(test)]
+    if proof.proof_bytes == OPERATOR_TEST_SKIP_VERIFY {
+        return Ok(());
+    }
+    tzel_verifier::DirectProofVerifier::verified_leanvm(false)
+        .validate_kernel(proof, circuit)
+        .map_err(|e| format!("proof rejected: {}", e))?;
+    let outputs = |len: usize| tzel_core::wrapped_public_outputs(&proof.output_preimage, len);
+    // Output layouts (core `prepare_*`): shield has 10 outputs; a transfer
+    // spending n notes has n + 11; an unshield, n + 12.
+    let bound = match message {
+        KernelInboxMessage::Shield(req) => {
+            let out = outputs(10)?;
+            out[4] == tzel_core::u64_to_felt(req.producer_fee)
+                && out[6] == req.producer_cm
+                && out[8] == tzel_core::memo_ct_hash(&req.producer_enc)
+        }
+        KernelInboxMessage::Transfer(req) => {
+            let n = req.nullifiers.len();
+            let out = outputs(n + 11)?;
+            out[n + 6] == req.cm_4 && out[n + 10] == tzel_core::memo_ct_hash(&req.enc_4)
+        }
+        KernelInboxMessage::Unshield(req) => {
+            let n = req.nullifiers.len();
+            let out = outputs(n + 12)?;
+            out[n + 10] == req.cm_fee && out[n + 11] == tzel_core::memo_ct_hash(&req.enc_fee)
+        }
+        _ => return Err("not a transaction".into()),
+    };
+    if !bound {
+        return Err("DAL fee note does not match the proof's outputs".into());
+    }
+    Ok(())
+}
+
 fn validate_fee_note_against_policy(
     policy: &OperatorDalFeePolicy,
     commitment: &F,
@@ -1077,6 +1125,13 @@ fn process_submission(
     config: &OperatorConfig,
     req: SubmitRollupMessageReq,
 ) -> Result<RollupSubmission, String> {
+    // Validate before anything is published, on every path: the payload
+    // decodes to the declared kind, config messages are signed, and a
+    // transaction's proof verifies with its fee note bound to the proof.
+    let message = decode_and_validate_submission_payload(req.kind, &req.payload)?;
+    if submission_kind_requires_dal_fee_policy(req.kind) {
+        verify_transaction_for_publication(&message)?;
+    }
     let id = next_submission_id(config);
     let targeted_bytes = encode_targeted_rollup_message(&req.rollup_address, &req.payload)?;
     let mut stored = StoredSubmission {
@@ -1158,7 +1213,6 @@ fn process_submission(
         return Ok(stored.submission);
     }
 
-    let message = decode_and_validate_submission_payload(req.kind, &req.payload)?;
     if submission_kind_requires_dal_fee_policy(req.kind) {
         enforce_dal_fee_policy(config, &message)?;
     }
@@ -1220,15 +1274,24 @@ fn aggregation_key(
     rollup_address: &str,
     message: &KernelInboxMessage,
 ) -> Result<Option<(String, Vec<u8>)>, String> {
-    let (key, leaf_stub) = batch_key(rollup_address, message)?;
+    let (key, leaf_stub) = batch_key_of_verified(rollup_address, message)?;
     Ok(tzel_verifier::aggregate::is_canonical_leaf_stub(&leaf_stub).then_some((key, leaf_stub)))
 }
 
+#[cfg(test)]
 fn batch_key(rollup_address: &str, message: &KernelInboxMessage) -> Result<(String, Vec<u8>), String> {
-    let (proof, circuit) = tzel_verifier::batch_member_proof(message)?;
-    tzel_verifier::DirectProofVerifier::verified_leanvm(false)
-        .validate_kernel(proof, circuit)
+    verify_transaction_for_publication(message)
         .map_err(|e| format!("proof rejected before aggregation: {}", e))?;
+    batch_key_of_verified(rollup_address, message)
+}
+
+/// The batch key of a transaction whose proof `process_submission` has
+/// already verified.
+fn batch_key_of_verified(
+    rollup_address: &str,
+    message: &KernelInboxMessage,
+) -> Result<(String, Vec<u8>), String> {
+    let (proof, circuit) = tzel_verifier::batch_member_proof(message)?;
     let leaf_stub = tzel_verifier::aggregate::leaf_stub_of_proof_bytes(&proof.proof_bytes)
         .map_err(|e| format!("leaf shape: {}", e))?;
     let mut key = Vec::new();
@@ -3138,7 +3201,7 @@ mod tests {
                 v: 25,
                 producer_fee,
                 proof: tzel_core::kernel_wire::KernelStarkProof {
-                    proof_bytes: vec![],
+                    proof_bytes: OPERATOR_TEST_SKIP_VERIFY.to_vec(),
                     output_preimage: vec![],
                 },
                 client_cm,
@@ -3194,9 +3257,14 @@ mod tests {
         encode_kernel_inbox_message(&message).unwrap()
     }
 
+    /// A payload that passes admission and fits the direct inbox once the
+    /// limit is raised: a signed config (4.9 KB framed, over the real 4096
+    /// bytes, so production never sends valid payloads directly).
     fn sample_small_direct_payload() -> Vec<u8> {
-        vec![0x54, 0x5a, 0x45, 0x4c]
+        sample_configure_bridge_payload()
     }
+
+    const TEST_DIRECT_MAX_MESSAGE_BYTES: usize = 8192;
 
     #[test]
     fn direct_small_payload_fits_protocol_limit() {
@@ -3206,7 +3274,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            framed.len() <= DEFAULT_DIRECT_MAX_MESSAGE_BYTES,
+            framed.len() <= TEST_DIRECT_MAX_MESSAGE_BYTES,
             "framed direct message is {} bytes, above {}",
             framed.len(),
             DEFAULT_DIRECT_MAX_MESSAGE_BYTES
@@ -3393,6 +3461,87 @@ mod tests {
         let (_, stub) = batch_key(BATCH_ROLLUP, &other).expect("the proof is valid");
         assert!(!tzel_verifier::aggregate::is_canonical_leaf_stub(&stub));
         assert_eq!(aggregation_key(BATCH_ROLLUP, &other).unwrap(), None);
+    }
+
+    /// Without aggregation too, a transaction whose proof does not verify
+    /// is refused before anything is published, and so is a valid proof
+    /// carrying a fee note other than the one it commits to.
+    #[test]
+    fn admission_verifies_the_proof_and_binds_the_fee_note() {
+        let script_dir = make_client_script("#!/bin/sh\necho 'should not publish'\nexit 1\n");
+        let mut config = config_with_client(&script_dir.path().join("octez-client"));
+        config.direct_max_message_bytes = 1;
+        let submit = |message: &KernelInboxMessage| {
+            process_submission(
+                &config,
+                SubmitRollupMessageReq {
+                    kind: RollupSubmissionKind::Transfer,
+                    rollup_address: BATCH_ROLLUP.into(),
+                    payload: encode_kernel_inbox_message(message).unwrap(),
+                },
+            )
+            .unwrap_err()
+        };
+
+        let mut tampered = fixture_transfer_message();
+        if let KernelInboxMessage::Transfer(req) = &mut tampered {
+            req.proof.output_preimage[5][0] ^= 1;
+        }
+        let err = submit(&tampered);
+        assert!(err.contains("proof rejected"), "{err}");
+
+        let mut swapped = fixture_transfer_message();
+        if let KernelInboxMessage::Transfer(req) = &mut swapped {
+            req.cm_4[0] ^= 1;
+        }
+        let err = submit(&swapped);
+        assert!(err.contains("does not match the proof"), "{err}");
+        let mut swapped = fixture_transfer_message();
+        if let KernelInboxMessage::Transfer(req) = &mut swapped {
+            req.enc_4 = req.enc_1.clone();
+        }
+        let err = submit(&swapped);
+        assert!(err.contains("does not match the proof"), "{err}");
+
+        // Nothing refused was stored. The untouched fixture passes admission
+        // and stops later, at the missing DAL endpoint.
+        assert!(submission_paths(&config.state_dir).unwrap_or_default().is_empty());
+        let stored = process_submission(
+            &config,
+            SubmitRollupMessageReq {
+                kind: RollupSubmissionKind::Transfer,
+                rollup_address: BATCH_ROLLUP.into(),
+                payload: encode_kernel_inbox_message(&fixture_transfer_message()).unwrap(),
+            },
+        )
+        .unwrap();
+        assert!(
+            stored.detail.as_deref().unwrap_or("").contains("DAL node endpoint"),
+            "{stored:?}"
+        );
+    }
+
+    /// A payload too small for DAL is validated before it is injected
+    /// directly: garbage is refused, and so is an unsigned config.
+    #[test]
+    fn the_direct_path_validates_first() {
+        let script_dir = make_client_script("#!/bin/sh\necho 'Operation hash is ooShouldNotRun'\n");
+        let mut config = config_with_client(&script_dir.path().join("octez-client"));
+        config.direct_max_message_bytes = TEST_DIRECT_MAX_MESSAGE_BYTES;
+        for (kind, payload) in [
+            (RollupSubmissionKind::Shield, vec![0x54, 0x5a, 0x45, 0x4c]),
+            (RollupSubmissionKind::ConfigureBridge, sample_invalid_configure_bridge_payload()),
+        ] {
+            let result = process_submission(
+                &config,
+                SubmitRollupMessageReq {
+                    kind,
+                    rollup_address: BATCH_ROLLUP.into(),
+                    payload,
+                },
+            );
+            assert!(result.is_err(), "{result:?}");
+        }
     }
 
     #[test]
@@ -3898,7 +4047,7 @@ mod tests {
         SubmitRollupMessageReq {
             kind: RollupSubmissionKind::ConfigureBridge,
             rollup_address: "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP".into(),
-            payload: vec![1, 2, 3, 4],
+            payload: sample_small_direct_payload(),
         }
     }
 
@@ -3932,8 +4081,9 @@ mod tests {
     async fn submit_route_accepts_matching_bearer_auth() {
         let script_dir =
             make_client_script("#!/bin/sh\necho 'Operation hash is ooRouteAuthHash123456789AB'\n");
-        let state =
-            app_state_with_config(config_with_client(&script_dir.path().join("octez-client")));
+        let mut config = config_with_client(&script_dir.path().join("octez-client"));
+        config.direct_max_message_bytes = TEST_DIRECT_MAX_MESSAGE_BYTES;
+        let state = app_state_with_config(config);
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, "Bearer test-token".parse().unwrap());
 
@@ -4049,11 +4199,12 @@ mod tests {
     #[test]
     fn large_message_without_dal_endpoint_fails_cleanly() {
         let script_dir = make_client_script("#!/bin/sh\nexit 1\n");
-        let config = config_with_client(&script_dir.path().join("octez-client"));
+        let mut config = config_with_client(&script_dir.path().join("octez-client"));
+        config.direct_max_message_bytes = 1;
         let req = SubmitRollupMessageReq {
-            kind: RollupSubmissionKind::Shield,
+            kind: RollupSubmissionKind::ConfigureBridge,
             rollup_address: "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP".into(),
-            payload: vec![7u8; 5000],
+            payload: sample_configure_bridge_payload(),
         };
         let submission = process_submission(&config, req).unwrap();
         assert_eq!(submission.status, RollupSubmissionStatus::Failed);
@@ -4484,9 +4635,10 @@ mod tests {
     fn small_message_is_sent_directly() {
         let script_dir =
             make_client_script("#!/bin/sh\necho 'Operation hash is ooTestHash123456789ABCDEFG'\n");
-        let config = config_with_client(&script_dir.path().join("octez-client"));
+        let mut config = config_with_client(&script_dir.path().join("octez-client"));
+        config.direct_max_message_bytes = TEST_DIRECT_MAX_MESSAGE_BYTES;
         let req = SubmitRollupMessageReq {
-            kind: RollupSubmissionKind::Shield,
+            kind: RollupSubmissionKind::ConfigureBridge,
             rollup_address: "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP".into(),
             payload: sample_small_direct_payload(),
         };
@@ -4713,10 +4865,11 @@ mod tests {
         assert!(err.contains("simulation failed"), "unexpected error: {err}");
 
         // Direct inbox path must also fail rather than recording SubmittedToL1.
+        config.direct_max_message_bytes = TEST_DIRECT_MAX_MESSAGE_BYTES;
         let direct_err = process_submission(
             &config,
             SubmitRollupMessageReq {
-                kind: RollupSubmissionKind::Shield,
+                kind: RollupSubmissionKind::ConfigureBridge,
                 rollup_address: "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP".into(),
                 payload: sample_small_direct_payload(),
             },

@@ -665,7 +665,7 @@ fn decode_tze_prefix<'a, T>(bytes: &'a [u8]) -> Result<(&'a [u8], T), String>
 where
     T: NomReader<'a>,
 {
-    T::nom_read(bytes).map_err(|e| format!("tezos_data_encoding read failed: {:?}", e))
+    T::nom_read(bytes).map_err(|e| crate::canonical_wire::describe_decode_error(bytes, e))
 }
 
 fn take_u32_be_len(bytes: &mut &[u8], label: &str) -> Result<usize, String> {

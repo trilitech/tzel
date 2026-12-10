@@ -146,12 +146,27 @@ pub(crate) fn wire_to_u16(w: WireU16Le) -> Result<u16, String> {
     Ok(u16::from_le_bytes(out))
 }
 
+/// Describe a decode failure by byte offsets and error kind. The error's
+/// `Debug` form lists every remaining input byte, so on an attacker's
+/// 12 MiB DAL payload it built a ~126 MB string before being truncated.
+pub(crate) fn describe_decode_error(
+    input: &[u8],
+    err: nom::Err<tezos_data_encoding::nom::NomError<'_>>,
+) -> String {
+    match err {
+        nom::Err::Incomplete(_) => "tezos_data_encoding read failed: input ends early".into(),
+        nom::Err::Error(e) | nom::Err::Failure(e) => format!(
+            "tezos_data_encoding read failed: {}",
+            tezos_data_encoding::nom::error::convert_error(input, e)
+        ),
+    }
+}
+
 pub(crate) fn decode_tze<T>(bytes: &[u8]) -> Result<T, String>
 where
     for<'a> T: NomReader<'a>,
 {
-    let (rest, decoded) =
-        T::nom_read(bytes).map_err(|e| format!("tezos_data_encoding read failed: {:?}", e))?;
+    let (rest, decoded) = T::nom_read(bytes).map_err(|e| describe_decode_error(bytes, e))?;
     if !rest.is_empty() {
         return Err(format!(
             "tezos_data_encoding decode left {} trailing bytes",
@@ -419,6 +434,16 @@ pub fn generate_canonical_wire_v1_json() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A decode error stays small however large the input.
+    #[test]
+    fn a_decode_error_does_not_copy_the_input() {
+        for len in [16usize, 4096, 1 << 20] {
+            let garbage = vec![0xFFu8; len];
+            let err = crate::kernel_wire::decode_kernel_inbox_message(&garbage).unwrap_err();
+            assert!(err.len() < 1024, "{} bytes of error for {} of input", err.len(), len);
+        }
+    }
+
     use super::*;
 
     #[test]
