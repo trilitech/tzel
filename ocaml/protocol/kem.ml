@@ -60,9 +60,17 @@ let encaps (ek : encapsulation_key) : shared_secret * ciphertext =
   encaps_derand ek (random_bytes 32)
 
 (* Decapsulation with implicit rejection: any well-sized ciphertext yields
-   a shared secret (pseudo-random if the ciphertext is invalid). *)
-let decaps (dk : decapsulation_key) (ct : ciphertext) : shared_secret =
-  Frodokem.decaps dk ct
+   a shared secret (pseudo-random if the ciphertext is invalid). A
+   wrong-length key or ciphertext (e.g. from an untrusted note) is an
+   [Error], never an exception; callers skip such notes. *)
+let decaps (dk : decapsulation_key) (ct : ciphertext) : (shared_secret, string) result =
+  if Bytes.length dk <> dk_size then
+    Error (Printf.sprintf "bad decapsulation key length: got %d bytes, expected %d"
+             (Bytes.length dk) dk_size)
+  else if Bytes.length ct <> ct_size then
+    Error (Printf.sprintf "bad KEM ciphertext length: got %d bytes, expected %d"
+             (Bytes.length ct) ct_size)
+  else Ok (Frodokem.decaps dk ct)
 
 (* ── Per-address keygen seeds (spec steps 1-8) ──
    base_j = H(H(TAG_FRODO_V, view_root), j_felt);  seed = Expand("frodo-v", base_j, 88)

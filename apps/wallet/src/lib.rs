@@ -698,6 +698,33 @@ pub struct WatchWalletStatus {
     outgoing_notes: Vec<OutgoingNoteRecord>,
 }
 
+/// Per-scan trial decryption state: see `WalletFile::note_scanner`.
+struct NoteScanner<'a> {
+    wallet: &'a WalletFile,
+    acc: Account,
+    keys: Vec<(&'a WalletAddressState, Dk, Dk)>,
+}
+
+impl NoteScanner<'_> {
+    fn try_recover(&self, nm: &NoteMemo) -> Option<Note> {
+        for (addr, dk_v, dk_d) in &self.keys {
+            if !detect(&nm.enc, dk_d) {
+                continue;
+            }
+            let Some((v, rseed, _memo)) = decrypt_memo(&nm.enc, dk_v) else {
+                continue;
+            };
+            if let Some(note) = self
+                .wallet
+                .recover_note_for_address(&self.acc, addr, v, rseed, nm.cm, nm.index)
+            {
+                return Some(note);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct WatchSyncSummary {
     found: usize,
@@ -830,24 +857,29 @@ impl WalletFile {
     }
 
     /// Recover a note from the notes feed using the current per-address KEM keys.
+    #[cfg(test)]
     fn try_recover_note(&self, nm: &NoteMemo) -> Option<Note> {
+        self.note_scanner().try_recover(nm)
+    }
+
+    /// Derive the account and every address's decapsulation keys once, for a
+    /// whole scan. Deriving them per memo cost two FrodoKEM keygens per
+    /// (memo, address) on top of the decapsulation itself.
+    fn note_scanner(&self) -> NoteScanner<'_> {
         let acc = self.account();
-
-        for addr in &self.addresses {
-            let (_, dk_v_j, _, dk_d_j) = self.kem_keys(addr.index);
-            if !detect(&nm.enc, &dk_d_j) {
-                continue;
-            }
-            let Some((v, rseed, _memo)) = decrypt_memo(&nm.enc, &dk_v_j) else {
-                continue;
-            };
-            if let Some(note) = self.recover_note_for_address(&acc, addr, v, rseed, nm.cm, nm.index)
-            {
-                return Some(note);
-            }
+        let keys = self
+            .addresses
+            .iter()
+            .map(|addr| {
+                let (_, dk_v, _, dk_d) = derive_kem_keys(&acc.incoming_seed, addr.index);
+                (addr, dk_v, dk_d)
+            })
+            .collect();
+        NoteScanner {
+            wallet: self,
+            acc,
+            keys,
         }
-
-        None
     }
 
     /// Generate the next address and initialize its sequential LMS auth state.
@@ -1368,12 +1400,34 @@ struct WalletLock {
     _file: std::fs::File,
 }
 
+/// The wallet's path with symlinks resolved, so the lock file and the LMS
+/// floor sidecar are the same files however the wallet is named (a symlink or
+/// `..` in the path would otherwise give a second lock, letting two processes
+/// sign with the same one-time key index, and a second, empty floor). The
+/// wallet may not exist yet (`init`), so resolve its directory then. Hard
+/// links and bind mounts are not detected.
+fn wallet_sidecar_base(path: &str) -> String {
+    let p = Path::new(path);
+    let resolved = std::fs::canonicalize(p).ok().or_else(|| {
+        let name = p.file_name()?;
+        let parent = match p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        Some(std::fs::canonicalize(parent).ok()?.join(name))
+    });
+    match resolved {
+        Some(resolved) => resolved.to_string_lossy().into_owned(),
+        None => path.to_string(),
+    }
+}
+
 fn wallet_lock_path(path: &str) -> PathBuf {
-    PathBuf::from(format!("{}.lock", path))
+    PathBuf::from(format!("{}.lock", wallet_sidecar_base(path)))
 }
 
 fn wallet_auth_floor_path(path: &str) -> PathBuf {
-    PathBuf::from(format!("{}.xmss-floor", path))
+    PathBuf::from(format!("{}.xmss-floor", wallet_sidecar_base(path)))
 }
 
 /// Cooperative-yield sentinel for `cmd_rollup_sync`. The daemon (or any other
@@ -1454,6 +1508,7 @@ fn load_wallet(path: &str) -> Result<WalletFile, String> {
         serde_json::from_str(&data).map_err(|e| format!("parse wallet: {}", e))?;
     enforce_wallet_auth_floor(path, &wallet)?;
     wallet.materialize_addresses()?;
+    refuse_signed_wallet_without_floor(path, &wallet)?;
     Ok(wallet)
 }
 
@@ -1569,27 +1624,51 @@ fn create_private_temp_file(
     Err(format!("create {} tmp: too many collisions", label))
 }
 
+/// Set to `1` to load a wallet that has signed before but has no LMS floor
+/// sidecar, after checking that the wallet file is the latest copy.
+const ACCEPT_MISSING_LMS_FLOOR_ENV: &str = "TZEL_WALLET_ACCEPT_MISSING_LMS_FLOOR";
+
+/// True when some address of `wallet` has already used a one-time key.
+fn wallet_has_signed(wallet: &WalletFile) -> bool {
+    wallet.addresses.iter().any(|addr| addr.bds.next_index > 0)
+        || wallet.ots_key_indices.values().any(|next| *next > 0)
+}
+
+/// Every save writes the floor sidecar, so a wallet that has signed but has
+/// no sidecar was copied or restored without it, most often from a backup.
+/// If that copy is stale, signing from it reuses LM-OTS one-time keys, and
+/// two signatures under one such key let anyone forge a spend authorization.
+/// Refuse unless the user confirms the copy is current.
+fn refuse_signed_wallet_without_floor(path: &str, wallet: &WalletFile) -> Result<(), String> {
+    let floor_path = wallet_auth_floor_path(path);
+    if floor_path.exists() || !wallet_has_signed(wallet) {
+        return Ok(());
+    }
+    if std::env::var(ACCEPT_MISSING_LMS_FLOOR_ENV).as_deref() == Ok("1") {
+        eprintln!(
+            "tzel-wallet: warning — no LMS floor sidecar at `{}`; continuing because {}=1. \
+             The next save writes a new floor.",
+            floor_path.display(),
+            ACCEPT_MISSING_LMS_FLOOR_ENV,
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "this wallet has signed before but its LMS floor sidecar `{}` is missing, so the \
+         wallet may be a stale backup. Signing from a stale copy reuses one-time keys and lets \
+         anyone forge a spend. If this wallet file is certainly the latest copy, rerun with \
+         {}=1 once; the next save writes a new floor.",
+        floor_path.display(),
+        ACCEPT_MISSING_LMS_FLOOR_ENV,
+    ))
+}
+
 fn enforce_wallet_auth_floor(path: &str, wallet: &WalletFile) -> Result<(), String> {
     let floor_path = wallet_auth_floor_path(path);
     let Ok(data) = std::fs::read_to_string(&floor_path) else {
-        // Missing floor sidecar: best-effort silent pass to keep
-        // legitimate backup-restore UX working (a user restoring a
-        // wallet from cold storage genuinely has no floor file).
-        // BUT: surface a stderr warning so an operator restoring a
-        // hot wallet realizes the rollback alarm is now disabled
-        // until a fresh signing op rewrites the sidecar. Without
-        // this hint, the silent-pass would otherwise mask a stale-
-        // backup restore performed against a hot-wallet host.
-        if wallet.addr_counter > 0 {
-            eprintln!(
-                "tzel-wallet: warning — no LMS floor sidecar at `{}`. The \
-                 stale-backup rollback alarm is disabled for this load. If \
-                 you did not just restore from a fresh seed, regenerate the \
-                 floor by running any state-mutating command (e.g. \
-                 `tzel-wallet receive`).",
-                floor_path.display(),
-            );
-        }
+        // Missing sidecar: a wallet that never signed has nothing to roll
+        // back; one that has is refused by `refuse_signed_wallet_without_floor`
+        // once its addresses are materialized.
         return Ok(());
     };
     let floor: WalletAuthFloor =
@@ -1855,8 +1934,7 @@ fn http_get_retrying(
 }
 
 fn get_json<Resp: for<'de> Deserialize<'de>>(url: &str) -> Result<Resp, String> {
-    let resp =
-        http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
+    let resp = http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
     let mut body = resp.into_body();
     body.with_config()
         .limit(HTTP_JSON_MAX_BYTES)
@@ -1868,8 +1946,8 @@ fn get_json_with_bearer<Resp: for<'de> Deserialize<'de>>(
     url: &str,
     bearer_token: Option<&str>,
 ) -> Result<Resp, String> {
-    let resp = http_get_retrying(url, bearer_token)
-        .map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
+    let resp =
+        http_get_retrying(url, bearer_token).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
     let mut body = resp.into_body();
     body.with_config()
         .limit(HTTP_JSON_MAX_BYTES)
@@ -1878,8 +1956,7 @@ fn get_json_with_bearer<Resp: for<'de> Deserialize<'de>>(
 }
 
 fn get_text(url: &str) -> Result<String, String> {
-    let resp =
-        http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
+    let resp = http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
     resp.into_body()
         .read_to_string()
         .map_err(|e| format!("read response: {e}"))
@@ -2857,11 +2934,8 @@ fn write_temp_rollup_message_file(bytes: &[u8]) -> Result<std::path::PathBuf, St
     ));
     // Create it fresh: in a shared temp dir, an existing file or symlink at
     // this name is someone else's, not ours to write through.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| format!("create rollup message file: {}", e))?;
+    let mut file =
+        create_private_file(&path).map_err(|e| format!("create rollup message file: {}", e))?;
     std::io::Write::write_all(&mut file, bytes)
         .map_err(|e| format!("write rollup message file: {}", e))?;
     Ok(path)
@@ -3072,9 +3146,7 @@ fn wait_for_operator_terminal(
             emit_commitment_included(&submission);
         }
         match submission.status {
-            RollupSubmissionStatus::SubmittedToL1 | RollupSubmissionStatus::Failed => {
-                return Ok(())
-            }
+            RollupSubmissionStatus::SubmittedToL1 | RollupSubmissionStatus::Failed => return Ok(()),
             RollupSubmissionStatus::Attested if !emitted_attested => {
                 emitted_attested = true;
                 emit_phase_event(
@@ -3412,20 +3484,22 @@ enum SyncFetchCmd {
     Shutdown,
 }
 
-/// Test-only counter incremented once per `SyncFetcher::new` call.
-/// Used by `sync_fetcher_amortises_client_across_batches` to assert
-/// the production amortisation contract: a regression that rebuilds
-/// the fetcher per batch would bump this counter once per call,
-/// surfacing the per-batch TLS / runtime / worker-thread storm
-/// described in PR-#25 review B3.
 #[cfg(test)]
-static SYNC_FETCHER_NEW_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// Test-only counter incremented once per `SyncFetcher::new` call.
+    /// Used by `sync_fetcher_amortises_client_across_batches` to assert
+    /// the production amortisation contract: a regression that rebuilds
+    /// the fetcher per batch would bump this counter once per call,
+    /// surfacing the per-batch TLS / runtime / worker-thread storm
+    /// described in PR-#25 review B3. Per thread, so tests running in
+    /// parallel (any `cmd_rollup_sync` builds a fetcher) don't change it.
+    static SYNC_FETCHER_NEW_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl SyncFetcher {
     fn new(concurrency: usize) -> Result<Self, String> {
         #[cfg(test)]
-        SYNC_FETCHER_NEW_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SYNC_FETCHER_NEW_COUNT.with(|count| count.set(count.get() + 1));
 
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SyncFetchCmd>();
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -5187,6 +5261,60 @@ fn parse_asset_id_hex(value: &str) -> Result<F, String> {
     Ok(out)
 }
 
+const WITNESS_TEMP_PREFIX: &str = "tzel-witness-";
+
+/// A private (0600) temp file for the prover's arguments, which hold the
+/// whole witness: spending keys, one-time signatures and note openings. It is
+/// removed when dropped, but proving is long and a killed wallet leaves it
+/// behind, so it goes in `$XDG_RUNTIME_DIR` when there is one (per user,
+/// 0700, memory backed, cleared at logout) rather than on disk, and witness
+/// files left by wallets that are no longer running are removed first.
+fn witness_temp_file() -> Result<tempfile::NamedTempFile, String> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    remove_stale_witness_files(&dir);
+    tempfile::Builder::new()
+        .prefix(&format!("{}{}-", WITNESS_TEMP_PREFIX, std::process::id()))
+        .tempfile_in(&dir)
+        .map_err(|e| format!("tempfile: {}", e))
+}
+
+#[cfg(unix)]
+fn remove_stale_witness_files(dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    // Our uid, without a libc dependency: /proc/self belongs to us.
+    let Ok(uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(WITNESS_TEMP_PREFIX))
+        else {
+            continue;
+        };
+        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        let ours = entry
+            .metadata()
+            .map(|m| m.is_file() && m.uid() == uid)
+            .unwrap_or(false);
+        if ours && !Path::new(&format!("/proc/{}", pid)).exists() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_stale_witness_files(_dir: &Path) {}
+
 /// Call the reprover to generate a ZK proof.
 /// `circuit` is "run_shield", "run_transfer", or "run_unshield".
 /// `args` is the list of felt252 values (already length-prefixed for Array<felt252>).
@@ -5197,7 +5325,7 @@ fn generate_proof(
     args: &[String],
 ) -> Result<Proof, String> {
     let executable = format!("{}/{}.executable.json", executables_dir, circuit);
-    let args_file = tempfile::NamedTempFile::new().map_err(|e| format!("tempfile: {}", e))?;
+    let args_file = witness_temp_file()?;
     let args_json = serde_json::to_string(&args).map_err(|e| format!("json: {}", e))?;
     std::fs::write(args_file.path(), &args_json).map_err(|e| format!("write: {}", e))?;
 
@@ -6105,10 +6233,11 @@ fn apply_scan_feed(
     // sequentially below to preserve the deterministic
     // `println!`-then-push order the existing test suite relies on.
     use rayon::prelude::*;
+    let scanner = w.note_scanner();
     let recovered: Vec<Option<Note>> = feed
         .notes
         .par_iter()
-        .map(|nm| w.try_recover_note(nm))
+        .map(|nm| scanner.try_recover(nm))
         .collect();
 
     for note in recovered.into_iter().flatten() {
@@ -6218,10 +6347,11 @@ fn apply_scan_feed_recover_batch(
     // parallel-decrypt site — and `cmd_scan` is dead code in the
     // cooperative-yield era. The "M=auto decrypt" banner emitted by
     // `cmd_rollup_sync` was a lie until this `par_iter` landed.
+    let scanner = w.note_scanner();
     let recovered: Vec<Option<Note>> = feed
         .notes
         .par_iter()
-        .map(|nm| w.try_recover_note(nm))
+        .map(|nm| scanner.try_recover(nm))
         .collect();
 
     let mut known_notes: std::collections::HashSet<(usize, F)> =
@@ -8001,6 +8131,83 @@ mod tests {
             "unexpected error: {}",
             err
         );
+    }
+
+    #[test]
+    fn test_load_wallet_refuses_a_signed_wallet_without_its_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+
+        // A wallet that never signed has nothing to roll back.
+        save_wallet(wallet_path_str, &test_wallet(1)).expect("save wallet");
+        std::fs::remove_file(wallet_auth_floor_path(wallet_path_str)).unwrap();
+        let mut wallet = load_wallet(wallet_path_str).expect("unsigned wallet loads");
+
+        let _ = wallet.reserve_next_auth(0).expect("advance auth state");
+        save_wallet(wallet_path_str, &wallet).expect("save signed wallet");
+        std::fs::remove_file(wallet_auth_floor_path(wallet_path_str)).unwrap();
+        let err = match load_wallet(wallet_path_str) {
+            Ok(_) => panic!("a signed wallet without its floor must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains(ACCEPT_MISSING_LMS_FLOOR_ENV),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wallet_sidecars_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let link_path = dir.path().join("link.json");
+        save_wallet(wallet_path.to_str().unwrap(), &test_wallet(1)).expect("save wallet");
+        std::os::unix::fs::symlink(&wallet_path, &link_path).unwrap();
+
+        assert_eq!(
+            wallet_auth_floor_path(link_path.to_str().unwrap()),
+            wallet_auth_floor_path(wallet_path.to_str().unwrap())
+        );
+        let _guard = acquire_wallet_lock(wallet_path.to_str().unwrap()).expect("lock");
+        let err = acquire_wallet_lock(link_path.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.contains("wallet is locked by another process"),
+            "unexpected error: {}",
+            err
+        );
+
+        // Before the wallet exists, its directory is resolved instead.
+        let fresh = dir.path().join("sub").join("..").join("fresh.json");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(
+            wallet_lock_path(fresh.to_str().unwrap()),
+            std::fs::canonicalize(dir.path())
+                .unwrap()
+                .join("fresh.json.lock")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stale_witness_files_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dead = dir
+            .path()
+            .join(format!("{}4294967-abc", WITNESS_TEMP_PREFIX));
+        let live = dir
+            .path()
+            .join(format!("{}{}-abc", WITNESS_TEMP_PREFIX, std::process::id()));
+        let other = dir.path().join("unrelated-4294967");
+        for path in [&dead, &live, &other] {
+            std::fs::write(path, b"witness").unwrap();
+        }
+        remove_stale_witness_files(dir.path());
+        assert!(!dead.exists());
+        assert!(live.exists());
+        assert!(other.exists());
     }
 
     #[test]
@@ -16435,7 +16642,7 @@ mod network_profile_tests {
         // counter twice. Counter is gated on `#[serial(...)]` so two
         // concurrent tests sharing this static do not stomp each
         // other.
-        let new_before = SYNC_FETCHER_NEW_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let new_before = SYNC_FETCHER_NEW_COUNT.with(|count| count.get());
 
         let wallet = super::tests::test_wallet(1);
         let memos = build_recoverable_notes(&wallet, 10);
@@ -16478,7 +16685,7 @@ mod network_profile_tests {
         // would surface here as `delta == 2`, and `cmd_rollup_sync`
         // would lose the TLS+runtime+worker-thread amortisation across
         // batches (the storm described in PR #25 review B3).
-        let new_after = SYNC_FETCHER_NEW_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let new_after = SYNC_FETCHER_NEW_COUNT.with(|count| count.get());
         assert_eq!(
             new_after - new_before,
             1,
@@ -16815,14 +17022,26 @@ mod http_and_path_tests {
         let receipt = submit_to(&url).unwrap();
         assert!(receipt.pending_dal);
         assert_eq!(receipt.final_status, None);
-        assert!(receipt.output.contains("outcome unknown"), "{}", receipt.output);
+        assert!(
+            receipt.output.contains("outcome unknown"),
+            "{}",
+            receipt.output
+        );
 
         // Nothing listening: the request never left, so it is an error.
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         assert!(submit_to(&format!("http://127.0.0.1:{port}")).is_err());
 
-        assert!(post_outcome_unknown(&ureq::Error::Timeout(ureq::Timeout::Global)));
-        assert!(!post_outcome_unknown(&ureq::Error::Timeout(ureq::Timeout::Connect)));
+        assert!(post_outcome_unknown(&ureq::Error::Timeout(
+            ureq::Timeout::Global
+        )));
+        assert!(!post_outcome_unknown(&ureq::Error::Timeout(
+            ureq::Timeout::Connect
+        )));
         assert!(!post_outcome_unknown(&ureq::Error::StatusCode(502)));
     }
 
@@ -16831,7 +17050,10 @@ mod http_and_path_tests {
         use std::path::Path;
         assert_eq!(parent_dir_or_cwd(Path::new("alice.wallet")), Path::new("."));
         assert_eq!(parent_dir_or_cwd(Path::new("/")), Path::new("."));
-        assert_eq!(parent_dir_or_cwd(Path::new("d/alice.wallet")), Path::new("d"));
+        assert_eq!(
+            parent_dir_or_cwd(Path::new("d/alice.wallet")),
+            Path::new("d")
+        );
         #[cfg(unix)]
         sync_parent_dir(Path::new("alice.wallet")).expect("cwd is openable");
     }
@@ -16888,19 +17110,17 @@ mod http_and_path_tests {
             "\"07\"",
         );
         let client = build_concurrent_http_client(1).unwrap();
-        let text = run_async_isolated(async move {
-            fetch_text_async(&client, &format!("{url}/v")).await
-        })
-        .unwrap();
+        let text =
+            run_async_isolated(async move { fetch_text_async(&client, &format!("{url}/v")).await })
+                .unwrap();
         assert_eq!(text, "\"07\"");
         assert_eq!(count.load(Ordering::SeqCst), 3);
 
         let (url, _) = scripted_server(vec![Reply::Drop], "");
         let client = build_concurrent_http_client(1).unwrap();
-        let err = run_async_isolated(async move {
-            fetch_text_async(&client, &format!("{url}/v")).await
-        })
-        .unwrap_err();
+        let err =
+            run_async_isolated(async move { fetch_text_async(&client, &format!("{url}/v")).await })
+                .unwrap_err();
         assert!(err.contains("node unreachable"), "{err}");
     }
 }

@@ -3,7 +3,7 @@
 This directory contains the independent OCaml implementation of the protocol.
 
 - `protocol/` contains the pure protocol modules.
-- `services/` contains the higher-level ledger/prover service modules.
+- `services/` contains the reference ledger state machine.
 
 - Canonical protocol spec: `../specs/spec.md`
 - Shared cross-implementation vectors: `../specs/ocaml_vectors/`

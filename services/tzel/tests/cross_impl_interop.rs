@@ -64,11 +64,14 @@ fn shield_req(step: &InteropShieldStep, asset_id: &F, auth_domain: &F) -> (F, Sh
     // flow, derive_asset_id(ticketer) for the FA2 flow); it sits in both
     // the request and the proof's `asset_new` slot (index 9), which the
     // kernel cross-checks against the request.
-    let pubkey_hash = tzel_core::hash(&[
-        auth_domain.as_slice(),
-        step.cm.as_slice(),
-        step.producer_cm.as_slice(),
-    ].concat());
+    let pubkey_hash = tzel_core::hash(
+        &[
+            auth_domain.as_slice(),
+            step.cm.as_slice(),
+            step.producer_cm.as_slice(),
+        ]
+        .concat(),
+    );
     let req = ShieldReq {
         asset_id: *asset_id,
         pubkey_hash,
@@ -223,8 +226,15 @@ fn test_ocaml_wallet_scenario_applies_on_rust_ledger() {
     // (2 shield + 4 transfer outputs).
     assert_eq!(unshield_resp.producer_index, 6);
 
-    // Pool drained.
-    assert!(ledger.deposit_balances.get(&pubkey_hash).is_none());
+    // Pool drained. (`deposit_balances` is keyed by asset_id first, so
+    // look the pool up per asset; a bare `.get(&pubkey_hash)` on the
+    // outer map is always None and would test nothing.)
+    assert_eq!(
+        ledger.deposit_balance(&ASSET_TEZ, &pubkey_hash).unwrap(),
+        None,
+        "tez pool should be drained"
+    );
+    assert!(ledger.deposit_balances.get(&ASSET_TEZ).is_none());
     assert_eq!(ledger.withdrawals, scenario.expected.withdrawals.clone());
     assert_eq!(ledger.tree.leaves.len(), scenario.expected.tree_size);
     assert_eq!(ledger.nullifiers.len(), scenario.expected.nullifier_count);
@@ -232,7 +242,8 @@ fn test_ocaml_wallet_scenario_applies_on_rust_ledger() {
 
 /// End-to-end multiasset round-trip: the OCaml wallet generates an FA2
 /// shield + FA2 unshield, and the Rust ledger applies them. Verifies the
-/// dual-pool shield (FA2 pool funds v+fee, tez pool funds producer_fee),
+/// dual-pool shield (FA2 pool funds v only; tez pool funds fee +
+/// producer_fee),
 /// that the OCaml-computed FA2 commitment is accepted, and that the
 /// resulting WithdrawalRecord carries the FA2 asset_id (asset-routed exit)
 /// rather than tez.
@@ -297,4 +308,224 @@ fn test_ocaml_fa2_flow_applies_on_rust_ledger() {
     assert_eq!(ledger.withdrawals[0].asset_id, fa2.asset_id);
     assert_eq!(ledger.tree.leaves.len(), fa2.expected.tree_size);
     assert_eq!(ledger.nullifiers.len(), fa2.expected.nullifier_count);
+}
+
+// ─────────────────────── Negative interop coverage ───────────────────────
+//
+// Each case below mutates the OCaml-generated (valid) scenario into a
+// transaction that the Rust core must reject, with the same reason the
+// OCaml ledger gives. The mirror cases (Rust-generated scenario mutated
+// the same way, rejected by the OCaml ledger) live in
+// ocaml/test/test_interop.ml `test_rust_scenario_negative_cases_rejected_by_ocaml_ledger`,
+// and the OCaml ledger's own unit tests are in ocaml/test/test_main.ml
+// ("rust-parity" group). Keep the three case lists in sync.
+
+fn assert_err_contains<T: std::fmt::Debug>(what: &str, res: Result<T, String>, needle: &str) {
+    match res {
+        Ok(v) => panic!(
+            "{}: expected rejection containing {:?}, got Ok({:?})",
+            what, needle, v
+        ),
+        Err(e) => assert!(
+            e.contains(needle),
+            "{}: expected error containing {:?}, got {:?}",
+            what,
+            needle,
+            e
+        ),
+    }
+}
+
+/// Fresh ledger with the scenario's tez shield pool funded to cover the
+/// exact debit of `step`.
+fn funded_ledger(scenario: &InteropScenario, step: &InteropShieldStep) -> (Ledger, ShieldReq) {
+    let mut ledger = Ledger::with_auth_domain(scenario.auth_domain);
+    let (pubkey_hash, req) = shield_req(step, &ASSET_TEZ, &scenario.auth_domain);
+    ledger
+        .deposit(
+            &deposit_recipient_string(&pubkey_hash),
+            step.v + step.fee + step.producer_fee,
+        )
+        .expect("deposit pool");
+    (ledger, req)
+}
+
+fn nullifiers(n: usize) -> Vec<F> {
+    (0..n)
+        .map(|i| hash(format!("interop-negative-nf-{}", i).as_bytes()))
+        .collect()
+}
+
+#[test]
+fn test_ocaml_scenario_negative_shields_rejected_by_rust_ledger() {
+    let scenario = ocaml_scenario();
+    assert_eq!(
+        scenario.shield.fee, MIN_TX_FEE,
+        "scenario fee sits at the floor"
+    );
+    let cases: Vec<(&str, Box<dyn Fn(&mut InteropShieldStep)>, &str)> = vec![
+        (
+            "fee one below floor",
+            Box::new(|s| s.fee = MIN_TX_FEE - 1),
+            "fee below minimum",
+        ),
+        ("zero v", Box::new(|s| s.v = 0), "non-zero v"),
+        (
+            "zero producer_fee",
+            Box::new(|s| s.producer_fee = 0),
+            "producer fee must be greater than zero",
+        ),
+        (
+            "zero client_cm",
+            Box::new(|s| s.cm = ZERO),
+            "non-zero client_cm",
+        ),
+        (
+            "zero producer_cm",
+            Box::new(|s| s.producer_cm = ZERO),
+            "non-zero producer_cm",
+        ),
+    ];
+    for (name, mutate, needle) in cases {
+        let mut step = scenario.shield.clone();
+        mutate(&mut step);
+        let (mut ledger, req) = funded_ledger(&scenario, &step);
+        assert_err_contains(name, ledger.shield(&req), needle);
+        assert!(
+            ledger.tree.leaves.is_empty(),
+            "{}: tree must be unchanged",
+            name
+        );
+    }
+}
+
+#[test]
+fn test_ocaml_scenario_negative_spends_rejected_by_rust_ledger() {
+    let scenario = ocaml_scenario();
+    // Ledger state after the valid shield (+ transfer for the unshield
+    // cases), so only the mutation can cause the rejection.
+    let after_shield = || {
+        let (mut ledger, req) = funded_ledger(&scenario, &scenario.shield);
+        ledger.shield(&req).expect("valid shield");
+        ledger
+    };
+    let after_transfer = || {
+        let mut ledger = after_shield();
+        ledger
+            .transfer(&transfer_req(&scenario.transfer, &scenario.auth_domain))
+            .expect("valid transfer");
+        ledger
+    };
+
+    let transfer_cases: Vec<(&str, Box<dyn Fn(&mut InteropTransferStep)>, &str)> = vec![
+        (
+            "transfer fee one below floor",
+            Box::new(|s| s.fee = MIN_TX_FEE - 1),
+            "fee below minimum",
+        ),
+        (
+            "transfer 0 nullifiers",
+            Box::new(|s| s.nullifiers = nullifiers(0)),
+            "bad nullifier count",
+        ),
+        (
+            "transfer 6 nullifiers",
+            Box::new(|s| s.nullifiers = nullifiers(6)),
+            "bad nullifier count",
+        ),
+    ];
+    for (name, mutate, needle) in transfer_cases {
+        let mut step = scenario.transfer.clone();
+        mutate(&mut step);
+        let mut ledger = after_shield();
+        let leaves = ledger.tree.leaves.len();
+        assert_err_contains(
+            name,
+            ledger.transfer(&transfer_req(&step, &scenario.auth_domain)),
+            needle,
+        );
+        assert_eq!(
+            ledger.tree.leaves.len(),
+            leaves,
+            "{}: tree must be unchanged",
+            name
+        );
+        assert!(
+            ledger.nullifiers.is_empty(),
+            "{}: no nullifier recorded",
+            name
+        );
+    }
+
+    let unshield_cases: Vec<(&str, Box<dyn Fn(&mut InteropUnshieldStep)>, &str)> = vec![
+        (
+            "unshield fee one below floor",
+            Box::new(|s| s.fee = MIN_TX_FEE - 1),
+            "fee below minimum",
+        ),
+        (
+            "unshield 0 nullifiers",
+            Box::new(|s| s.nullifiers = nullifiers(0)),
+            "bad nullifier count",
+        ),
+        (
+            "unshield 6 nullifiers",
+            Box::new(|s| s.nullifiers = nullifiers(6)),
+            "bad nullifier count",
+        ),
+        (
+            "unshield zero cm_fee",
+            Box::new(|s| s.cm_fee = ZERO),
+            "producer fee note must have non-zero commitment",
+        ),
+        (
+            "unshield zero v_pub",
+            Box::new(|s| s.v_pub = 0),
+            "non-zero v_pub",
+        ),
+    ];
+    for (name, mutate, needle) in unshield_cases {
+        let mut step = scenario.unshield.clone();
+        mutate(&mut step);
+        let mut ledger = after_transfer();
+        let leaves = ledger.tree.leaves.len();
+        assert_err_contains(
+            name,
+            ledger.unshield(&unshield_req(&step, &scenario.auth_domain)),
+            needle,
+        );
+        assert_eq!(
+            ledger.tree.leaves.len(),
+            leaves,
+            "{}: tree must be unchanged",
+            name
+        );
+        assert!(
+            ledger.withdrawals.is_empty(),
+            "{}: no withdrawal queued",
+            name
+        );
+    }
+}
+
+#[test]
+fn test_deposit_overflow_rejected_by_rust_ledger() {
+    // The OCaml mirror's amount domain is [0, 2^63 - 1] (signed int64), so
+    // its overflow case is `Int64.max_int + 1`; Rust's is `u64::MAX + 1`.
+    // Both must reject with "deposit balance overflow" and leave the pool
+    // untouched.
+    let scenario = ocaml_scenario();
+    let mut ledger = Ledger::with_auth_domain(scenario.auth_domain);
+    let pubkey_hash = hash(b"interop-negative-pool");
+    let recipient = deposit_recipient_string(&pubkey_hash);
+    ledger.deposit(&recipient, u64::MAX).expect("first deposit");
+    assert_err_contains(
+        "overflowing top-up",
+        ledger.deposit(&recipient, 1),
+        "deposit balance overflow",
+    );
+    assert_eq!(
+        ledger.deposit_balance(&ASSET_TEZ, &pubkey_hash).unwrap(),
+        Some(u64::MAX)
+    );
 }

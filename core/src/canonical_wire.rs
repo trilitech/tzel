@@ -440,7 +440,12 @@ mod tests {
         for len in [16usize, 4096, 1 << 20] {
             let garbage = vec![0xFFu8; len];
             let err = crate::kernel_wire::decode_kernel_inbox_message(&garbage).unwrap_err();
-            assert!(err.len() < 1024, "{} bytes of error for {} of input", err.len(), len);
+            assert!(
+                err.len() < 1024,
+                "{} bytes of error for {} of input",
+                err.len(),
+                len
+            );
         }
     }
 

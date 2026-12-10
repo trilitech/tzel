@@ -15,11 +15,11 @@ pub use kem::{
     kem_keygen_from_seed, Dk, Ek, KEM_CIPHERTEXT_BYTES, KEM_ENCAPSULATION_KEY_BYTES,
     KEM_KEYGEN_SEED_BYTES,
 };
+use l1_address::{parse_l1_contract, L1Contract};
 #[cfg(not(target_arch = "wasm32"))]
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use l1_address::{parse_l1_contract, L1Contract};
 
 // ═══════════════════════════════════════════════════════════════════════
 // Core types
@@ -625,7 +625,7 @@ pub fn parse_public_balance_key(value: &str) -> Option<(&str, &str)> {
 
 /// Validate and canonicalize an L1 withdrawal recipient address.
 ///
-/// Accepts BOTH Implicit (`tz1`/`tz2`/`tz3`/`tz4`) and Originated (`KT1`) Tezos
+/// Accepts Implicit (`tz1`/`tz2`/`tz3`; not `tz4`) and Originated (`KT1`) Tezos
 /// addresses in their canonical b58check form. Both `tez_bridge_ticketer.tz`
 /// and `fa2_bridge_ticketer.tz` declare `(contract %receiver unit)` in `%burn`:
 ///   - **tez_bridge_ticketer**: `%burn` executes `TRANSFER_TOKENS` with `unit`

@@ -225,6 +225,8 @@ let auth_recover_leaf auth_pub_seed q msg (sig_vals : Felt.t array) =
     Error
       (Printf.sprintf "bad auth signature length: got %d, expected %d"
          (Array.length sig_vals) auth_sig_felts)
+  else if not (Array.for_all (fun f -> Bytes.length f = 32) sig_vals) then
+    Error "bad auth signature element: expected 32 bytes"
   else
     match auth_lms_id auth_pub_seed with
     | Error _ as e -> e

@@ -22,8 +22,8 @@ use tzel_core::{
     commit, decrypt_memo, derive_kem_keys, derive_rcm, detect, hash,
     kernel_wire::{
         decode_kernel_inbox_message, encode_kernel_inbox_message, kernel_bridge_config_sighash,
-        kernel_verifier_config_sighash, KernelDalChunkPointer, KernelDalPayloadKind,
-        KernelBatchReq, KernelBatchShape, KernelDalPayloadPointer, KernelInboxMessage,
+        kernel_verifier_config_sighash, KernelBatchReq, KernelBatchShape, KernelDalChunkPointer,
+        KernelDalPayloadKind, KernelDalPayloadPointer, KernelInboxMessage,
         KERNEL_BRIDGE_CONFIG_KEY_INDEX, KERNEL_VERIFIER_CONFIG_KEY_INDEX, MAX_BATCH_MEMBERS,
     },
     operator_api::{
@@ -411,7 +411,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             .clone()
             .ok_or("--aggregate requires --rollup-node-endpoint")?;
         // A kernel without aggregation refuses every batch: do not start.
-        let rollup = HttpRollupView { endpoint: endpoint.clone() };
+        let rollup = HttpRollupView {
+            endpoint: endpoint.clone(),
+        };
         if !rollup.has_key(tzel_core::kernel_wire::durable_paths::AGGREGATION_FEATURE)? {
             return Err(
                 "--aggregate: the rollup's kernel does not advertise proof aggregation \
@@ -794,7 +796,11 @@ fn verify_transaction_for_publication(message: &KernelInboxMessage) -> Result<()
         .map_err(|e| format!("proof rejected: {}", e))?;
     let outputs = |len: usize| tzel_core::wrapped_public_outputs(&proof.output_preimage, len);
     let felt = tzel_core::u64_to_felt;
-    let memo = |enc: &Option<EncryptedNote>| enc.as_ref().map(tzel_core::memo_ct_hash).unwrap_or(tzel_core::ZERO);
+    let memo = |enc: &Option<EncryptedNote>| {
+        enc.as_ref()
+            .map(tzel_core::memo_ct_hash)
+            .unwrap_or(tzel_core::ZERO)
+    };
     // Every request field must be the one the proof outputs (core
     // `prepare_*` layouts), so a valid proof cannot carry other fields: the
     // kernel would refuse it after the operator had paid to publish it.
@@ -810,8 +816,14 @@ fn verify_transaction_for_publication(message: &KernelInboxMessage) -> Result<()
                 ("producer_fee", out[4] == felt(req.producer_fee)),
                 ("client_cm", out[5] == req.client_cm),
                 ("producer_cm", out[6] == req.producer_cm),
-                ("client memo", out[7] == tzel_core::memo_ct_hash(&req.client_enc)),
-                ("producer memo", out[8] == tzel_core::memo_ct_hash(&req.producer_enc)),
+                (
+                    "client memo",
+                    out[7] == tzel_core::memo_ct_hash(&req.client_enc),
+                ),
+                (
+                    "producer memo",
+                    out[8] == tzel_core::memo_ct_hash(&req.producer_enc),
+                ),
                 ("asset_id", out[9] == req.asset_id),
             ]
             .into_iter()
@@ -854,7 +866,10 @@ fn verify_transaction_for_publication(message: &KernelInboxMessage) -> Result<()
                 ("cm_change_2", out[f + 6] == req.cm_change_2),
                 ("memo_change_2", out[f + 7] == memo(&req.enc_change_2)),
                 ("cm_fee", out[f + 8] == req.cm_fee),
-                ("memo_fee", out[f + 9] == tzel_core::memo_ct_hash(&req.enc_fee)),
+                (
+                    "memo_fee",
+                    out[f + 9] == tzel_core::memo_ct_hash(&req.enc_fee),
+                ),
             ]
             .into_iter()
             .find(|(_, ok)| !ok)
@@ -862,7 +877,10 @@ fn verify_transaction_for_publication(message: &KernelInboxMessage) -> Result<()
         _ => return Err("not a transaction".into()),
     };
     if let Some((field, _)) = mismatch {
-        return Err(format!("request {} does not match the proof's outputs", field));
+        return Err(format!(
+            "request {} does not match the proof's outputs",
+            field
+        ));
     }
     Ok(())
 }
@@ -1047,16 +1065,15 @@ async fn get_rollup_submission(
         )
     })?
     .map_err(map_load_submission_err)?;
-    let submission = tokio::task::spawn_blocking(move || {
-        client_view(member_view(&config.state_dir, stored))
-    })
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("load batch task failed: {}", e),
-            )
-        })?;
+    let submission =
+        tokio::task::spawn_blocking(move || client_view(member_view(&config.state_dir, stored)))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("load batch task failed: {}", e),
+                )
+            })?;
     Ok(Json(SubmitRollupMessageResp { submission }))
 }
 
@@ -1311,13 +1328,12 @@ fn process_submission(
     if submission_kind_requires_dal_fee_policy(req.kind) {
         enforce_dal_fee_policy(config, &message)?;
     }
-    let batchable = if config.aggregation.is_some()
-        && submission_kind_requires_dal_fee_policy(req.kind)
-    {
-        aggregation_key(&req.rollup_address, &message)?
-    } else {
-        None
-    };
+    let batchable =
+        if config.aggregation.is_some() && submission_kind_requires_dal_fee_policy(req.kind) {
+            aggregation_key(&req.rollup_address, &message)?
+        } else {
+            None
+        };
     if let Some((key, leaf_stub)) = batchable {
         stored.submission.status = RollupSubmissionStatus::PendingBatch;
         stored.submission.detail = Some("Queued for aggregation".into());
@@ -1374,7 +1390,10 @@ fn aggregation_key(
 }
 
 #[cfg(test)]
-fn batch_key(rollup_address: &str, message: &KernelInboxMessage) -> Result<(String, Vec<u8>), String> {
+fn batch_key(
+    rollup_address: &str,
+    message: &KernelInboxMessage,
+) -> Result<(String, Vec<u8>), String> {
     verify_transaction_for_publication(message)
         .map_err(|e| format!("proof rejected before aggregation: {}", e))?;
     batch_key_of_verified(rollup_address, message)
@@ -1448,7 +1467,11 @@ fn form_batches(config: &OperatorConfig) -> Result<usize, String> {
             let take: Vec<StoredSubmission> =
                 queue.drain(..queue.len().min(policy.max_batch)).collect();
             if take.len() == 1 {
-                publish_alone(config, take.into_iter().next().expect("one"), "no other transaction to aggregate with")?;
+                publish_alone(
+                    config,
+                    take.into_iter().next().expect("one"),
+                    "no other transaction to aggregate with",
+                )?;
                 continue;
             }
             match build_batch(config, policy, &take) {
@@ -1506,7 +1529,11 @@ fn drain_queued_members(config: &OperatorConfig) -> Result<usize, String> {
 /// Mark a queued member as carried by `batch_id`. Its payload is kept until
 /// the batch is submitted, so it can still be published alone if the batch
 /// fails.
-fn mark_batched(config: &OperatorConfig, mut member: StoredSubmission, batch_id: &str) -> Result<(), String> {
+fn mark_batched(
+    config: &OperatorConfig,
+    mut member: StoredSubmission,
+    batch_id: &str,
+) -> Result<(), String> {
     if let Some(BatchMeta::Member { batch_id: slot, .. }) = &mut member.batch {
         *slot = Some(batch_id.to_string());
     }
@@ -1586,7 +1613,10 @@ fn settle_batched_members(config: &OperatorConfig, rollup: &dyn RollupView) -> R
         };
         match batch.submission.status {
             RollupSubmissionStatus::Failed if member.payload.is_some() => {
-                or_skip!(member_id, publish_alone(config, member, &format!("batch {} failed", id)));
+                or_skip!(
+                    member_id,
+                    publish_alone(config, member, &format!("batch {} failed", id))
+                );
             }
             RollupSubmissionStatus::SubmittedToL1 if member.payload.is_some() => {
                 let head = *rollup_head.get_or_insert_with(|| match rollup.head_level() {
@@ -1599,7 +1629,10 @@ fn settle_batched_members(config: &OperatorConfig, rollup: &dyn RollupView) -> R
                 let Some(head) = head else {
                     continue;
                 };
-                if !or_skip!(member_id, settle_landed_member(config, rollup, head, member, &id)) {
+                if !or_skip!(
+                    member_id,
+                    settle_landed_member(config, rollup, head, member, &id)
+                ) {
                     // A rollup read failed: the others wait for the next tick.
                     rollup_head = Some(None);
                 }
@@ -1629,7 +1662,10 @@ struct HttpRollupView {
 
 impl RollupView for HttpRollupView {
     fn head_level(&self) -> Result<i32, String> {
-        let url = format!("{}/global/block/finalized/level", self.endpoint.trim_end_matches('/'));
+        let url = format!(
+            "{}/global/block/finalized/level",
+            self.endpoint.trim_end_matches('/')
+        );
         http_agent()
             .get(&url)
             .call()
@@ -1676,12 +1712,16 @@ fn applied_markers(message: &KernelInboxMessage) -> Result<Vec<String>, String> 
     use tzel_core::kernel_wire::durable_paths;
     match message {
         KernelInboxMessage::Shield(req) => Ok(vec![durable_paths::applied_shield(&req.client_cm)]),
-        KernelInboxMessage::Transfer(req) => {
-            Ok(req.nullifiers.iter().map(durable_paths::nullifier).collect())
-        }
-        KernelInboxMessage::Unshield(req) => {
-            Ok(req.nullifiers.iter().map(durable_paths::nullifier).collect())
-        }
+        KernelInboxMessage::Transfer(req) => Ok(req
+            .nullifiers
+            .iter()
+            .map(durable_paths::nullifier)
+            .collect()),
+        KernelInboxMessage::Unshield(req) => Ok(req
+            .nullifiers
+            .iter()
+            .map(durable_paths::nullifier)
+            .collect()),
         _ => Err("not a transaction".into()),
     }
 }
@@ -1734,7 +1774,10 @@ fn settle_landed_member(
         Some(level) if head >= level.saturating_add(BATCH_SETTLE_LEVELS) => publish_alone(
             config,
             member,
-            &format!("batch {} did not apply it by rollup level {}", batch_id, head),
+            &format!(
+                "batch {} did not apply it by rollup level {}",
+                batch_id, head
+            ),
         )?,
         Some(_) => {}
     }
@@ -1743,7 +1786,11 @@ fn settle_landed_member(
 
 /// Hand a queued transaction to the single-proof DAL path; the reconciler
 /// publishes it.
-fn publish_alone(config: &OperatorConfig, mut member: StoredSubmission, why: &str) -> Result<(), String> {
+fn publish_alone(
+    config: &OperatorConfig,
+    mut member: StoredSubmission,
+    why: &str,
+) -> Result<(), String> {
     member.batch = None;
     member.submission.status = RollupSubmissionStatus::PendingDal;
     member.submission.detail = Some(format!("Accepted for DAL publication ({})", why));
@@ -3484,7 +3531,11 @@ mod tests {
     const BATCH_ROLLUP: &str = "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP";
 
     /// A transfer queued for aggregation, as `process_submission` stores it.
-    fn queue_member(config: &OperatorConfig, message: &KernelInboxMessage, queued_at_ms: u64) -> String {
+    fn queue_member(
+        config: &OperatorConfig,
+        message: &KernelInboxMessage,
+        queued_at_ms: u64,
+    ) -> String {
         let payload = encode_kernel_inbox_message(message).unwrap();
         let (key, leaf_stub) = batch_key(BATCH_ROLLUP, message).unwrap();
         let id = next_submission_id(config);
@@ -3558,12 +3609,19 @@ mod tests {
     /// another rate has a shape the kernel does not aggregate, so it goes
     /// the single-proof way instead of being refused.
     #[test]
-    #[cfg_attr(debug_assertions, ignore = "proves two transfers: run with cargo test --release")]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "proves two transfers: run with cargo test --release"
+    )]
     fn only_canonical_shapes_are_batched() {
-        assert!(aggregation_key(BATCH_ROLLUP, &fixture_transfer_message()).unwrap().is_some());
-        assert!(aggregation_key(BATCH_ROLLUP, &transfer_proved_at(leanvm::Rate::MIN))
+        assert!(aggregation_key(BATCH_ROLLUP, &fixture_transfer_message())
             .unwrap()
             .is_some());
+        assert!(
+            aggregation_key(BATCH_ROLLUP, &transfer_proved_at(leanvm::Rate::MIN))
+                .unwrap()
+                .is_some()
+        );
         let other = transfer_proved_at(leanvm::Rate::new(3).unwrap());
         let (_, stub) = batch_key(BATCH_ROLLUP, &other).expect("the proof is valid");
         assert!(!tzel_verifier::aggregate::is_canonical_leaf_stub(&stub));
@@ -3619,7 +3677,9 @@ mod tests {
 
         // Nothing refused was stored. The untouched fixture passes admission
         // and stops later, at the missing DAL endpoint.
-        assert!(submission_paths(&config.state_dir).unwrap_or_default().is_empty());
+        assert!(submission_paths(&config.state_dir)
+            .unwrap_or_default()
+            .is_empty());
         let stored = process_submission(
             &config,
             SubmitRollupMessageReq {
@@ -3630,7 +3690,11 @@ mod tests {
         )
         .unwrap();
         assert!(
-            stored.detail.as_deref().unwrap_or("").contains("DAL node endpoint"),
+            stored
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("DAL node endpoint"),
             "{stored:?}"
         );
     }
@@ -3652,7 +3716,9 @@ mod tests {
         persist_submission(&config, &stored).unwrap();
         assert!(refuse_replay(&config, &message, &payload_hash).is_ok());
 
-        let KernelInboxMessage::Transfer(req) = &message else { unreachable!() };
+        let KernelInboxMessage::Transfer(req) = &message else {
+            unreachable!()
+        };
         let marker = tzel_core::kernel_wire::durable_paths::nullifier(&req.nullifiers[0]);
         let route = |value: &str| {
             HashMap::from([(
@@ -3679,7 +3745,10 @@ mod tests {
         config.direct_max_message_bytes = TEST_DIRECT_MAX_MESSAGE_BYTES;
         for (kind, payload) in [
             (RollupSubmissionKind::Shield, vec![0x54, 0x5a, 0x45, 0x4c]),
-            (RollupSubmissionKind::ConfigureBridge, sample_invalid_configure_bridge_payload()),
+            (
+                RollupSubmissionKind::ConfigureBridge,
+                sample_invalid_configure_bridge_payload(),
+            ),
         ] {
             let result = process_submission(
                 &config,
@@ -3760,7 +3829,10 @@ mod tests {
             })
         );
         let payload = batch.payload.clone().unwrap();
-        assert_eq!(batch.submission.payload_hash, Some(hex::encode(hash(&payload))));
+        assert_eq!(
+            batch.submission.payload_hash,
+            Some(hex::encode(hash(&payload)))
+        );
         let KernelInboxMessage::Batch(req) = decode_kernel_inbox_message(&payload).unwrap() else {
             panic!("batch payload must decode to a batch");
         };
@@ -3770,7 +3842,12 @@ mod tests {
             .expect("the batch root verifies");
         // Two notes-carrying transfers and one root: well under two proofs.
         let single = encode_kernel_inbox_message(&message).unwrap().len();
-        assert!(payload.len() < 2 * single, "{} vs 2 x {}", payload.len(), single);
+        assert!(
+            payload.len() < 2 * single,
+            "{} vs 2 x {}",
+            payload.len(),
+            single
+        );
 
         let view = member_view(&config.state_dir, member);
         assert_eq!(view.id, a);
@@ -3785,7 +3862,11 @@ mod tests {
 
     /// A batch submission that lists `members`, at `status`, as if formed by
     /// the operator; no proving.
-    fn fake_batch(config: &OperatorConfig, members: &[String], status: RollupSubmissionStatus) -> String {
+    fn fake_batch(
+        config: &OperatorConfig,
+        members: &[String],
+        status: RollupSubmissionStatus,
+    ) -> String {
         let id = next_submission_id(config);
         let stored = StoredSubmission {
             submission: RollupSubmission {
@@ -3836,14 +3917,21 @@ mod tests {
         let message = fixture_transfer_message();
         let a = queue_member(&config, &message, 0);
         let b = queue_member(&config, &message, 0);
-        let batch = fake_batch(&config, &[a.clone(), b.clone()], RollupSubmissionStatus::PendingDal);
+        let batch = fake_batch(
+            &config,
+            &[a.clone(), b.clone()],
+            RollupSubmissionStatus::PendingDal,
+        );
         set_batch_of(&config, &a, Some(&batch)); // only the first was marked
 
         assert_eq!(form_batches(&config).unwrap(), 0);
         for id in [&a, &b] {
             assert_eq!(batch_of(&config, id).as_deref(), Some(batch.as_str()));
             let stored = load_stored_submission(&config.state_dir, id).unwrap();
-            assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
+            assert_eq!(
+                stored.submission.status,
+                RollupSubmissionStatus::PendingBatch
+            );
             assert!(stored.payload.is_some());
         }
         let batches = submission_paths(&config.state_dir)
@@ -3851,7 +3939,10 @@ mod tests {
             .iter()
             .filter_map(|p| p.file_stem()?.to_str().map(str::to_string))
             .filter(|id| {
-                load_stored_submission(&config.state_dir, id).unwrap().submission.kind
+                load_stored_submission(&config.state_dir, id)
+                    .unwrap()
+                    .submission
+                    .kind
                     == RollupSubmissionKind::Batch
             })
             .count();
@@ -3866,7 +3957,11 @@ mod tests {
         let message = fixture_transfer_message();
         let a = queue_member(&config, &message, 0);
         let b = queue_member(&config, &message, 0);
-        let batch = fake_batch(&config, &[a.clone(), b.clone()], RollupSubmissionStatus::Failed);
+        let batch = fake_batch(
+            &config,
+            &[a.clone(), b.clone()],
+            RollupSubmissionStatus::Failed,
+        );
         set_batch_of(&config, &a, Some(&batch));
         set_batch_of(&config, &b, Some(&batch));
 
@@ -3931,7 +4026,11 @@ mod tests {
         let config = aggregating_config(8, Duration::from_secs(3600));
         let message = fixture_transfer_message();
         let member = queue_member(&config, &message, now_ms());
-        let batch = fake_batch(&config, &[member.clone()], RollupSubmissionStatus::SubmittedToL1);
+        let batch = fake_batch(
+            &config,
+            &[member.clone()],
+            RollupSubmissionStatus::SubmittedToL1,
+        );
         set_batch_of(&config, &member, Some(&batch));
         let rollup = FakeRollup::at(100);
 
@@ -3941,7 +4040,10 @@ mod tests {
         let view = member_view(&config.state_dir, stored);
         assert_eq!(view.status, RollupSubmissionStatus::Attested);
 
-        rollup.keys.borrow_mut().insert(fixture_nullifier_marker(&message));
+        rollup
+            .keys
+            .borrow_mut()
+            .insert(fixture_nullifier_marker(&message));
         settle_batched_members(&config, &rollup).unwrap();
         let stored = load_stored_submission(&config.state_dir, &member).unwrap();
         assert!(stored.payload.is_none());
@@ -3958,7 +4060,11 @@ mod tests {
         let config = aggregating_config(8, Duration::from_secs(3600));
         let message = fixture_transfer_message();
         let member = queue_member(&config, &message, now_ms());
-        let batch = fake_batch(&config, &[member.clone()], RollupSubmissionStatus::SubmittedToL1);
+        let batch = fake_batch(
+            &config,
+            &[member.clone()],
+            RollupSubmissionStatus::SubmittedToL1,
+        );
         set_batch_of(&config, &member, Some(&batch));
         let rollup = FakeRollup::at(100);
 
@@ -3966,7 +4072,10 @@ mod tests {
         rollup.head.set(100 + BATCH_SETTLE_LEVELS - 1);
         settle_batched_members(&config, &rollup).unwrap();
         assert_eq!(
-            load_stored_submission(&config.state_dir, &member).unwrap().submission.status,
+            load_stored_submission(&config.state_dir, &member)
+                .unwrap()
+                .submission
+                .status,
             RollupSubmissionStatus::PendingBatch
         );
 
@@ -3989,7 +4098,9 @@ mod tests {
     fn an_unreachable_rollup_costs_one_read_per_tick() {
         let config = aggregating_config(8, Duration::from_secs(3600));
         let message = fixture_transfer_message();
-        let members: Vec<String> = (0..5).map(|_| queue_member(&config, &message, now_ms())).collect();
+        let members: Vec<String> = (0..5)
+            .map(|_| queue_member(&config, &message, now_ms()))
+            .collect();
         let batch = fake_batch(&config, &members, RollupSubmissionStatus::SubmittedToL1);
         for member in &members {
             set_batch_of(&config, member, Some(&batch));
@@ -4003,8 +4114,17 @@ mod tests {
         for member in &members {
             let stored = load_stored_submission(&config.state_dir, member).unwrap();
             assert!(stored.payload.is_some());
-            assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
-            assert!(matches!(stored.batch, Some(BatchMeta::Member { landed_at: None, .. })));
+            assert_eq!(
+                stored.submission.status,
+                RollupSubmissionStatus::PendingBatch
+            );
+            assert!(matches!(
+                stored.batch,
+                Some(BatchMeta::Member {
+                    landed_at: None,
+                    ..
+                })
+            ));
         }
     }
 
@@ -4027,7 +4147,14 @@ mod tests {
     #[test]
     fn only_operator_ids_are_looked_up() {
         assert!(is_submission_id("sub-1796909478210-0002"));
-        for bad in ["", "../secret", "/etc/passwd", "a/b", "sub.json", &"a".repeat(65)] {
+        for bad in [
+            "",
+            "../secret",
+            "/etc/passwd",
+            "a/b",
+            "sub.json",
+            &"a".repeat(65),
+        ] {
             assert!(!is_submission_id(bad), "{bad}");
         }
         assert!(constant_time_eq(b"token", b"token"));
@@ -4043,7 +4170,8 @@ mod tests {
         assert!(check_batch_fits_one_pointer(&config, 12 << 20).is_ok());
         config.dal_max_chunk_bytes = Some(4096);
         assert!(check_batch_fits_one_pointer(&config, 4096 * MAX_BATCH_DAL_CHUNKS).is_ok());
-        let err = check_batch_fits_one_pointer(&config, 4096 * MAX_BATCH_DAL_CHUNKS + 1).unwrap_err();
+        let err =
+            check_batch_fits_one_pointer(&config, 4096 * MAX_BATCH_DAL_CHUNKS + 1).unwrap_err();
         assert!(err.contains("DAL chunks"), "{err}");
 
         // A pointer to that many chunks, at the widest field values, fits
@@ -4060,8 +4188,13 @@ mod tests {
             payload_len: u64::MAX,
             payload_hash: [0xFF; 32],
         };
-        let encoded = encode_kernel_inbox_message(&KernelInboxMessage::DalPointer(pointer)).unwrap();
-        assert!(encoded.len() + 64 <= DEFAULT_DIRECT_MAX_MESSAGE_BYTES, "{}", encoded.len());
+        let encoded =
+            encode_kernel_inbox_message(&KernelInboxMessage::DalPointer(pointer)).unwrap();
+        assert!(
+            encoded.len() + 64 <= DEFAULT_DIRECT_MAX_MESSAGE_BYTES,
+            "{}",
+            encoded.len()
+        );
     }
 
     /// An operator restarted without `--aggregate` publishes alone every
@@ -4072,7 +4205,11 @@ mod tests {
         let message = fixture_transfer_message();
         let queued = queue_member(&config, &message, now_ms());
         let in_batch = queue_member(&config, &message, now_ms());
-        let batch = fake_batch(&config, &[in_batch.clone()], RollupSubmissionStatus::Attested);
+        let batch = fake_batch(
+            &config,
+            &[in_batch.clone()],
+            RollupSubmissionStatus::Attested,
+        );
         set_batch_of(&config, &in_batch, Some(&batch));
         let settled = queue_member(&config, &message, now_ms());
         let mut stored = load_stored_submission(&config.state_dir, &settled).unwrap();
@@ -4087,7 +4224,10 @@ mod tests {
             assert!(stored.payload.is_some());
         }
         let stored = load_stored_submission(&config.state_dir, &settled).unwrap();
-        assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
+        assert_eq!(
+            stored.submission.status,
+            RollupSubmissionStatus::PendingBatch
+        );
         assert_eq!(drain_queued_members(&config).unwrap(), 0);
     }
 
@@ -4099,14 +4239,20 @@ mod tests {
         let message = fixture_transfer_message();
         let member = queue_member(&config, &message, now_ms());
         let stored = load_stored_submission(&config.state_dir, &member).unwrap();
-        assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
+        assert_eq!(
+            stored.submission.status,
+            RollupSubmissionStatus::PendingBatch
+        );
         let view = client_view(member_view(&config.state_dir, stored));
         assert_eq!(view.status, RollupSubmissionStatus::PendingDal);
         assert_eq!(view.detail.as_deref(), Some("Queued for aggregation"));
         let mut bare = view.clone();
         bare.status = RollupSubmissionStatus::PendingBatch;
         bare.detail = None;
-        assert_eq!(client_view(bare).detail.as_deref(), Some("waiting to be batched"));
+        assert_eq!(
+            client_view(bare).detail.as_deref(),
+            Some("waiting to be batched")
+        );
         let json = serde_json::to_string(&SubmitRollupMessageResp { submission: view }).unwrap();
         assert!(!json.contains("pending_batch"), "{json}");
         assert!(json.contains("\"status\":\"pending_dal\""), "{json}");
@@ -4119,14 +4265,21 @@ mod tests {
         let config = aggregating_config(8, Duration::from_secs(3600));
         let message = fixture_transfer_message();
         let member = queue_member(&config, &message, now_ms());
-        let batch = fake_batch(&config, &[member.clone()], RollupSubmissionStatus::SubmittedToL1);
+        let batch = fake_batch(
+            &config,
+            &[member.clone()],
+            RollupSubmissionStatus::SubmittedToL1,
+        );
         set_batch_of(&config, &member, Some(&batch));
         for _ in 0..3 {
             assert_eq!(form_batches(&config).unwrap(), 0);
         }
         let stored = load_stored_submission(&config.state_dir, &member).unwrap();
         assert!(stored.payload.is_some());
-        assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
+        assert_eq!(
+            stored.submission.status,
+            RollupSubmissionStatus::PendingBatch
+        );
     }
 
     /// A member whose batch file is gone is queued again.
@@ -4139,7 +4292,10 @@ mod tests {
         assert_eq!(form_batches(&config).unwrap(), 0);
         assert_eq!(batch_of(&config, &orphan), None);
         let stored = load_stored_submission(&config.state_dir, &orphan).unwrap();
-        assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
+        assert_eq!(
+            stored.submission.status,
+            RollupSubmissionStatus::PendingBatch
+        );
         assert!(stored.payload.is_some());
     }
 
@@ -4150,8 +4306,7 @@ mod tests {
             applied_markers(&message).unwrap(),
             vec![fixture_nullifier_marker(&message)]
         );
-        assert!(fixture_nullifier_marker(&message)
-            .starts_with("/tzel/v1/state/nullifiers/by-key/"));
+        assert!(fixture_nullifier_marker(&message).starts_with("/tzel/v1/state/nullifiers/by-key/"));
     }
 
     /// Transactions of different groups (rollup, circuit, leaf shape) are

@@ -1,22 +1,40 @@
-(* Reference ledger state machine.
+(* Reference ledger state machine. Mirrors the in-memory Rust
+   `tzel_core::Ledger` and its `apply_{deposit,shield,transfer,unshield}`
+   (core/src/lib.rs), which is the source of truth.
    Maintains:
    - Append-only commitment Merkle tree (depth 48)
    - Global nullifier set
-   - Historical root set (anchors)
-   - Pending withdrawals
+   - Historical root set (anchors): one root is recorded per applied
+     transaction (after all of its leaves), in a window of
+     [max_valid_roots] roots, exactly like Rust `snapshot_root`
+   - Per-(asset, pubkey_hash) deposit pools and pending withdrawals
 
-   NOTE on protocol drift:
-   This OCaml ledger does NOT enforce the canonical DAL-producer fee
-   note that the current Rust circuit publishes for every transfer and
-   unshield. See the comment in protocol/transaction.ml for details.
-   The interop scenario compensates by manually appending the producer-fee
-   commitment to the tree after the call. A future change should add
-   cm_fee / memo_ct_hash_fee to unshield_public and cm_3 / memo_ct_hash_3
-   to transfer_public, fold them into the sighash, and tighten
-   apply_unshield / apply_transfer to verify and append them in-place. *)
+   Producer-fee notes are enforced in place: [apply_shield] appends
+   cm_producer (bound to producer_memo_ct_hash), [apply_transfer] checks
+   memo_ct_hash_4 and appends cm_4, and [apply_unshield] checks
+   memo_ct_hash_fee, requires a non-zero cm_fee and appends it.
+
+   Amount domain: Rust amounts are u64. This mirror represents every
+   amount (deposits, v, fee, producer_fee, v_pub) as a signed [int64], so
+   it only covers [0, 2^63 - 1]. Any negative value — which is how a u64
+   in [2^63, 2^64) would appear after a raw conversion — is rejected
+   wherever an amount enters, and every sum is overflow-checked against
+   Int64.max_int. Consequently a deposit/shield/unshield amount >= 2^63
+   that Rust would accept is rejected here; that is a deliberate,
+   documented domain restriction of the reference mirror.
+
+   Not mirrored (no counterpart in this model): STARK proof/public-output
+   checks and EncryptedNote validation (callers pass memo_ct_hash values,
+   not ciphertexts; see Encoding.validate_encrypted_note for the wire-level
+   equivalent). *)
 
 let tree_depth = 48
+(* Rust MAX_VALID_ROOTS. *)
 let max_valid_roots = 4096
+(* Rust MIN_TX_FEE: the in-memory Rust ledger's required_tx_fee. *)
+let min_tx_fee = 100_000L
+(* Rust MAX_NULLIFIERS_PER_TX: transfers/unshields spend 1..=5 notes. *)
+let max_nullifiers_per_tx = 5
 
 (* Per-pool aggregated deposit balance, indexed first by hex(asset_id)
    then by hex(deposit_pubkey_hash). Each L1 ticket addressed to
@@ -85,22 +103,37 @@ let deposit_balance ledger ?(asset_id = Asset_registry.asset_tez) ~pubkey_hash (
 
 (* Credit an L1 bridge deposit to the pool keyed by `(asset_id, pubkey_hash)`.
    Multiple deposits to the same key aggregate (top-up). [asset_id] defaults
-   to ASSET_TEZ for tez callers. *)
+   to ASSET_TEZ for tez callers. Mirrors Rust `credit_deposit`
+   (checked_add, "deposit balance overflow"); additionally rejects a
+   negative [amount], which is outside the int64 amount domain (see the
+   header). Nothing is mutated on error. *)
 let credit_deposit ledger ?(asset_id = Asset_registry.asset_tez) ~pubkey_hash ~amount () =
-  let akey = Felt.to_hex asset_id in
-  let inner =
-    match Hashtbl.find_opt ledger.deposit_balances akey with
-    | Some inner -> inner
-    | None ->
-        let inner = Hashtbl.create 16 in
-        Hashtbl.replace ledger.deposit_balances akey inner;
-        inner
-  in
-  let key = Felt.to_hex pubkey_hash in
-  let current =
-    match Hashtbl.find_opt inner key with None -> 0L | Some n -> n
-  in
-  Hashtbl.replace inner key (Int64.add current amount)
+  if Int64.compare amount 0L < 0 then
+    Error "deposit amount out of range (must be in [0, 2^63 - 1])"
+  else begin
+    let akey = Felt.to_hex asset_id in
+    let key = Felt.to_hex pubkey_hash in
+    let inner_opt = Hashtbl.find_opt ledger.deposit_balances akey in
+    let current =
+      match Option.bind inner_opt (fun inner -> Hashtbl.find_opt inner key) with
+      | None -> 0L
+      | Some n -> n
+    in
+    let sum = Int64.add current amount in
+    if Int64.compare sum current < 0 then Error "deposit balance overflow"
+    else begin
+      let inner =
+        match inner_opt with
+        | Some inner -> inner
+        | None ->
+            let inner = Hashtbl.create 16 in
+            Hashtbl.replace ledger.deposit_balances akey inner;
+            inner
+      in
+      Hashtbl.replace inner key sum;
+      Ok ()
+    end
+  end
 
 (* Debit `amount` from the pool keyed by `(asset_id, pubkey_hash)`. Returns
    Error if the pool does not exist or its balance is below `amount`. When
@@ -260,9 +293,42 @@ let current_root ledger = Merkle.root_with_leaves ledger.tree
 
 let tree_size ledger = Merkle.size_with_leaves ledger.tree
 
-let append_commitment ledger cm =
-  let new_root = Merkle.append_with_leaves ledger.tree cm in
-  record_root_with_limit ledger ~max_roots:max_valid_roots (Felt.to_hex new_root)
+(* Record the current tree root as a valid anchor (Rust `snapshot_root`). *)
+let snapshot_root ledger =
+  record_root_with_limit ledger ~max_roots:max_valid_roots
+    (Felt.to_hex (current_root ledger))
+
+(* Append all of one transaction's leaves, then record the resulting root
+   ONCE, as Rust's commit paths do (append_note* then snapshot_root).
+   Intermediate per-leaf roots are never valid anchors, and a
+   multi-output transaction consumes a single slot of the root window. *)
+let append_commitments ledger cms =
+  List.iter (fun cm -> ignore (Merkle.append_with_leaves ledger.tree cm)) cms;
+  snapshot_root ledger
+
+(* Single-leaf convenience (equivalent to a one-output transaction). *)
+let append_commitment ledger cm = append_commitments ledger [cm]
+
+(* Rust `ensure_note_capacity`: the depth-48 tree holds 2^48 leaves. *)
+let ensure_note_capacity ledger additional =
+  if tree_size ledger + additional > 1 lsl tree_depth then
+    Error (Printf.sprintf "Merkle tree full: 2^%d leaves" tree_depth)
+  else Ok ()
+
+(* Rust: [fee < required_tx_fee] => "fee below minimum". A negative int64
+   fee is below the floor too, so this also covers the domain check. *)
+let check_fee fee =
+  if Int64.compare fee min_tx_fee < 0 then
+    Error (Printf.sprintf "fee below minimum: %Ld < %Ld" fee min_tx_fee)
+  else Ok ()
+
+(* Rust: [n == 0 || n > MAX_NULLIFIERS_PER_TX] => "bad nullifier count". *)
+let check_nullifier_count nullifiers =
+  let n = List.length nullifiers in
+  if n = 0 || n > max_nullifiers_per_tx then Error "bad nullifier count"
+  else Ok ()
+
+let ( let* ) = Result.bind
 
 let is_valid_root ledger root =
   Hashtbl.mem ledger.root_set (Felt.to_hex root)
@@ -315,16 +381,28 @@ let checked_add_nonneg a b =
    STARK has already validated those bindings. *)
 let apply_shield ledger ~(pub : Transaction.shield_public)
     ~memo_ct_hash ~producer_memo_ct_hash =
-  if not (Felt.equal pub.auth_domain ledger.auth_domain) then
+  (* Request-level checks in Rust `prepare_shield` order. *)
+  match check_fee pub.fee with
+  | Error e -> Error e
+  | Ok () ->
+  if Int64.compare pub.producer_fee 0L = 0 then
+    Error "producer fee must be greater than zero"
+  else if Int64.compare pub.producer_fee 0L < 0 then
+    Error "producer_fee out of range (must be in [1, 2^63 - 1])"
+  else if Int64.compare pub.v_pub 0L = 0 then
+    Error "shield requires non-zero v (zero-value shields are rejected)"
+  else if Int64.compare pub.v_pub 0L < 0 then
+    Error "shield v out of range (must be in [1, 2^63 - 1])"
+  else if Felt.is_zero pub.cm_new then
+    Error "shield requires non-zero client_cm"
+  else if Felt.is_zero pub.cm_producer then
+    Error "shield requires non-zero producer_cm"
+  else if not (Felt.equal pub.auth_domain ledger.auth_domain) then
     Error "auth_domain mismatch"
   else if not (Felt.equal memo_ct_hash pub.memo_ct_hash) then
     Error "memo_ct_hash mismatch"
   else if not (Felt.equal producer_memo_ct_hash pub.producer_memo_ct_hash) then
     Error "producer_memo_ct_hash mismatch"
-  else if Int64.compare pub.producer_fee 0L <= 0 then
-    Error "producer_fee must be positive"
-  else if Int64.compare pub.v_pub 0L < 0 || Int64.compare pub.fee 0L < 0 then
-    Error "shield debit overflow"
   else begin
     let cm_key = Felt.to_hex pub.cm_new in
     if Hashtbl.mem ledger.applied_shield_cms cm_key then
@@ -385,7 +463,11 @@ let apply_shield ledger ~(pub : Transaction.shield_public)
               | Some _ -> Ok ()
           end
         in
-        match validation with
+        match
+          (match validation with
+           | Error e -> Error e
+           | Ok () -> ensure_note_capacity ledger 2)
+        with
         | Error e -> Error e
         | Ok () ->
           (* Balances validated above; these debits cannot fail. *)
@@ -399,15 +481,19 @@ let apply_shield ledger ~(pub : Transaction.shield_public)
                        ~amount:tez_debit ())
            end);
           Hashtbl.replace ledger.applied_shield_cms cm_key ();
-          append_commitment ledger pub.cm_new;
-          append_commitment ledger pub.cm_producer;
+          append_commitments ledger [pub.cm_new; pub.cm_producer];
           Ok ()
     end
   end
 
+(* Mirrors Rust `apply_transfer`: fee floor, nullifier count 1..=5,
+   anchor root, nullifier freshness/uniqueness, then append all four
+   outputs (slot 4 = producer-fee note) and record the root once. *)
 let apply_transfer ledger ~memo_ct_hash_change_2
     (pub : Transaction.transfer_public)
     ~memo_ct_hash_1 ~memo_ct_hash_2 ~memo_ct_hash_3 =
+  let* () = check_fee pub.fee in
+  let* () = check_nullifier_count pub.nullifiers in
   if not (Felt.equal pub.auth_domain ledger.auth_domain) then
     Error "auth_domain mismatch"
   else if not (is_valid_root ledger pub.root) then
@@ -425,28 +511,30 @@ let apply_transfer ledger ~memo_ct_hash_change_2
   else if not (Felt.equal memo_ct_hash_3 pub.memo_ct_hash_4) then
     Error "memo_ct_hash_3 (producer) mismatch"
   else
-    match check_and_insert_nullifiers ledger pub.nullifiers with
-    | Error e -> Error e
-    | Ok () ->
-      append_commitment ledger pub.cm_1;
-      append_commitment ledger pub.cm_2;
-      append_commitment ledger pub.cm_3;
-      append_commitment ledger pub.cm_4;
-      Ok ()
+    let* () = validate_nullifiers ledger pub.nullifiers in
+    let* () = ensure_note_capacity ledger 4 in
+    insert_nullifiers ledger pub.nullifiers;
+    append_commitments ledger [pub.cm_1; pub.cm_2; pub.cm_3; pub.cm_4];
+    Ok ()
 
-(* Apply an unshield transaction. Amounts in the OCaml ledger mirror are
-   represented as positive signed [int64] values in [1, Int64.max_int]. *)
+(* Apply an unshield transaction (mirrors Rust `prepare_unshield` +
+   `commit_prepared_unshield`). Amounts are int64 in the domain described
+   in the header: v_pub in [1, 2^63 - 1], fee >= MIN_TX_FEE. *)
 let apply_unshield ledger ~recipient_string ~memo_ct_hash_change_2
     (pub : Transaction.unshield_public) ~memo_ct_hash_change ~memo_ct_hash_fee =
-  if Int64.compare pub.v_pub 0L <= 0 then
-    Error "v_pub must be positive"
-  else if Int64.compare pub.fee 0L < 0 then
-    Error "fee must be non-negative"
-  else
   match normalize_l1_withdrawal_recipient recipient_string with
   | Error e -> Error e
   | Ok recipient_string ->
-  if not (Felt.equal pub.auth_domain ledger.auth_domain) then
+  if Int64.compare pub.v_pub 0L = 0 then
+    Error "unshield requires non-zero v_pub (zero-value withdrawals are rejected)"
+  else if Int64.compare pub.v_pub 0L < 0 then
+    Error "unshield v_pub out of range (must be in [1, 2^63 - 1])"
+  else
+  let* () = check_fee pub.fee in
+  let* () = check_nullifier_count pub.nullifiers in
+  if Felt.is_zero pub.cm_fee then
+    Error "producer fee note must have non-zero commitment"
+  else if not (Felt.equal pub.auth_domain ledger.auth_domain) then
     Error "auth_domain mismatch"
   else if not (is_valid_root ledger pub.root) then
     Error "unknown root"
@@ -473,12 +561,14 @@ let apply_unshield ledger ~recipient_string ~memo_ct_hash_change_2
            && not (Felt.equal memo_ct_hash_change_2 pub.memo_ct_hash_change_2) then
           Error "memo_ct_hash_change_2 mismatch"
         else begin
+          let outputs =
+            List.filter (fun cm -> not (Felt.is_zero cm))
+              [pub.cm_change; pub.cm_change_2]
+            @ [pub.cm_fee]
+          in
+          let* () = ensure_note_capacity ledger (List.length outputs) in
           insert_nullifiers ledger pub.nullifiers;
-          if not (Felt.is_zero pub.cm_change) then
-            append_commitment ledger pub.cm_change;
-          if not (Felt.is_zero pub.cm_change_2) then
-            append_commitment ledger pub.cm_change_2;
-          append_commitment ledger pub.cm_fee;
+          append_commitments ledger outputs;
           (* The withdrawal is routed at the L1 outbox by asset_pub: the
              matching ticketer burns it (ASSET_TEZ for tez). *)
           Queue.push (pub.asset_pub, recipient_string, pub.v_pub) ledger.withdrawals;

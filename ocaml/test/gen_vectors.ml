@@ -147,7 +147,7 @@ let gen_kem_encaps_derand () =
   `List (List.mapi (fun i coins ->
     let (ss, ct) = Tzel.Kem.encaps_derand ek coins in
     (* Also verify decaps produces the same ss *)
-    let ss_dec = Tzel.Kem.decaps dk ct in
+    let ss_dec = Result.get_ok (Tzel.Kem.decaps dk ct) in
     assert (Bytes.equal ss ss_dec);
     `Assoc [
       "ek", jhex ek;

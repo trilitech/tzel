@@ -98,7 +98,38 @@ let off_data = off_nonce + nonce_size
 let off_outgoing = off_data + encrypted_data_size
 let encrypted_note_size = off_outgoing + outgoing_recovery_ct_size
 
+(* Rust `DETECT_K`: detection tags carry only the low 10 bits. *)
+let detect_k = 10
+
+let ( let* ) = Result.bind
+
+let check_len what got expected =
+  if got <> expected then
+    Error (Printf.sprintf "bad %s length: got %d bytes, expected %d" what got expected)
+  else Ok ()
+
+(* Mirrors Rust `EncryptedNote::validate`: every field has its exact
+   length and the detection tag fits in DETECT_K bits. *)
+let validate_encrypted_note enc =
+  let* () = check_len "ct_d" (Bytes.length enc.ct_d) kem_ct_size in
+  let* () = check_len "ct_v" (Bytes.length enc.ct_v) kem_ct_size in
+  let* () = check_len "nonce" (Bytes.length enc.nonce) nonce_size in
+  let* () = check_len "encrypted_data" (Bytes.length enc.encrypted_data) encrypted_data_size in
+  let* () =
+    check_len "outgoing_ct" (Bytes.length enc.outgoing_ct) outgoing_recovery_ct_size
+  in
+  if enc.tag < 0 || enc.tag >= 1 lsl detect_k then
+    Error (Printf.sprintf "bad detection tag: got %d, expected low %d bits only"
+             enc.tag detect_k)
+  else Ok ()
+
+(* Raises [Invalid_argument] on a note that fails [validate_encrypted_note]
+   (Rust's encoder returns Err in the same cases); otherwise a short field
+   would be silently mis-blitted. *)
 let encode_encrypted_note enc =
+  (match validate_encrypted_note enc with
+   | Ok () -> ()
+   | Error e -> invalid_arg ("Encoding.encode_encrypted_note: " ^ e));
   let buf = Bytes.create encrypted_note_size in
   Bytes.blit enc.ct_d 0 buf 0 kem_ct_size;
   put_u16_le buf off_tag enc.tag;
@@ -108,15 +139,33 @@ let encode_encrypted_note enc =
   Bytes.blit enc.outgoing_ct 0 buf off_outgoing outgoing_recovery_ct_size;
   buf
 
+(* Decoders take untrusted bytes and return [Error] (never raise). Like
+   Rust's `decode_tze`, the input must be EXACTLY the encoded size:
+   short input and trailing bytes are both rejected. Felts are decoded
+   with Rust's rule (exactly 32 bytes; see Felt.of_bytes_checked). *)
+let check_exact what buf expected =
+  let got = Bytes.length buf in
+  if got < expected then
+    Error (Printf.sprintf "%s: input ends early (%d < %d bytes)" what got expected)
+  else if got > expected then
+    Error (Printf.sprintf "%s: decode left %d trailing bytes" what (got - expected))
+  else Ok ()
+
+let decode_encrypted_note_at buf ofs =
+  let enc = {
+    ct_d = Bytes.sub buf ofs kem_ct_size;
+    tag = get_u16_le buf (ofs + off_tag);
+    ct_v = Bytes.sub buf (ofs + off_ct_v) kem_ct_size;
+    nonce = Bytes.sub buf (ofs + off_nonce) nonce_size;
+    encrypted_data = Bytes.sub buf (ofs + off_data) encrypted_data_size;
+    outgoing_ct = Bytes.sub buf (ofs + off_outgoing) outgoing_recovery_ct_size;
+  } in
+  let* () = validate_encrypted_note enc in
+  Ok enc
+
 let decode_encrypted_note buf =
-  assert (Bytes.length buf >= encrypted_note_size);
-  let ct_d = Bytes.sub buf 0 kem_ct_size in
-  let tag = get_u16_le buf off_tag in
-  let ct_v = Bytes.sub buf off_ct_v kem_ct_size in
-  let nonce = Bytes.sub buf off_nonce nonce_size in
-  let encrypted_data = Bytes.sub buf off_data encrypted_data_size in
-  let outgoing_ct = Bytes.sub buf off_outgoing outgoing_recovery_ct_size in
-  { ct_d; tag; ct_v; nonce; encrypted_data; outgoing_ct }
+  let* () = check_exact "encrypted note" buf encrypted_note_size in
+  decode_encrypted_note_at buf 0
 
 (* PublishedNote binary: cm(32) || EncryptedNote *)
 let published_note_size = 32 + encrypted_note_size
@@ -129,10 +178,10 @@ let encode_published_note pn =
   buf
 
 let decode_published_note buf =
-  assert (Bytes.length buf >= published_note_size);
-  let pn_cm = Felt.of_bytes_raw (Bytes.sub buf 0 32) in
-  let pn_enc = decode_encrypted_note (Bytes.sub buf 32 encrypted_note_size) in
-  { pn_cm; pn_enc }
+  let* () = check_exact "published note" buf published_note_size in
+  let* pn_cm = Felt.of_bytes_checked (Bytes.sub buf 0 32) in
+  let* pn_enc = decode_encrypted_note_at buf 32 in
+  Ok { pn_cm; pn_enc }
 
 (* NoteMemo binary: index(8) || cm(32) || EncryptedNote *)
 let note_memo_size = 8 + 32 + encrypted_note_size
@@ -145,12 +194,14 @@ let encode_note_memo nm =
   Bytes.blit enc_bytes 0 buf 40 encrypted_note_size;
   buf
 
+(* nm_index is a u64 on the wire, held bit-for-bit in an int64 (Rust
+   accepts any u64 here on 64-bit targets, so no range check). *)
 let decode_note_memo buf =
-  assert (Bytes.length buf >= note_memo_size);
+  let* () = check_exact "note memo" buf note_memo_size in
   let nm_index = get_u64_le buf 0 in
-  let nm_cm = Felt.of_bytes_raw (Bytes.sub buf 8 32) in
-  let nm_enc = decode_encrypted_note (Bytes.sub buf 40 encrypted_note_size) in
-  { nm_index; nm_cm; nm_enc }
+  let* nm_cm = Felt.of_bytes_checked (Bytes.sub buf 8 32) in
+  let* nm_enc = decode_encrypted_note_at buf 40 in
+  Ok { nm_index; nm_cm; nm_enc }
 
 (* PaymentAddress binary: 4 * 32 + 2 * 15632 = 31392 bytes *)
 let payment_address_size = (4 * 32) + (2 * kem_ek_size)
@@ -166,14 +217,14 @@ let encode_payment_address addr =
   buf
 
 let decode_payment_address buf =
-  assert (Bytes.length buf >= payment_address_size);
-  let d_j = Felt.of_bytes_raw (Bytes.sub buf 0 32) in
-  let auth_root = Felt.of_bytes_raw (Bytes.sub buf 32 32) in
-  let auth_pub_seed = Felt.of_bytes_raw (Bytes.sub buf 64 32) in
-  let nk_tag = Felt.of_bytes_raw (Bytes.sub buf 96 32) in
+  let* () = check_exact "payment address" buf payment_address_size in
+  let* d_j = Felt.of_bytes_checked (Bytes.sub buf 0 32) in
+  let* auth_root = Felt.of_bytes_checked (Bytes.sub buf 32 32) in
+  let* auth_pub_seed = Felt.of_bytes_checked (Bytes.sub buf 64 32) in
+  let* nk_tag = Felt.of_bytes_checked (Bytes.sub buf 96 32) in
   let ek_v = Bytes.sub buf 128 kem_ek_size in
   let ek_d = Bytes.sub buf (128 + kem_ek_size) kem_ek_size in
-  { d_j; auth_root; auth_pub_seed; nk_tag; ek_v; ek_d }
+  Ok { d_j; auth_root; auth_pub_seed; nk_tag; ek_v; ek_d }
 
 (* Memo hash: H_memo(ct_d || tag_le || ct_v || nonce || encrypted_data || outgoing_ct) *)
 let compute_memo_ct_hash enc =

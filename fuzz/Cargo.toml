@@ -40,5 +40,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "kernel_inbox"
+path = "fuzz_targets/kernel_inbox.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kernel_aux"
+path = "fuzz_targets/kernel_aux.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = []

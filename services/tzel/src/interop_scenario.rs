@@ -684,19 +684,52 @@ mod tests {
         let f = |n: u64| u64_to_felt(n);
         assert_eq!(
             hex::encode(shield_sighash(
-                &f(1), &f(2), 10, 3, 4, &f(5), &f(6), &f(7), &f(8), &f(0), &f(0)
+                &f(1),
+                &f(2),
+                10,
+                3,
+                4,
+                &f(5),
+                &f(6),
+                &f(7),
+                &f(8),
+                &f(0),
+                &f(0)
             )),
             "fbd968dd9f9d00603a75c08046c200d3d8d6fb7e7119187c84e37837585f4b04"
         );
         assert_eq!(
             hex::encode(transfer_sighash(
-                &f(1), &f(2), &[f(3)], 4, &f(5), &f(6), &f(0), &f(7), &f(8), &f(9), &f(0), &f(10)
+                &f(1),
+                &f(2),
+                &[f(3)],
+                4,
+                &f(5),
+                &f(6),
+                &f(0),
+                &f(7),
+                &f(8),
+                &f(9),
+                &f(0),
+                &f(10)
             )),
             "cb2f332c6f6047f457a611cab39719e3378f864124504d6334ae70536a2f0401"
         );
         assert_eq!(
             hex::encode(unshield_sighash(
-                &f(1), &f(2), &[f(3)], 10, &f(0), 4, &f(5), &f(6), &f(7), &f(0), &f(0), &f(8), &f(9)
+                &f(1),
+                &f(2),
+                &[f(3)],
+                10,
+                &f(0),
+                4,
+                &f(5),
+                &f(6),
+                &f(7),
+                &f(0),
+                &f(0),
+                &f(8),
+                &f(9)
             )),
             "360b52a6051b21dbe78b12baf6a933f769b9a4b081481e9186c78aeaa07ca507"
         );
@@ -707,7 +740,17 @@ mod tests {
         let fa2 = derive_asset_id("KT1BuEZtb68c1Q4yjtckcNjGELqWt56Xyesc");
         assert_eq!(
             hex::encode(shield_sighash(
-                &f(1), &f(2), 10, 3, 4, &f(5), &f(6), &f(7), &f(8), &fa2, &ZERO
+                &f(1),
+                &f(2),
+                10,
+                3,
+                4,
+                &f(5),
+                &f(6),
+                &f(7),
+                &f(8),
+                &fa2,
+                &ZERO
             )),
             "bcc633ff2b15f460d810b0e307a6ab6e0001521645bc7c404eb1071a5e75b603"
         );
@@ -720,5 +763,4 @@ mod tests {
             "fce43f618a4cb4dfcabb5a7d1b472125d025f98899c4c2a350b0c7c8a65b3807"
         );
     }
-
 }

@@ -79,7 +79,14 @@ fn build_reprove_bin() -> String {
             let path = workspace_root().join("target/release/reprove");
             let out = Command::new("cargo")
                 .current_dir(workspace_root())
-                .args(["build", "--release", "-p", "tzel-prover-app", "--bin", "reprove"])
+                .args([
+                    "build",
+                    "--release",
+                    "-p",
+                    "tzel-prover-app",
+                    "--bin",
+                    "reprove",
+                ])
                 .output()
                 .expect("failed to build reprover binary");
             assert!(
@@ -250,7 +257,10 @@ fn test_transfer_mixed_assets_proof_roundtrip() {
         "mixed-asset transfer proof public outputs must match the witness — \
          the recipient cm carries the primary asset and the change_1 cm carries tez",
     );
-    assert!(!bundle.proof_bytes.is_empty(), "proof bytes should be nonempty");
+    assert!(
+        !bundle.proof_bytes.is_empty(),
+        "proof bytes should be nonempty"
+    );
     let proof = Proof::Stark {
         proof_bytes: bundle.proof_bytes,
         output_preimage: bundle.output_preimage,
@@ -259,4 +269,3 @@ fn test_transfer_mixed_assets_proof_roundtrip() {
         .validate(&proof, CircuitKind::Transfer)
         .expect("mixed-asset transfer proof should verify with canonical metadata");
 }
-

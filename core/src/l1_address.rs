@@ -23,9 +23,9 @@ pub enum L1Contract {
 
 /// Base58check prefixes, before the 20-byte hash.
 const PREFIXES: [(&[u8], L1Contract); 4] = [
-    (&[6, 161, 159], L1Contract::Implicit), // tz1
-    (&[6, 161, 161], L1Contract::Implicit), // tz2
-    (&[6, 161, 164], L1Contract::Implicit), // tz3
+    (&[6, 161, 159], L1Contract::Implicit),  // tz1
+    (&[6, 161, 161], L1Contract::Implicit),  // tz2
+    (&[6, 161, 164], L1Contract::Implicit),  // tz3
     (&[2, 90, 121], L1Contract::Originated), // KT1
 ];
 
@@ -109,7 +109,10 @@ mod tests {
             ("tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx", L1Contract::Implicit),
             ("tz29EDhZ4D3XueHxm5RGZsJLHRtj3qSA2MzH", L1Contract::Implicit),
             ("tz3bqAfFRnSA6dfPRG8XR6MBMmo6HZTTG44V", L1Contract::Implicit),
-            ("KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi", L1Contract::Originated),
+            (
+                "KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi",
+                L1Contract::Originated,
+            ),
         ] {
             let (k, canonical) = parse_l1_contract(s).expect(s);
             assert_eq!(k, kind, "{s}");
