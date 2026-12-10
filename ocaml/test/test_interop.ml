@@ -63,6 +63,36 @@ let rust_scenario_json () =
    JSON across the tez and FA2 tests. *)
 let rust_scenario = lazy (Yojson.Basic.from_string (rust_scenario_json ()))
 
+(* Final ledger state must match what the generating (Rust) side
+   computed: full withdrawal records (asset_id included), tree size,
+   nullifier count, the final tree root and the root-history length. *)
+let check_final_state what ledger expected =
+  let expected_w =
+    json_list (json_field "withdrawals" expected)
+    |> List.map (fun entry ->
+         (Tzel.Felt.to_hex (felt_of_hex (json_string (json_field "asset_id" entry))),
+          json_string (json_field "recipient" entry),
+          Int64.of_int (json_int (json_field "amount" entry))))
+  in
+  let got_w =
+    List.map (fun (a, r, amt) -> (Tzel.Felt.to_hex a, r, amt))
+      (Tzel.Ledger.withdrawal_records ledger)
+  in
+  Alcotest.(check (list (triple string string int64)))
+    (what ^ ": withdrawals (asset_id, recipient, amount)") expected_w got_w;
+  Alcotest.(check int) (what ^ ": tree size")
+    (json_int (json_field "tree_size" expected))
+    (Tzel.Ledger.tree_size ledger);
+  Alcotest.(check int) (what ^ ": nullifier count")
+    (json_int (json_field "nullifier_count" expected))
+    (Hashtbl.length ledger.nullifier_set);
+  Alcotest.(check string) (what ^ ": final root (Rust vs OCaml)")
+    (json_string (json_field "final_root" expected))
+    (Tzel.Felt.to_hex (Tzel.Ledger.current_root ledger));
+  Alcotest.(check int) (what ^ ": root history length")
+    (json_int (json_field "root_history_len" expected))
+    (Queue.length ledger.root_history)
+
 let test_rust_wallet_scenario_applies_on_ocaml_ledger () =
   let json = Lazy.force rust_scenario in
   let auth_domain = felt_of_hex (json_string (json_field "auth_domain" json)) in
@@ -108,7 +138,8 @@ let test_rust_wallet_scenario_applies_on_ocaml_ledger () =
   end;
   ignore initial_alice_balance;
 
-  (* Transfer: 3 outputs (2 user + 1 producer fee). *)
+  (* Transfer: 4 outputs (recipient, change_1, zero-value change_2,
+     producer fee). *)
   let transfer = json_field "transfer" json in
   let transfer_pub : Tzel.Transaction.transfer_public = {
     auth_domain;
@@ -135,6 +166,11 @@ let test_rust_wallet_scenario_applies_on_ocaml_ledger () =
   | Ok () -> ()
   | Error e -> Alcotest.failf "transfer failed: %s" e
   end;
+  Alcotest.(check bool) "slot 3 (change_2) is a real note" false
+    (Tzel.Felt.is_zero transfer_pub.cm_3);
+  Alcotest.(check string) "transfer sighash (Rust core vs OCaml)"
+    (json_string (json_field "sighash" transfer))
+    (Tzel.Felt.to_hex (Tzel.Transaction.transfer_sighash transfer_pub));
 
   (* Unshield: change (optional) + producer fee. *)
   let unshield = json_field "unshield" json in
@@ -164,24 +200,11 @@ let test_rust_wallet_scenario_applies_on_ocaml_ledger () =
   | Ok () -> ()
   | Error e -> Alcotest.failf "unshield failed: %s" e
   end;
+  Alcotest.(check string) "unshield sighash (Rust core vs OCaml)"
+    (json_string (json_field "sighash" unshield))
+    (Tzel.Felt.to_hex (Tzel.Transaction.unshield_sighash unshield_pub));
 
-  let expected = json_field "expected" json in
-  let expected_withdrawals =
-    json_list (json_field "withdrawals" expected)
-    |> List.map (fun entry ->
-         let recipient = json_string (json_field "recipient" entry) in
-         let amount = Int64.of_int (json_int (json_field "amount" entry)) in
-         (recipient, amount))
-  in
-  Alcotest.(check withdrawal_list) "withdrawals"
-    expected_withdrawals
-    (Tzel.Ledger.withdrawals ledger);
-  Alcotest.(check int) "tree size"
-    (json_int (json_field "tree_size" expected))
-    (Tzel.Ledger.tree_size ledger);
-  Alcotest.(check int) "nullifier count"
-    (json_int (json_field "nullifier_count" expected))
-    (Hashtbl.length ledger.nullifier_set)
+  check_final_state "tez flow" ledger (json_field "expected" json)
 
 (* Reverse direction of the FA2 round-trip: the Rust generator emits the
    FA2 shield + FA2 unshield, and the OCaml ledger applies them. Exercises
@@ -259,6 +282,9 @@ let test_rust_fa2_flow_applies_on_ocaml_ledger () =
   | Ok () -> ()
   | Error e -> Alcotest.failf "fa2 unshield failed: %s" e
   end;
+  Alcotest.(check string) "fa2 unshield sighash (Rust core vs OCaml)"
+    (json_string (json_field "sighash" unshield))
+    (Tzel.Felt.to_hex (Tzel.Transaction.unshield_sighash unshield_pub));
 
   (* The withdrawal record is routed by the FA2 asset_id (not tez). *)
   let expected = json_field "expected" fa2 in
@@ -278,19 +304,16 @@ let test_rust_fa2_flow_applies_on_ocaml_ledger () =
   | got, _ ->
     Alcotest.failf "expected one FA2 withdrawal record, got %d" (List.length got)
   end;
-  Alcotest.(check int) "tree size"
-    (json_int (json_field "tree_size" expected))
-    (Tzel.Ledger.tree_size ledger);
-  Alcotest.(check int) "nullifier count"
-    (json_int (json_field "nullifier_count" expected))
-    (Hashtbl.length ledger.nullifier_set)
+  check_final_state "fa2 flow" ledger expected
 
 (* ─────────────────────── Negative interop coverage ───────────────────────
    Mirror of services/tzel/tests/cross_impl_interop.rs
    `test_ocaml_scenario_negative_*`: the Rust-generated (valid) scenario is
    mutated into transactions both implementations must reject, and the
-   OCaml ledger must reject them for the same reason (same error text as
-   Rust). Keep the case lists in sync with the Rust file. *)
+   OCaml ledger must reject them for the same reason: each case asserts
+   the same error substring on both sides (the OCaml ledger follows
+   Rust's check order and error texts). Keep the case lists in sync with
+   the Rust file. *)
 
 let contains e sub =
   let n = String.length sub and m = String.length e in
@@ -434,6 +457,14 @@ let test_rust_scenario_negative_cases_rejected_by_ocaml_ledger () =
       ("unshield zero cm_fee", (fun p -> { p with cm_fee = Tzel.Felt.zero }),
        "producer fee note must have non-zero commitment");
       ("unshield zero v_pub", (fun p -> { p with v_pub = 0L }), "non-zero v_pub");
+      ("unshield change cm without encrypted note",
+       (fun p -> { p with cm_change = Tzel.Hash.hash_bytes
+                                         (Bytes.of_string "interop-negative-change-cm") }),
+       "change cm without encrypted note");
+      ("unshield change_2 cm without encrypted note",
+       (fun p -> { p with cm_change_2 = Tzel.Hash.hash_bytes
+                                           (Bytes.of_string "interop-negative-change-2-cm") }),
+       "change_2 cm without encrypted note");
     ];
 
   (* Sanity: the unmutated chain applies, so the rejections above are due

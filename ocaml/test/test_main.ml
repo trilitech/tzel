@@ -13,6 +13,14 @@ let credit_deposit_ok ledger ?asset_id ~pubkey_hash ~amount () =
 let withdrawal_list =
   Alcotest.(list (pair string int64))
 
+let check_error_contains what substr = function
+  | Ok _ -> Alcotest.failf "%s: expected an error containing %S, got Ok" what substr
+  | Error e ->
+    let n = String.length substr and m = String.length e in
+    let rec go i = i + n <= m && (String.sub e i n = substr || go (i + 1)) in
+    if not (go 0) then
+      Alcotest.failf "%s: expected an error containing %S, got %S" what substr e
+
 let test_l1_recipient = "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx"
 let test_alt_l1_recipient = "tz1gjaF81ZRRvdzjobyfVNsAeSC6PScjfQwN"
 let test_bad_checksum_l1_recipient = "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSy"
@@ -1213,18 +1221,29 @@ let test_build_transfer_public () =
     ~d_j:producer.d_j ~auth_root:producer.auth_root
     ~auth_pub_seed:producer.auth_pub_seed ~nk_tag:producer.nk_tag
     ~v:1L ~rseed:(Tzel.Felt.of_u64 777) () in
+  (* slot 3 (change_2): zero-value tez change note, as the Rust wallet
+     emits for single-asset transfers *)
+  let change_2 = Tzel.Transaction.build_output
+    ~d_j:addr.d_j ~auth_root:addr.auth_root ~auth_pub_seed:addr.auth_pub_seed ~nk_tag:addr.nk_tag
+    ~v:0L ~rseed:(Tzel.Felt.of_u64 888) () in
   let auth_domain = Tzel.Felt.of_u64 1 in
   let root = Tzel.Hash.hash_tag "root" in
   let nfs = [Tzel.Hash.hash_tag "nf0"] in
-  let mh = Tzel.Felt.zero in
+  let mh n = Tzel.Hash.hash_tag (Printf.sprintf "mh%d" n) in
   let (pub, sighash) = Tzel.Transaction.build_transfer_public
-    ~auth_domain ~root ~nullifiers:nfs ~fee:100L ~out1 ~out2 ~out3
-    ~memo_ct_hash_1:mh ~memo_ct_hash_2:mh ~memo_ct_hash_3:mh in
+    ~auth_domain ~root ~nullifiers:nfs ~fee:100L
+    ~out1 ~out2 ~out3:change_2 ~out4:out3
+    ~memo_ct_hash_1:(mh 1) ~memo_ct_hash_2:(mh 2)
+    ~memo_ct_hash_3:(mh 3) ~memo_ct_hash_4:(mh 4) in
   Alcotest.(check bool) "cm_1 (recipient) matches" true (Tzel.Felt.equal pub.cm_1 out1.cm);
   Alcotest.(check bool) "cm_2 (change_1) matches" true (Tzel.Felt.equal pub.cm_2 out2.cm);
-  (* slot 3 (change_2) is empty in the tez-only port; producer is slot 4 *)
-  Alcotest.(check bool) "cm_3 (change_2) is zero" true (Tzel.Felt.is_zero pub.cm_3);
+  Alcotest.(check bool) "cm_3 (change_2) matches" true (Tzel.Felt.equal pub.cm_3 change_2.cm);
+  Alcotest.(check bool) "cm_3 (change_2) is a real note" false (Tzel.Felt.is_zero pub.cm_3);
   Alcotest.(check bool) "cm_4 (producer) matches" true (Tzel.Felt.equal pub.cm_4 out3.cm);
+  Alcotest.(check bool) "memo slots in order" true
+    (List.for_all2 Tzel.Felt.equal
+       [pub.memo_ct_hash_1; pub.memo_ct_hash_2; pub.memo_ct_hash_3; pub.memo_ct_hash_4]
+       [mh 1; mh 2; mh 3; mh 4]);
   Alcotest.(check int64) "fee" 100L pub.fee;
   Alcotest.(check bool) "sighash non-zero" true (not (Tzel.Felt.is_zero sighash))
 
@@ -1756,7 +1775,7 @@ let test_shield_balance_underfund () =
     Tzel.Ledger.apply_shield ledger ~pub
       ~memo_ct_hash:mch ~producer_memo_ct_hash:prod_mch
   in
-  Alcotest.(check bool) "underfund rejected" true (Result.is_error result)
+  check_error_contains "underfund rejected" "too small for v + fee + producer_fee" result
 
 let test_shield_balance_overfund_keeps_residual () =
   (* Under the deposit-pool design, overfunding is fine: the surplus stays
@@ -1799,7 +1818,7 @@ let test_shield_memo_mismatch () =
     Tzel.Ledger.apply_shield ledger ~pub
       ~memo_ct_hash:wrong_mch ~producer_memo_ct_hash:prod_mch
   in
-  Alcotest.(check bool) "memo mismatch" true (Result.is_error result)
+  check_error_contains "memo mismatch" "proof memo_ct_hash mismatch" result
 
 let make_transfer_pub ~auth_domain ~root ~nullifiers ?(fee=Tzel.Ledger.min_tx_fee)
     ?(cm_1=Tzel.Felt.zero) ?(cm_2=Tzel.Felt.zero) ?(cm_3=Tzel.Felt.zero) ?(cm_4=Tzel.Felt.zero)
@@ -1839,7 +1858,7 @@ let test_ledger_transfer_wrong_domain () =
   let result = Tzel.Ledger.apply_transfer ledger tpub
     ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "wrong domain" true (Result.is_error result)
+  check_error_contains "wrong domain" "proof auth_domain mismatch" result
 
 let test_ledger_transfer_unknown_root () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -1850,7 +1869,7 @@ let test_ledger_transfer_unknown_root () =
   let result = Tzel.Ledger.apply_transfer ledger tpub
     ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "unknown root" true (Result.is_error result)
+  check_error_contains "unknown root" "invalid root" result
 
 let test_ledger_nullifier_double_spend () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -1874,7 +1893,7 @@ let test_ledger_nullifier_double_spend () =
   let result = Tzel.Ledger.apply_transfer ledger tpub2
     ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "double spend rejected" true (Result.is_error result)
+  check_error_contains "double spend rejected" "already spent" result
 
 let test_ledger_duplicate_nullifier_in_tx () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -1886,7 +1905,7 @@ let test_ledger_duplicate_nullifier_in_tx () =
   let result = Tzel.Ledger.apply_transfer ledger tpub
     ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "duplicate nf in tx rejected" true (Result.is_error result)
+  check_error_contains "duplicate nf in tx rejected" "duplicate nullifier" result
 
 let test_ledger_transfer_memo_mismatch () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -1898,18 +1917,19 @@ let test_ledger_transfer_memo_mismatch () =
   let r1 = Tzel.Ledger.apply_transfer ledger tpub
     ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:wrong ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "memo1 mismatch" true (Result.is_error r1);
+  check_error_contains "memo1 mismatch" "proof memo_ct_hash_1 mismatch" r1;
   let r2 = Tzel.Ledger.apply_transfer ledger tpub
     ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:wrong ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "memo2 mismatch" true (Result.is_error r2);
+  check_error_contains "memo2 mismatch" "proof memo_ct_hash_2 mismatch" r2;
   let r3 = Tzel.Ledger.apply_transfer ledger tpub
     ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:wrong in
-  Alcotest.(check bool) "memo3 mismatch" true (Result.is_error r3);
+  (* the caller's [memo_ct_hash_3] is the producer note, record slot 4 *)
+  check_error_contains "memo3 (producer) mismatch" "proof memo_ct_hash_4 mismatch" r3;
   let r_c2 = Tzel.Ledger.apply_transfer ledger ~memo_ct_hash_change_2:wrong tpub
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "memo_change_2 mismatch" true (Result.is_error r_c2)
+  check_error_contains "memo_change_2 mismatch" "proof memo_ct_hash_3 mismatch" r_c2
 
 let make_unshield_pub ~auth_domain ~root ~nullifiers ?(v_pub=0L) ?(asset_pub=Tzel.Felt.zero) ?(fee=Tzel.Ledger.min_tx_fee)
     ~recipient_string
@@ -1948,16 +1968,47 @@ let test_ledger_unshield_with_change () =
   let cm_change = Tzel.Hash.hash_tag "change-cm" in
   let cm_fee = Tzel.Hash.hash_tag "fee-cm" in
   let nf = Tzel.Hash.hash_tag "nf" in
+  let mh_change = Tzel.Hash.hash_tag "change-mh" in
   let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[nf]
     ~v_pub:3000L ~fee:100_000L ~recipient_string:test_l1_recipient
-    ~cm_change ~mh_change:mch ~cm_fee () in
+    ~cm_change ~mh_change ~cm_fee () in
   let result = Tzel.Ledger.apply_unshield ledger
     ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
-    ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
+    ~memo_ct_hash_change:mh_change ~memo_ct_hash_fee:mch in
   Alcotest.(check bool) "unshield with change ok" true (Result.is_ok result);
   Alcotest.(check int) "tree has change + fee" 2 (Tzel.Ledger.tree_size ledger);
   Alcotest.(check withdrawal_list) "withdrawal queued" [(test_l1_recipient, 3000L)]
     (Tzel.Ledger.withdrawals ledger)
+
+(* Rust prepare_unshield: a non-zero change commitment with no encrypted
+   change note (memo hash zero on both sides) is rejected with "change cm
+   without encrypted note" (resp. change_2), with nothing applied. *)
+let test_ledger_unshield_change_cm_without_note () =
+  let auth_domain = Tzel.Hash.hash_tag "domain" in
+  let mch = Tzel.Felt.zero in
+  let cm_fee = Tzel.Hash.hash_tag "fee-cm" in
+  let check name upub needle =
+    let ledger = Tzel.Ledger.create ~auth_domain in
+    let upub = { upub with Tzel.Transaction.root = Tzel.Ledger.current_root ledger } in
+    check_error_contains name needle
+      (Tzel.Ledger.apply_unshield ledger
+         ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
+         ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch);
+    Alcotest.(check withdrawal_list) (name ^ ": no withdrawal") []
+      (Tzel.Ledger.withdrawals ledger);
+    Alcotest.(check int) (name ^ ": tree unchanged") 0 (Tzel.Ledger.tree_size ledger);
+    Alcotest.(check int) (name ^ ": no nullifier") 0
+      (Hashtbl.length ledger.nullifier_set)
+  in
+  let base = make_unshield_pub ~auth_domain ~root:mch
+    ~nullifiers:[Tzel.Hash.hash_tag "nf-change-no-note"]
+    ~v_pub:3000L ~fee:100_000L ~recipient_string:test_l1_recipient ~cm_fee () in
+  check "change cm without note"
+    { base with cm_change = Tzel.Hash.hash_tag "change-cm" }
+    "change cm without encrypted note";
+  check "change_2 cm without note"
+    { base with cm_change_2 = Tzel.Hash.hash_tag "change-2-cm" }
+    "change_2 cm without encrypted note"
 
 let test_ledger_unshield_rejects_invalid_l1_recipient () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -1969,7 +2020,7 @@ let test_ledger_unshield_rejects_invalid_l1_recipient () =
   let result = Tzel.Ledger.apply_unshield ledger
     ~recipient_string:test_bad_checksum_l1_recipient ~memo_ct_hash_change_2:Tzel.Felt.zero upub
     ~memo_ct_hash_change:Tzel.Felt.zero ~memo_ct_hash_fee:Tzel.Felt.zero in
-  Alcotest.(check bool) "invalid recipient" true (Result.is_error result);
+  check_error_contains "invalid recipient" "invalid L1 withdrawal recipient" result;
   Alcotest.(check withdrawal_list) "no withdrawal queued" []
     (Tzel.Ledger.withdrawals ledger);
   Alcotest.(check int) "tree unchanged" 0 (Tzel.Ledger.tree_size ledger);
@@ -1981,11 +2032,12 @@ let test_ledger_unshield_wrong_recipient () =
   let ledger = Tzel.Ledger.create ~auth_domain in
   let root = Tzel.Ledger.current_root ledger in
   let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[Tzel.Hash.hash_tag "nf-test_ledger_unshield_wrong_recipient"]
-    ~v_pub:1000L ~fee:100_000L ~recipient_string:test_l1_recipient () in
+    ~v_pub:1000L ~fee:100_000L ~recipient_string:test_l1_recipient
+    ~cm_fee:(Tzel.Hash.hash_tag "fee") () in
   let result = Tzel.Ledger.apply_unshield ledger
     ~recipient_string:test_alt_l1_recipient ~memo_ct_hash_change_2:Tzel.Felt.zero upub
     ~memo_ct_hash_change:Tzel.Felt.zero ~memo_ct_hash_fee:Tzel.Felt.zero in
-  Alcotest.(check bool) "wrong recipient" true (Result.is_error result)
+  check_error_contains "wrong recipient" "proof recipient mismatch" result
 
 let test_ledger_unshield_wrong_domain () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -1993,11 +2045,12 @@ let test_ledger_unshield_wrong_domain () =
   let root = Tzel.Ledger.current_root ledger in
   let upub = make_unshield_pub
     ~auth_domain:(Tzel.Hash.hash_tag "wrong") ~root ~nullifiers:[Tzel.Hash.hash_tag "nf-test_ledger_unshield_wrong_domain"]
-    ~v_pub:1000L ~fee:100_000L ~recipient_string:test_l1_recipient () in
+    ~v_pub:1000L ~fee:100_000L ~recipient_string:test_l1_recipient
+    ~cm_fee:(Tzel.Hash.hash_tag "fee") () in
   let result = Tzel.Ledger.apply_unshield ledger
     ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:Tzel.Felt.zero upub
     ~memo_ct_hash_change:Tzel.Felt.zero ~memo_ct_hash_fee:Tzel.Felt.zero in
-  Alcotest.(check bool) "wrong domain" true (Result.is_error result)
+  check_error_contains "wrong domain" "proof auth_domain mismatch" result
 
 let test_ledger_unshield_change_memo_mismatch () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -2009,11 +2062,11 @@ let test_ledger_unshield_change_memo_mismatch () =
   let nf = Tzel.Hash.hash_tag "nf-change-mismatch" in
   let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[nf]
     ~v_pub:1000L ~fee:100_000L ~recipient_string:test_l1_recipient
-    ~cm_change ~mh_change:mch ~cm_fee ~mh_fee:mch () in
+    ~cm_change ~mh_change:(Tzel.Hash.hash_tag "change-mh") ~cm_fee ~mh_fee:mch () in
   let result = Tzel.Ledger.apply_unshield ledger
     ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
     ~memo_ct_hash_change:(Tzel.Felt.of_u64 999) ~memo_ct_hash_fee:mch in
-  Alcotest.(check bool) "change memo mismatch" true (Result.is_error result);
+  check_error_contains "change memo mismatch" "proof memo_ct_hash_change mismatch" result;
   Alcotest.(check withdrawal_list) "no withdrawal queued" []
     (Tzel.Ledger.withdrawals ledger);
   Alcotest.(check int) "tree unchanged" 0 (Tzel.Ledger.tree_size ledger);
@@ -2035,7 +2088,7 @@ let test_ledger_unshield_change_2_memo_mismatch () =
     ~recipient_string:test_l1_recipient
     ~memo_ct_hash_change_2:(Tzel.Felt.of_u64 999) upub
     ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
-  Alcotest.(check bool) "change_2 memo mismatch" true (Result.is_error result);
+  check_error_contains "change_2 memo mismatch" "proof memo_ct_hash_change_2 mismatch" result;
   Alcotest.(check withdrawal_list) "no withdrawal queued" []
     (Tzel.Ledger.withdrawals ledger);
   Alcotest.(check int) "tree unchanged" 0 (Tzel.Ledger.tree_size ledger);
@@ -2057,28 +2110,40 @@ let test_ledger_unshield_zero_change_rejects_nonzero_memo_hash () =
   let r1 = Tzel.Ledger.apply_unshield ledger
     ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
     ~memo_ct_hash_change:nonzero ~memo_ct_hash_fee:mch in
-  Alcotest.(check bool) "nonzero memo_ct_hash_change with zero cm_change rejected"
-    true (Result.is_error r1);
+  check_error_contains "nonzero memo_ct_hash_change with zero cm_change rejected"
+    "change note data provided with zero cm_change" r1;
   (* Non-zero caller memo_ct_hash_change_2 with zero cm_change_2 rejected *)
   let r2 = Tzel.Ledger.apply_unshield ledger
     ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:nonzero upub
     ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
-  Alcotest.(check bool) "nonzero memo_ct_hash_change_2 with zero cm_change_2 rejected"
-    true (Result.is_error r2);
+  check_error_contains "nonzero memo_ct_hash_change_2 with zero cm_change_2 rejected"
+    "change_2 note data provided with zero cm_change_2" r2;
   (* Non-zero pub.memo_ct_hash_change with zero cm_change rejected even if caller matches *)
   let upub_bad1 = { upub with memo_ct_hash_change = nonzero } in
   let r3 = Tzel.Ledger.apply_unshield ledger
     ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub_bad1
     ~memo_ct_hash_change:nonzero ~memo_ct_hash_fee:mch in
-  Alcotest.(check bool) "nonzero pub.memo_ct_hash_change with zero cm_change rejected"
-    true (Result.is_error r3);
+  check_error_contains "nonzero pub.memo_ct_hash_change with zero cm_change rejected"
+    "change note data provided with zero cm_change" r3;
   (* Non-zero pub.memo_ct_hash_change_2 with zero cm_change_2 rejected even if caller matches *)
   let upub_bad2 = { upub with memo_ct_hash_change_2 = nonzero } in
   let r4 = Tzel.Ledger.apply_unshield ledger
     ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:nonzero upub_bad2
     ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
-  Alcotest.(check bool) "nonzero pub.memo_ct_hash_change_2 with zero cm_change_2 rejected"
-    true (Result.is_error r4);
+  check_error_contains "nonzero pub.memo_ct_hash_change_2 with zero cm_change_2 rejected"
+    "change_2 note data provided with zero cm_change_2" r4;
+  (* No change note held (caller hash zero) but the proof commits to a
+     non-zero change memo hash: Rust "should be 0 when no change". *)
+  let r5 = Tzel.Ledger.apply_unshield ledger
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub_bad1
+    ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
+  check_error_contains "nonzero pub.memo_ct_hash_change without a change note"
+    "proof memo_ct_hash_change should be 0 when no change" r5;
+  let r6 = Tzel.Ledger.apply_unshield ledger
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub_bad2
+    ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
+  check_error_contains "nonzero pub.memo_ct_hash_change_2 without a change_2 note"
+    "proof memo_ct_hash_change_2 should be 0 when no change_2" r6;
   Alcotest.(check bool) "nullifier not recorded" false
     (Hashtbl.mem ledger.nullifier_set (Tzel.Felt.to_hex nf))
 
@@ -2113,7 +2178,7 @@ let test_ledger_unshield_fee_memo_mismatch () =
   let result = Tzel.Ledger.apply_unshield ledger
     ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
     ~memo_ct_hash_change:mch ~memo_ct_hash_fee:(Tzel.Felt.of_u64 999) in
-  Alcotest.(check bool) "fee memo mismatch" true (Result.is_error result);
+  check_error_contains "fee memo mismatch" "proof memo_ct_hash_fee mismatch" result;
   Alcotest.(check withdrawal_list) "no withdrawal queued" []
     (Tzel.Ledger.withdrawals ledger);
   Alcotest.(check int) "tree unchanged" 0 (Tzel.Ledger.tree_size ledger)
@@ -2218,7 +2283,7 @@ let test_fa2_shield_requires_tez_pool () =
   let result =
     Tzel.Ledger.apply_shield ledger ~pub ~memo_ct_hash:mch ~producer_memo_ct_hash:prod_mch
   in
-  Alcotest.(check bool) "rejected: no tez pool" true (Result.is_error result);
+  check_error_contains "rejected: no tez pool" "no tez deposit pool" result;
   Alcotest.(check bool) "fa2 pool intact after rejection" true
     (Tzel.Ledger.deposit_balance ledger ~asset_id:fa2 ~pubkey_hash:pub.pubkey_hash () = Some 5100L);
   Alcotest.(check int) "tree unchanged" 0 (Tzel.Ledger.tree_size ledger)
@@ -2242,7 +2307,7 @@ let test_fa2_shield_debit_overflow_rejected () =
   let result =
     Tzel.Ledger.apply_shield ledger ~pub ~memo_ct_hash:mch ~producer_memo_ct_hash:prod_mch
   in
-  Alcotest.(check bool) "rejected: fee + producer_fee overflow" true (Result.is_error result);
+  check_error_contains "rejected: fee + producer_fee overflow" "shield debit overflow" result;
   Alcotest.(check bool) "fa2 pool intact" true
     (Tzel.Ledger.deposit_balance ledger ~asset_id:fa2 ~pubkey_hash:pub.pubkey_hash () = Some 5000L);
   Alcotest.(check bool) "tez pool intact" true
@@ -2308,14 +2373,6 @@ let test_ledger_check_nullifiers_empty () =
 (* ══════════════════════════════════════════════════════════════════════
    Rust-parity rejections (core::apply_{deposit,shield,transfer,unshield})
    ══════════════════════════════════════════════════════════════════════ *)
-
-let check_error_contains what substr = function
-  | Ok _ -> Alcotest.failf "%s: expected an error containing %S, got Ok" what substr
-  | Error e ->
-    let n = String.length substr and m = String.length e in
-    let rec go i = i + n <= m && (String.sub e i n = substr || go (i + 1)) in
-    if not (go 0) then
-      Alcotest.failf "%s: expected an error containing %S, got %S" what substr e
 
 let parity_shield ?(v_pub = 5000L) ?(fee = Tzel.Ledger.min_tx_fee) ?(producer_fee = 1L) () =
   let auth_domain = Tzel.Hash.hash_tag "parity-domain" in
@@ -2810,6 +2867,8 @@ let () =
       Alcotest.test_case "transfer" `Quick test_ledger_transfer;
       Alcotest.test_case "transfer wrong domain" `Quick test_ledger_transfer_wrong_domain;
       Alcotest.test_case "transfer unknown root" `Quick test_ledger_transfer_unknown_root;
+      Alcotest.test_case "unshield change cm without encrypted note" `Quick
+        test_ledger_unshield_change_cm_without_note;
       Alcotest.test_case "nullifier double spend" `Quick test_ledger_nullifier_double_spend;
       Alcotest.test_case "duplicate nf in tx" `Quick test_ledger_duplicate_nullifier_in_tx;
       Alcotest.test_case "transfer memo mismatch" `Quick test_ledger_transfer_memo_mismatch;

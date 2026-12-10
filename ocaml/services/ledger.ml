@@ -23,10 +23,24 @@
    that Rust would accept is rejected here; that is a deliberate,
    documented domain restriction of the reference mirror.
 
-   Not mirrored (no counterpart in this model): STARK proof/public-output
-   checks and EncryptedNote validation (callers pass memo_ct_hash values,
-   not ciphertexts; see Encoding.validate_encrypted_note for the wire-level
-   equivalent). *)
+   Proof public outputs: the [Transaction.*_public] record stands for the
+   STARK's public outputs, and the checks Rust makes against them that
+   have a counterpart here (auth_domain, recipient_id, memo_ct_hash
+   bindings) run at the same point in the order, with the same error
+   texts. The caller passes the memo_ct_hash it computed for each
+   encrypted note it holds (zero for "no encrypted note").
+
+   Not mirrored (no counterpart in this model): STARK proof verification
+   and EncryptedNote validation (callers pass memo_ct_hash values, not
+   ciphertexts; see Encoding.validate_encrypted_note for the wire-level
+   equivalent).
+
+   Known, deliberate difference: [normalize_l1_withdrawal_recipient] uses
+   [String.trim] (space, \t, \n, \r, \x0c) while Rust's [str::trim]
+   strips all Unicode White_Space (also \x0b, U+0085, U+00A0, ...). A
+   recipient padded with such characters is accepted by Rust and
+   rejected here as an invalid base58 recipient. Wallets never produce
+   such strings. *)
 
 let tree_depth = 48
 (* Rust MAX_VALID_ROOTS. *)
@@ -333,19 +347,24 @@ let ( let* ) = Result.bind
 let is_valid_root ledger root =
   Hashtbl.mem ledger.root_set (Felt.to_hex root)
 
+(* Rust order and texts: every nullifier is first checked against the
+   spent set ("nullifier <first 4 bytes hex> already spent", Rust
+   [short]), then the list is checked for in-transaction duplicates
+   ("duplicate nullifier"). *)
 let validate_nullifiers ledger nullifiers =
-  let seen = Hashtbl.create (List.length nullifiers) in
-  let dup = List.exists (fun nf ->
-    let hex = Felt.to_hex nf in
-    if Hashtbl.mem seen hex then true
-    else (Hashtbl.replace seen hex (); false)
-  ) nullifiers in
-  if dup then Error "duplicate nullifier within transaction"
-  else
-    let already_spent = List.exists (fun nf ->
-      Hashtbl.mem ledger.nullifier_set (Felt.to_hex nf)
+  match List.find_opt (fun nf ->
+      Hashtbl.mem ledger.nullifier_set (Felt.to_hex nf)) nullifiers with
+  | Some nf ->
+    Error (Printf.sprintf "nullifier %s already spent"
+             (String.sub (Felt.to_hex nf) 0 8))
+  | None ->
+    let seen = Hashtbl.create (List.length nullifiers) in
+    let dup = List.exists (fun nf ->
+      let hex = Felt.to_hex nf in
+      if Hashtbl.mem seen hex then true
+      else (Hashtbl.replace seen hex (); false)
     ) nullifiers in
-    if already_spent then Error "nullifier already spent" else Ok ()
+    if dup then Error "duplicate nullifier" else Ok ()
 
 let insert_nullifiers ledger nullifiers =
   List.iter (fun nf ->
@@ -381,7 +400,11 @@ let checked_add_nonneg a b =
    STARK has already validated those bindings. *)
 let apply_shield ledger ~(pub : Transaction.shield_public)
     ~memo_ct_hash ~producer_memo_ct_hash =
-  (* Request-level checks in Rust `prepare_shield` order. *)
+  (* Checks in Rust `prepare_shield` order with Rust's error texts:
+     request fields, replay, pool balances, then the proof's public
+     outputs ([pub] stands for them), then tree capacity. Rust's
+     ShieldReq carries no asset_producer (the circuit pins it to tez), so
+     there is no check on it here either. *)
   match check_fee pub.fee with
   | Error e -> Error e
   | Ok () ->
@@ -397,12 +420,6 @@ let apply_shield ledger ~(pub : Transaction.shield_public)
     Error "shield requires non-zero client_cm"
   else if Felt.is_zero pub.cm_producer then
     Error "shield requires non-zero producer_cm"
-  else if not (Felt.equal pub.auth_domain ledger.auth_domain) then
-    Error "auth_domain mismatch"
-  else if not (Felt.equal memo_ct_hash pub.memo_ct_hash) then
-    Error "memo_ct_hash mismatch"
-  else if not (Felt.equal producer_memo_ct_hash pub.producer_memo_ct_hash) then
-    Error "producer_memo_ct_hash mismatch"
   else begin
     let cm_key = Felt.to_hex pub.cm_new in
     if Hashtbl.mem ledger.applied_shield_cms cm_key then
@@ -437,8 +454,8 @@ let apply_shield ledger ~(pub : Transaction.shield_public)
           if is_tez then begin
             match deposit_balance ledger ~asset_id:asset_new ~pubkey_hash:pub.pubkey_hash () with
             | None ->
-                Error (Printf.sprintf "no deposit pool for pubkey_hash %s; submit an L1 bridge deposit first"
-                         (Felt.to_hex pub.pubkey_hash))
+                Error (Printf.sprintf "no deposit pool for (asset_id %s, pubkey_hash %s); submit an L1 bridge deposit first"
+                         (Felt.to_hex asset_new) (Felt.to_hex pub.pubkey_hash))
             | Some bal when Int64.compare bal required_tez_total < 0 ->
                 Error (Printf.sprintf "deposit pool balance (%Ld) too small for v + fee + producer_fee (%Ld)"
                          bal required_tez_total)
@@ -463,10 +480,21 @@ let apply_shield ledger ~(pub : Transaction.shield_public)
               | Some _ -> Ok ()
           end
         in
+        (* Proof public-output bindings (Rust checks these after the pool
+           balances, with these texts). *)
+        let proof_check () =
+          if not (Felt.equal pub.auth_domain ledger.auth_domain) then
+            Error "proof auth_domain mismatch"
+          else if not (Felt.equal memo_ct_hash pub.memo_ct_hash) then
+            Error "proof memo_ct_hash mismatch"
+          else if not (Felt.equal producer_memo_ct_hash pub.producer_memo_ct_hash) then
+            Error "proof producer memo_ct_hash mismatch"
+          else Ok ()
+        in
         match
-          (match validation with
-           | Error e -> Error e
-           | Ok () -> ensure_note_capacity ledger 2)
+          (let* () = validation in
+           let* () = proof_check () in
+           ensure_note_capacity ledger 2)
         with
         | Error e -> Error e
         | Ok () ->
@@ -486,40 +514,56 @@ let apply_shield ledger ~(pub : Transaction.shield_public)
     end
   end
 
-(* Mirrors Rust `apply_transfer`: fee floor, nullifier count 1..=5,
-   anchor root, nullifier freshness/uniqueness, then append all four
-   outputs (slot 4 = producer-fee note) and record the root once. *)
+(* Mirrors Rust `apply_transfer` (order and error texts): fee floor,
+   nullifier count 1..=5, anchor root, nullifier freshness/uniqueness,
+   then the proof's public outputs ([pub] stands for them: auth_domain,
+   then each slot's memo_ct_hash), then capacity; finally append all four
+   outputs and record the root once.
+
+   Multiasset slot layout: slot 1 = recipient, 2 = change_1, 3 = change_2
+   (a zero-value tez note in single-asset transfers, exactly as the Rust
+   wallet emits it), 4 = producer-fee. The caller passes the
+   memo_ct_hash it computed for each encrypted note: [memo_ct_hash_1],
+   [memo_ct_hash_2], [memo_ct_hash_change_2] (slot 3) and
+   [memo_ct_hash_3] (the producer note, record slot 4). Like Rust, slot 3
+   is always appended, even when its commitment is zero. *)
 let apply_transfer ledger ~memo_ct_hash_change_2
     (pub : Transaction.transfer_public)
     ~memo_ct_hash_1 ~memo_ct_hash_2 ~memo_ct_hash_3 =
   let* () = check_fee pub.fee in
   let* () = check_nullifier_count pub.nullifiers in
-  if not (Felt.equal pub.auth_domain ledger.auth_domain) then
-    Error "auth_domain mismatch"
-  else if not (is_valid_root ledger pub.root) then
-    Error "unknown root"
-  else if not (Felt.equal memo_ct_hash_1 pub.memo_ct_hash_1) then
-    Error "memo_ct_hash_1 mismatch"
-  else if not (Felt.equal memo_ct_hash_2 pub.memo_ct_hash_2) then
-    Error "memo_ct_hash_2 mismatch"
-  else if not (Felt.equal memo_ct_hash_change_2 pub.memo_ct_hash_3) then
-    Error "memo_ct_hash_change_2 mismatch"
-  (* Multiasset slot layout: slot 1 = recipient, 2 = change_1,
-     3 = change_2 (the second-asset change, unused by single-asset
-     transfers), 4 = producer-fee. The caller's [memo_ct_hash_3] is the
-     producer memo (record slot 4). *)
-  else if not (Felt.equal memo_ct_hash_3 pub.memo_ct_hash_4) then
-    Error "memo_ct_hash_3 (producer) mismatch"
+  if not (is_valid_root ledger pub.root) then
+    Error "invalid root"
   else
     let* () = validate_nullifiers ledger pub.nullifiers in
-    let* () = ensure_note_capacity ledger 4 in
-    insert_nullifiers ledger pub.nullifiers;
-    append_commitments ledger [pub.cm_1; pub.cm_2; pub.cm_3; pub.cm_4];
-    Ok ()
+    if not (Felt.equal pub.auth_domain ledger.auth_domain) then
+      Error "proof auth_domain mismatch"
+    else if not (Felt.equal memo_ct_hash_1 pub.memo_ct_hash_1) then
+      Error "proof memo_ct_hash_1 mismatch — encrypted note tampered"
+    else if not (Felt.equal memo_ct_hash_2 pub.memo_ct_hash_2) then
+      Error "proof memo_ct_hash_2 mismatch — encrypted note tampered"
+    else if not (Felt.equal memo_ct_hash_change_2 pub.memo_ct_hash_3) then
+      Error "proof memo_ct_hash_3 mismatch — encrypted note tampered"
+    else if not (Felt.equal memo_ct_hash_3 pub.memo_ct_hash_4) then
+      Error "proof memo_ct_hash_4 mismatch — encrypted note tampered"
+    else
+      let* () = ensure_note_capacity ledger 4 in
+      append_commitments ledger [pub.cm_1; pub.cm_2; pub.cm_3; pub.cm_4];
+      insert_nullifiers ledger pub.nullifiers;
+      Ok ()
 
 (* Apply an unshield transaction (mirrors Rust `prepare_unshield` +
-   `commit_prepared_unshield`). Amounts are int64 in the domain described
-   in the header: v_pub in [1, 2^63 - 1], fee >= MIN_TX_FEE. *)
+   `commit_prepared_unshield`, same check order and error texts).
+   Amounts are int64 in the domain described in the header: v_pub in
+   [1, 2^63 - 1], fee >= MIN_TX_FEE.
+
+   Change notes: the caller's [memo_ct_hash_change] /
+   [memo_ct_hash_change_2] is the memo_ct_hash of the encrypted change
+   note it holds, or zero when it holds none (Rust [enc_change = None]).
+   As in Rust, encrypted-note data with a zero commitment is rejected
+   up front, the proof's memo hash must match the note (or be zero when
+   there is none), and a non-zero change commitment without an encrypted
+   note is rejected ("change cm without encrypted note"). *)
 let apply_unshield ledger ~recipient_string ~memo_ct_hash_change_2
     (pub : Transaction.unshield_public) ~memo_ct_hash_change ~memo_ct_hash_fee =
   match normalize_l1_withdrawal_recipient recipient_string with
@@ -532,45 +576,53 @@ let apply_unshield ledger ~recipient_string ~memo_ct_hash_change_2
   else
   let* () = check_fee pub.fee in
   let* () = check_nullifier_count pub.nullifiers in
-  if Felt.is_zero pub.cm_fee then
+  let has_change = not (Felt.is_zero memo_ct_hash_change) in
+  let has_change_2 = not (Felt.is_zero memo_ct_hash_change_2) in
+  if Felt.is_zero pub.cm_change && has_change then
+    Error "change note data provided with zero cm_change"
+  else if Felt.is_zero pub.cm_change_2 && has_change_2 then
+    Error "change_2 note data provided with zero cm_change_2"
+  else if Felt.is_zero pub.cm_fee then
     Error "producer fee note must have non-zero commitment"
-  else if not (Felt.equal pub.auth_domain ledger.auth_domain) then
-    Error "auth_domain mismatch"
   else if not (is_valid_root ledger pub.root) then
-    Error "unknown root"
-  else if not (Felt.equal memo_ct_hash_fee pub.memo_ct_hash_fee) then
-    Error "memo_ct_hash_fee mismatch"
+    Error "invalid root"
   else
-    let expected_recipient_id = Hash.account_id recipient_string in
-    if not (Felt.equal expected_recipient_id pub.recipient_id) then
-      Error "recipient_id mismatch"
-    else
-      match validate_nullifiers ledger pub.nullifiers with
-      | Error e -> Error e
-      | Ok () ->
-        if Felt.is_zero pub.cm_change
-           && not (Felt.is_zero memo_ct_hash_change && Felt.is_zero pub.memo_ct_hash_change) then
-          Error "memo_ct_hash_change must be zero when cm_change is zero"
-        else if not (Felt.is_zero pub.cm_change)
-           && not (Felt.equal memo_ct_hash_change pub.memo_ct_hash_change) then
-          Error "memo_ct_hash_change mismatch"
-        else if Felt.is_zero pub.cm_change_2
-           && not (Felt.is_zero memo_ct_hash_change_2 && Felt.is_zero pub.memo_ct_hash_change_2) then
-          Error "memo_ct_hash_change_2 must be zero when cm_change_2 is zero"
-        else if not (Felt.is_zero pub.cm_change_2)
-           && not (Felt.equal memo_ct_hash_change_2 pub.memo_ct_hash_change_2) then
-          Error "memo_ct_hash_change_2 mismatch"
-        else begin
-          let outputs =
-            List.filter (fun cm -> not (Felt.is_zero cm))
-              [pub.cm_change; pub.cm_change_2]
-            @ [pub.cm_fee]
-          in
-          let* () = ensure_note_capacity ledger (List.length outputs) in
-          insert_nullifiers ledger pub.nullifiers;
-          append_commitments ledger outputs;
-          (* The withdrawal is routed at the L1 outbox by asset_pub: the
-             matching ticketer burns it (ASSET_TEZ for tez). *)
-          Queue.push (pub.asset_pub, recipient_string, pub.v_pub) ledger.withdrawals;
-          Ok ()
-        end
+    let* () = validate_nullifiers ledger pub.nullifiers in
+    if not (Felt.equal pub.auth_domain ledger.auth_domain) then
+      Error "proof auth_domain mismatch"
+    else if not (Felt.equal (Hash.account_id recipient_string) pub.recipient_id) then
+      Error "proof recipient mismatch"
+    else if has_change
+         && not (Felt.equal memo_ct_hash_change pub.memo_ct_hash_change) then
+      Error "proof memo_ct_hash_change mismatch"
+    else if (not has_change) && not (Felt.is_zero pub.memo_ct_hash_change) then
+      Error "proof memo_ct_hash_change should be 0 when no change"
+    else if has_change_2
+         && not (Felt.equal memo_ct_hash_change_2 pub.memo_ct_hash_change_2) then
+      Error "proof memo_ct_hash_change_2 mismatch"
+    else if (not has_change_2) && not (Felt.is_zero pub.memo_ct_hash_change_2) then
+      Error "proof memo_ct_hash_change_2 should be 0 when no change_2"
+    else if not (Felt.equal memo_ct_hash_fee pub.memo_ct_hash_fee) then
+      Error "proof memo_ct_hash_fee mismatch"
+    else begin
+      let outputs =
+        List.filter (fun cm -> not (Felt.is_zero cm))
+          [pub.cm_change; pub.cm_change_2]
+        @ [pub.cm_fee]
+      in
+      let* () = ensure_note_capacity ledger (List.length outputs) in
+      if (not (Felt.is_zero pub.cm_change)) && not has_change then
+        Error "change cm without encrypted note"
+      else if (not (Felt.is_zero pub.cm_change_2)) && not has_change_2 then
+        Error "change_2 cm without encrypted note"
+      else begin
+        (* Rust commit order: withdrawal, change notes, nullifiers, fee
+           note, one root snapshot. Only the leaf order is observable here
+           (change, change_2, fee), and it matches. The withdrawal is
+           routed at the L1 outbox by asset_pub (ASSET_TEZ for tez). *)
+        Queue.push (pub.asset_pub, recipient_string, pub.v_pub) ledger.withdrawals;
+        insert_nullifiers ledger pub.nullifiers;
+        append_commitments ledger outputs;
+        Ok ()
+      end
+    end

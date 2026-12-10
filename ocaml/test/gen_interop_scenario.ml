@@ -95,9 +95,24 @@ let () =
   let transfer_rseed_1 = fixed_felt 0x22 in
   let transfer_rseed_2 = fixed_felt 0x23 in
   let transfer_rseed_3 = fixed_felt 0x25 in
+  let transfer_rseed_change_2 = fixed_felt 0x27 in
   let transfer_note_1 = Tzel.Note.create alice_addr1 99_999L transfer_rseed_1 in
   let transfer_note_2 = Tzel.Note.create bob_addr0 200_000L transfer_rseed_2 in
   let transfer_note_3 = Tzel.Note.create producer_addr0 1L transfer_rseed_3 in
+  (* Slot 3 (change_2): zero-value tez change note to alice's change
+     address, as the Rust wallet emits for a single-asset transfer. Rust
+     apply_transfer appends it and binds memo_ct_hash(enc_3), so it must
+     be a real note, not (cm = 0, mh = 0). *)
+  let transfer_note_change_2 =
+    Tzel.Note.create alice_addr1 0L transfer_rseed_change_2 in
+  let (transfer_enc_change_2, transfer_memo_ct_hash_change_2) =
+    deterministic_encrypted_note alice_addr1
+      ~v:0L
+      ~rseed:transfer_rseed_change_2
+      ~memo:(Bytes.of_string "interop-change-2")
+      ~detect_seed:0x37
+      ~view_seed:0x47
+  in
   let (transfer_enc_1, transfer_memo_ct_hash_1) =
     deterministic_encrypted_note alice_addr1
       ~v:99_999L
@@ -125,7 +140,7 @@ let () =
 
   ignore (Tzel.Merkle.append_with_leaves tree transfer_note_1.cm);
   ignore (Tzel.Merkle.append_with_leaves tree transfer_note_2.cm);
-  ignore (Tzel.Merkle.append_with_leaves tree Tzel.Felt.zero);
+  ignore (Tzel.Merkle.append_with_leaves tree transfer_note_change_2.cm);
   ignore (Tzel.Merkle.append_with_leaves tree transfer_note_3.cm);
   let root_after_transfer = Tzel.Merkle.root_with_leaves tree in
   let bob_nf = Tzel.Note.nullifier bob_addr0.nk_spend transfer_note_2.cm 3 in
@@ -138,6 +153,34 @@ let () =
       ~memo:(Bytes.of_string "interop-dal-unshield")
       ~detect_seed:0x36
       ~view_seed:0x46
+  in
+  ignore (Tzel.Merkle.append_with_leaves tree unshield_fee_note.cm);
+  let final_root = Tzel.Merkle.root_with_leaves tree in
+
+  (* Sighashes over the emitted public outputs, computed with this
+     implementation's Transaction module; the Rust side recomputes them
+     with core::{transfer,unshield}_sighash and must agree. *)
+  let transfer_sighash =
+    Tzel.Transaction.transfer_sighash {
+      auth_domain; root = root_after_shield; nullifiers = [shield_nf];
+      fee = Int64.of_int fee;
+      cm_1 = transfer_note_1.cm; cm_2 = transfer_note_2.cm;
+      cm_3 = transfer_note_change_2.cm; cm_4 = transfer_note_3.cm;
+      memo_ct_hash_1 = transfer_memo_ct_hash_1;
+      memo_ct_hash_2 = transfer_memo_ct_hash_2;
+      memo_ct_hash_3 = transfer_memo_ct_hash_change_2;
+      memo_ct_hash_4 = transfer_memo_ct_hash_3;
+    }
+  in
+  let unshield_sighash ~root ~nullifiers ~asset_pub ~cm_fee ~memo_ct_hash_fee =
+    Tzel.Transaction.unshield_sighash {
+      auth_domain; root; nullifiers; v_pub = 99_999L; asset_pub;
+      fee = Int64.of_int fee;
+      recipient_id = Tzel.Hash.account_id interop_l1_recipient;
+      cm_change = Tzel.Felt.zero; memo_ct_hash_change = Tzel.Felt.zero;
+      cm_change_2 = Tzel.Felt.zero; memo_ct_hash_change_2 = Tzel.Felt.zero;
+      cm_fee; memo_ct_hash_fee;
+    }
   in
 
   (* ───────── Multiasset (FA2) round-trip ─────────
@@ -178,6 +221,8 @@ let () =
       ~memo:(Bytes.of_string "interop-fa2-dal-unshield")
       ~detect_seed:0x56 ~view_seed:0x66
   in
+  ignore (Tzel.Merkle.append_with_leaves fa2_tree fa2_unshield_fee_note.cm);
+  let fa2_final_root = Tzel.Merkle.root_with_leaves fa2_tree in
 
   let json =
     `Assoc [
@@ -202,18 +247,20 @@ let () =
         "nullifiers", json_felt_list [shield_nf];
         "fee", `Int fee;
         (* Multiasset 4-slot layout: 1 = recipient, 2 = change_1,
-           3 = change_2 (empty, tez-only), 4 = producer-fee. *)
+           3 = change_2 (zero-value tez change note), 4 = producer-fee. *)
         "cm_1", json_felt transfer_note_1.cm;
         "cm_2", json_felt transfer_note_2.cm;
-        "cm_3", json_felt Tzel.Felt.zero;
+        "cm_3", json_felt transfer_note_change_2.cm;
         "cm_4", json_felt transfer_note_3.cm;
         "enc_1", Tzel.Encoding.encrypted_note_to_json transfer_enc_1;
         "enc_2", Tzel.Encoding.encrypted_note_to_json transfer_enc_2;
-        "enc_3", Tzel.Encoding.encrypted_note_to_json transfer_enc_3;
+        "enc_3", Tzel.Encoding.encrypted_note_to_json transfer_enc_change_2;
+        "enc_4", Tzel.Encoding.encrypted_note_to_json transfer_enc_3;
         "memo_ct_hash_1", json_felt transfer_memo_ct_hash_1;
         "memo_ct_hash_2", json_felt transfer_memo_ct_hash_2;
-        "memo_ct_hash_3", json_felt Tzel.Felt.zero;
+        "memo_ct_hash_3", json_felt transfer_memo_ct_hash_change_2;
         "memo_ct_hash_4", json_felt transfer_memo_ct_hash_3;
+        "sighash", json_felt transfer_sighash;
       ];
       "unshield", `Assoc [
         "root", json_felt root_after_transfer;
@@ -230,16 +277,24 @@ let () =
         "cm_fee", json_felt unshield_fee_note.cm;
         "enc_fee", Tzel.Encoding.encrypted_note_to_json unshield_fee_enc;
         "memo_ct_hash_fee", json_felt unshield_fee_memo_ct_hash;
+        "sighash", json_felt
+          (unshield_sighash ~root:root_after_transfer ~nullifiers:[bob_nf]
+             ~asset_pub:Tzel.Felt.zero ~cm_fee:unshield_fee_note.cm
+             ~memo_ct_hash_fee:unshield_fee_memo_ct_hash);
       ];
       "expected", `Assoc [
         "withdrawals", `List [
           `Assoc [
+            "asset_id", json_felt Tzel.Felt.zero;
             "recipient", `String interop_l1_recipient;
             "amount", `Int 99_999;
           ];
         ];
         "tree_size", `Int 7;
         "nullifier_count", `Int 2;
+        "final_root", json_felt final_root;
+        (* initial root + shield + transfer + unshield *)
+        "root_history_len", `Int 4;
       ];
       "fa2", `Assoc [
         "ticketer", `String fa2_ticketer;
@@ -273,6 +328,10 @@ let () =
           "cm_fee", json_felt fa2_unshield_fee_note.cm;
           "enc_fee", Tzel.Encoding.encrypted_note_to_json fa2_unshield_fee_enc;
           "memo_ct_hash_fee", json_felt fa2_unshield_fee_memo_ct_hash;
+          "sighash", json_felt
+            (unshield_sighash ~root:fa2_root_after_shield ~nullifiers:[fa2_shield_nf]
+               ~asset_pub:fa2 ~cm_fee:fa2_unshield_fee_note.cm
+               ~memo_ct_hash_fee:fa2_unshield_fee_memo_ct_hash);
         ];
         "expected", `Assoc [
           "withdrawals", `List [
@@ -285,6 +344,9 @@ let () =
           (* 2 shield notes (recipient + producer) + 1 unshield fee note. *)
           "tree_size", `Int 3;
           "nullifier_count", `Int 1;
+          "final_root", json_felt fa2_final_root;
+          (* initial root + shield + unshield *)
+          "root_history_len", `Int 3;
         ];
       ];
     ]

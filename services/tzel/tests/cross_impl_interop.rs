@@ -1,7 +1,8 @@
 use std::process::Command;
 
 use tzel_services::interop_scenario::{
-    InteropScenario, InteropShieldStep, InteropTransferStep, InteropUnshieldStep,
+    interop_transfer_sighash, interop_unshield_sighash, InteropExpected, InteropScenario,
+    InteropShieldStep, InteropTransferStep, InteropUnshieldStep,
 };
 use tzel_services::*;
 
@@ -102,56 +103,33 @@ fn shield_req(step: &InteropShieldStep, asset_id: &F, auth_domain: &F) -> (F, Sh
 }
 
 fn transfer_req(step: &InteropTransferStep, auth_domain: &F) -> TransferReq {
-    // Multiasset 4-slot: slot 3 (change_2) is an empty placeholder; the
-    // producer fee is in slot 4.  The OCaml wallet now emits these slots
-    // directly (cm_3 = ZERO, cm_4 = producer) — this consumes them as-is,
-    // with NO compensating shift, so a wallet that regressed to the old
-    // 3-slot layout (producer in cm_3, cm_4 = ZERO) would now fail here
-    // (missing producer note) instead of being silently papered over.
+    // Multiasset 4-slot layout, consumed exactly as the OCaml wallet
+    // emitted it: slot 3 = zero-value change_2 note, slot 4 = producer
+    // fee. No field is substituted or recomputed here, so apply_transfer's
+    // memo_ct_hash(enc_i) == mh_i checks compare the OCaml-computed memo
+    // hashes against Rust's for all four notes.
     let mut output_preimage = vec![*auth_domain, step.root];
     output_preimage.extend(step.nullifiers.iter().copied());
     output_preimage.push(u64_to_felt(step.fee));
-    output_preimage.push(step.cm_1);
-    output_preimage.push(step.cm_2);
-    output_preimage.push(ZERO); // cm_3 = change_2 placeholder
-    output_preimage.push(step.cm_4); // cm_4 = producer fee
-    output_preimage.push(step.memo_ct_hash_1);
-    output_preimage.push(step.memo_ct_hash_2);
-    output_preimage.push(ZERO); // mh_3 = 0 for zero-value change_2
-    output_preimage.push(step.memo_ct_hash_4); // mh_4 = producer memo
-    let dummy_empty_enc = EncryptedNote {
-        ct_d: vec![0; tzel_core::KEM_CIPHERTEXT_BYTES],
-        ct_v: vec![0; tzel_core::KEM_CIPHERTEXT_BYTES],
-        nonce: vec![0; tzel_core::NOTE_AEAD_NONCE_BYTES],
-        encrypted_data: vec![0; 1080],
-        outgoing_ct: vec![0; tzel_core::OUTGOING_RECOVERY_CT_BYTES],
-        tag: 0,
-    };
-    // Compute the cm_3 (change_2) commitment such that
-    // memo_ct_hash(&enc_3_placeholder) = ZERO. Easier: use an empty enc
-    // whose memo_ct_hash deterministically equals ZERO. Since memo_ct_hash
-    // is a hash, an all-zero buffer probably won't be zero — but the
-    // verifier accepts a synthetic placeholder when cm_3 = ZERO.
-    // For this test we don't drive memo_ct_hash_3 to ZERO; instead we
-    // compute it and use that real value in the preimage.
-    let cm_3_placeholder = ZERO;
-    let mh_3 = memo_ct_hash(&dummy_empty_enc);
-    // Patch the preimage's cm_3/mh_3 with the real computed values.
-    let prefix_len = 2 + step.nullifiers.len() + 1; // auth_domain, root, nfs, fee
-    output_preimage[prefix_len + 2] = cm_3_placeholder;
-    output_preimage[prefix_len + 4 + 2] = mh_3; // memos start at prefix+4
+    output_preimage.extend([step.cm_1, step.cm_2, step.cm_3, step.cm_4]);
+    output_preimage.extend([
+        step.memo_ct_hash_1,
+        step.memo_ct_hash_2,
+        step.memo_ct_hash_3,
+        step.memo_ct_hash_4,
+    ]);
     TransferReq {
         root: step.root,
         nullifiers: step.nullifiers.clone(),
         fee: step.fee,
         cm_1: step.cm_1,
         cm_2: step.cm_2,
-        cm_3: cm_3_placeholder,
+        cm_3: step.cm_3,
         cm_4: step.cm_4,
         enc_1: step.enc_1.clone(),
         enc_2: step.enc_2.clone(),
-        enc_3: dummy_empty_enc,
-        enc_4: step.enc_3.clone(),
+        enc_3: step.enc_3.clone(),
+        enc_4: step.enc_4.clone(),
         proof: Proof::Stark {
             proof_bytes: vec![1],
             output_preimage,
@@ -171,8 +149,8 @@ fn unshield_req(step: &InteropUnshieldStep, auth_domain: &F) -> UnshieldReq {
     output_preimage.push(hash(step.recipient.as_bytes()));
     output_preimage.push(step.cm_change);
     output_preimage.push(step.memo_ct_hash_change);
-    output_preimage.push(ZERO); // cm_change_2
-    output_preimage.push(ZERO); // mh_change_2
+    output_preimage.push(step.cm_change_2);
+    output_preimage.push(step.memo_ct_hash_change_2);
     output_preimage.push(step.cm_fee);
     output_preimage.push(step.memo_ct_hash_fee);
     UnshieldReq {
@@ -183,7 +161,7 @@ fn unshield_req(step: &InteropUnshieldStep, auth_domain: &F) -> UnshieldReq {
         recipient: step.recipient.clone(),
         cm_change: step.cm_change,
         enc_change: step.enc_change.clone(),
-        cm_change_2: ZERO,
+        cm_change_2: step.cm_change_2,
         enc_change_2: None,
         cm_fee: step.cm_fee,
         enc_fee: step.enc_fee.clone(),
@@ -192,6 +170,65 @@ fn unshield_req(step: &InteropUnshieldStep, auth_domain: &F) -> UnshieldReq {
             output_preimage,
         },
     }
+}
+
+/// Final ledger state must match what the generating (OCaml) side
+/// computed with its own Merkle tree and root-history model.
+fn assert_final_state(what: &str, ledger: &Ledger, expected: &InteropExpected) {
+    assert_eq!(
+        ledger.withdrawals, expected.withdrawals,
+        "{}: withdrawals",
+        what
+    );
+    assert_eq!(
+        ledger.tree.leaves.len(),
+        expected.tree_size,
+        "{}: tree size",
+        what
+    );
+    assert_eq!(
+        ledger.nullifiers.len(),
+        expected.nullifier_count,
+        "{}: nullifiers",
+        what
+    );
+    assert_eq!(
+        ledger.tree.root(),
+        expected.final_root,
+        "{}: OCaml final root differs from the Rust ledger root",
+        what
+    );
+    assert_eq!(
+        ledger.root_history.len(),
+        expected.root_history_len,
+        "{}: root history length",
+        what
+    );
+}
+
+/// OCaml and Rust must compute the same sighash for the same public
+/// outputs (the value the in-circuit LM-OTS signature binds).
+#[test]
+fn test_ocaml_and_rust_sighashes_agree() {
+    let scenario = ocaml_scenario();
+    let auth_domain = scenario.auth_domain;
+    assert_ne!(scenario.transfer.cm_3, ZERO, "slot 3 must be a real note");
+    assert_eq!(
+        interop_transfer_sighash(&auth_domain, &scenario.transfer),
+        scenario.transfer.sighash,
+        "transfer sighash: OCaml != Rust core"
+    );
+    assert_eq!(
+        interop_unshield_sighash(&auth_domain, &scenario.unshield),
+        scenario.unshield.sighash,
+        "unshield sighash: OCaml != Rust core"
+    );
+    let fa2 = scenario.fa2.expect("scenario carries an FA2 flow");
+    assert_eq!(
+        interop_unshield_sighash(&auth_domain, &fa2.unshield),
+        fa2.unshield.sighash,
+        "FA2 unshield sighash: OCaml != Rust core"
+    );
 }
 
 #[test]
@@ -235,9 +272,7 @@ fn test_ocaml_wallet_scenario_applies_on_rust_ledger() {
         "tez pool should be drained"
     );
     assert!(ledger.deposit_balances.get(&ASSET_TEZ).is_none());
-    assert_eq!(ledger.withdrawals, scenario.expected.withdrawals.clone());
-    assert_eq!(ledger.tree.leaves.len(), scenario.expected.tree_size);
-    assert_eq!(ledger.nullifiers.len(), scenario.expected.nullifier_count);
+    assert_final_state("tez flow", &ledger, &scenario.expected);
 }
 
 /// End-to-end multiasset round-trip: the OCaml wallet generates an FA2
@@ -292,22 +327,23 @@ fn test_ocaml_fa2_flow_applies_on_rust_ledger() {
         "tez producer-fee pool should be drained"
     );
 
-    // FA2 unshield: spend the FA2 note (position 0) against the live root
-    // and release it to L1 as the FA2 asset.
-    let mut adjusted_unshield = fa2.unshield.clone();
-    adjusted_unshield.root = ledger.tree.root();
+    // FA2 unshield: spend the FA2 note (position 0) against the root the
+    // OCaml side computed, which must be the Rust ledger's live root.
+    assert_eq!(
+        fa2.unshield.root,
+        ledger.tree.root(),
+        "OCaml post-shield root differs from the Rust ledger root"
+    );
     let unshield_resp = ledger
-        .unshield(&unshield_req(&adjusted_unshield, &scenario.auth_domain))
+        .unshield(&unshield_req(&fa2.unshield, &scenario.auth_domain))
         .expect("fa2 unshield");
     assert_eq!(unshield_resp.change_index, None);
     // The producer fee note appears after the 2 shield notes.
     assert_eq!(unshield_resp.producer_index, 2);
 
     // The withdrawal record is routed by the FA2 asset_id (not tez).
-    assert_eq!(ledger.withdrawals, fa2.expected.withdrawals);
     assert_eq!(ledger.withdrawals[0].asset_id, fa2.asset_id);
-    assert_eq!(ledger.tree.leaves.len(), fa2.expected.tree_size);
-    assert_eq!(ledger.nullifiers.len(), fa2.expected.nullifier_count);
+    assert_final_state("fa2 flow", &ledger, &fa2.expected);
 }
 
 // ─────────────────────── Negative interop coverage ───────────────────────
@@ -482,6 +518,16 @@ fn test_ocaml_scenario_negative_spends_rejected_by_rust_ledger() {
             "unshield zero v_pub",
             Box::new(|s| s.v_pub = 0),
             "non-zero v_pub",
+        ),
+        (
+            "unshield change cm without encrypted note",
+            Box::new(|s| s.cm_change = hash(b"interop-negative-change-cm")),
+            "change cm without encrypted note",
+        ),
+        (
+            "unshield change_2 cm without encrypted note",
+            Box::new(|s| s.cm_change_2 = hash(b"interop-negative-change-2-cm")),
+            "change_2 cm without encrypted note",
         ),
     ];
     for (name, mutate, needle) in unshield_cases {

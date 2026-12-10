@@ -55,7 +55,7 @@ References:
 TzelTx := RLP list [
   version     : u8            = 1
   op          : TzelOperation              (§1.3)
-  proof_ref   : DalRef                     (§1.5)
+  proof_ref   : PayloadRef                 (§1.5)
 ]
 ```
 
@@ -128,11 +128,17 @@ whose `cm = 0` has no note and is not appended.
   serves the sequencer and forced inclusion, and blueprints stay small (F6).
   Wallets read notes from the node index (`tzel_getNotes`).
 
-### 1.5 `DalRef`
+### 1.5 `PayloadRef` and `DalRef`
+
+A payload reference is a list whose first item names its scheme. Only the
+DAL scheme, `0x00`, exists; the kernel refuses any other tag, so a later
+scheme can be added without ambiguity.
 
 ```text
+PayloadRef := DalRef                                // the only scheme
 DalRef := RLP list [
-  segments     : [Segment; 1..=TZEL_MAX_SEGMENTS]   // TBD(TZEL_MAX_SEGMENTS) = 16
+  scheme       : u8 = 0x00                          // PAYLOAD_SCHEME_DAL
+  segments     : [Segment; 1..=TZEL_MAX_SEGMENTS]   // TZEL_MAX_SEGMENTS = 16
   payload_len  : u32                                // 1 ..= TZEL_MAX_PAYLOAD_BYTES
   payload_hash : bytes32                            // BLAKE2b-256(payload), unkeyed
 ]
@@ -900,7 +906,7 @@ deposits fail.
 ```text
 recipient   = tez_rcpt / evm_rcpt
 tez_rcpt    = "tezos:" b58                       ; b58 ∈ tz1 / tz2 / tz3 / tz4 / KT1, canonical b58check,
-                                                 ; accepted by Contract::from_b58check (tz4 support: verify)
+                                                 ; accepted by Contract::from_b58check
 evm_rcpt    = "ethereum:0x" 40LOWERHEX           ; lowercase only; EIP-55 mixed case is REJECTED
 recipient_id = H(UTF8(recipient))                ; core::hash (BLAKE2s-256, 251-bit truncated), unpersonalized
 ```
@@ -925,6 +931,13 @@ recipient_id = H(UTF8(recipient))                ; core::hash (BLAKE2s-256, 251-
     `revm/src/precompiles/constants.rs:144`), the vaults;
   - enshrined KT1s (`enshrined_contracts::from_kt1`, `:165-176`);
   - a `KT1` with no contract.
+- **As implemented** (`kernel/src/tzel.rs` `recipient_refused` /
+  `payout_refusal`), the kernel is stricter than the grammar: it refuses
+  every `tz4` and every `KT1`, EVM aliases of Michelson accounts, and a
+  payout that would overflow the recipient's balance. These refusals
+  come before the proof is checked, so no value is lost, but the client
+  has proved for nothing and spent a one-time key: a wallet should
+  pre-check them.
 
 ### 7.3 Tez payout: credit only, no code
 
@@ -1077,6 +1090,13 @@ upgrade, and the gas price of verification (§9.1) would drop to match.
 
 ### 8.2 `tzel_*` JSON-RPC
 
+**Status.** Only `tzel_sendRawOperation` and `tzel_getPayload` (a payload by
+its 64-hex hash) are implemented. The other methods below are the planned
+surface; until they exist a client must derive `auth_domain` itself
+(§10.3), price the fee from the kernel constants (and bound the payload
+length before proving, since the fee is a public output of the proof), and
+follow blueprints and `tzel_getPayload` to sync.
+
 Encodings: felts are 64-hex strings (spec.md "Reference JSON Mapping");
 amounts are decimal strings; `block` is the usual block parameter.
 
@@ -1094,7 +1114,7 @@ amounts are decimal strings; `block` is the usual block parameter.
 | `tzel_getClaim` | `asset_id, recipient` (string) | amount |
 | `tzel_getAsset` | `asset_id` | `{token_ref, home_runtime, supply, claims_total}` |
 | `tzel_requiredFee` | `kind, n_inputs, carriage` | `{fee_mutez, gas, base_fee_per_gas}` at the current head, with the mempool margin |
-| `tzel_sendRawOperation` | `hex(RLP TzelTx)`, optional `payload_hex` | `tx_hash`. If `payload_hex` is given, the node checks it against `payload_hash` and caches it; otherwise it fetches from DAL. |
+| `tzel_sendRawOperation` | `hex(RLP TzelTx)`, `payload_hex` | `tx_hash`. Implemented. Both parameters are required: the node checks the payload against `payload_hash`, checks that its pages are attested on the DAL (published after the TzEL origination level and at most 2,000 levels old), prevalidates the operation with the kernel, and keeps the payload. The sequencer needs a configured DAL node. |
 | `tzel_getOperationReceipt` | `tx_hash` | `TzelReceipt` as JSON or null |
 | `tzel_getStateRoot` | `block` | 32-byte hex |
 | `tzel_subscribe` (ws) | `"notes"` / `"nullifiers"` | stream |

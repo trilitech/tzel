@@ -52,6 +52,12 @@ const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_PREIMAGE_ITEMS: usize = 1024;
 const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
 const MAX_DAL_CHUNK_POINTERS: usize = 256;
+/// Encoded size of one chunk pointer: an 8-byte level, a 1-byte slot index
+/// and an 8-byte length.
+const DAL_CHUNK_POINTER_BYTES: usize = 17;
+/// The `dynamic` bound counts bytes, not items: bounding the list by
+/// `MAX_DAL_CHUNK_POINTERS` alone admitted only 15 pointers.
+const MAX_DAL_POINTER_LIST_BYTES: usize = MAX_DAL_CHUNK_POINTERS * DAL_CHUNK_POINTER_BYTES;
 const MAX_DAL_CHUNK_LIST_BYTES: usize = 64 * 1024;
 const MAX_ENCODED_NOTE_WIRE_BYTES: usize = (KEM_CIPHERTEXT_BYTES * 2)
     + NOTE_AEAD_NONCE_BYTES
@@ -386,7 +392,7 @@ struct WireKernelDalChunkPointer {
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
 struct WireKernelDalChunkList {
-    #[encoding(dynamic = "MAX_DAL_CHUNK_POINTERS")]
+    #[encoding(dynamic = "MAX_DAL_POINTER_LIST_BYTES")]
     items: Vec<WireKernelDalChunkPointer>,
 }
 
@@ -2907,6 +2913,34 @@ mod tests {
             "verifier_config",
             [vec![1], encode_kernel_verifier_config(&config).unwrap()].concat(),
         );
+    }
+
+    #[test]
+    fn a_dal_pointer_holds_up_to_the_chunk_limit() {
+        let pointer = |n: usize| {
+            KernelInboxMessage::DalPointer(KernelDalPayloadPointer {
+                kind: KernelDalPayloadKind::Batch,
+                chunks: (0..n)
+                    .map(|i| KernelDalChunkPointer {
+                        published_level: 1_000 + i as u64,
+                        slot_index: (i % 32) as u8,
+                        payload_len: 126_944,
+                    })
+                    .collect(),
+                payload_len: 126_944 * n as u64,
+                payload_hash: [0xA5; 32],
+            })
+        };
+        for n in [1, 16, MAX_DAL_CHUNK_POINTERS] {
+            let encoded = encode_kernel_inbox_message(&pointer(n)).unwrap();
+            let KernelInboxMessage::DalPointer(decoded) =
+                decode_kernel_inbox_message(&encoded).unwrap()
+            else {
+                panic!("unexpected message");
+            };
+            assert_eq!(decoded.chunks.len(), n);
+        }
+        assert!(encode_kernel_inbox_message(&pointer(MAX_DAL_CHUNK_POINTERS + 1)).is_err());
     }
 
     #[test]

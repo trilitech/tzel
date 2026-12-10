@@ -1506,9 +1506,9 @@ fn load_wallet(path: &str) -> Result<WalletFile, String> {
     let data = std::fs::read_to_string(path).map_err(|e| format!("read wallet: {}", e))?;
     let mut wallet: WalletFile =
         serde_json::from_str(&data).map_err(|e| format!("parse wallet: {}", e))?;
-    enforce_wallet_auth_floor(path, &wallet)?;
+    let floor = enforce_wallet_auth_floor(path, &wallet)?;
     wallet.materialize_addresses()?;
-    refuse_signed_wallet_without_floor(path, &wallet)?;
+    refuse_signed_wallet_without_floor(path, &wallet, floor)?;
     Ok(wallet)
 }
 
@@ -1537,7 +1537,11 @@ fn save_wallet(path: &str, w: &WalletFile) -> Result<(), String> {
     let data = serde_json::to_string_pretty(w).map_err(|e| format!("serialize: {}", e))?;
     // Durable write: fsync temp file, rename atomically, then fsync the parent
     // directory so one-time LM-OTS state survives crashes before submit returns.
-    let wallet_path = std::path::Path::new(path);
+    // Write to the resolved path: renaming onto a symlink would replace the
+    // link with a regular file, splitting one wallet (and its lock and floor)
+    // into two, the stale one free to reuse one-time keys.
+    let resolved = wallet_sidecar_base(path);
+    let wallet_path = std::path::Path::new(&resolved);
     let (tmp, mut file) = create_private_temp_file(wallet_path, "wallet")?;
     file.write_all(data.as_bytes())
         .map_err(|e| format!("write tmp: {}", e))?;
@@ -1639,22 +1643,39 @@ fn wallet_has_signed(wallet: &WalletFile) -> bool {
 /// If that copy is stale, signing from it reuses LM-OTS one-time keys, and
 /// two signatures under one such key let anyone forge a spend authorization.
 /// Refuse unless the user confirms the copy is current.
-fn refuse_signed_wallet_without_floor(path: &str, wallet: &WalletFile) -> Result<(), String> {
+fn refuse_signed_wallet_without_floor(
+    path: &str,
+    wallet: &WalletFile,
+    floor: FloorStatus,
+) -> Result<(), String> {
+    if floor == FloorStatus::Checked {
+        return Ok(());
+    }
     let floor_path = wallet_auth_floor_path(path);
-    if floor_path.exists() || !wallet_has_signed(wallet) {
+    if !wallet_has_signed(wallet) {
+        // Nothing to roll back in this copy, but it may be an early backup of
+        // a wallet that has signed since: nothing local can tell.
+        if wallet.addr_counter > 0 {
+            eprintln!(
+                "tzel-wallet: warning — no LMS floor sidecar for this wallet at `{}`. If this \
+                 file is a backup of a wallet that has signed since, signing from it reuses \
+                 one-time keys; use the latest copy instead.",
+                floor_path.display(),
+            );
+        }
         return Ok(());
     }
     if std::env::var(ACCEPT_MISSING_LMS_FLOOR_ENV).as_deref() == Ok("1") {
         eprintln!(
-            "tzel-wallet: warning — no LMS floor sidecar at `{}`; continuing because {}=1. \
-             The next save writes a new floor.",
+            "tzel-wallet: warning — no LMS floor sidecar for this wallet at `{}`; continuing \
+             because {}=1. The next save writes a new floor.",
             floor_path.display(),
             ACCEPT_MISSING_LMS_FLOOR_ENV,
         );
         return Ok(());
     }
     Err(format!(
-        "this wallet has signed before but its LMS floor sidecar `{}` is missing, so the \
+        "this wallet has signed before but has no LMS floor sidecar of its own at `{}`, so the \
          wallet may be a stale backup. Signing from a stale copy reuses one-time keys and lets \
          anyone forge a spend. If this wallet file is certainly the latest copy, rerun with \
          {}=1 once; the next save writes a new floor.",
@@ -1663,18 +1684,30 @@ fn refuse_signed_wallet_without_floor(path: &str, wallet: &WalletFile) -> Result
     ))
 }
 
-fn enforce_wallet_auth_floor(path: &str, wallet: &WalletFile) -> Result<(), String> {
+/// Whether the wallet was checked against its own floor sidecar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloorStatus {
+    Checked,
+    /// No sidecar, or one written for a different wallet.
+    Missing,
+}
+
+fn enforce_wallet_auth_floor(path: &str, wallet: &WalletFile) -> Result<FloorStatus, String> {
     let floor_path = wallet_auth_floor_path(path);
-    let Ok(data) = std::fs::read_to_string(&floor_path) else {
-        // Missing sidecar: a wallet that never signed has nothing to roll
-        // back; one that has is refused by `refuse_signed_wallet_without_floor`
-        // once its addresses are materialized.
-        return Ok(());
+    let data = match std::fs::read_to_string(&floor_path) {
+        Ok(data) => data,
+        // A wallet that never signed has nothing to roll back; one that has
+        // is refused by `refuse_signed_wallet_without_floor` once its
+        // addresses are materialized.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(FloorStatus::Missing),
+        // Unreadable is not missing: a sidecar we cannot check must not
+        // turn the rollback check off.
+        Err(err) => return Err(format!("read auth floor {}: {}", floor_path.display(), err)),
     };
     let floor: WalletAuthFloor =
         serde_json::from_str(&data).map_err(|e| format!("parse auth floor: {}", e))?;
     if floor.wallet_fingerprint != hash(&wallet.master_sk) {
-        return Ok(());
+        return Ok(FloorStatus::Missing);
     }
     if wallet.addr_counter < floor.addr_counter {
         return Err(format!(
@@ -1691,7 +1724,7 @@ fn enforce_wallet_auth_floor(path: &str, wallet: &WalletFile) -> Result<(), Stri
             ));
         }
     }
-    Ok(())
+    Ok(FloorStatus::Checked)
 }
 
 #[cfg(unix)]
@@ -5263,22 +5296,37 @@ fn parse_asset_id_hex(value: &str) -> Result<F, String> {
 
 const WITNESS_TEMP_PREFIX: &str = "tzel-witness-";
 
+/// Witness files left unlocked this long are taken to be stale. The window
+/// covers the moment between a file's creation and its creator locking it.
+const STALE_WITNESS_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// A private (0600) temp file for the prover's arguments, which hold the
 /// whole witness: spending keys, one-time signatures and note openings. It is
 /// removed when dropped, but proving is long and a killed wallet leaves it
-/// behind, so it goes in `$XDG_RUNTIME_DIR` when there is one (per user,
-/// 0700, memory backed, cleared at logout) rather than on disk, and witness
-/// files left by wallets that are no longer running are removed first.
+/// behind, so it goes in `$XDG_RUNTIME_DIR` when that works (per user, 0700,
+/// memory backed, cleared at logout) rather than on disk. The file stays
+/// locked while it is in use, and unlocked witness files older than a minute
+/// are removed first: a lock, unlike a pid, is seen across pid namespaces.
 fn witness_temp_file() -> Result<tempfile::NamedTempFile, String> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .filter(|dir| dir.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
-    remove_stale_witness_files(&dir);
-    tempfile::Builder::new()
-        .prefix(&format!("{}{}-", WITNESS_TEMP_PREFIX, std::process::id()))
-        .tempfile_in(&dir)
-        .map_err(|e| format!("tempfile: {}", e))
+        .filter(|dir| dir.is_dir());
+    let create = |dir: &Path| {
+        remove_stale_witness_files(dir);
+        tempfile::Builder::new()
+            .prefix(WITNESS_TEMP_PREFIX)
+            .tempfile_in(dir)
+    };
+    let file = match runtime_dir.as_deref().map(create) {
+        Some(Ok(file)) => file,
+        // Not ours to write (e.g. after `su` without a login shell): fall
+        // back to the shared temp directory.
+        _ => create(&std::env::temp_dir()).map_err(|e| format!("tempfile: {}", e))?,
+    };
+    file.as_file()
+        .try_lock()
+        .map_err(|e| format!("lock witness file: {}", e))?;
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -5292,22 +5340,32 @@ fn remove_stale_witness_files(dir: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(rest) = name
+        let is_witness = entry
+            .file_name()
             .to_str()
-            .and_then(|n| n.strip_prefix(WITNESS_TEMP_PREFIX))
-        else {
+            .is_some_and(|name| name.starts_with(WITNESS_TEMP_PREFIX));
+        if !is_witness {
+            continue;
+        }
+        let path = entry.path();
+        // Not followed: only our own regular files, left alone for a while.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else {
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age >= STALE_WITNESS_AGE);
+        if !meta.is_file() || meta.uid() != uid || !old {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
-        let ours = entry
-            .metadata()
-            .map(|m| m.is_file() && m.uid() == uid)
-            .unwrap_or(false);
-        if ours && !Path::new(&format!("/proc/{}", pid)).exists() {
-            let _ = std::fs::remove_file(entry.path());
+        // A live wallet holds the lock for as long as the file is in use.
+        if file.try_lock().is_ok() {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -8158,6 +8216,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_load_wallet_ignores_another_wallets_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+        let other_path = dir.path().join("other.json");
+        let other_path_str = other_path.to_str().unwrap();
+
+        let mut wallet = test_wallet(1);
+        let _ = wallet.reserve_next_auth(0).expect("advance auth state");
+        save_wallet(wallet_path_str, &wallet).expect("save wallet");
+
+        // Another wallet's floor in this wallet's place checks nothing.
+        let mut other = test_wallet(1);
+        other.master_sk = [0x77; 32];
+        save_wallet(other_path_str, &other).expect("save other wallet");
+        std::fs::rename(
+            wallet_auth_floor_path(other_path_str),
+            wallet_auth_floor_path(wallet_path_str),
+        )
+        .unwrap();
+        let err = match load_wallet(wallet_path_str) {
+            Ok(_) => panic!("a floor of another wallet must not count"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains(ACCEPT_MISSING_LMS_FLOOR_ENV),
+            "unexpected error: {}",
+            err
+        );
+
+        // An unreadable floor is an error, not a missing one.
+        std::fs::remove_file(wallet_auth_floor_path(wallet_path_str)).unwrap();
+        std::fs::create_dir(wallet_auth_floor_path(wallet_path_str)).unwrap();
+        let err = match load_wallet(wallet_path_str) {
+            Ok(_) => panic!("an unreadable floor must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.contains("read auth floor"), "unexpected error: {}", err);
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_wallet_sidecars_follow_symlinks() {
@@ -8171,13 +8270,31 @@ mod tests {
             wallet_auth_floor_path(link_path.to_str().unwrap()),
             wallet_auth_floor_path(wallet_path.to_str().unwrap())
         );
-        let _guard = acquire_wallet_lock(wallet_path.to_str().unwrap()).expect("lock");
-        let err = acquire_wallet_lock(link_path.to_str().unwrap()).unwrap_err();
-        assert!(
-            err.contains("wallet is locked by another process"),
-            "unexpected error: {}",
-            err
+        {
+            let _guard = acquire_wallet_lock(wallet_path.to_str().unwrap()).expect("lock");
+            let err = acquire_wallet_lock(link_path.to_str().unwrap()).unwrap_err();
+            assert!(
+                err.contains("wallet is locked by another process"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        // Saving through the link writes the wallet it points to and keeps
+        // the link: replacing it would split one wallet into two.
+        let mut wallet = load_wallet(link_path.to_str().unwrap()).expect("load via link");
+        let _ = wallet.reserve_next_auth(0).expect("advance auth state");
+        save_wallet(link_path.to_str().unwrap(), &wallet).expect("save via link");
+        assert!(std::fs::symlink_metadata(&link_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let through_real = load_wallet(wallet_path.to_str().unwrap()).expect("load real");
+        assert_eq!(
+            through_real.addresses[0].bds.next_index,
+            wallet.addresses[0].bds.next_index
         );
+        assert!(!dir.path().join("link.json.xmss-floor").exists());
 
         // Before the wallet exists, its directory is resolved instead.
         let fresh = dir.path().join("sub").join("..").join("fresh.json");
@@ -8194,20 +8311,27 @@ mod tests {
     #[test]
     fn test_stale_witness_files_are_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let dead = dir
-            .path()
-            .join(format!("{}4294967-abc", WITNESS_TEMP_PREFIX));
-        let live = dir
-            .path()
-            .join(format!("{}{}-abc", WITNESS_TEMP_PREFIX, std::process::id()));
-        let other = dir.path().join("unrelated-4294967");
-        for path in [&dead, &live, &other] {
-            std::fs::write(path, b"witness").unwrap();
-        }
+        let old = std::time::SystemTime::now() - 2 * STALE_WITNESS_AGE;
+        let make = |name: &str, age: std::time::SystemTime| {
+            let path = dir.path().join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(age).unwrap();
+            (path, file)
+        };
+        let (dead, _) = make(&format!("{}dead", WITNESS_TEMP_PREFIX), old);
+        let (live, live_file) = make(&format!("{}live", WITNESS_TEMP_PREFIX), old);
+        live_file.try_lock().unwrap();
+        let (fresh, _) = make(
+            &format!("{}fresh", WITNESS_TEMP_PREFIX),
+            std::time::SystemTime::now(),
+        );
+        let (other, _) = make("unrelated", old);
         remove_stale_witness_files(dir.path());
         assert!(!dead.exists());
-        assert!(live.exists());
+        assert!(live.exists(), "a locked witness file is in use");
+        assert!(fresh.exists(), "a new file may not be locked yet");
         assert!(other.exists());
+        drop(live_file);
     }
 
     #[test]

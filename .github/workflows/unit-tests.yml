@@ -107,7 +107,7 @@ jobs:
         with:
           shared-key: ocaml-cross-impl
 
-      - name: Run OCaml unit tests
+      - name: Run OCaml tests (unit, Rust-scenario interop, shared vectors)
         run: opam exec -- ./scripts/ocaml_unit_tests.sh
 
       - name: Run cross-implementation interop test

@@ -211,17 +211,19 @@ let build_output ?(asset = asset_tez) ~(d_j : Felt.t) ~(auth_root : Felt.t)
 
 (* Build transfer public outputs and sighash.
    [out1] = recipient (slot 1), [out2] = change_1 (slot 2),
-   [out3] = producer-fee (slot 4).  This helper drives a single-asset
-   transfer, so slot 3 (the second-asset change_2) is left empty
-   (Felt.zero); each note still binds its own asset via its commitment. *)
+   [out3] = change_2 (slot 3), [out4] = producer-fee (slot 4).
+   Every slot carries a real note with a real encrypted note: Rust's
+   apply_transfer appends all four and binds memo_ct_hash(enc_3), so a
+   single-asset transfer fills slot 3 with a zero-value tez change note
+   (what the Rust wallet emits), never with (cm = 0, mh = 0). Each note
+   binds its own asset via its commitment. *)
 let build_transfer_public ~auth_domain ~root ~nullifiers ~(fee : int64)
-    ~(out1 : Note.t) ~(out2 : Note.t) ~(out3 : Note.t)
-    ~memo_ct_hash_1 ~memo_ct_hash_2 ~memo_ct_hash_3 =
+    ~(out1 : Note.t) ~(out2 : Note.t) ~(out3 : Note.t) ~(out4 : Note.t)
+    ~memo_ct_hash_1 ~memo_ct_hash_2 ~memo_ct_hash_3 ~memo_ct_hash_4 =
   let pub = {
     auth_domain; root; nullifiers; fee;
-    cm_1 = out1.cm; cm_2 = out2.cm; cm_3 = Felt.zero; cm_4 = out3.cm;
-    memo_ct_hash_1; memo_ct_hash_2;
-    memo_ct_hash_3 = Felt.zero; memo_ct_hash_4 = memo_ct_hash_3;
+    cm_1 = out1.cm; cm_2 = out2.cm; cm_3 = out3.cm; cm_4 = out4.cm;
+    memo_ct_hash_1; memo_ct_hash_2; memo_ct_hash_3; memo_ct_hash_4;
   } in
   let sighash = transfer_sighash pub in
   (pub, sighash)
