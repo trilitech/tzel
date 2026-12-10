@@ -189,10 +189,14 @@ test `print_canonical_leaf_stubs` when the guest or leanVM changes.
 - **Admission.** A shield, transfer or unshield goes through the usual fee
   policy (point c), then its proof is verified, so an invalid leaf can't
   make a batch unprovable. It is queued as `pending_batch` under a key
-  made of rollup, circuit and leaf stub.
-- **Forming batches.** Each reconciler tick forms the batches that are
-  due, outside the advance lock, so submissions keep flowing while it
-  proves. A key's queue is due once it holds `--aggregate-max-batch`
+  made of rollup, circuit and leaf stub. Clients see that status as
+  `pending_dal`, with `detail` saying it is queued for aggregation, so wallets
+  released before aggregation still parse it.
+- **Forming batches.** A batcher loop of its own forms the batches that
+  are due, holding no lock, so submissions keep flowing and the reconciler
+  keeps publishing other submissions to DAL while it proves. The two loops
+  write disjoint submissions: the batcher only queued members and the
+  batches it creates, the reconciler only submissions past that stage. A key's queue is due once it holds `--aggregate-max-batch`
   transactions (default 32, at most 64) or its oldest has waited
   `--aggregate-max-wait-secs` (default 30; the wallet polls for 180 s).
 - **Proving.** The tree is 2-to-1 then 4-to-1 at rate 2^-2, the benchmarked
@@ -243,13 +247,11 @@ test `print_canonical_leaf_stubs` when the guest or leanVM changes.
 - **Fee griefing.** Two cheap private transactions landing just before a
   batch raise the fee its members owe, so minimum-fee members fail; the
   operator then publishes them alone. Paying above the minimum avoids it.
-- **Replays.** Replaying an old batch's DAL pointer costs the kernel a tree
-  build and a root check, and applies nothing. Single proofs have the same
-  replay at a lower cost.
-- **Proving blocks the reconciler.** Batches are proved inside the
-  reconcile loop, outside the submission lock, so new submissions are
-  accepted but DAL publication of others waits while a batch proves
-  (about 18 s for 32). Proving should move to its own task.
+- **Replays.** A replayed batch (an old DAL pointer posted again) is
+  refused before its proof is checked: when every member's nullifier is
+  spent or its shield applied, nothing can apply. A batch that mixes one
+  fresh member with replayed ones still costs a tree build, like any batch
+  with a junk root (first point).
 
 TezosX has no such publisher: there the sequencer takes operations whose
 payloads users already put on the DAL. Aggregation there needs a publisher

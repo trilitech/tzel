@@ -451,10 +451,14 @@ async fn run(cli: Cli) -> Result<(), String> {
         advance_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
+    let tick = Duration::from_secs(cli.reconcile_interval_secs.max(1));
+    if state.config.aggregation.is_some() {
+        tokio::spawn(batch_loop(state.config.clone(), tick));
+    }
     tokio::spawn(reconcile_loop(
         state.config.clone(),
         state.advance_lock.clone(),
-        Duration::from_secs(cli.reconcile_interval_secs.max(1)),
+        tick,
     ));
 
     let app = Router::new()
@@ -769,6 +773,28 @@ fn enforce_dal_fee_policy(
     }
 }
 
+/// Forms and proves batches on its own loop. Proving takes seconds (about
+/// 18 s for 32 members), so it runs apart from the reconciler: DAL
+/// publication of other submissions does not wait for it, and it holds no
+/// lock. The two loops write disjoint submissions: this one only queued
+/// (`pending_batch`) members and the batches it creates, which it never
+/// writes again; the reconciler only submissions past that stage. Batches
+/// are formed one at a time.
+async fn batch_loop(config: Arc<OperatorConfig>, interval: Duration) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let config_for_batches = config.clone();
+        match tokio::task::spawn_blocking(move || form_batches(&config_for_batches)).await {
+            Err(err) => eprintln!("batcher join error: {}", err),
+            Ok(Err(err)) => eprintln!("batcher: {}", err),
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => eprintln!("batcher: formed {} batch(es)", n),
+        }
+    }
+}
+
 async fn reconcile_loop(
     config: Arc<OperatorConfig>,
     advance_lock: Arc<tokio::sync::Mutex<()>>,
@@ -778,18 +804,6 @@ async fn reconcile_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        if config.aggregation.is_some() {
-            // Proving a batch takes seconds: outside the advance lock, so
-            // submissions keep flowing. Only this loop touches queued
-            // members; submissions only add new ones.
-            let config_for_batches = config.clone();
-            match tokio::task::spawn_blocking(move || form_batches(&config_for_batches)).await {
-                Err(err) => eprintln!("batcher join error: {}", err),
-                Ok(Err(err)) => eprintln!("batcher: {}", err),
-                Ok(Ok(0)) => {}
-                Ok(Ok(n)) => eprintln!("batcher: formed {} batch(es)", n),
-            }
-        }
         let _guard = advance_lock.lock().await;
         let config_for_reconcile = config.clone();
         match tokio::task::spawn_blocking(move || {
@@ -834,7 +848,9 @@ async fn submit_rollup_message(
             )
         })?
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-    Ok(Json(SubmitRollupMessageResp { submission }))
+    Ok(Json(SubmitRollupMessageResp {
+        submission: client_view(submission),
+    }))
 }
 
 async fn get_rollup_submission(
@@ -857,7 +873,9 @@ async fn get_rollup_submission(
         )
     })?
     .map_err(map_load_submission_err)?;
-    let submission = tokio::task::spawn_blocking(move || member_view(&config.state_dir, stored))
+    let submission = tokio::task::spawn_blocking(move || {
+        client_view(member_view(&config.state_dir, stored))
+    })
         .await
         .map_err(|e| {
             (
@@ -866,6 +884,20 @@ async fn get_rollup_submission(
             )
         })?;
     Ok(Json(SubmitRollupMessageResp { submission }))
+}
+
+/// What a client is shown. `PendingBatch` stays internal: wallets released
+/// before aggregation reject a status they do not know, so a member waiting
+/// for a batch reports `pending_dal`, which every wallet treats as "on its
+/// way", and says why in `detail`.
+fn client_view(mut submission: RollupSubmission) -> RollupSubmission {
+    if submission.status == RollupSubmissionStatus::PendingBatch {
+        submission.status = RollupSubmissionStatus::PendingDal;
+        if submission.detail.is_none() {
+            submission.detail = Some("waiting to be batched".into());
+        }
+    }
+    submission
 }
 
 /// A batched member reports its batch's progress: status, DAL chunks and
@@ -3588,6 +3620,27 @@ mod tests {
             member_view(&config.state_dir, stored).status,
             RollupSubmissionStatus::PendingDal
         );
+    }
+
+    /// A member waiting for a batch shows clients `pending_dal`, a status
+    /// wallets released before aggregation can parse.
+    #[test]
+    fn clients_never_see_pending_batch() {
+        let config = aggregating_config(8, Duration::from_secs(3600));
+        let message = fixture_transfer_message();
+        let member = queue_member(&config, &message, now_ms());
+        let stored = load_stored_submission(&config.state_dir, &member).unwrap();
+        assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
+        let view = client_view(member_view(&config.state_dir, stored));
+        assert_eq!(view.status, RollupSubmissionStatus::PendingDal);
+        assert_eq!(view.detail.as_deref(), Some("Queued for aggregation"));
+        let mut bare = view.clone();
+        bare.status = RollupSubmissionStatus::PendingBatch;
+        bare.detail = None;
+        assert_eq!(client_view(bare).detail.as_deref(), Some("waiting to be batched"));
+        let json = serde_json::to_string(&SubmitRollupMessageResp { submission: view }).unwrap();
+        assert!(!json.contains("pending_batch"), "{json}");
+        assert!(json.contains("\"status\":\"pending_dal\""), "{json}");
     }
 
     /// Without a rollup node, or when it is unreachable, nothing settles:

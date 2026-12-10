@@ -112,10 +112,22 @@ The wallet commands below assume:
 
 ## 2. Bring Up The Public Operator Box
 
-On the public server:
+On the public server. These steps assume **Ubuntu** (24.04 or later):
+`install_octez_ubuntu.sh` installs the Octez packages from Nomadic Labs'
+Ubuntu repository with `apt`, so it needs `sudo`. On another distribution,
+install `octez-node`, `octez-client`, `octez-dal-node` and
+`octez-smart-rollup-node` yourself and skip that line.
+
+**Which Octez version?** Use an Octez release whose protocol list includes
+the protocol Shadownet is currently running (see
+[teztnets.com](https://teztnets.com), which names the Octez version each
+test network expects). A release candidate such as `v25.0~rc1` is needed
+only while Shadownet runs a protocol that no stable release supports yet.
+The Octez apt repository installs the latest stable release. The TzEL
+sandbox tests run against Octez 24.4.
 
 ```bash
-./scripts/install_octez_ubuntu.sh
+sudo ./scripts/install_octez_ubuntu.sh
 sudo mkdir -p /etc/tzel
 sudo cp ops/shadownet/shadownet.env.example /etc/tzel/shadownet.env
 ```
@@ -153,6 +165,31 @@ deposit):
 ```bash
 sudo -u tzel octez-client -d /var/lib/tzel/octez-client import secret key tzelshadownet <SECRET_KEY>
 ```
+
+Create the operator's DAL fee material. `tzel-operator` only publishes a
+transaction to DAL if the transaction pays it a fee note, and it checks that
+note with the view material of its own fee wallet. The preflight below fails
+with `missing operator DAL fee view material` until this file exists. Make a
+wallet for the fee, export its receive address (what wallets pay) and its
+view material (what the operator checks with), and install the view material
+at `TZEL_OPERATOR_DAL_FEE_VIEW_MATERIAL`:
+
+```bash
+/usr/local/bin/tzel-wallet --wallet operator-fee.wallet init
+# `receive` prints an "Address #N" line, then the address JSON.
+/usr/local/bin/tzel-wallet --wallet operator-fee.wallet receive | tail -n +2 \
+  > operator-fee-address.json
+/usr/local/bin/tzel-wallet --wallet operator-fee.wallet export-view \
+  --out operator-dal-fee.view.json
+sudo install -m 0640 -o root -g tzel operator-dal-fee.view.json \
+  /etc/tzel/operator-dal-fee.view.json
+```
+
+Keep `operator-fee.wallet` somewhere safe: it holds the keys that spend the
+fees. `operator-fee-address.json` is the address you advertise to wallets
+(§5), and `TZEL_OPERATOR_DAL_FEE_ADDRESS_INDEX` in the env file (default
+`0`) must be that address's index: `receive` on a fresh wallet gives index 0.
+Run `receive` and `export-view` in that order on the same wallet state.
 
 Install and start the units:
 
@@ -317,7 +354,7 @@ curl -fsSL \
 ```
 
 (If you are running your own DAL slot publisher, generate the equivalent
-file from its DAL-fee wallet — `wallet receive --json` followed by
+file from its DAL-fee wallet, as in §2: `receive` followed by
 `export-view`, in that order from the same wallet state.)
 
 Create wallet profiles for Shadownet (the CLI subcommand is `init-shadownet`):

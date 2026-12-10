@@ -114,7 +114,12 @@ elif docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER"; then
 fi
 
 mkdir -p "$DATA_DIR"
-chmod 700 "$DATA_DIR"
+# The container's user takes ownership of the data directory on first start,
+# so on a re-install the host user may no longer own it and cannot chmod it
+# (issue #30). The container keeps it private; only tighten what we own.
+if ! chmod 700 "$DATA_DIR" 2>/dev/null; then
+  info "$DATA_DIR is owned by the wallet container's user; leaving its permissions as they are"
+fi
 
 if [ "${TZEL_SKIP_PULL:-0}" = "1" ]; then
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then

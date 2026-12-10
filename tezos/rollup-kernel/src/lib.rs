@@ -1275,6 +1275,21 @@ fn apply_batch<H: Host>(
     // required fee does not move while it applies. A rule on the members'
     // total would count members that then fail (a duplicate with an
     // inflated fee field), so each member pays its own way.
+    // A replayed batch (an old DAL pointer posted again) can apply nothing:
+    // every member's nullifier is spent or its shield applied. Refuse it
+    // before the proof check, which is the costly part. Refusing applies
+    // nothing, so skipping the proof here is sound.
+    if !batch.members.is_empty()
+        && batch
+            .members
+            .iter()
+            .map(|member| batch_member_already_applied(ledger, member))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .all(|applied| applied)
+    {
+        return Err("batch replay: every member is already applied".into());
+    }
     validate_batch_proof(ledger.host, &batch)?;
     ledger.in_batch = true;
     let mut results = Vec::with_capacity(batch.members.len());
@@ -1293,6 +1308,30 @@ fn apply_batch<H: Host>(
         ledger.note_private_tx_applied();
     }
     Ok(KernelResult::Batch(results))
+}
+
+/// Whether the rollup already holds this member's marker, so applying it
+/// again must fail: a shield whose commitment is applied, or a spend with a
+/// nullifier already spent.
+#[cfg(feature = "aggregation")]
+fn batch_member_already_applied<H: Host>(
+    ledger: &DurableLedgerState<'_, H>,
+    member: &KernelInboxMessage,
+) -> Result<bool, String> {
+    let spent = |nullifiers: &[F]| -> Result<bool, String> {
+        for nf in nullifiers {
+            if ledger.has_nullifier(nf)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    match member {
+        KernelInboxMessage::Shield(req) => ledger.has_applied_shield(&req.client_cm),
+        KernelInboxMessage::Transfer(req) => spent(&req.nullifiers),
+        KernelInboxMessage::Unshield(req) => spent(&req.nullifiers),
+        _ => Ok(false),
+    }
 }
 
 #[cfg(not(feature = "aggregation"))]
@@ -3451,6 +3490,55 @@ mod tests {
         assert_eq!(errors, vec![None, None], "{}", host.debug);
         assert_eq!(read_ledger(&host).unwrap().tree.leaves.len(), 8);
         assert_eq!(read_private_tx_count_in_current_level(&host), 1);
+    }
+
+    /// Posting a batch again refuses it before its proof is checked, since
+    /// every member is already applied. A batch with one fresh member still
+    /// goes to the proof check.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn a_replayed_batch_is_refused_before_its_proof() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let members = vec![
+            batch_transfer_member(root, sample_felt(0xA1), 0x10),
+            batch_transfer_member(root, sample_felt(0xA2), 0x20),
+        ];
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(sample_batch(members.clone())));
+        run_with_host(&mut host);
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert_eq!(errors, vec![None, None], "{}", host.debug);
+        let leaves = read_ledger(&host).unwrap().tree.leaves.len();
+
+        // The same batch again, with a root that would fail: the replay
+        // check answers first.
+        let mut replay = sample_batch(members.clone());
+        replay.root = b"not a tree proof".to_vec();
+        push_message(&mut host, 6, &KernelInboxMessage::Batch(replay));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(message.contains("batch replay"), "{message}")
+            }
+            other => panic!("a replay must be refused, got {other:?}"),
+        }
+        assert_eq!(read_ledger(&host).unwrap().tree.leaves.len(), leaves);
+
+        // One fresh member is enough to reach the proof check.
+        let mut mixed = sample_batch(vec![
+            members[0].clone(),
+            batch_transfer_member(root, sample_felt(0xA3), 0x30),
+        ]);
+        mixed.root = b"not a tree proof".to_vec();
+        push_message(&mut host, 6, &KernelInboxMessage::Batch(mixed));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(!message.contains("batch replay"), "{message}")
+            }
+            other => panic!("a bad root must reject the batch, got {other:?}"),
+        }
     }
 
     /// Each batch steps the per-level fee counter once, and each member pays
