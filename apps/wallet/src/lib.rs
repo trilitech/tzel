@@ -1579,6 +1579,9 @@ fn post_json_with_bearer<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
 /// other status is a real answer and is returned at once.
 const HTTP_GET_ATTEMPTS: usize = 3;
 const HTTP_GET_RETRY_DELAYS_MS: [u64; HTTP_GET_ATTEMPTS - 1] = [250, 1000];
+const HTTP_GET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Generous: `get_json` also fetches whole feed pages.
+const HTTP_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 fn http_get_is_transient(err: &ureq::Error) -> bool {
     match err {
@@ -1614,6 +1617,14 @@ fn http_get_retrying(
         if let Some(token) = bearer_token {
             req = req.header("Authorization", &format!("Bearer {}", token));
         }
+        // ureq's default agent has no timeouts: a host that drops packets
+        // would hold each attempt for the OS connect timeout (minutes).
+        // A timeout is not retried.
+        let req = req
+            .config()
+            .timeout_connect(Some(HTTP_GET_CONNECT_TIMEOUT))
+            .timeout_global(Some(HTTP_GET_TIMEOUT))
+            .build();
         match req.call() {
             Err(e) if attempt + 1 < HTTP_GET_ATTEMPTS && http_get_is_transient(&e) => {
                 std::thread::sleep(std::time::Duration::from_millis(
@@ -2942,6 +2953,7 @@ fn sync_concurrency() -> Result<usize, String> {
 fn build_concurrent_http_client(concurrency: usize) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .pool_max_idle_per_host(concurrency.saturating_mul(2))
+        .connect_timeout(HTTP_GET_CONNECT_TIMEOUT)
         // The rollup node has occasionally been observed to take >5 s on a
         // single durable read under load; 30 s matches the ureq default
         // and keeps the failure mode "loud error" rather than "silent retry
