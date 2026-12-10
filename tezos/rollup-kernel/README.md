@@ -141,5 +141,21 @@ publishes both the signed config messages and the checked-in verified shield
 fixture through DAL pointers, then waits for the rollup durable state to reflect
 the configuration and shield.
 
+```bash
+TZEL_RUN_OCTEZ_ROLLUP_SANDBOX_AGGREGATION=1 \
+  cargo test -p tzel-rollup-kernel --test octez_sandbox_dal octez_sandbox_aggregation_e2e \
+  -- --ignored --nocapture
+```
+
+The aggregation end-to-end test (`scripts/octez_rollup_sandbox_aggregation_e2e.sh`)
+runs the same sandbox plus `tzel-operator --aggregate` and two `tzel-wallet`s.
+Both wallets shield at the same time, then send to each other at the same
+time. The test checks that the operator published each pair as one DAL batch,
+and that the kernel applied both members of each batch. The kernel is the
+sandbox build with the `aggregation` feature: it checks each batch's members
+and statements but not the root's tree proof, which does not fit one PVM
+kernel run yet (`specs/aggregation.md`). The operator verifies every leaf
+proof and proves a real root.
+
 You can then strip it and run it with the Octez smart-rollup debugger as
 described in the Tezos smart-rollup tutorial.

@@ -2088,9 +2088,8 @@ fn validate_batch_proof<H: Host>(
     load_verifier(host)?.validate_batch(batch)
 }
 
-/// Tests and the sandbox skip a batch whose root is the skip marker, like a
-/// single proof.
-#[cfg(all(feature = "aggregation", any(test, tzel_insecure_sandbox)))]
+/// Tests skip a batch whose root is the skip marker, like a single proof.
+#[cfg(all(feature = "aggregation", test))]
 fn validate_batch_proof<H: Host>(
     host: &H,
     batch: &tzel_core::kernel_wire::KernelBatchReq,
@@ -2099,6 +2098,21 @@ fn validate_batch_proof<H: Host>(
         return Ok(());
     }
     load_verifier(host)?.validate_batch(batch)
+}
+
+/// The sandbox checks every batch's statements (each member's preimage
+/// names its circuit's program; the members' fields are then checked
+/// against their preimages when applied), but not the root: a root takes
+/// several times one PVM kernel run to verify until the tree verifier
+/// commits to its fixed tables (`specs/aggregation.md`, Go/no-go). This
+/// lets the sandbox end-to-end test run the whole pipeline on the PVM.
+/// Production kernels never take this path (`tzel_insecure_sandbox`).
+#[cfg(all(feature = "aggregation", tzel_insecure_sandbox, not(test)))]
+fn validate_batch_proof<H: Host>(
+    host: &H,
+    batch: &tzel_core::kernel_wire::KernelBatchReq,
+) -> Result<(), String> {
+    load_verifier(host)?.validate_batch_statements(batch).map(drop)
 }
 
 /// Install the verifier configuration. **One-shot, no reconfiguration**:
@@ -2216,6 +2230,7 @@ mod wasm_host {
             src: *const u8,
             num_bytes: usize,
         ) -> i32;
+        fn store_delete_value(path: *const u8, path_len: usize) -> i32;
         fn write_output(src: *const u8, num_bytes: usize) -> i32;
         fn reveal_metadata(dst: *mut u8, max_bytes: usize) -> i32;
         fn reveal(
@@ -2225,6 +2240,9 @@ mod wasm_host {
             max_bytes: usize,
         ) -> i32;
     }
+
+    /// The most bytes one `store_read` or `store_write` call moves.
+    const STORE_CHUNK_BYTES: usize = 2048;
 
     pub struct WasmHost;
 
@@ -2247,30 +2265,57 @@ mod wasm_host {
             })
         }
 
+        /// Read up to `max_bytes` of a value. The host returns at most
+        /// `STORE_CHUNK_BYTES` per call, so longer values are read in chunks.
         fn read_store(&self, path: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-            let mut buffer = vec![0u8; max_bytes];
-            let read = unsafe {
-                store_read(
-                    path.as_ptr(),
-                    path.len(),
-                    0,
-                    buffer.as_mut_ptr(),
-                    buffer.len(),
-                )
-            };
-            if read < 0 {
-                return None;
+            let mut value = Vec::new();
+            loop {
+                let want = STORE_CHUNK_BYTES.min(max_bytes - value.len());
+                let mut buffer = vec![0u8; want];
+                let read = unsafe {
+                    store_read(
+                        path.as_ptr(),
+                        path.len(),
+                        value.len(),
+                        buffer.as_mut_ptr(),
+                        buffer.len(),
+                    )
+                };
+                if read < 0 {
+                    // Absent; or, past the first chunk, ended exactly at a
+                    // chunk boundary.
+                    return if value.is_empty() { None } else { Some(value) };
+                }
+                let len = usize::try_from(read).ok()?;
+                value.extend_from_slice(&buffer[..len]);
+                if len < want || value.len() == max_bytes || want == 0 {
+                    return Some(value);
+                }
             }
-            let len = usize::try_from(read).ok()?;
-            buffer.truncate(len);
-            Some(buffer)
         }
 
+        /// Replace a value. The host's `store_write` overwrites bytes at an
+        /// offset without truncating, and takes at most `STORE_CHUNK_BYTES`
+        /// per call: delete the old value first, so a shorter or empty
+        /// value does not keep the old one's bytes, then write in chunks.
+        /// An empty value deletes the key.
         fn write_store(&mut self, path: &[u8], value: &[u8]) {
-            let rc =
-                unsafe { store_write(path.as_ptr(), path.len(), 0, value.as_ptr(), value.len()) };
-            if rc < 0 {
-                self.write_debug("tzel-rollup-kernel: store_write failed\n");
+            // Fails only when there is no value, which is fine.
+            unsafe { store_delete_value(path.as_ptr(), path.len()) };
+            for (index, chunk) in value.chunks(STORE_CHUNK_BYTES).enumerate() {
+                let rc = unsafe {
+                    store_write(
+                        path.as_ptr(),
+                        path.len(),
+                        index * STORE_CHUNK_BYTES,
+                        chunk.as_ptr(),
+                        chunk.len(),
+                    )
+                };
+                if rc < 0 {
+                    self.write_debug("tzel-rollup-kernel: store_write failed\n");
+                    return;
+                }
             }
         }
 
@@ -2442,8 +2487,14 @@ mod tests {
             Some(value[..value.len().min(max_bytes)].to_vec())
         }
 
+        /// Like the WASM host: a write replaces the value, and an empty
+        /// value deletes the key.
         fn write_store(&mut self, path: &[u8], value: &[u8]) {
-            self.store.insert(path.to_vec(), value.to_vec());
+            if value.is_empty() {
+                self.store.remove(path);
+            } else {
+                self.store.insert(path.to_vec(), value.to_vec());
+            }
         }
 
         fn write_output(&mut self, value: &[u8]) -> Result<(), String> {
@@ -4601,10 +4652,11 @@ mod tests {
     #[test]
     fn pool_can_be_redeposited_after_full_drain() {
         // Regression: when a pool is drained to 0, the kernel writes an
-        // empty value at the balance path as a best-effort delete on the
-        // WASM PVM (which has no native delete primitive). A subsequent
-        // L1 deposit to that pool must treat the empty read as absence
-        // and credit a fresh balance, not error out with `bad u64 at ...`.
+        // empty value at the balance path, which deletes the key (the WASM
+        // host deletes the old value before writing; before that fix the
+        // empty write left the old balance in place, so a drained pool
+        // could be shielded from again). A subsequent L1 deposit to that
+        // pool must credit a fresh balance.
         let mut host = MockHost::default();
         install_test_bridge(&mut host);
         install_test_verifier(&mut host);
@@ -4612,9 +4664,9 @@ mod tests {
         let balance_path = deposit_balance_path(&ASSET_TEZ, &pubkey_hash);
 
         // Simulate the post-drain state: the apply step writes empty bytes.
+        host.write_store(&balance_path, &[1, 0, 0, 0, 0, 0, 0, 0]);
         host.write_store(&balance_path, &[]);
-        // Same shape `read_ledger` and the wallet treat as None.
-        assert_eq!(host.read_store(&balance_path, 8).map(|b| b.len()), Some(0));
+        assert_eq!(host.read_store(&balance_path, 8), None);
 
         // A fresh L1 ticket deposit to the drained pool must succeed.
         let recipient = deposit_recipient_string(&pubkey_hash);

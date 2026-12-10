@@ -79,6 +79,18 @@ impl DirectProofVerifier {
     ///
     /// Verified mode only: a batch has no trust-me-bro form.
     pub fn validate_batch(&self, batch: &KernelBatchReq) -> Result<(), String> {
+        let preimages = self.validate_batch_statements(batch)?;
+        aggregate::verify_batch(&batch.shape, &batch.root, &preimages, batch.padding)
+            .map_err(stringify_bundle_verify_error)
+    }
+
+    /// Everything `validate_batch` checks except the root itself: each
+    /// member's output preimage names its circuit's program. Returns the
+    /// preimages, in order.
+    pub fn validate_batch_statements<'a>(
+        &self,
+        batch: &'a KernelBatchReq,
+    ) -> Result<Vec<&'a [tzel_core::F]>, String> {
         let cfg = self
             .verified_mode
             .as_ref()
@@ -90,8 +102,7 @@ impl DirectProofVerifier {
             validate_stark_circuit(&host_proof, circuit, &cfg.program_hashes)?;
             preimages.push(&proof.output_preimage);
         }
-        aggregate::verify_batch(&batch.shape, &batch.root, &preimages, batch.padding)
-            .map_err(stringify_bundle_verify_error)
+        Ok(preimages)
     }
 }
 

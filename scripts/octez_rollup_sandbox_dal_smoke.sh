@@ -250,8 +250,17 @@ build_kernel_and_tools() {
   fi
   rustup target list --installed "${rustup_toolchain_args[@]}" | grep -qx 'wasm32-unknown-unknown' \
     || rustup target add "${rustup_toolchain_args[@]}" wasm32-unknown-unknown >/dev/null
-  cargo "${cargo_toolchain_args[@]}" build -q -p tzel-rollup-kernel --target wasm32-unknown-unknown --release "${kernel_cargo_args[@]}"
   cargo "${cargo_toolchain_args[@]}" build -q -p tzel-rollup-kernel --bin octez_kernel_message --bin verified_bridge_fixture_message "${kernel_cargo_args[@]}"
+  # A release kernel has no dev admin fallback: bake in the admin material
+  # that the (debug) message tool signs config messages with.
+  local admin_material
+  admin_material="$("${ROOT}/target/debug/octez_kernel_message" admin-material)"
+  (
+    while IFS='=' read -r name value; do
+      export "${name}=${value}"
+    done <<<"${admin_material}"
+    cargo "${cargo_toolchain_args[@]}" build -q -p tzel-rollup-kernel --target wasm32-unknown-unknown --release "${kernel_cargo_args[@]}"
+  )
 }
 
 fixture_metadata() {
@@ -354,6 +363,8 @@ start_rollup_node() {
     --dal-node "${DAL_ENDPOINT}" \
     --acl-override allow-all \
     --no-degraded \
+    --log-kernel-debug \
+    --log-kernel-debug-file "${LOG_DIR}/kernel-debug.log" \
     >"${ROLLUP_LOG}" 2>&1 &
   ROLLUP_PID=$!
   wait_for "smart rollup node rpc" 60 curl -fsS "${ROLLUP_ENDPOINT}/openapi"
