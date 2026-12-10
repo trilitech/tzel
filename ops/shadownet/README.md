@@ -40,7 +40,7 @@ by the rest of the DAL network. In practice that means:
 ## Setup
 
 1. Install Octez binaries.
-   - `./scripts/install_octez_ubuntu.sh`
+   - `sudo ./scripts/install_octez_ubuntu.sh` (Ubuntu; see the Octez version note in `docs/shadownet_tutorial.md` §2)
 2. Build TzEL release artifacts as your normal user.
    - `./scripts/install_tzel_binaries.sh --build-only`
 3. Install TzEL release artifacts.
