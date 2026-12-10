@@ -93,6 +93,10 @@ struct Cli {
     /// operator publishes what it has (alone, if nothing else came).
     #[arg(long, default_value_t = 30)]
     aggregate_max_wait_secs: u64,
+    /// The rollup node of the target rollup, read to check that a batched
+    /// transaction was applied (required with --aggregate).
+    #[arg(long)]
+    rollup_node_endpoint: Option<String>,
 }
 
 fn parse_dal_slot_range(s: &str) -> Result<std::ops::Range<u16>, String> {
@@ -152,6 +156,8 @@ struct OperatorConfig {
 struct AggregationPolicy {
     max_batch: usize,
     max_wait: Duration,
+    /// Where to check that batched transactions were applied.
+    rollup_node_endpoint: Option<String>,
     /// First-level and higher node arities, and the tree proofs' rate:
     /// 2-to-1 then 4-to-1 at rate 2^-2, the benchmarked tree
     /// (specs/aggregation.md).
@@ -171,6 +177,7 @@ impl AggregationPolicy {
         Ok(Self {
             max_batch,
             max_wait,
+            rollup_node_endpoint: None,
             arity_0: 2,
             arity: 4,
             tree_rate_log: 2,
@@ -192,6 +199,11 @@ enum BatchMeta {
         queued_at_ms: u64,
         #[serde(default)]
         batch_id: Option<String>,
+        /// The rollup node's level when its batch was first seen on L1:
+        /// if the transaction is not applied some levels later, the batch
+        /// did not apply it.
+        #[serde(default)]
+        landed_at: Option<i32>,
     },
     /// A batch the operator formed, and its members in order.
     Batch { members: Vec<String> },
@@ -390,10 +402,25 @@ async fn run(cli: Cli) -> Result<(), String> {
         if cli.dal_node_endpoint.is_none() {
             return Err("--aggregate requires a DAL node endpoint".into());
         }
-        Some(AggregationPolicy::new(
+        let endpoint = cli
+            .rollup_node_endpoint
+            .clone()
+            .ok_or("--aggregate requires --rollup-node-endpoint")?;
+        // A kernel without aggregation refuses every batch: do not start.
+        let rollup = HttpRollupView { endpoint: endpoint.clone() };
+        if !rollup.has_key(tzel_core::kernel_wire::durable_paths::AGGREGATION_FEATURE)? {
+            return Err(
+                "--aggregate: the rollup's kernel does not advertise proof aggregation \
+                 (built without its `aggregation` feature?)"
+                    .into(),
+            );
+        }
+        let mut policy = AggregationPolicy::new(
             cli.aggregate_max_batch,
             Duration::from_secs(cli.aggregate_max_wait_secs),
-        )?)
+        )?;
+        policy.rollup_node_endpoint = Some(endpoint);
+        Some(policy)
     } else {
         None
     };
@@ -855,7 +882,15 @@ fn member_view(state_dir: &Path, stored: StoredSubmission) -> RollupSubmission {
     match load_stored_submission(state_dir, &batch_id) {
         Ok(batch) => {
             let b = batch.submission;
-            submission.status = b.status;
+            // Until the rollup shows the member applied (its payload is then
+            // dropped), a landed batch is not yet this member's success.
+            let unsettled =
+                b.status == RollupSubmissionStatus::SubmittedToL1 && stored.payload.is_some();
+            submission.status = if unsettled {
+                RollupSubmissionStatus::Attested
+            } else {
+                b.status
+            };
             submission.transport = b.transport;
             submission.operation_hash = b.operation_hash;
             submission.dal_chunks = b.dal_chunks;
@@ -1071,6 +1106,7 @@ fn process_submission(
             leaf_stub,
             queued_at_ms: now_ms(),
             batch_id: None,
+            landed_at: None,
         });
         persist_submission(config, &stored)?;
         return Ok(stored.submission);
@@ -1129,7 +1165,10 @@ fn form_batches(config: &OperatorConfig) -> Result<usize, String> {
     let Some(policy) = config.aggregation.as_ref() else {
         return Ok(0);
     };
-    settle_batched_members(config)?;
+    match policy.rollup_node_endpoint.clone() {
+        Some(endpoint) => settle_batched_members(config, &HttpRollupView { endpoint })?,
+        None => settle_batched_members(config, &NoRollupView)?,
+    }
     let mut groups: std::collections::BTreeMap<String, Vec<StoredSubmission>> =
         std::collections::BTreeMap::new();
     for path in submission_paths(&config.state_dir)? {
@@ -1211,8 +1250,8 @@ fn mark_batched(config: &OperatorConfig, mut member: StoredSubmission, batch_id:
 ///   batch and its members) is marked as that batch's;
 /// - a member whose batch failed is published alone, from its kept payload;
 /// - a member whose batch is gone is queued again;
-/// - a member whose batch reached L1 drops its payload: the batch carries it.
-fn settle_batched_members(config: &OperatorConfig) -> Result<(), String> {
+/// - a member whose batch reached L1 is settled by `settle_landed_member`.
+fn settle_batched_members(config: &OperatorConfig, rollup: &dyn RollupView) -> Result<(), String> {
     let mut members = Vec::new();
     let mut listed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for path in submission_paths(&config.state_dir)? {
@@ -1253,8 +1292,7 @@ fn settle_batched_members(config: &OperatorConfig) -> Result<(), String> {
                     publish_alone(config, member, &format!("batch {} failed", id))?;
                 }
                 RollupSubmissionStatus::SubmittedToL1 if member.payload.is_some() => {
-                    member.payload = None;
-                    persist_submission(config, &member)?;
+                    settle_landed_member(config, rollup, member, &id)?;
                 }
                 _ => {}
             },
@@ -1267,6 +1305,134 @@ fn settle_batched_members(config: &OperatorConfig) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Levels the rollup may take, after a batch reaches L1, to apply it.
+const BATCH_SETTLE_LEVELS: i32 = 10;
+
+/// What the operator reads from the rollup node.
+trait RollupView {
+    /// The level of the rollup node's head.
+    fn head_level(&self) -> Result<i32, String>;
+    /// Whether the kernel's durable storage has a value at `key`.
+    fn has_key(&self, key: &str) -> Result<bool, String>;
+}
+
+struct HttpRollupView {
+    endpoint: String,
+}
+
+impl RollupView for HttpRollupView {
+    fn head_level(&self) -> Result<i32, String> {
+        let url = format!("{}/global/block/head/level", self.endpoint.trim_end_matches('/'));
+        http_agent()
+            .get(&url)
+            .call()
+            .map_err(|e| format!("rollup head level request failed: {}", e))?
+            .into_body()
+            .read_json::<i32>()
+            .map_err(|e| format!("parse rollup head level: {}", e))
+    }
+
+    fn has_key(&self, key: &str) -> Result<bool, String> {
+        let url = format!(
+            "{}/global/block/head/durable/wasm_2_0_0/value?key={}",
+            self.endpoint.trim_end_matches('/'),
+            key
+        );
+        let value: serde_json::Value = http_agent()
+            .get(&url)
+            .call()
+            .map_err(|e| format!("rollup durable value request failed: {}", e))?
+            .into_body()
+            .read_json()
+            .map_err(|e| format!("parse rollup durable value: {}", e))?;
+        Ok(!value.is_null())
+    }
+}
+
+/// No rollup node configured: nothing is known to be applied, so landed
+/// members keep their payloads.
+struct NoRollupView;
+
+impl RollupView for NoRollupView {
+    fn head_level(&self) -> Result<i32, String> {
+        Err("no rollup node endpoint".into())
+    }
+
+    fn has_key(&self, _key: &str) -> Result<bool, String> {
+        Err("no rollup node endpoint".into())
+    }
+}
+
+/// The durable keys a transaction's application writes: its client
+/// commitment for a shield, its nullifiers otherwise.
+fn applied_markers(message: &KernelInboxMessage) -> Result<Vec<String>, String> {
+    use tzel_core::kernel_wire::durable_paths;
+    match message {
+        KernelInboxMessage::Shield(req) => Ok(vec![durable_paths::applied_shield(&req.client_cm)]),
+        KernelInboxMessage::Transfer(req) => {
+            Ok(req.nullifiers.iter().map(durable_paths::nullifier).collect())
+        }
+        KernelInboxMessage::Unshield(req) => {
+            Ok(req.nullifiers.iter().map(durable_paths::nullifier).collect())
+        }
+        _ => Err("not a transaction".into()),
+    }
+}
+
+/// A member whose batch reached L1. Once the rollup shows the member's
+/// effect it drops its payload. If the rollup is `BATCH_SETTLE_LEVELS`
+/// past the level the batch was first seen on L1 without it, the batch did
+/// not apply it (refused whole, or the member failed a state check) and it
+/// is published alone, once: a transaction that failed on its own merits
+/// fails again alone, and is then done.
+fn settle_landed_member(
+    config: &OperatorConfig,
+    rollup: &dyn RollupView,
+    mut member: StoredSubmission,
+    batch_id: &str,
+) -> Result<(), String> {
+    let Some(payload) = member.payload.as_deref() else {
+        return Ok(());
+    };
+    let markers = applied_markers(&decode_kernel_inbox_message(payload)?)?;
+    let applied = || -> Result<bool, String> {
+        for key in &markers {
+            if !rollup.has_key(key)? {
+                return Ok(false);
+            }
+        }
+        Ok(!markers.is_empty())
+    };
+    let (applied, head) = match (applied(), rollup.head_level()) {
+        (Ok(applied), Ok(head)) => (applied, head),
+        (Err(err), _) | (_, Err(err)) => {
+            // The rollup node is unreachable: try again next tick.
+            eprintln!("batcher: cannot settle {}: {}", member.submission.id, err);
+            return Ok(());
+        }
+    };
+    if applied {
+        member.payload = None;
+        member.submission.detail = Some(format!("applied in batch {}", batch_id));
+        return persist_submission(config, &member);
+    }
+    let Some(BatchMeta::Member { landed_at, .. }) = &mut member.batch else {
+        return Ok(());
+    };
+    match *landed_at {
+        None => {
+            *landed_at = Some(head);
+            persist_submission(config, &member)
+        }
+        Some(level) if head >= level.saturating_add(BATCH_SETTLE_LEVELS) => publish_alone(
+            config,
+            member,
+            &format!("batch {} did not apply it by rollup level {}", batch_id, head),
+        ),
+        Some(_) => Ok(()),
+    }
 }
 
 /// Hand a queued transaction to the single-proof DAL path; the reconciler
@@ -2987,6 +3153,7 @@ mod tests {
                 leaf_stub,
                 queued_at_ms,
                 batch_id: None,
+                landed_at: None,
             }),
         };
         persist_submission(config, &stored).unwrap();
@@ -3190,29 +3357,136 @@ mod tests {
         }
     }
 
-    /// A member drops its payload once its batch is on L1, and a member whose
-    /// batch file is gone is queued again.
+    /// A rollup node with a head level and a set of durable keys.
+    struct FakeRollup {
+        head: std::cell::Cell<i32>,
+        keys: std::cell::RefCell<std::collections::HashSet<String>>,
+    }
+
+    impl FakeRollup {
+        fn at(head: i32) -> Self {
+            Self {
+                head: std::cell::Cell::new(head),
+                keys: Default::default(),
+            }
+        }
+    }
+
+    impl RollupView for FakeRollup {
+        fn head_level(&self) -> Result<i32, String> {
+            Ok(self.head.get())
+        }
+        fn has_key(&self, key: &str) -> Result<bool, String> {
+            Ok(self.keys.borrow().contains(key))
+        }
+    }
+
+    fn fixture_nullifier_marker(message: &KernelInboxMessage) -> String {
+        let KernelInboxMessage::Transfer(req) = message else {
+            panic!("fixture is a transfer");
+        };
+        tzel_core::kernel_wire::durable_paths::nullifier(&req.nullifiers[0])
+    }
+
+    /// A member of a landed batch reports `attested` until the rollup shows
+    /// it applied (its nullifiers spent); it then drops its payload and
+    /// reports `submitted_to_l1`.
     #[test]
-    fn batched_members_follow_their_batch() {
+    fn a_landed_member_settles_once_the_rollup_applied_it() {
         let config = aggregating_config(8, Duration::from_secs(3600));
         let message = fixture_transfer_message();
-        let landed = queue_member(&config, &message, now_ms());
-        let orphan = queue_member(&config, &message, now_ms());
-        let batch = fake_batch(&config, &[landed.clone()], RollupSubmissionStatus::SubmittedToL1);
-        set_batch_of(&config, &landed, Some(&batch));
-        set_batch_of(&config, &orphan, Some("sub-gone"));
+        let member = queue_member(&config, &message, now_ms());
+        let batch = fake_batch(&config, &[member.clone()], RollupSubmissionStatus::SubmittedToL1);
+        set_batch_of(&config, &member, Some(&batch));
+        let rollup = FakeRollup::at(100);
 
-        assert_eq!(form_batches(&config).unwrap(), 0);
-        let stored = load_stored_submission(&config.state_dir, &landed).unwrap();
+        settle_batched_members(&config, &rollup).unwrap();
+        let stored = load_stored_submission(&config.state_dir, &member).unwrap();
+        assert!(stored.payload.is_some());
+        let view = member_view(&config.state_dir, stored);
+        assert_eq!(view.status, RollupSubmissionStatus::Attested);
+
+        rollup.keys.borrow_mut().insert(fixture_nullifier_marker(&message));
+        settle_batched_members(&config, &rollup).unwrap();
+        let stored = load_stored_submission(&config.state_dir, &member).unwrap();
         assert!(stored.payload.is_none());
-        assert_eq!(batch_of(&config, &landed).as_deref(), Some(batch.as_str()));
+        assert_eq!(batch_of(&config, &member).as_deref(), Some(batch.as_str()));
         let view = member_view(&config.state_dir, stored);
         assert_eq!(view.status, RollupSubmissionStatus::SubmittedToL1);
+    }
 
+    /// A batch that lands but does not apply a member (refused whole, say):
+    /// after `BATCH_SETTLE_LEVELS` rollup levels the member is published
+    /// alone from its kept payload.
+    #[test]
+    fn a_member_its_batch_did_not_apply_is_published_alone() {
+        let config = aggregating_config(8, Duration::from_secs(3600));
+        let message = fixture_transfer_message();
+        let member = queue_member(&config, &message, now_ms());
+        let batch = fake_batch(&config, &[member.clone()], RollupSubmissionStatus::SubmittedToL1);
+        set_batch_of(&config, &member, Some(&batch));
+        let rollup = FakeRollup::at(100);
+
+        settle_batched_members(&config, &rollup).unwrap(); // first seen at 100
+        rollup.head.set(100 + BATCH_SETTLE_LEVELS - 1);
+        settle_batched_members(&config, &rollup).unwrap();
+        assert_eq!(
+            load_stored_submission(&config.state_dir, &member).unwrap().submission.status,
+            RollupSubmissionStatus::PendingBatch
+        );
+
+        rollup.head.set(100 + BATCH_SETTLE_LEVELS);
+        settle_batched_members(&config, &rollup).unwrap();
+        let stored = load_stored_submission(&config.state_dir, &member).unwrap();
+        assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingDal);
+        assert!(stored.batch.is_none());
+        assert_eq!(
+            stored.payload.as_deref(),
+            Some(encode_kernel_inbox_message(&message).unwrap().as_slice())
+        );
+        assert!(stored.submission.detail.unwrap().contains("did not apply"));
+    }
+
+    /// Without a rollup node, or when it is unreachable, nothing settles:
+    /// landed members keep their payloads.
+    #[test]
+    fn landed_members_keep_their_payloads_without_a_rollup_view() {
+        let config = aggregating_config(8, Duration::from_secs(3600));
+        let message = fixture_transfer_message();
+        let member = queue_member(&config, &message, now_ms());
+        let batch = fake_batch(&config, &[member.clone()], RollupSubmissionStatus::SubmittedToL1);
+        set_batch_of(&config, &member, Some(&batch));
+        for _ in 0..3 {
+            assert_eq!(form_batches(&config).unwrap(), 0);
+        }
+        let stored = load_stored_submission(&config.state_dir, &member).unwrap();
+        assert!(stored.payload.is_some());
+        assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
+    }
+
+    /// A member whose batch file is gone is queued again.
+    #[test]
+    fn a_member_whose_batch_is_gone_is_queued_again() {
+        let config = aggregating_config(8, Duration::from_secs(3600));
+        let message = fixture_transfer_message();
+        let orphan = queue_member(&config, &message, now_ms());
+        set_batch_of(&config, &orphan, Some("sub-gone"));
+        assert_eq!(form_batches(&config).unwrap(), 0);
         assert_eq!(batch_of(&config, &orphan), None);
         let stored = load_stored_submission(&config.state_dir, &orphan).unwrap();
         assert_eq!(stored.submission.status, RollupSubmissionStatus::PendingBatch);
         assert!(stored.payload.is_some());
+    }
+
+    #[test]
+    fn applied_markers_name_shield_commitments_and_nullifiers() {
+        let message = fixture_transfer_message();
+        assert_eq!(
+            applied_markers(&message).unwrap(),
+            vec![fixture_nullifier_marker(&message)]
+        );
+        assert!(fixture_nullifier_marker(&message)
+            .starts_with("/tzel/v1/state/nullifiers/by-key/"));
     }
 
     /// Transactions of different groups (rollup, circuit, leaf shape) are

@@ -12,6 +12,27 @@ use tezos_data_encoding::encoding::HasEncoding;
 use tezos_data_encoding::nom::NomReader;
 
 pub const KERNEL_WIRE_VERSION: u16 = 17;
+
+/// Durable-storage keys that the standalone rollup kernel writes and that
+/// off-chain services read from its rollup node.
+pub mod durable_paths {
+    use crate::F;
+
+    /// Present once a nullifier is spent.
+    pub const NULLIFIER_PREFIX: &str = "/tzel/v1/state/nullifiers/by-key/";
+    /// Present once a shield with this client commitment is applied.
+    pub const APPLIED_SHIELD_PREFIX: &str = "/tzel/v1/state/shields/applied_cm/";
+    /// Present in a kernel built with proof aggregation.
+    pub const AGGREGATION_FEATURE: &str = "/tzel/v1/features/aggregation";
+
+    pub fn nullifier(nf: &F) -> String {
+        format!("{}{}", NULLIFIER_PREFIX, hex::encode(nf))
+    }
+
+    pub fn applied_shield(client_cm: &F) -> String {
+        format!("{}{}", APPLIED_SHIELD_PREFIX, hex::encode(client_cm))
+    }
+}
 pub const KERNEL_VERIFIER_CONFIG_KEY_INDEX: u32 = 0;
 pub const KERNEL_BRIDGE_CONFIG_KEY_INDEX: u32 = 1;
 /// Maximum bytes the kernel-wire decoder accepts for a Tezos

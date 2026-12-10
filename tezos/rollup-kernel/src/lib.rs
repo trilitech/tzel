@@ -111,7 +111,7 @@ const PATH_TREE_BRANCH_PREFIX: &[u8] = b"/tzel/v1/state/tree/branch/";
 const PATH_NOTE_PREFIX: &[u8] = b"/tzel/v1/state/notes/";
 const PATH_NOTE_LEN_SUFFIX: &[u8] = b"/len";
 const PATH_NOTE_CHUNK_PREFIX: &[u8] = b"/chunk/";
-const PATH_NULLIFIER_PREFIX: &[u8] = b"/tzel/v1/state/nullifiers/by-key/";
+
 const PATH_NULLIFIER_INDEX_PREFIX: &[u8] = b"/tzel/v1/state/nullifiers/index/";
 const PATH_VALID_ROOT_PREFIX: &[u8] = b"/tzel/v1/state/roots/by-key/";
 const PATH_VALID_ROOT_INDEX_PREFIX: &[u8] = b"/tzel/v1/state/roots/index/";
@@ -130,7 +130,7 @@ const PATH_DEPOSIT_BALANCE_PREFIX: &[u8] = b"/tzel/v1/state/deposits/balance/";
 /// at a fresh tree position (independently spendable, since nullifiers
 /// are per-position) at the dust-attacker's expense. Value at the path
 /// is a single-byte marker.
-const PATH_APPLIED_SHIELD_PREFIX: &[u8] = b"/tzel/v1/state/shields/applied_cm/";
+
 const MAX_STORE_STRING_BYTES: usize = 256;
 const MAX_STORE_BINARY_BYTES: usize = 1024;
 const MAX_STORED_INPUT_PAYLOAD_BYTES: usize = 2048;
@@ -602,10 +602,7 @@ fn root_marker_path(root: &F) -> Vec<u8> {
 }
 
 fn nullifier_path(nf: &F) -> Vec<u8> {
-    let mut path = Vec::with_capacity(PATH_NULLIFIER_PREFIX.len() + 64);
-    path.extend_from_slice(PATH_NULLIFIER_PREFIX);
-    path.extend_from_slice(hex::encode(nf).as_bytes());
-    path
+    tzel_core::kernel_wire::durable_paths::nullifier(nf).into_bytes()
 }
 
 /// Path for the per-pool deposit balance keyed by `pubkey_hash`. Encoded as
@@ -623,10 +620,7 @@ pub fn deposit_balance_path(asset_id: &F, pubkey_hash: &F) -> Vec<u8> {
 }
 
 fn applied_shield_path(client_cm: &F) -> Vec<u8> {
-    let mut path = Vec::with_capacity(PATH_APPLIED_SHIELD_PREFIX.len() + 64);
-    path.extend_from_slice(PATH_APPLIED_SHIELD_PREFIX);
-    path.extend_from_slice(hex::encode(client_cm).as_bytes());
-    path
+    tzel_core::kernel_wire::durable_paths::applied_shield(client_cm).into_bytes()
 }
 
 /// Durable layout: 32-byte asset_id || 8-byte LE amount || 4-byte LE
@@ -833,6 +827,15 @@ fn bounded_error_message(message: impl Into<String>) -> String {
 }
 
 pub fn run_with_host<H: Host>(host: &mut H) {
+    // Advertise aggregation, so an operator can refuse to send batches to
+    // a kernel that would reject them all.
+    #[cfg(feature = "aggregation")]
+    {
+        let path = tzel_core::kernel_wire::durable_paths::AGGREGATION_FEATURE.as_bytes();
+        if host.read_store(path, 1).is_none() {
+            host.write_store(path, &[1]);
+        }
+    }
     let mut saw_input = false;
     while let Some(input) = host.next_input() {
         saw_input = true;
@@ -3343,6 +3346,29 @@ mod tests {
             KernelResult::Error { message } => assert!(message.contains("too large"), "{message}"),
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    /// The durable keys the operator reads are the ones the kernel writes,
+    /// and they keep the layout of deployed kernels.
+    #[test]
+    fn marker_paths_keep_their_layout() {
+        assert_eq!(
+            nullifier_path(&[0xab; 32]),
+            [b"/tzel/v1/state/nullifiers/by-key/".as_slice(), "ab".repeat(32).as_bytes()].concat()
+        );
+        assert_eq!(
+            applied_shield_path(&[0x01; 32]),
+            [b"/tzel/v1/state/shields/applied_cm/".as_slice(), "01".repeat(32).as_bytes()].concat()
+        );
+    }
+
+    /// A kernel advertises aggregation exactly when it is built with it.
+    #[test]
+    fn advertises_aggregation_only_when_built_with_it() {
+        let mut host = MockHost::default();
+        run_with_host(&mut host);
+        let path = tzel_core::kernel_wire::durable_paths::AGGREGATION_FEATURE.as_bytes();
+        assert_eq!(host.read_store(path, 1).is_some(), cfg!(feature = "aggregation"));
     }
 
     #[test]

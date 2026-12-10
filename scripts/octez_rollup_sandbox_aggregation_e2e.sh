@@ -92,6 +92,7 @@ start_operator() {
     --dal-fee-view-material "${WALLETS_DIR}/producer.view.json" \
     --dal-fee-address-index "${PRODUCER_ADDRESS_INDEX}" \
     --aggregate \
+    --rollup-node-endpoint "${ROLLUP_ENDPOINT}" \
     --aggregate-max-batch 2 \
     --aggregate-max-wait-secs 600 \
     >"${OPERATOR_LOG}" 2>&1 &

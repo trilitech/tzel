@@ -182,9 +182,18 @@ aggregation is not enabled".
 - **Publishing.** The batch is one submission of kind `batch`, published
   through the existing DAL chunking and pointer path.
 - **Fallbacks.** A due queue of one is published alone. If proving fails,
-  each member is published alone. Members keep their payloads until their
-  batch reaches L1: if the batch's publication fails, each member is
-  published alone.
+  each member is published alone. If the batch's DAL publication fails,
+  each member is published alone.
+- **Settling.** Members keep their payloads until the rollup shows them
+  applied: a shield's client commitment, or a transfer's or unshield's
+  nullifiers, in the kernel's durable storage, read from the rollup node
+  (`--rollup-node-endpoint`, required with `--aggregate`). A member still
+  not applied 10 rollup levels after its batch was first seen on L1 is
+  published alone, once: the kernel refused the batch, or the member
+  failed a state check (it then fails again alone). Until settled, a
+  member reports `attested`; `submitted_to_l1` means applied.
+- **Startup.** The kernel writes `/tzel/v1/features/aggregation` when built
+  with the feature, and `--aggregate` refuses to start without it.
 - **Crashes.** The batch is written before its members are marked, and it
   lists them. On the next tick, a member that a batch lists but that is not
   yet marked joins that batch instead of being batched again; a member whose
