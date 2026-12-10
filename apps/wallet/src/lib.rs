@@ -1380,13 +1380,21 @@ fn current_wallet_wots_floor(wallet: &WalletFile, addr_index: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// The directory holding `path`. A bare file name such as `alice.wallet` has
+/// the empty path as its parent, which cannot be opened, so that case (and
+/// a root with no parent) maps to the current directory.
+fn parent_dir_or_cwd(path: &std::path::Path) -> &std::path::Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    }
+}
+
 fn create_private_temp_file(
     output_path: &std::path::Path,
     label: &str,
 ) -> Result<(PathBuf, std::fs::File), String> {
-    let parent = output_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
+    let parent = parent_dir_or_cwd(output_path);
     let base_name = output_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1495,8 +1503,8 @@ fn warn_if_wallet_permissions_are_too_open(_path: &str) {}
 
 #[cfg(unix)]
 fn sync_parent_dir(path: &std::path::Path) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let dir = std::fs::File::open(parent).map_err(|e| format!("open parent dir: {}", e))?;
+    let dir = std::fs::File::open(parent_dir_or_cwd(path))
+        .map_err(|e| format!("open parent dir: {}", e))?;
     dir.sync_all()
         .map_err(|e| format!("fsync parent dir: {}", e))
 }
@@ -1563,10 +1571,75 @@ fn post_json_with_bearer<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
         .map_err(|e| format!("parse response: {}", e))
 }
 
+/// Attempts for an idempotent GET before giving up, and the pause before
+/// each retry. Only transport failures (refused or dropped connections;
+/// not timeouts, which would multiply a long wait) and gateway statuses
+/// (502/503/504) are retried: they are what a
+/// rollup node or operator behind a proxy returns while it restarts. Any
+/// other status is a real answer and is returned at once.
+const HTTP_GET_ATTEMPTS: usize = 3;
+const HTTP_GET_RETRY_DELAYS_MS: [u64; HTTP_GET_ATTEMPTS - 1] = [250, 1000];
+const HTTP_GET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Generous: `get_json` also fetches whole feed pages.
+const HTTP_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn http_get_is_transient(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::StatusCode(code) => matches!(code, 502 | 503 | 504),
+        ureq::Error::Io(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::HostNotFound
+        | ureq::Error::Protocol(_) => true,
+        _ => false,
+    }
+}
+
+fn http_get_error(err: &ureq::Error, attempts: usize) -> String {
+    if http_get_is_transient(err) {
+        format!(
+            "HTTP error: {err} (node unreachable or restarting; tried {attempts} times, \
+             try again later)"
+        )
+    } else {
+        format!("HTTP error: {err}")
+    }
+}
+
+/// GET with retries on transient failures. A sync issues many reads in a
+/// row, and before this one dropped connection failed the whole operation.
+fn http_get_retrying(
+    url: &str,
+    bearer_token: Option<&str>,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let mut attempt = 0;
+    loop {
+        let mut req = ureq::get(url);
+        if let Some(token) = bearer_token {
+            req = req.header("Authorization", &format!("Bearer {}", token));
+        }
+        // ureq's default agent has no timeouts: a host that drops packets
+        // would hold each attempt for the OS connect timeout (minutes).
+        // A timeout is not retried.
+        let req = req
+            .config()
+            .timeout_connect(Some(HTTP_GET_CONNECT_TIMEOUT))
+            .timeout_global(Some(HTTP_GET_TIMEOUT))
+            .build();
+        match req.call() {
+            Err(e) if attempt + 1 < HTTP_GET_ATTEMPTS && http_get_is_transient(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    HTTP_GET_RETRY_DELAYS_MS[attempt],
+                ));
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 fn get_json<Resp: for<'de> Deserialize<'de>>(url: &str) -> Result<Resp, String> {
-    let resp = ureq::get(url)
-        .call()
-        .map_err(|e| format!("HTTP error: {}", e))?;
+    let resp =
+        http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
     resp.into_body()
         .read_json()
         .map_err(|e| format!("parse response: {}", e))
@@ -1576,34 +1649,30 @@ fn get_json_with_bearer<Resp: for<'de> Deserialize<'de>>(
     url: &str,
     bearer_token: Option<&str>,
 ) -> Result<Resp, String> {
-    let mut req = ureq::get(url);
-    if let Some(token) = bearer_token {
-        req = req.header("Authorization", &format!("Bearer {}", token));
-    }
-    let resp = req.call().map_err(|e| format!("HTTP error: {}", e))?;
+    let resp = http_get_retrying(url, bearer_token)
+        .map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
     resp.into_body()
         .read_json()
         .map_err(|e| format!("parse response: {}", e))
 }
 
 fn get_text(url: &str) -> Result<String, String> {
-    let resp = ureq::get(url)
-        .call()
-        .map_err(|e| format!("HTTP error: {}", e))?;
+    let resp =
+        http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
     resp.into_body()
         .read_to_string()
         .map_err(|e| format!("read response: {e}"))
 }
 
 fn get_text_allow_404(url: &str) -> Result<Option<String>, String> {
-    match ureq::get(url).call() {
+    match http_get_retrying(url, None) {
         Ok(resp) => resp
             .into_body()
             .read_to_string()
             .map(Some)
             .map_err(|e| format!("read response: {e}")),
         Err(ureq::Error::StatusCode(404)) => Ok(None),
-        Err(e) => Err(format!("HTTP error: {}", e)),
+        Err(e) => Err(http_get_error(&e, HTTP_GET_ATTEMPTS)),
     }
 }
 
@@ -2884,6 +2953,7 @@ fn sync_concurrency() -> Result<usize, String> {
 fn build_concurrent_http_client(concurrency: usize) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .pool_max_idle_per_host(concurrency.saturating_mul(2))
+        .connect_timeout(HTTP_GET_CONNECT_TIMEOUT)
         // The rollup node has occasionally been observed to take >5 s on a
         // single durable read under load; 30 s matches the ureq default
         // and keeps the failure mode "loud error" rather than "silent retry
@@ -2905,13 +2975,43 @@ fn fmt_reqwest_err(e: &reqwest::Error) -> String {
     }
 }
 
+/// Send a GET, retrying transient failures like `http_get_retrying`:
+/// refused or dropped connections and gateway statuses, not timeouts.
+async fn send_get_retrying(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<reqwest::Response, String> {
+    let mut attempt = 0;
+    loop {
+        match client.get(url).send().await {
+            Ok(resp) if matches!(resp.status().as_u16(), 502 | 503 | 504) => {
+                if attempt + 1 >= HTTP_GET_ATTEMPTS {
+                    return Ok(resp);
+                }
+            }
+            Ok(resp) => return Ok(resp),
+            Err(e) if !e.is_timeout() && (e.is_connect() || e.is_request()) => {
+                if attempt + 1 >= HTTP_GET_ATTEMPTS {
+                    return Err(format!(
+                        "{} (node unreachable or restarting; tried {} times, try again later)",
+                        fmt_reqwest_err(&e),
+                        HTTP_GET_ATTEMPTS
+                    ));
+                }
+            }
+            Err(e) => return Err(fmt_reqwest_err(&e)),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(
+            HTTP_GET_RETRY_DELAYS_MS[attempt],
+        ))
+        .await;
+        attempt += 1;
+    }
+}
+
 /// Fetch a single durable-state value as raw text via reqwest.
 async fn fetch_text_async(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| fmt_reqwest_err(&e))?;
+    let resp = send_get_retrying(client, url).await?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("HTTP error: status code {}", status.as_u16()));
@@ -2926,11 +3026,7 @@ async fn fetch_text_allow_404_async(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<Option<String>, String> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| fmt_reqwest_err(&e))?;
+    let resp = send_get_retrying(client, url).await?;
     let status = resp.status();
     if status.as_u16() == 404 {
         return Ok(None);
@@ -14002,11 +14098,12 @@ mod network_profile_tests {
 
         // Sabotage the length probe for index 7. The concurrent path's
         // first request per index is the direct-key length probe; making
-        // that 503 is the cleanest "fetch failed mid-batch" signal.
+        // that 500 is the cleanest "fetch failed mid-batch" signal. (A
+        // gateway status such as 503 is retried first; 500 is final.)
         let bad_key = indexed_durable_key(DURABLE_NOTE_PREFIX, 7);
         routes.insert(
             format!("/global/block/head/durable/wasm_2_0_0/length?key={bad_key}"),
-            (503, "internal".into()),
+            (500, "internal".into()),
         );
 
         let (base_url, served) = super::tests::spawn_counted_mock_http_server(routes);
@@ -14020,8 +14117,8 @@ mod network_profile_tests {
         std::env::remove_var(SYNC_CONCURRENCY_ENV);
 
         assert!(
-            err.contains("503"),
-            "expected error to mention HTTP 503, got: {err}"
+            err.contains("500"),
+            "expected error to mention HTTP 500, got: {err}"
         );
         assert!(
             err.contains("rollup RPC"),
@@ -14035,7 +14132,7 @@ mod network_profile_tests {
         // fetches = ~100 requests. A correct abort serves dramatically
         // fewer (the pipeline-depth bound is ~concurrency-in-flight on
         // top of the indices 0..=7 the dispatcher had already enqueued
-        // by the time index 7's 503 came back).
+        // by the time index 7's 500 came back).
         std::thread::sleep(std::time::Duration::from_millis(50));
         let n = served.load(std::sync::atomic::Ordering::SeqCst);
         let total_indices = memos.len();
@@ -14309,5 +14406,132 @@ mod network_profile_tests {
         // Cursor advance.
         assert_eq!(wallet_seq.scanned, total);
         assert_eq!(wallet_par.scanned, total);
+    }
+}
+
+#[cfg(test)]
+mod http_and_path_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// What the server does with one connection: close it after reading the
+    /// request, as a restarting node or a proxy does, or answer with a status.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Drop,
+        Status(u16),
+    }
+
+    /// Serves one scripted reply per connection, then the last one forever.
+    /// Returns the base URL and the number of connections accepted.
+    fn scripted_server(script: Vec<Reply>, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                let reply = script[n.min(script.len() - 1)];
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                match reply {
+                    Reply::Drop => drop(stream),
+                    Reply::Status(code) => {
+                        let body = if code == 200 { body } else { "" };
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    #[test]
+    fn a_bare_file_name_lives_in_the_current_directory() {
+        use std::path::Path;
+        assert_eq!(parent_dir_or_cwd(Path::new("alice.wallet")), Path::new("."));
+        assert_eq!(parent_dir_or_cwd(Path::new("/")), Path::new("."));
+        assert_eq!(parent_dir_or_cwd(Path::new("d/alice.wallet")), Path::new("d"));
+        #[cfg(unix)]
+        sync_parent_dir(Path::new("alice.wallet")).expect("cwd is openable");
+    }
+
+    #[test]
+    fn a_dropped_connection_is_retried() {
+        let (url, count) = scripted_server(vec![Reply::Drop, Reply::Status(200)], "\"07\"");
+        assert_eq!(get_text(&format!("{url}/v")).unwrap(), "\"07\"");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_gateway_error_is_retried_and_a_404_is_an_answer() {
+        let (url, count) = scripted_server(
+            vec![Reply::Status(502), Reply::Status(503), Reply::Status(404)],
+            "",
+        );
+        assert_eq!(get_text_allow_404(&format!("{url}/v")).unwrap(), None);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_server_error_is_not_retried() {
+        let (url, count) = scripted_server(vec![Reply::Status(500), Reply::Status(200)], "x");
+        let err = get_text(&format!("{url}/v")).unwrap_err();
+        assert!(!err.contains("unreachable"), "{err}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_unreachable_node_says_so_after_the_last_attempt() {
+        let (url, count) = scripted_server(vec![Reply::Drop], "");
+        let err = get_text(&format!("{url}/v")).unwrap_err();
+        assert!(err.contains("node unreachable"), "{err}");
+        assert_eq!(count.load(Ordering::SeqCst), HTTP_GET_ATTEMPTS);
+    }
+
+    #[test]
+    fn a_refused_connection_says_the_node_is_unreachable() {
+        // Bind then drop, so nothing listens on the port.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let err = get_text(&format!("http://127.0.0.1:{port}/v")).unwrap_err();
+        assert!(err.contains("node unreachable"), "{err}");
+    }
+
+    #[test]
+    fn the_concurrent_sync_path_retries_too() {
+        let (url, count) = scripted_server(
+            vec![Reply::Drop, Reply::Status(502), Reply::Status(200)],
+            "\"07\"",
+        );
+        let client = build_concurrent_http_client(1).unwrap();
+        let text = run_async_isolated(async move {
+            fetch_text_async(&client, &format!("{url}/v")).await
+        })
+        .unwrap();
+        assert_eq!(text, "\"07\"");
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+
+        let (url, _) = scripted_server(vec![Reply::Drop], "");
+        let client = build_concurrent_http_client(1).unwrap();
+        let err = run_async_isolated(async move {
+            fetch_text_async(&client, &format!("{url}/v")).await
+        })
+        .unwrap_err();
+        assert!(err.contains("node unreachable"), "{err}");
     }
 }
