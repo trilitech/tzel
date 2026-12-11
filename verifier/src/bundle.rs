@@ -55,6 +55,8 @@ impl ProofBundle {
             .collect();
         let expected_output = tzel_statement::validate_and_digest_preimage(&preimage_felts)
             .map_err(|e| anyhow!("circuit verification FAILED: {e}"))?;
+        crate::aggregate::check_announced_heights(raw_leanvm_proof)
+            .map_err(|e| anyhow!("circuit verification FAILED: {e}"))?;
         let proof = leanvm::Proof::from_bytes(raw_leanvm_proof)
             .map_err(|e| anyhow!("deserialize leanVM proof: {e}"))?;
         if !proof.is_zero_knowledge() {

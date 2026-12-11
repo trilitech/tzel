@@ -26,7 +26,6 @@ use tzel_core::F as RawF;
 
 use crate::bundle::{decompress_leanvm_proof, leanvm_program};
 
-
 /// Most leaves a batch's tree may have, padding included.
 pub const MAX_BATCH_LEAVES: usize = 128;
 
@@ -78,6 +77,64 @@ pub fn leaf_stub(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(stub)
 }
 
+/// Most a single proof's table may exceed the tallest canonical shape's, in
+/// log rows: an honest proof is one of the canonical shapes, and this leaves
+/// room for a guest whose runs grow by up to 4x.
+const HEIGHT_MARGIN_LOG: u64 = 2;
+
+/// The tallest height, in log rows, each table has in a canonical shape.
+fn canonical_max_heights() -> &'static [u64; N_TABLES] {
+    static MAX: OnceLock<[u64; N_TABLES]> = OnceLock::new();
+    MAX.get_or_init(|| {
+        let mut max = [0u64; N_TABLES];
+        for stub in canonical_leaf_stubs() {
+            let heights = announced_heights(&stub).expect("canonical stubs announce heights");
+            for (m, h) in max.iter_mut().zip(heights) {
+                *m = (*m).max(h);
+            }
+        }
+        max
+    })
+}
+
+/// The table heights, in log rows, a zero-knowledge leanVM proof announces in
+/// its first scalars, read from the bytes alone.
+fn announced_heights(raw: &[u8]) -> Result<[u64; N_TABLES]> {
+    let at = PROOF_HEADER + 8;
+    let scalars = raw
+        .get(at..at + SCALAR_BYTES * N_TABLES)
+        .ok_or_else(|| anyhow!("leaf proof too short"))?;
+    let mut heights = [0u64; N_TABLES];
+    for (h, scalar) in heights.iter_mut().zip(scalars.chunks_exact(SCALAR_BYTES)) {
+        let (value, high) = scalar.split_at(8);
+        if high.iter().any(|b| *b != 0) {
+            return Err(anyhow!("announced table height out of range"));
+        }
+        *h = u64::from_le_bytes(value.try_into().expect("8 bytes"));
+    }
+    Ok(heights)
+}
+
+/// Refuse a proof announcing a table taller than any TzEL proof needs,
+/// before leanVM reads its shape.
+///
+/// leanVM lays out the announced columns in `usize` before checking their
+/// total size: on 32-bit targets, the kernel's, a height a few bits above
+/// the honest ones made it panic or wrap, where 64-bit verifiers refused the
+/// proof. A panic traps the kernel, so one forced operation could stall the
+/// chain. Heights within the margin keep the layout far below 2^32 words.
+pub(crate) fn check_announced_heights(raw: &[u8]) -> Result<()> {
+    let heights = announced_heights(raw)?;
+    for (table, (h, max)) in heights.iter().zip(canonical_max_heights()).enumerate() {
+        if *h > max + HEIGHT_MARGIN_LOG {
+            return Err(anyhow!(
+                "table {table} announces 2^{h} rows, more than a TzEL proof needs"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `leaf_stub` of a TzEL proof's bytes (zstd, `LVM1`).
 pub fn leaf_stub_of_proof_bytes(proof_bytes: &[u8]) -> Result<Vec<u8>> {
     leaf_stub(&decompress_leanvm_proof(proof_bytes)?)
@@ -118,7 +175,8 @@ pub const BATCH_TREE_RATE_LOG: u8 = 2;
 /// powers of two make several share one). A verifier builds a tree only for
 /// these, so a batch cannot make it build a tree of the submitter's choosing.
 /// A proof of another shape is published alone. Regenerate with
-/// `print_canonical_leaf_stubs` when the guest or leanVM changes.
+/// `print_canonical_leaf_stubs` when the guest or leanVM changes: single
+/// proofs are also refused past these heights (`check_announced_heights`).
 const CANONICAL_LEAF_STUBS: [&str; 6] = [
     "4c564d5a010020010000000000000e00000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000d0000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000090000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000",
     "4c564d5a010020010000000000000e00000000000000000000000000000000000000000000000b00000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000d0000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000090000000000000000000000000000000000000000000000030000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000",
@@ -156,7 +214,9 @@ pub fn check_batch_shape(shape: &KernelBatchShape) -> Result<()> {
         ));
     }
     if !is_canonical_leaf_stub(&shape.leaf_stub) {
-        return Err(anyhow!("batch leaf shape is not a canonical TzEL proof shape"));
+        return Err(anyhow!(
+            "batch leaf shape is not a canonical TzEL proof shape"
+        ));
     }
     Ok(())
 }
@@ -326,7 +386,10 @@ mod tests {
         assert_eq!(stub.len(), PROOF_HEADER + 8 + SCALAR_BYTES * (N_TABLES + 1));
         assert!(stub.len() < 1024);
         let proof = Proof::from_bytes(&raw).unwrap();
-        assert_eq!(leaf_shape_of_stub(&stub).unwrap(), LeafShape::of(&proof).unwrap());
+        assert_eq!(
+            leaf_shape_of_stub(&stub).unwrap(),
+            LeafShape::of(&proof).unwrap()
+        );
     }
 
     /// Shapes a submitter controls are refused before a tree is built: any
@@ -337,13 +400,33 @@ mod tests {
         let good = fixture_shape();
         assert!(check_batch_shape(&good).is_ok());
         assert!(tree_shape(&good).is_ok());
-        for (arity_0, arity) in [(0, 4), (1, 4), (9, 4), (2, 0), (2, 1), (2, 2), (2, 9), (4, 4), (8, 8)] {
-            let shape = KernelBatchShape { arity_0, arity, ..good.clone() };
-            assert!(check_batch_shape(&shape).is_err(), "arities {arity_0}, {arity}");
+        for (arity_0, arity) in [
+            (0, 4),
+            (1, 4),
+            (9, 4),
+            (2, 0),
+            (2, 1),
+            (2, 2),
+            (2, 9),
+            (4, 4),
+            (8, 8),
+        ] {
+            let shape = KernelBatchShape {
+                arity_0,
+                arity,
+                ..good.clone()
+            };
+            assert!(
+                check_batch_shape(&shape).is_err(),
+                "arities {arity_0}, {arity}"
+            );
             assert!(tree_shape(&shape).is_err(), "arities {arity_0}, {arity}");
         }
         for rate in [0u8, 1, 3, 64, 255] {
-            let shape = KernelBatchShape { tree_rate_log: rate, ..good.clone() };
+            let shape = KernelBatchShape {
+                tree_rate_log: rate,
+                ..good.clone()
+            };
             assert!(check_batch_shape(&shape).is_err(), "rate 2^-{rate}");
         }
         let mut flipped = good.leaf_stub.clone();
@@ -357,7 +440,10 @@ mod tests {
             flipped,
         ];
         for (i, leaf_stub) in stubs.into_iter().enumerate() {
-            let shape = KernelBatchShape { leaf_stub, ..good.clone() };
+            let shape = KernelBatchShape {
+                leaf_stub,
+                ..good.clone()
+            };
             assert!(check_batch_shape(&shape).is_err(), "stub {i}");
             assert!(tree_shape(&shape).is_err(), "stub {i}");
         }
@@ -377,6 +463,52 @@ mod tests {
         assert!(is_canonical_leaf_stub(&fixture_shape().leaf_stub));
     }
 
+    /// A proof announcing a table taller than any TzEL proof needs is
+    /// refused before leanVM lays it out; on 32-bit targets that layout used
+    /// to panic. Honest heights pass.
+    #[test]
+    fn oversized_announced_heights_are_refused_before_verifying() {
+        let (bytes, preimage) = fixture_transfer();
+        let raw = decompress_leanvm_proof(&bytes).unwrap();
+        assert!(check_announced_heights(&raw).is_ok());
+        let max = canonical_max_heights();
+        for table in 0..N_TABLES {
+            for (height, ok) in [
+                (max[table] + HEIGHT_MARGIN_LOG, true),
+                (max[table] + HEIGHT_MARGIN_LOG + 1, false),
+                (32, false),
+                (u64::MAX, false),
+            ] {
+                let mut altered = raw.clone();
+                let at = PROOF_HEADER + 8 + SCALAR_BYTES * table;
+                altered[at..at + 8].copy_from_slice(&height.to_le_bytes());
+                assert_eq!(
+                    check_announced_heights(&altered).is_ok(),
+                    ok,
+                    "table {table}, height {height}"
+                );
+                if !ok {
+                    let bundle = crate::bundle::ProofBundle::from_proof_parts(
+                        crate::bundle::ProofBundle::encode_leanvm_proof_bytes(&altered).unwrap(),
+                        preimage.clone(),
+                    );
+                    let err = bundle.verify().unwrap_err().to_string();
+                    assert!(
+                        err.contains("more than a TzEL proof needs")
+                            || err.contains("out of range"),
+                        "{err}"
+                    );
+                }
+            }
+            // A scalar whose high bytes are set is not a height.
+            let mut altered = raw.clone();
+            let at = PROOF_HEADER + 8 + SCALAR_BYTES * table;
+            altered[at + 8] = 1;
+            assert!(check_announced_heights(&altered).is_err());
+        }
+        assert!(check_announced_heights(&raw[..PROOF_HEADER + 8]).is_err());
+    }
+
     /// Padding and member counts are checked before any tree is built or
     /// root decoded.
     #[test]
@@ -388,7 +520,10 @@ mod tests {
         // One member fills the 2-leaf tree with padding 1, and no other.
         for padding in [0, 2, 7, MAX_BATCH_LEAVES as u32, u32::MAX] {
             let err = verify_batch(&shape, b"root", &[&preimage], padding).unwrap_err();
-            assert!(err.to_string().contains("needs padding 1"), "{padding}: {err}");
+            assert!(
+                err.to_string().contains("needs padding 1"),
+                "{padding}: {err}"
+            );
         }
         // Three members fill the 8-leaf tree with padding 5.
         let three: [&[RawF]; 3] = [&preimage, &preimage, &preimage];
@@ -396,7 +531,9 @@ mod tests {
         assert!(err.to_string().contains("needs padding 5"), "{err}");
         assert!(padded_outputs(&three, 5).unwrap().len() == 8);
         // More members than the largest tree holds.
-        let many: Vec<&[RawF]> = (0..MAX_BATCH_LEAVES + 1).map(|_| preimage.as_slice()).collect();
+        let many: Vec<&[RawF]> = (0..MAX_BATCH_LEAVES + 1)
+            .map(|_| preimage.as_slice())
+            .collect();
         let err = verify_batch(&shape, b"root", &many, 0).unwrap_err();
         assert!(err.to_string().contains("leaves"), "{err}");
         // A preimage that is not a whole statement is refused.
@@ -435,9 +572,15 @@ mod tests {
             for &mixed in mixes {
                 for salt in [1, 3, 7] {
                     let (_, _, run) = tzel_host::build_exact_transfer_salted(n, mixed, salt);
-                    print(format!("transfer n={n} mixed={mixed} salt={salt}"), stub_of_run(&run));
+                    print(
+                        format!("transfer n={n} mixed={mixed} salt={salt}"),
+                        stub_of_run(&run),
+                    );
                     let (_, _, run) = tzel_host::build_exact_unshield_salted(n, mixed, salt);
-                    print(format!("unshield n={n} mixed={mixed} salt={salt}"), stub_of_run(&run));
+                    print(
+                        format!("unshield n={n} mixed={mixed} salt={salt}"),
+                        stub_of_run(&run),
+                    );
                 }
             }
         }
