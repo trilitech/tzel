@@ -158,3 +158,26 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.GxmssBlake.tcr_advantage_le
 #print axioms Tzel.Spec.GxmssBlake.enc_advantage_le
 #print axioms Tzel.Spec.GxmssBlake.tzel_lms_strong_unforgeability_blake
+-- Track C additions
+-- Note encryption, many notes to many recipients: <= sum of one-note bounds (ROADMAP E1)
+#print axioms Tzel.Spec.NoteEncMulti.multi_le_sum_oneTime
+#print axioms Tzel.Spec.NoteEncMulti.noteEnc_multi_ind_cpa_le
+#print axioms Tzel.Spec.NoteEncMulti.noteEnc_multi_ind_cpa_le_mul
+-- Key hierarchy: inclusions, PRF => PRG levels, separations (ROADMAP E3)
+#print axioms Tzel.Spec.Keys.capabilities_derive
+#print axioms Tzel.Spec.Keys.detectRoot_derives_dkD
+#print axioms Tzel.Spec.Keys.prg2_eq_prf
+#print axioms Tzel.Spec.Keys.prg3_eq_prf
+#print axioms Tzel.Spec.Keys.view_spend_pseudorandom
+#print axioms Tzel.Spec.Keys.full_view_ask_guess_le
+#print axioms Tzel.Spec.Keys.view_nk_guess_le
+#print axioms Tzel.Spec.Keys.detect_view_independent
+-- Detection server's view is simulatable from the tags (ROADMAP E4)
+#print axioms Tzel.Spec.Detection.serverOn_ideal_eq
+#print axioms Tzel.Spec.Detection.detection_server_simulatable
+-- Sender-recovery ciphertexts confidential without outgoing_seed (ROADMAP E2)
+#print axioms Tzel.Spec.Outgoing.ideal_mapM_fresh
+#print axioms Tzel.Spec.Outgoing.outgoing_ind_cpa_le
+-- Note encryption under chosen-ciphertext attack: KEM/DEM composition (ROADMAP E1)
+#print axioms Tzel.Spec.NoteEncCCA.cca_le
+#print axioms Tzel.Spec.NoteEncCCA.noteEnc_cca_le

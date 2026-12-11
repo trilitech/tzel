@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 110
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 127
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -178,8 +178,22 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   domain-separated keys (`kdf ss = (H_nonce ss, H_aead ss)`), the term
   equals a plain PRF advantage, and the whole bound uses standard
   assumptions only (`nonceAdvantage_split`, `noteEnc_split_ind_cpa_le`).
-  Not covered: IND-CCA, many notes (a hybrid), `ct_d`/`tag`, `outgoing_ct`,
-  and the hiding of `cm`.
+  Many notes to a fixed list of recipients: ≤ the sum of the one-note
+  bounds (`Spec/NoteEncMulti.lean`). IND-CCA, with rejecting decryption:
+  ≤ 2 KEM IND-CCA + one-time DEM IND-CCA, for a perfectly correct KEM
+  (`Spec/NoteEncCCA.lean`, `noteEnc_cca_le`). Not covered: the DEM CCA term
+  from AEAD security, FrodoKEM's correctness error, and the hiding of `cm`.
+* **Outgoing ciphertexts** (`Spec/OutgoingRecovery.lean`, ROADMAP E2).
+  Without `outgoing_seed`, ≤ q outputs with distinct `cm`: ≤ 2 PRF
+  advantages of `H_ovk` + q one-time AEAD terms (`outgoing_ind_cpa_le`).
+* **Key hierarchy** (`Spec/KeyHierarchy.lean`, ROADMAP E3). Inclusions
+  detection ⊂ incoming ⊂ full ⊂ spend as maps (`capabilities_derive`). With
+  `H` a PRF, full view is independent of the spend seed, guessing `ask_base`
+  or `nk` from it is ≤ two PRG advantages + 1/|F|, and detection keys are
+  independent of the incoming keys (`detect_view_independent`).
+* **Detection server** (`Spec/Detection.lean`, ROADMAP E4). Its view (detect
+  key, `ek_v`, detection data, note ciphertext) is indistinguishable from one
+  with a dummy plaintext (`detection_server_simulatable`).
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
   compares every result. The inputs cover:
