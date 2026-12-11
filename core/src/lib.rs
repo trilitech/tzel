@@ -1329,7 +1329,7 @@ impl MerkleTree {
     pub fn append(&mut self, leaf: F) -> usize {
         let i = self.leaves.len();
         assert!(
-            i < (1u64 << DEPTH) as usize,
+            (i as u64) < (1u64 << DEPTH),
             "Merkle tree full: 2^{} leaves",
             DEPTH
         );

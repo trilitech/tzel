@@ -388,7 +388,7 @@ mod tests {
     fn test_verify_stark_bundle_rejects_invalid_proof_bytes_without_metadata() {
         let err = verify_stark_bundle(&sample_stark_proof(vec![f(1), f(5), f(22), f(99), f(100)]))
             .unwrap_err();
-        assert!(err.contains("zstd decompress"));
+        assert!(err.contains("not a standard zstd frame"), "{err}");
     }
 
     #[test]
@@ -434,7 +434,7 @@ mod tests {
                 CircuitKind::Transfer,
             )
             .unwrap_err();
-        assert!(err.contains("zstd decompress"));
+        assert!(err.contains("not a standard zstd frame"), "{err}");
     }
 
     #[test]
@@ -620,6 +620,37 @@ mod tests {
             .validate(&tampered, CircuitKind::Transfer)
             .unwrap_err();
         assert!(err.contains("circuit verification FAILED"), "{err}");
+    }
+
+    /// Only one standard zstd frame is accepted: no legacy (pre-1.0) frame,
+    /// which ignores the window limit, no skippable frame, nothing after.
+    #[test]
+    fn test_proof_bundle_accepts_exactly_one_standard_frame() {
+        let raw = [bundle::LEANVM_PROOF_MAGIC.as_slice(), b"not a proof"].concat();
+        let frame = zstd::encode_all(&raw[..], 3).unwrap();
+        let err = |proof_bytes: Vec<u8>| {
+            ProofBundle::from_proof_parts(proof_bytes, vec![])
+                .verify()
+                .unwrap_err()
+                .to_string()
+        };
+        // A standard frame gets past the framing.
+        let e = err(frame.clone());
+        assert!(!e.contains("zstd") && !e.contains("frame"), "{e}");
+        // A v0.7 frame's magic.
+        let mut legacy = frame.clone();
+        legacy[0] = 0x27;
+        assert!(err(legacy).contains("not a standard zstd frame"));
+        // A skippable frame in front.
+        let skippable = [[0x50, 0x2a, 0x4d, 0x18].as_slice(), &[0; 4], &frame].concat();
+        assert!(err(skippable).contains("not a standard zstd frame"));
+        // A second frame, or a stray byte, after the first.
+        let two = [frame.as_slice(), &frame].concat();
+        assert!(err(two).contains("exactly one zstd frame"));
+        let trailing = [frame.as_slice(), &[0]].concat();
+        assert!(err(trailing).contains("exactly one zstd frame"));
+        // A truncated frame.
+        assert!(err(frame[..frame.len() - 1].to_vec()).contains("exactly one zstd frame"));
     }
 
     #[test]

@@ -14,7 +14,8 @@ leanvm = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a
 serde = { version = "1", features = ["derive"] }
 tzel-core = { path = "../core" }
 tzel-statement = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-zstd = "0.13"
+# No `legacy`: pre-1.0 frames ignore the window limit.
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 # Witness builders for tests only: the guest code must not reach verifier builds (wasm32).

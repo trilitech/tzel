@@ -16,6 +16,9 @@ pub const LEANVM_PROOF_MAGIC: &[u8; 4] = b"LVM1";
 /// Maximum allowed decompressed STARK proof size (2 MiB; valid `leanVM` proofs are ~260 KiB).
 pub const MAX_DECOMPRESSED_PROOF_BYTES: usize = 2 * 1024 * 1024;
 
+/// Magic number of a standard (zstd 1.x) frame.
+const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
 /// `log2(MAX_DECOMPRESSED_PROOF_BYTES)`: the largest zstd window accepted.
 const MAX_DECOMPRESSED_WINDOW_LOG: u32 = 21;
 const _: () = assert!(1usize << MAX_DECOMPRESSED_WINDOW_LOG == MAX_DECOMPRESSED_PROOF_BYTES);
@@ -80,6 +83,16 @@ impl ProofBundle {
 /// the `LVM1` header removed.
 pub(crate) fn decompress_leanvm_proof(proof_bytes: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read;
+    // Exactly one standard frame. Legacy (pre-1.0) frames ignore the window
+    // limit below and decode differently on 32 and 64 bits, and skippable or
+    // trailing frames would let one proof take many encodings.
+    if !proof_bytes.starts_with(&ZSTD_FRAME_MAGIC) {
+        return Err(anyhow!("proof is not a standard zstd frame"));
+    }
+    match zstd::zstd_safe::find_frame_compressed_size(proof_bytes) {
+        Ok(n) if n == proof_bytes.len() => {}
+        _ => return Err(anyhow!("proof must be exactly one zstd frame")),
+    }
     let mut decoder = zstd::stream::read::Decoder::new(proof_bytes)
         .map_err(|e| anyhow!("zstd decoder init: {e}"))?;
     // The history window never needs to exceed the largest accepted
