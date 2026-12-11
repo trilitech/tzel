@@ -17,6 +17,7 @@ import Tzel.Spec.Theft
 import Tzel.Spec.LmsGxmssPrf
 import Tzel.Spec.NoteEnc
 import Tzel.Spec.NoteEncMulti
+import Tzel.Spec.NoteEncCCA
 import Tzel.Spec.KeyHierarchy
 import Tzel.Spec.Detection
 import Tzel.Spec.OutgoingRecovery

@@ -138,3 +138,6 @@ open Tzel Tzel.Spec Tzel.Impl
 -- Sender-recovery ciphertexts confidential without outgoing_seed (ROADMAP E2)
 #print axioms Tzel.Spec.Outgoing.ideal_mapM_fresh
 #print axioms Tzel.Spec.Outgoing.outgoing_ind_cpa_le
+-- Note encryption under chosen-ciphertext attack: KEM/DEM composition (ROADMAP E1)
+#print axioms Tzel.Spec.NoteEncCCA.cca_le
+#print axioms Tzel.Spec.NoteEncCCA.noteEnc_cca_le
