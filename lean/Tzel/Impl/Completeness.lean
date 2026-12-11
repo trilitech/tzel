@@ -13,7 +13,7 @@ accepted by the guest's `verify`, so an honest user cannot get stuck.
 | `InputNoteWitness.verify_complete`  | `WF`; asset in `{tez, primary}`            |
 | `shield_complete`                   | `WF`                                       |
 | `transfer_complete`                 | `WF`s; header `n_inputs = N`               |
-| `unshield_complete`                 | `WF`s; header `n_inputs = N`; `v_pub ≠ 0`  |
+| `unshield_complete`                 | `WF`s; header `n_inputs = N`               |
 
 `WF` (array lengths) and `n_inputs = N` are facts about the encoding, not
 about the statement: the Rust types fix the lengths, and `n_inputs` is a
@@ -21,12 +21,11 @@ witness-only copy of the input count that an honest prover sets correctly.
 The asset-pair hypothesis of the per-input lemma is the transaction-level
 `InPair` conjunct, so it is not an extra hypothesis of the circuit theorems.
 
-**Completeness gap (unshield).** The guest rejects `v_pub = 0` with
-`PublicAmountZero`, but `UnshieldPhi` (and spec.md §"Unshield" circuit
-constraints) do not require `v_pub > 0`.  `unshield_rejects_zero_vpub` shows
-the rejection.  The kernel and the wallet also refuse `v_pub = 0`, so no
-honest flow reaches it; the fix is to add `0 < v_pub` to the spec (constraint
-list and `UnshieldPhi`), or to drop the guest check.
+**Unshield `v_pub > 0`.** The guest rejects `v_pub = 0` with
+`PublicAmountZero` (`unshield_rejects_zero_vpub`).  This used to be the one
+completeness gap: spec.md and `UnshieldPhi` allowed `v_pub = 0`.  spec.md
+§"Unshield" now lists `v_pub > 0` as circuit constraint 9 and `UnshieldPhi`
+has it (`vpub_pos`), so `unshield_complete` needs no extra hypothesis for it.
 
 The value-range checks of the guest (`u128` accumulators) never overflow for
 `N ≤ 5` `u64` values, the input-loop duplicate check is discharged by
@@ -324,12 +323,10 @@ theorem commitmentOrZero_complete (c : UnshieldChangeSlot) (primary : Felt)
     show (if c.hasChange ≠ 0 then _ else _) = _
     rw [ite_eq_left hc]
 
-/-- The guest's `PublicAmountZero` check is **not** implied by the spec:
-`UnshieldPhi` allows `v_pub = 0` (spec.md §"Unshield" lists no `v_pub > 0`
-circuit constraint), but the guest rejects every such witness that gets past
-the input-count and fee-note checks.  This is the one completeness gap; the
-kernel (`core/src/lib.rs`) and the wallet reject `v_pub = 0` as well, so no
-honest user reaches it, but it is a guest/spec divergence. -/
+/-- The guest's `PublicAmountZero` check: every witness with `v_pub = 0` that
+gets past the input-count and fee-note checks is rejected.  This matches
+spec.md §"Unshield" constraint 9 (`v_pub > 0`, `UnshieldPhi.vpub_pos`); the
+kernel (`core/src/lib.rs`) and the wallet reject `v_pub = 0` as well. -/
 theorem unshield_rejects_zero_vpub (h : UnshieldHeader) (inputs : List InputNoteWitness)
     (hn : h.nInputs = inputs.length.toUInt64) (hcount : 1 ≤ inputs.length ∧ inputs.length ≤ max_inputs)
     (hfa : h.feeNote.asset = Felt.zero) (hfv : h.feeNote.v ≠ 0) (hvp : h.vPub = 0) :
@@ -348,12 +345,11 @@ returns the change and fee commitments that `main.rs` publishes.
 Extra hypotheses beyond `UnshieldPhi`:
 * `hiwf` — array lengths (Rust type-level facts, as in soundness);
 * `hn` — the header's witness-only `n_inputs` field equals the number of
-  inputs (as for transfer);
-* `hvp` — `v_pub ≠ 0`.  This one is a genuine gap: the spec predicate (and
-  spec.md's circuit constraints) allow `v_pub = 0`, the guest rejects it with
-  `PublicAmountZero` (`unshield_rejects_zero_vpub`). -/
+  inputs (as for transfer).
+
+`v_pub ≠ 0` comes from `UnshieldPhi.vpub_pos` (spec constraint 9). -/
 theorem unshield_complete (h : UnshieldHeader) (inputs : List InputNoteWitness)
-    (hiwf : ∀ i ∈ inputs, i.WF) (hn : h.nInputs = inputs.length.toUInt64) (hvp : h.vPub ≠ 0)
+    (hiwf : ∀ i ∈ inputs, i.WF) (hn : h.nInputs = inputs.length.toUInt64)
     (hphi : UnshieldPhi notePrims lmsPrims (h.pub inputs) (h.wit inputs)) :
     h.verify inputs = .ok (h.change1.cmOut, h.change2.cmOut, h.feeNote.cm) := by
   have hcount := hphi.count
@@ -362,6 +358,9 @@ theorem unshield_complete (h : UnshieldHeader) (inputs : List InputNoteWitness)
       inputs.length.toUInt64 ≠ h.nInputs) := by
     simp only [MAX_INPUTS, hn, ne_eq, not_true_eq_false, or_false, not_or]; omega
   have hfa : h.feeNote.asset = Felt.zero := hphi.fee_note.2.2
+  have hvp : h.vPub ≠ 0 := by
+    intro h0; have := hphi.vpub_pos
+    simp [UnshieldHeader.pub, h0] at this
   have hfcm : h.feeNote.cm = h.feeNote.note.cm notePrims := hphi.fee_note.1
   have hfv : h.feeNote.v ≠ 0 := by
     intro h0; have := hphi.fee_pos

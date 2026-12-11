@@ -43,11 +43,11 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   `InputNoteWitness.verify_complete`, `shield_complete`, `transfer_complete`
   and `unshield_complete`. A witness satisfying the spec predicate is
   accepted, given only the array lengths (`WF`) and, for transfer and
-  unshield, the header's witness-only `n_inputs` equal to `N`. One gap:
-  the guest rejects unshield `v_pub = 0` (`PublicAmountZero`,
-  `unshield_rejects_zero_vpub`), which `UnshieldPhi` and spec.md allow, so
-  `unshield_complete` also assumes `v_pub ≠ 0`. The kernel and wallet refuse
-  `v_pub = 0` too; the spec should add the constraint.
+  unshield, the header's witness-only `n_inputs` equal to `N`. The port
+  found one gap: the guest rejects unshield `v_pub = 0` (`PublicAmountZero`,
+  `unshield_rejects_zero_vpub`), which `UnshieldPhi` and spec.md allowed.
+  spec.md §"Unshield" now lists `v_pub > 0` as constraint 9, `UnshieldPhi`
+  has it (`vpub_pos`), and `unshield_complete` no longer assumes it.
 * **Binding for the concrete guest** (`Impl/Soundness.lean`): no double
   spend (inside a transaction, and nullifier determinism across
   transactions), LMS no forward forgery, RFC validity, sighash binding,
@@ -94,9 +94,11 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   (`appendAll_root`, `kernel_root_eq_fullRoot`), so `TreeBinding` holds for
   the root the kernel stores (`treeBinding_kernelRoot`).
 * **Posted note data is the owner's** (`transfer_notes_intended`,
-  `shield_notes_intended`, ROADMAP C3/D3): with the kernel's
-  `memo_ct_hash` check, the accepted ciphertexts are the ones the owner
-  encrypted, unless there is a forgery or a `memo_ct_hash` collision.
+  `shield_notes_intended`, `unshield_notes_intended`, ROADMAP C3/D3): with
+  the kernel's `memo_ct_hash` check, the accepted ciphertexts are the ones the
+  owner encrypted, unless there is a forgery or a `memo_ct_hash` collision.
+  For unshield the posted notes are the kernel's `expected_notes`
+  (`unshieldExpectedNotes`: non-zero change slots, then the fee note).
 * **Theft bound** (`Spec/Theft.lean`, ROADMAP C2). In a game where the
   adversary gets the owner's LMS public key and a signing oracle that signs
   any message it requests (one per one-time index), Pr[it outputs an
@@ -166,7 +168,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   outputs, values below 2^64).
 * **The guest checks more than the spec requires.** It rejects duplicate
   nullifiers in-circuit, which the spec leaves to the kernel. It also
-  requires `v_pub > 0` for unshield.
+  required `v_pub > 0` for unshield, which spec.md now lists too.
 * **Sighash separation needs one more assumption than CR.** The fold is not
   length-prefixed, so separating statements of different lengths (different
   `N`, or transfer vs unshield) needs `TagFree`: no `H_sigh` output equals

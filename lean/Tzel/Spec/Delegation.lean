@@ -236,6 +236,36 @@ theorem unshield_payout_intended (hc : NoteCR P) (hS : Inj2 P.sigh) (hT : TagFre
     · exact Or.inr (Or.inr (Or.inl hR))
   · exact Or.inr (Or.inl h)
 
+/-- The notes an unshield posts, as the kernel expects them
+(`tezosx-tzel-runtime` `apply.rs` `expected_notes`): `(cm, memo_ct_hash)` of
+each change slot whose commitment is non-zero, then the producer-fee note. -/
+def unshieldExpectedNotes (pub : UnshieldPublic F) : List (F × F) :=
+  (if pub.cmC1 = P.zero then [] else [(pub.cmC1, pub.memoC1)]) ++
+  (if pub.cmC2 = P.zero then [] else [(pub.cmC2, pub.memoC2)]) ++ [(pub.cmFee, pub.memoFee)]
+
+/-- **C3 for unshield.** The kernel's `decode_notes` accepts posted note data
+`posted` only if, note by note, its commitment and its `memo_ct_hash` match
+`unshieldExpectedNotes pub` (`hK`, which implies the memo-hash half used
+here). If the owner encrypted `encOf u` for each intended unshield `u`, the
+accepted data is the owner's, or there is a forgery under the owner's key, or a
+`memo_ct_hash` collision. -/
+theorem unshield_notes_intended (hc : NoteCR P) (hS : Inj2 P.sigh) (hT : TagFree P)
+    {Signed : F → Prop} {Intended : Statement F → Prop} (hso : SignsOnly P Signed Intended)
+    {pub : UnshieldPublic F} {w : UnshieldWitness F} (hphi : UnshieldPhi P L pub w)
+    {i : SpendInput F} (hi : i ∈ w.inputs) (n : Note F) (sibs : List F)
+    (hown : merkleVerify P.merkle (n.cm P) pub.root sibs i.pos.toNat)
+    (H : B → F) (cmOf : B → F) (encOf : UnshieldPublic F → List B)
+    (hIntent : ∀ u, Intended (.unshield u) → (encOf u).map H = (unshieldExpectedNotes P u).map Prod.snd)
+    (posted : List B) (hK : posted.map (fun b => (cmOf b, H b)) = unshieldExpectedNotes P pub) :
+    posted = encOf pub ∨ Forgery L n.pubSeed n.authRoot Signed ∨ ¬ Function.Injective H := by
+  have hK' : posted.map H = (unshieldExpectedNotes P pub).map Prod.snd := by
+    rw [← hK, List.map_map]; rfl
+  rcases unshield_no_redirect P L hc hS hT hso hphi hi n sibs hown with h | h
+  · by_cases hH : Function.Injective H
+    · exact Or.inl ((List.map_injective_iff.mpr hH) (hK'.trans (hIntent pub h).symm))
+    · exact Or.inr (Or.inr hH)
+  · exact Or.inr (Or.inl h)
+
 end Notes
 
 end Tzel.Spec

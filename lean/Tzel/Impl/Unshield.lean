@@ -298,6 +298,11 @@ theorem unshield_sound (h : UnshieldHeader) (inputs : List InputNoteWitness)
       change2 := hval2
       fee_note := ⟨hfcm, rfl, by simpa [UnshieldHeader.wit, OutputNoteWitness.note] using hfa⟩
       fee_pos := ?_
+      vpub_pos := by
+        show 0 < h.vPub.toNat
+        rcases Nat.eq_zero_or_pos h.vPub.toNat with h0 | h0
+        · exact absurd (UInt64.toNat_inj.mp (by simpa using h0)) hvp
+        · exact h0
       in_pair_in := ?_
       in_pair_out := ?_
       in_pair_pub := by simpa [UnshieldHeader.pub, UnshieldHeader.wit] using hpub

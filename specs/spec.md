@@ -372,6 +372,7 @@ Consumes N private notes, queues an L1 withdrawal of `v_pub` units of `asset_pub
 8. **Per-asset balance (2-accumulator).** Let `tez_in / primary_in` be the input-side per-asset sums and `tez_out / primary_out` be the output-side per-asset sums over the change slots. The circuit asserts:
    - `tez_in = tez_out + [asset_pub == ASSET_TEZ] * v_pub + v_fee + fee`
    - `primary_in = primary_out + [asset_pub == A] * v_pub`
+9. `v_pub > 0` (an unshield always withdraws something; the kernel and the wallet refuse `v_pub = 0` too).
 
 **Contract / ledger checks:** proof valid, `fee >= required_tx_fee`, every public nullifier is unique within the transaction, no public nullifier has already been spent, `asset_pub` is in the registered-asset list. Verify recipient binding per [L1 Withdrawal Recipient Encoding](#l1-withdrawal-recipient-encoding), queue or emit the L1 withdrawal via `ticketer_for_asset(asset_pub)` for `v_pub`, append `cm_change` / `cm_change_2` to T (if their slots are used), append `cm_fee` to T. No signature verification needed — the STARK proof proves spend authorization.
 

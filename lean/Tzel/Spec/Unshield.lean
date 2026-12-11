@@ -3,7 +3,7 @@ import Tzel.Spec.Transfer
 /-!
 # Spec.Unshield — unshield safety predicate (multiasset)
 
-Source: spec.md §"Unshield" (public outputs, circuit constraints 1–8),
+Source: spec.md §"Unshield" (public outputs, circuit constraints 1–9),
 §"Change output handling (unshield)", §"Sighash"; whitepaper §"Unshield".
 
 Unshield consumes `N` notes, releases `v_pub` of `asset_pub` to an L1
@@ -97,6 +97,8 @@ structure UnshieldPhi [DecidableEq F] (P : NoteHashes F) (L : LmsHashes F)
   fee_note : pub.cmFee = w.feeNote.cm P ∧ pub.memoFee = w.feeMemo ∧ w.feeNote.asset = P.tez
   /-- constraint 7 -/
   fee_pos : 0 < w.feeNote.v.toNat
+  /-- constraint 9: the withdrawn amount is non-zero (guest `PublicAmountZero`) -/
+  vpub_pos : 0 < pub.vPub.toNat
   /-- constraints 1–3: every asset (inputs, change, exit) in `{ASSET_TEZ, A}` -/
   in_pair_in : InPair P.tez w.primary (inValues w.inputs)
   in_pair_out : InPair P.tez w.primary w.outValues

@@ -117,3 +117,7 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.NoteEnc.nonceAdvantage_split
 #print axioms Tzel.Spec.NoteEnc.tzDem_split_ind_cpa_le
 #print axioms Tzel.Spec.NoteEnc.noteEnc_split_ind_cpa_le
+
+-- Track A additions
+-- C3 for unshield: the posted notes are the owner's
+#print axioms Tzel.Spec.unshield_notes_intended
