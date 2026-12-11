@@ -1,5 +1,7 @@
 import Tzel.Impl.LmsBytes
 import Tzel.Impl.Redirect
+import Tzel.Spec.CRFinder
+import Tzel.Impl.Blake2sSpec
 
 /-!
 # Impl.LmsGuest — the guest's LMS is the GXMSS instance over BLAKE2s
@@ -18,6 +20,27 @@ namespace Tzel.Impl.LmsBlake
 open Tzel Tzel.Blake2s Tzel.Spec Tzel.Spec.Gxmss Tzel.Spec.GxmssBlake Tzel.Impl Tzel.Impl.LmsBytes
 
 attribute [local irreducible] hashBytes chainF lmsHash86 lmsHash54 pblcHash lmsInterior
+
+/-- On inputs shorter than `2^64 - 64` bytes, a `hashBytes` collision is a
+collision of RFC 7693 BLAKE2s-256 (unkeyed, no salt or personalization), and
+conversely (`hashBytes_spec`, ROADMAP B6). -/
+theorem hashBytes_eq_iff_rfc (x y : List UInt8) (hx : x.length + 64 < 2 ^ 64)
+    (hy : y.length + 64 < 2 ^ 64) :
+    hashBytes x = hashBytes y ↔
+      Spec.Blake2s.blake2s [] [] [] 32 x = Spec.Blake2s.blake2s [] [] [] 32 y := by
+  rw [← hashBytes_spec x hx, ← hashBytes_spec y hy]
+  exact ⟨congrArg _, fun h => toBytes_injective h⟩
+
+/-- Every BLAKE2s input of `guestB` is short. -/
+theorem allBytes_length_le (I : Felt) (t : BTw) (x : BIn Felt) : (allBytes I t x).length ≤ 8557 := by
+  unfold allBytes
+  cases h : siteBytes I t x with
+  | some bs => have := siteBytes_length_le I t x bs h; simp only [Option.getD_some]; omega
+  | none =>
+    simp only [Option.getD_none]
+    rcases x with ((y | ⟨l, r'⟩ | v) | k) <;>
+      simp only [junkBytes, List.length_append, List.length_replicate, List.length_cons,
+        toBytes_length, flatMap_toBytes_length, List.length_ofFn, gV] <;> omega
 
 theorem guestB_chain (sg : ProbComp Felt) (I : Felt) (q i j : Nat) (y : Felt) (hq : q < 2 ^ 32)
     (hi : i < 2 ^ 16) (hj : j < 2 ^ 8) :
@@ -134,5 +157,49 @@ theorem guest_redirect_bound_blake (sg : ProbComp Felt)
   exact tzel_lms_strong_unforgeability_blake B lmsPrims.coef lmsPrims.idCanonical
     lmsPrims_coef_length lmsPrims_coef_range lmsPrims_coef_injective K qs adv
     (redirectReduction_queryBound notePrims hq)
+
+open GXMSS GXMSS.Unforgeability GXMSS.Interval.Unforgeability GXMSS.IntervalMerkle
+  GXMSS.Reductions GXMSS.Interval.Reductions GXMSS.Interval.Reductions.Chain SyncSignatureAlg
+  Tzel.Spec.TweakTransfer Tzel.Spec.Redirect Tzel.Impl.Redirect Tzel.Spec.CRFinder TweakableHash
+  OracleComp ENNReal in
+/-- **The guest bound with the collision terms on BLAKE2s.** As
+`guest_redirect_bound_blake`, with each of the four collision terms (three
+SM-TCR, one encoding CR) replaced by the probability that an explicit
+collision finder outputs two different byte strings with the same plain
+BLAKE2s-256 digest (`hashBytes`).  The UD and PRE terms stay advantages
+against `guestB`, which is BLAKE2s of the injective encoding `allBytes`. -/
+theorem guest_redirect_bound_bytes (sg : ProbComp Felt)
+    (K qs : ℕ) (A : GuestRedirectAdversary) (hq : RedirectQueryBound qs A.toSpec) :
+    let B := guestB sg
+    let P := instB B lmsPrims.coef lmsPrims.idCanonical
+    let E := enc (lmsOf B lmsPrims.coef lmsPrims.idCanonical) sg
+    let adv := redirectReduction notePrims A.toSpec
+    𝒟[guestRedirectExperiment (GXMSS.scheme P E K) A] {true} ≤
+      powerOfTwoReductionBound gH gW gV
+        (crFinderAdvantage hashBytes (tcrFinder B allBytes _ (tcrReduction B P.thf _
+          (merkleTargetCollisionAdversary P E K (Interval.full gH) adv))))
+        (crFinderAdvantage hashBytes (crFinderOf B allBytes
+          (encReduction B lmsPrims.coef lmsPrims.idCanonical qs K
+            (encodingTargetCollisionReduction P E qs K (Interval.full gH) adv))))
+        (crFinderAdvantage hashBytes (tcrFinder B allBytes _ (tcrReduction B P.thf _
+          (sameMessageRandomizerChainTargetCollisionReduction P E K (Interval.full gH) adv))))
+        (crFinderAdvantage hashBytes (tcrFinder B allBytes _ (tcrReduction B P.thf _
+          (chainCutTargetCollisionReduction P E K (Interval.full gH) adv))))
+        (SM_DT_UD_Advantage (udReduction P.thf B outerTw P.digestInput P.digestInput.injective
+          _ embB_injective _ _ _
+          (chainUndetectabilityReduction P E K (Interval.full gH) (by decide) (by decide) adv)))
+        (SM_DT_PRE_Advantage (preReduction P.thf B outerTw P.digestInput P.digestInput.injective
+          _ embB_injective _
+          (chainPreimageReduction P E K (Interval.full gH) (by decide) (by decide) adv))) +
+      𝒟[breakExperiment notePrims lmsPrims (GXMSS.scheme P E K) A.toSpec] {true} := by
+  intro B P E adv
+  refine (guest_redirect_bound_blake sg K qs A hq).trans ?_
+  have hth : ∀ pk t m, B.eval pk t m = hashBytes (allBytes pk t m) := fun _ _ _ => rfl
+  unfold powerOfTwoReductionBound
+  gcongr
+  · exact tcr_le_finder B hashBytes allBytes hth allBytes_injective _ _
+  · exact cr_le_finder B hashBytes allBytes hth allBytes_injective _
+  · exact tcr_le_finder B hashBytes allBytes hth allBytes_injective _ _
+  · exact tcr_le_finder B hashBytes allBytes hth allBytes_injective _ _
 
 end Tzel.Impl.LmsBlake

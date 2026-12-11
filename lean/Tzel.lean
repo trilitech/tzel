@@ -49,3 +49,4 @@ import Tzel.Spec.LmsGxmssBlake
 import Tzel.Impl.LmsBlake
 import Tzel.Impl.LmsBytes
 import Tzel.Impl.LmsGuest
+import Tzel.Spec.CRFinder

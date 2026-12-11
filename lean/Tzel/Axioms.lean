@@ -165,6 +165,12 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Impl.LmsBytes.guestB_eval_bytes
 #print axioms Tzel.Impl.LmsBytes.siteBytes_injective
 #print axioms Tzel.Impl.LmsBytes.guestB_collision_bytes
+-- Collision terms on BLAKE2s: SM-TCR/CR of guestB <= collision finding for hashBytes (RFC BLAKE2s-256)
+#print axioms Tzel.Impl.LmsBytes.allBytes_injective
+#print axioms Tzel.Spec.CRFinder.tcr_le_finder
+#print axioms Tzel.Spec.CRFinder.cr_le_finder
+#print axioms Tzel.Impl.LmsBlake.hashBytes_eq_iff_rfc
+#print axioms Tzel.Impl.LmsBlake.guest_redirect_bound_bytes
 -- Track C additions
 -- Note encryption, many notes to many recipients: <= sum of one-note bounds (ROADMAP E1)
 #print axioms Tzel.Spec.NoteEncMulti.multi_le_sum_oneTime
