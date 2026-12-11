@@ -84,8 +84,16 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   advantage against `B` of an explicit reduction: SM-TCR with twice the
   target counts (`tcr_advantage_le`, loss 1; a leaf is two hashes), collision
   resistance under `D_MESG` (`enc_advantage_le`, loss 1, `coef` injective),
-  SM-UD and SM-PRE unchanged (`Spec/TweakTransfer.lean`). Byte-level
-  injectivity of the `(prefix, payload)` encoding is assumed, not proved.
+  SM-UD and SM-PRE unchanged (`Spec/TweakTransfer.lean`).
+  For the guest (`Impl/LmsBlake.lean`, `Impl/LmsBytes.lean`):
+  `lmsPrims_coef_injective` proves the `coef` hypothesis for the RFC base-4
+  unpacking; `guestB` is the guest's hash calls as one such `B`, and
+  `inst_guest` shows `lmsPrims` gives the same GXMSS instance as
+  `lmsOf guestB`. `siteBytes_injective`: at the (prefix, payload) pairs TzEL
+  hashes, the BLAKE2s inputs (`I ‖ u32 ‖ u16 ‖ [u8] ‖ felts`) are distinct
+  for distinct pairs under one `I`, and `guestB_eval_bytes` shows `guestB` is
+  BLAKE2s of them; so a `guestB` collision there is a BLAKE2s collision
+  (`guestB_collision_bytes`).
 * **Kernel ledger model** (`Spec/Ledger.lean`, ROADMAP A3–A5, D2). A
   state machine for the ledger as the TezosX kernel runs it
   (`tezosx-tzel-runtime/src/apply.rs` and `tzel_core::apply_*`): append-only
@@ -126,7 +134,9 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   `redirect_bound_hash`; `break_hash` turns a break into a `NoteCR`,
   sighash, `TagFree` or `ofU64` failure). `unintended_bound`: when the owner
   signs only intended statements, Pr[accepted ∧ unintended] has the same
-  bound. `guest_redirect_bound`, `guest_unintended_bound` for the guest.
+  bound. `guest_redirect_bound`, `guest_unintended_bound` for the guest;
+  `guest_redirect_bound_blake` states the guest bound with every GXMSS term
+  an advantage against the guest's hash `guestB`, + Pr[hash break].
 * **Reusing a one-time key is catastrophic** (`Spec/LmotsReuse.lean`,
   ROADMAP B5). From two TzEL-accepted signatures under one `(I, q)`, the
   explicit forger `lmotsForge` hashes, on each chain, the signature with the
