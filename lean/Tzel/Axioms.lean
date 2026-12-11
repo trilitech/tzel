@@ -217,3 +217,6 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.MultiCCA.ccaExp_redAdv
 #print axioms Tzel.Spec.MultiCCA.multi_cca_le
 #print axioms Tzel.Spec.MultiCCA.noteEnc_multi_cca_le
+-- Unlinkability with rcm = H_rcm(rseed): two PRG terms per output (ROADMAP E5)
+#print axioms Tzel.Spec.Unlinkability.hide_seed_le
+#print axioms Tzel.Spec.Unlinkability.unlinkability_seed_le
