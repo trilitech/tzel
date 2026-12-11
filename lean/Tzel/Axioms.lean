@@ -288,3 +288,11 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.CCARO.fixD_demRedRO
 #print axioms Tzel.Spec.CCARO.roCca_le
 #print axioms Tzel.Spec.CCARO.noteEnc_cca_ro_le
+-- Adaptive many-note IND-CCA with H_mnon a random oracle (ROADMAP E1)
+#print axioms Tzel.Spec.MultiCCARO.runUntil_fwd
+#print axioms Tzel.Spec.MultiCCARO.stateful_fwd
+#print axioms Tzel.Spec.MultiCCARO.mGameRO_eager
+#print axioms Tzel.Spec.MultiCCARO.ccaExp_fixA_redAdvRO
+#print axioms Tzel.Spec.MultiCCARO.roCcaExp_redAdvRO
+#print axioms Tzel.Spec.MultiCCARO.roMulti_cca_le
+#print axioms Tzel.Spec.MultiCCARO.noteEnc_multi_cca_ro_le

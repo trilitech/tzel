@@ -26,6 +26,7 @@ import Tzel.Spec.NoteEncCCA
 import Tzel.Spec.DemCCA
 import Tzel.Spec.NoteEncCCARO
 import Tzel.Spec.NoteEncMultiCCA
+import Tzel.Spec.NoteEncMultiCCARO
 import Tzel.Spec.KeyHierarchy
 import Tzel.Spec.Detection
 import Tzel.Spec.OutgoingRecovery
