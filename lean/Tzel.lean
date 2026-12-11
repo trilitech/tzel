@@ -27,6 +27,7 @@ import Tzel.Spec.KeyHierarchy
 import Tzel.Spec.Detection
 import Tzel.Spec.OutgoingRecovery
 import Tzel.Spec.Unlinkability
+import Tzel.Spec.TxPrivacy
 import Tzel.Impl.Blake2s
 import Tzel.Impl.Hashes
 import Tzel.Impl.Blake2sSpec

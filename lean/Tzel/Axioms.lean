@@ -255,3 +255,13 @@ open Tzel Tzel.Spec Tzel.Impl
 -- Unlinkability with rcm = H_rcm(rseed): two PRG terms per output (ROADMAP E5)
 #print axioms Tzel.Spec.Unlinkability.hide_seed_le
 #print axioms Tzel.Spec.Unlinkability.unlinkability_seed_le
+-- Whole-transaction privacy: note data, nullifiers, commitments, proof (ROADMAP E5)
+#print axioms Tzel.Spec.TxPrivacy.outExp_outRed
+#print axioms Tzel.Spec.TxPrivacy.multiHybrid_memRed
+#print axioms Tzel.Spec.TxPrivacy.hyb_dummy_eq
+#print axioms Tzel.Spec.TxPrivacy.tx_privacy_le
+#print axioms Tzel.Spec.TxPrivacy.world_worldD_le
+#print axioms Tzel.Spec.TxPrivacy.tx_privacy_coll_le
+#print axioms Tzel.Spec.TxPrivacy.tx_privacy_le_std
+#print axioms Tzel.Spec.TxPrivacy.tx_privacy_std
+#print axioms Tzel.Spec.TxPrivacy.unshield_privacy_le
