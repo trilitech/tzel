@@ -212,3 +212,8 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.NoteEncCCA.tzKem_ind_cca_le
 #print axioms Tzel.Spec.NoteEncCCA.noteEnc_cca_le_std
 #print axioms Tzel.Spec.NoteEncCCA.noteEnc_cca_le_base
+-- Adaptive many-note IND-CCA: q*n hybrid steps, each a one-note IND-CCA advantage (ROADMAP E1)
+#print axioms Tzel.Common.Split.simulateQ_run_eq_runUntil
+#print axioms Tzel.Spec.MultiCCA.ccaExp_redAdv
+#print axioms Tzel.Spec.MultiCCA.multi_cca_le
+#print axioms Tzel.Spec.MultiCCA.noteEnc_multi_cca_le

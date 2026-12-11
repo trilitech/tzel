@@ -20,7 +20,8 @@ KEM-then-KDF and derived-nonce ChaCha20-Poly1305.
 `Spec/DemCCA.lean` bounds the DEM term by one-time IND-CPA plus two INT-CTXT terms.
 
 Limits:
-* one ciphertext to one recipient; the many-note hybrid (`NoteEncMulti`) is IND-CPA only;
+* one ciphertext to one recipient here; `Spec/NoteEncMultiCCA.lean` lifts it to many notes to
+  many recipients, adaptively;
 * the random-oracle treatment of the KDF and nonce derivation (BLAKE2s) is not joint with the
   AEAD; the KEM-then-KDF advantage is the hypothesis.
 -/
