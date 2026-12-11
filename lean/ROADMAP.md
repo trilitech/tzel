@@ -120,7 +120,7 @@ on the spec, not yet for the guest or kernel; **todo** means not started.
 | E3 | Capability separation matches spec.md §"Capability Levels": detection ⊂ incoming view ⊂ full view ⊂ spend. No viewing key gives spend authority or `nk` | todo: key-derivation model, H as PRF / random oracle |
 | E4 | A detection server learns only the tags, and cannot decrypt memos | todo |
 | E5 | On-chain unlinkability: the public outputs (commitments, nullifiers) reveal nothing about values, owners or which notes were spent, assuming leanVM zero knowledge | todo: commitment hiding and nullifier pseudorandomness in the random-oracle model |
-| E6 | Trace shape: every leanVM table height depends only on public data (the constant-flow property `zk_table_heights_are_independent_of_private_witness_values` tests) | todo: trace-shape model of the guest |
+| E6 | Trace shape: every leanVM table height depends only on public data (the constant-flow property `zk_table_heights_are_independent_of_private_witness_values` tests) | partial (transfer, hash counts): `Impl/TraceShape.lean`. `TransferHeader.hashes` counts the felt-hash calls of an accepted `verify`, written from the code; `transfer_hashes_public`: for well-formed accepted inputs it is `254 N + 27`. The only data-dependent loop is the LM-OTS chain (`cfChain_eq_steps`: `3 - a_i` steps on chain `i`, private); the target sum fixes the total at 180 (`lmsVerify_chain_steps`). Todo: unshield, shield, a cost model derived from the code rather than written beside it, rows other than hash calls. The control flow itself is not witness-independent, only the counts |
 
 ### F. Wallet obligations (preconditions, made explicit)
 

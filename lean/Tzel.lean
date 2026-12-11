@@ -32,3 +32,4 @@ import Tzel.Impl.Delegation
 import Tzel.Impl.Completeness
 import Tzel.Impl.Theft
 import Tzel.Impl.Ledger
+import Tzel.Impl.TraceShape
