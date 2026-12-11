@@ -51,3 +51,7 @@ import Tzel.Impl.LmsBlake
 import Tzel.Impl.LmsBytes
 import Tzel.Impl.LmsCalls
 import Tzel.Impl.TraceRejected
+import Tzel.Impl.LmsGuest
+import Tzel.Spec.CRFinder
+import Tzel.Spec.BreakExtract
+import Tzel.Impl.NoteBlake

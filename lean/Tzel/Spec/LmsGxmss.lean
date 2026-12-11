@@ -28,8 +28,10 @@ The instance:
     into one tweakable-hash evaluation;
   * tree tweak `(z, t)`, `1 ≤ z ≤ 15`, `t < 2^(15-z)`, on a pair: the interior
     node `H(I || 2^(15-z)+t || D_INTR || left || right)`, so GXMSS's
-    level/index address is the RFC heap node number (out-of-range tree
-    tweaks, which name no node, go to `junk`);
+    level/index address is the RFC heap node number;
+  * chain, leaf and node tweaks outside the ranges GXMSS uses (`q < 2^15`,
+    `i < 133`, `j < 3`; `t < 2^(15-z)`) go to `junk`, so the LMS hash sites
+    are only evaluated where RFC 8554 defines them;
   * any other combination: a `junk` function, a parameter.  It is never
     evaluated by signing or verifying, but the hash-property games range over
     it, so the concrete instantiation must make it a domain-separated hash.
@@ -87,19 +89,26 @@ instance [DecidableEq F] : DecidableEq (In F)
 
 /-- The common tweakable hash, built from the LMS hash use-sites. -/
 def thfEval (L : LmsHashes F) (junk : F → Tw → In F → F) : F → Tw → In F → F
-  | I, .chain q i j, .digest x => L.chain I q i j x
-  | I, .tree 0 e, .vec ys => L.leaf I (leafNode e) (L.pblc I e (List.ofFn ys))
+  | I, .chain q i j, .digest x =>
+      if q < 2 ^ gH ∧ i < gV ∧ j < 2 ^ gW - 1 then L.chain I q i j x
+      else junk I (.chain q i j) (.digest x)
+  | I, .tree 0 e, .vec ys =>
+      if e < 2 ^ gH then L.leaf I (leafNode e) (L.pblc I e (List.ofFn ys))
+      else junk I (.tree 0 e) (.vec ys)
   | I, .tree (z + 1) t, .pair l r =>
       if z + 1 ≤ gH ∧ t < 2 ^ (gH - (z + 1)) then L.intr I (2 ^ (gH - (z + 1)) + t) l r
       else junk I (.tree (z + 1) t) (.pair l r)
   | I, t, x => junk I t x
 
-theorem thfEval_chain (L : LmsHashes F) (junk : F → Tw → In F → F) (I : F) (q i j : Nat) (x : F) :
-    thfEval L junk I (.chain q i j) (.digest x) = L.chain I q i j x := rfl
+theorem thfEval_chain (L : LmsHashes F) (junk : F → Tw → In F → F) (I : F) (q i j : Nat) (x : F)
+    (hq : q < 2 ^ gH) (hi : i < gV) (hj : j < 2 ^ gW - 1) :
+    thfEval L junk I (.chain q i j) (.digest x) = L.chain I q i j x :=
+  if_pos ⟨hq, hi, hj⟩
 
 theorem thfEval_leaf (L : LmsHashes F) (junk : F → Tw → In F → F) (I : F) (e : Nat)
-    (ys : Fin gV → F) :
-    thfEval L junk I (.tree 0 e) (.vec ys) = L.leaf I (leafNode e) (L.pblc I e (List.ofFn ys)) := rfl
+    (ys : Fin gV → F) (he : e < 2 ^ gH) :
+    thfEval L junk I (.tree 0 e) (.vec ys) = L.leaf I (leafNode e) (L.pblc I e (List.ofFn ys)) :=
+  if_pos he
 
 theorem thfEval_node (L : LmsHashes F) (junk : F → Tw → In F → F) (I : F) (z t : Nat) (l r : F)
     (hz : z + 1 ≤ gH) (ht : t < 2 ^ (gH - (z + 1))) :
@@ -170,7 +179,7 @@ theorem chain_eq_iter (L : LmsHashes F) (junk : F → Tw → In F → F) (sg : P
     intro x hks
     rw [GXMSS.HashInstance.chain_succ _ _ _ _ _ _ _ (by simp only [gW]; omega), iter_succ,
       ← ih x (by omega)]
-    rfl
+    exact thfEval_chain L junk I _ _ _ _ e.2 i.2 (by simp only [gW] at hks ⊢; omega)
 
 /-- `recoverAll`, entry by entry. -/
 theorem recoverAll_getElem [Inhabited F] (Fh : F → Nat → Nat → Nat → F → F) (I : F) (q : Nat) :
@@ -368,7 +377,7 @@ theorem tzel_verify_gxmss [Inhabited F] [DecidableEq F] (L : LmsHashes F)
         (toWord (lmotsDigits L seed q C msg) i)
         (2 ^ gW - 1 - (toWord (lmotsDigits L seed q C msg) i).val) (ys.getD i default)) =
         candidateLeaf L seed q (lmotsDigits L seed q C msg) ys := by
-      show L.leaf seed (leafNode q) (L.pblc seed q (List.ofFn _)) = _
+      refine (thfEval_leaf L junk seed q _ hq).trans ?_
       rw [hends]; rfl
     rw [hleaf]
     refine Eq.trans ?_ hroot

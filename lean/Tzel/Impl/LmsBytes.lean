@@ -1,4 +1,5 @@
 import Tzel.Impl.LmsBlake
+import Tzel.Spec.LmsGxmssBlake
 
 /-!
 # Impl.LmsBytes — the guest's LMS hash inputs are an injective byte layout
@@ -310,28 +311,40 @@ def siteBytes (I : Felt) : BTw → BIn Felt → Option (List UInt8)
       if r < 2 ^ 32 then some (idB I ++ hdr r.toUInt32 D_INTR ++ l.toBytes ++ r'.toBytes) else none
   | _, _ => none
 
-/-- **`guestB` is BLAKE2s of `siteBytes`** wherever `siteBytes` is defined. -/
-theorem guestB_eval_bytes (sg : ProbComp Felt) (jk : Felt → BTw → BIn Felt → Felt) (I : Felt)
-    (t : BTw) (x : BIn Felt) (bs : List UInt8) (h : siteBytes I t x = some bs) :
-    (guestB sg jk).eval I t x = hashBytes bs := by
-  rcases t with ⟨q, i, j⟩ | q | q | r | r | ⟨z, t⟩ <;> rcases x with ((y | ⟨l, r'⟩ | v) | k) <;>
-    simp only [siteBytes, reduceCtorEq] at h
-  all_goals (split_ifs at h with hc; cases h)
-  · show chainStep _ _ _ _ _ = _
-    rw [chainStep_bytes _ _ _ _ _ (by simp; omega)]
-    rfl
-  · show lmsHash86 _ _ _ _ = _
-    rw [lmsHash86_bytes _ _ _ _ (header_hi _ _)]
-    rfl
-  · show pblcHash _ _ _ = _
-    rw [pblcHash_bytes _ _ _ List.length_ofFn]
-    rfl
-  · show lmsHash54 _ _ _ = _
-    rw [lmsHash54_bytes _ _ _ (header_hi _ _)]
-    rfl
-  · show lmsHash86 _ _ _ _ = _
-    rw [lmsHash86_bytes _ _ _ _ (header_hi _ _)]
-    rfl
+/-! ## The guest's calls are BLAKE2s of the site bytes -/
+
+theorem chainF_bytes (I : Felt) (q i j : Nat) (y : Felt) (hq : q < 2 ^ 32) (hi : i < 2 ^ 16)
+    (hj : j < 2 ^ 8) :
+    chainF I q i j y = hashBytes (idB I ++ hdr q.toUInt32 i.toUInt16.toUInt64 ++
+      [j.toUInt32.toUInt64.toUInt8] ++ y.toBytes) := by
+  show chainStep _ _ _ _ _ = _
+  rw [chainStep_bytes _ _ _ _ _ (by simp; omega)]
+  rfl
+
+theorem mesg_bytes (I : Felt) (q : Nat) (C m : Felt) :
+    lmsPrims.mesg I q C m = hashBytes (idB I ++ hdr q.toUInt32 D_MESG ++ C.toBytes ++ m.toBytes) := by
+  show lmsHash86 _ _ _ _ = _
+  rw [lmsHash86_bytes _ _ _ _ (header_hi _ _)]
+  rfl
+
+theorem pblc_bytes (I : Felt) (q : Nat) (v : Fin gV → Felt) :
+    lmsPrims.pblc I q (List.ofFn v) =
+      hashBytes (idB I ++ hdr q.toUInt32 D_PBLC ++ (List.ofFn v).flatMap Felt.toBytes) := by
+  show pblcHash _ _ _ = _
+  rw [pblcHash_bytes _ _ _ List.length_ofFn]
+  rfl
+
+theorem leaf_bytes (I : Felt) (r : Nat) (k : Felt) :
+    lmsPrims.leaf I r k = hashBytes (idB I ++ hdr r.toUInt32 D_LEAF ++ k.toBytes) := by
+  show lmsHash54 _ _ _ = _
+  rw [lmsHash54_bytes _ _ _ (header_hi _ _)]
+  rfl
+
+theorem intr_bytes (I : Felt) (r : Nat) (l r' : Felt) :
+    lmsPrims.intr I r l r' = hashBytes (idB I ++ hdr r.toUInt32 D_INTR ++ l.toBytes ++ r'.toBytes) := by
+  show lmsHash86 _ _ _ _ = _
+  rw [lmsHash86_bytes _ _ _ _ (header_hi _ _)]
+  rfl
 
 /-! ## Injectivity -/
 
@@ -418,16 +431,91 @@ theorem siteBytes_injective (I : Felt) {t t' : BTw} {x x' : BIn Felt} {bs : List
   · obtain ⟨e1, e2⟩ := pair_inj eP
     rw [toUInt32_inj hc hc' ea, e1, e2]; exact ⟨rfl, rfl⟩
 
-/-- **A collision of the guest's hash at a TzEL site is a BLAKE2s
-collision**: two different payloads under one prefix and one `I` with equal
-`guestB` values have different BLAKE2s inputs with equal digests. -/
-theorem guestB_collision_bytes (sg : ProbComp Felt) (jk : Felt → BTw → BIn Felt → Felt)
-    (I : Felt) (t : BTw) (a b : BIn Felt) (ba bb : List UInt8)
-    (ha : siteBytes I t a = some ba) (hb : siteBytes I t b = some bb) (hne : a ≠ b)
-    (hcol : (guestB sg jk).eval I t a = (guestB sg jk).eval I t b) :
-    ba ≠ bb ∧ hashBytes ba = hashBytes bb := by
-  refine ⟨fun e => hne (siteBytes_injective I ha (e ▸ hb)).2, ?_⟩
-  rw [← guestB_eval_bytes sg jk I t a ba ha, ← guestB_eval_bytes sg jk I t b bb hb]
-  exact hcol
+/-! ## The guest's hash, total -/
+
+/-- Bytes for the pairs TzEL never hashes: 4300 zero bytes, a shape tag and
+the payload.  Longer than any site string, and injective in the payload. -/
+def junkBytes : BIn Felt → List UInt8
+  | .inl (.digest y) => List.replicate 4300 0 ++ 0 :: y.toBytes
+  | .inl (.pair a b) => List.replicate 4300 0 ++ 1 :: (a.toBytes ++ b.toBytes)
+  | .inl (.vec v) => List.replicate 4300 0 ++ 2 :: (List.ofFn v).flatMap Felt.toBytes
+  | .inr k => List.replicate 4300 0 ++ 3 :: k.toBytes
+
+/-- The BLAKE2s input of the guest's hash at every pair. -/
+def allBytes (I : Felt) (t : BTw) (x : BIn Felt) : List UInt8 :=
+  (siteBytes I t x).getD (junkBytes x)
+
+/-- **The guest's LMS hash** as one domain-separated tweakable hash: plain
+BLAKE2s-256 of `allBytes`.  At every pair TzEL hashes this is the guest's
+call (`chainF_bytes`, …); elsewhere it is BLAKE2s of a disjoint junk string. -/
+def guestB (sg : ProbComp Felt) : TweakableHash Felt BTw (BIn Felt) Felt :=
+  ⟨sg, fun I t x => hashBytes (allBytes I t x)⟩
+
+theorem siteBytes_length_le (I : Felt) (t : BTw) (x : BIn Felt) (bs : List UInt8)
+    (h : siteBytes I t x = some bs) : bs.length ≤ 4278 := by
+  rcases t with ⟨q, i, j⟩ | q | q | r | r | ⟨z, t⟩ <;> rcases x with ((y | ⟨l, r'⟩ | v) | k) <;>
+    simp only [siteBytes, reduceCtorEq] at h
+  all_goals (split_ifs at h with hc; cases h)
+  all_goals simp only [List.length_append, idB_length, hdr_length, toBytes_length,
+    flatMap_toBytes_length, List.length_ofFn, List.length_singleton, gV]
+  all_goals omega
+
+theorem junkBytes_length (x : BIn Felt) : 4300 < (junkBytes x).length := by
+  rcases x with ((y | ⟨l, r'⟩ | v) | k) <;>
+    simp only [junkBytes, List.length_append, List.length_replicate, List.length_cons] <;> omega
+
+theorem junkBytes_injective : Function.Injective junkBytes := by
+  intro x x' h
+  rcases x with ((y | ⟨l, r⟩ | v) | k) <;> rcases x' with ((y' | ⟨l', r'⟩ | v') | k') <;>
+    have h' := List.cons.inj (List.append_cancel_left h) <;>
+    obtain ⟨ht, hp⟩ := h' <;> (try (exact absurd ht (by decide)))
+  · rw [toBytes_injective hp]
+  · obtain ⟨e1, e2⟩ := pair_inj hp; rw [e1, e2]
+  · rw [List.ofFn_injective (flat_inj _ _ (by rw [List.length_ofFn, List.length_ofFn]) hp)]
+  · rw [toBytes_injective hp]
+
+/-- **The encoding is injective**: under one `I` and one prefix, `allBytes`
+separates payloads. -/
+theorem allBytes_injective (I : Felt) (t : BTw) : Function.Injective (allBytes I t) := by
+  intro x x' h
+  unfold allBytes at h
+  cases h1 : siteBytes I t x with
+  | some bs =>
+    cases h2 : siteBytes I t x' with
+    | some bs' =>
+      rw [h1, h2] at h
+      exact (siteBytes_injective I h1 (by rw [h2]; exact congrArg some h.symm)).2
+    | none =>
+      rw [h1, h2] at h
+      have := siteBytes_length_le I t x bs h1
+      have := junkBytes_length x'
+      simp only [Option.getD_some, Option.getD_none] at h
+      rw [h] at *; omega
+  | none =>
+    cases h2 : siteBytes I t x' with
+    | some bs' =>
+      rw [h1, h2] at h
+      have := siteBytes_length_le I t x' bs' h2
+      have := junkBytes_length x
+      simp only [Option.getD_some, Option.getD_none] at h
+      rw [← h] at *; omega
+    | none =>
+      rw [h1, h2] at h
+      exact junkBytes_injective h
+
+/-- **`guestB` is BLAKE2s of `siteBytes`** wherever `siteBytes` is defined. -/
+theorem guestB_eval_bytes (sg : ProbComp Felt) (I : Felt) (t : BTw) (x : BIn Felt)
+    (bs : List UInt8) (h : siteBytes I t x = some bs) :
+    (guestB sg).eval I t x = hashBytes bs := by
+  show hashBytes ((siteBytes I t x).getD _) = _
+  rw [h]; rfl
+
+/-- **A collision of the guest's hash is a BLAKE2s collision**: two different
+payloads under one prefix and one `I` with equal `guestB` values have
+different BLAKE2s inputs with equal digests. -/
+theorem guestB_collision_bytes (sg : ProbComp Felt) (I : Felt) (t : BTw) (a b : BIn Felt)
+    (hne : a ≠ b) (hcol : (guestB sg).eval I t a = (guestB sg).eval I t b) :
+    allBytes I t a ≠ allBytes I t b ∧ hashBytes (allBytes I t a) = hashBytes (allBytes I t b) :=
+  ⟨fun e => hne (allBytes_injective I t e), hcol⟩
 
 end Tzel.Impl.LmsBytes

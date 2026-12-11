@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 176
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 190
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -92,8 +92,15 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   `lmsOf guestB`. `siteBytes_injective`: at the (prefix, payload) pairs TzEL
   hashes, the BLAKE2s inputs (`I ‖ u32 ‖ u16 ‖ [u8] ‖ felts`) are distinct
   for distinct pairs under one `I`, and `guestB_eval_bytes` shows `guestB` is
-  BLAKE2s of them; so a `guestB` collision there is a BLAKE2s collision
-  (`guestB_collision_bytes`).
+  BLAKE2s of them. `guestB` is BLAKE2s of a total injective encoding
+  (`allBytes`: those bytes, or a disjoint junk string; chain and leaf tweaks
+  outside the GXMSS ranges go to `junk` in `thfEval`), so every `guestB`
+  collision under one prefix is a BLAKE2s collision on distinct byte strings
+  (`guestB_collision_bytes`). `Spec/CRFinder.lean`: `tcr_le_finder`,
+  `cr_le_finder` turn the SM-TCR and CR terms into explicit collision
+  finders for `hashBytes` (loss 1); `guest_redirect_bound_bytes`.
+  `hashBytes_eq_iff_rfc`: on these inputs a `hashBytes` collision is an RFC
+  BLAKE2s-256 collision.
   The guest stays in that range (`Impl/LmsCalls.lean`): `lmsVerifyL` is
   `lms_verify` with each hash call logged (`lmsVerifyL_fst`), and every logged
   call has `q < 2^15`, `i < 133`, `j < 3` and node numbers below `2^16`
@@ -143,6 +150,16 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   bound. `guest_redirect_bound`, `guest_unintended_bound` for the guest;
   `guest_redirect_bound_blake` states the guest bound with every GXMSS term
   an advantage against the guest's hash `guestB`, + Pr[hash break].
+  `Spec/BreakExtract.lean`: `extract` computes, from a break, a collision of
+  `H_merkle`, `H_commit`, `H_owner` or `H_sigh` or an `H_sigh` output equal
+  to a domain tag (`extract_valid`; Merkle path walk, commitment openings,
+  sighash fold walk); `break_le_finders`: Pr[break] ≤ the advantages of five
+  explicit finders. `Impl/NoteBlake.lean`: the guest's note hashes are
+  251-bit-masked personalized RFC BLAKE2s (`toBytes_maskFelt`,
+  `merkle_bytes`, …), so `break_le_blake` bounds Pr[break] by collision /
+  tag-hit finders on `blakeT`. Headline `guest_redirect_bound_hashBytes`:
+  Pr[redirect] ≤ an explicit sum of BLAKE2s advantages of explicit
+  adversaries (UD and PRE stay games on `guestB = hashBytes ∘ allBytes`).
 * **Reusing a one-time key is catastrophic** (`Spec/LmotsReuse.lean`,
   ROADMAP B5). From two TzEL-accepted signatures under one `(I, q)`, the
   explicit forger `lmotsForge` hashes, on each chain, the signature with the

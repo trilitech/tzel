@@ -70,15 +70,13 @@ theorem expectOut_error {α : Type} {r : Res α} {e : TzelError} (h : r = .error
 
 /-! ## `lms_verify` -/
 
-/-- A fixed instance of `guestB`'s two unused parameters (the hash values at
-TzEL's call sites do not depend on them). -/
+/-- A fixed instance of `guestB`'s unused seed generator (hash values do not
+depend on it). -/
 def sg0 : ProbComp Felt := pure Felt.zero
-
-def jk0 : Felt → BTw → BIn Felt → Felt := fun _ _ _ => Felt.zero
 
 /-- `lms_verify` with the number of hash calls it made (its logged calls). -/
 def lmsVerifyC (sighash authRoot seed : Felt) (keyIdx : UInt64) (sig sibs : List Felt) : Cnt Unit :=
-  let r := lmsVerifyL sg0 jk0 seed sighash authRoot keyIdx sig sibs
+  let r := lmsVerifyL sg0 seed sighash authRoot keyIdx sig sibs
   (r.1, r.2.length)
 
 theorem foldL_filter_length {α β γ : Type} (g : α → β → α) (p : β → Prop) [DecidablePred p]
@@ -97,13 +95,13 @@ theorem foldL_single_length {α β γ : Type} (g : α → β → α) (f : α →
     simp [foldL, foldL_single_length g f bs]
 
 theorem cfChainL_length (I : Felt) (q : UInt32) (i : Nat) (a : UInt8) (x : Felt) :
-    (cfChainL sg0 jk0 I q i a x).2.length = cfChainSteps a := by
+    (cfChainL sg0 I q i a x).2.length = cfChainSteps a := by
   unfold cfChainL
   exact foldL_filter_length _ (fun j => a.toUInt64 ≤ UInt64.ofNat j) (fun tmp j => chainCall q i j tmp) _ _
 
 theorem chainEndsL_length (I : Felt) (q : UInt32) :
     ∀ (i : Nat) (xs : List Felt) (as : List UInt8), as.length ≤ xs.length →
-      (chainEndsL sg0 jk0 I q i xs as).2.length = lmsChainSteps as := by
+      (chainEndsL sg0 I q i xs as).2.length = lmsChainSteps as := by
   intro i xs
   induction xs generalizing i with
   | nil => intro as h; cases as <;> simp_all [chainEndsL, lmsChainSteps]
@@ -171,7 +169,7 @@ theorem lmsVerifyC_cost (sighash authRoot seed : Felt) (keyIdx : UInt64) (sig si
 theorem lmsVerifyC_fst (sighash authRoot seed : Felt) (keyIdx : UInt64) (sig sibs : List Felt)
     (hsig : sig.length = auth_sig_felts) :
     (lmsVerifyC sighash authRoot seed keyIdx sig sibs).1 = lmsVerify sighash authRoot seed keyIdx sig sibs :=
-  lmsVerifyL_fst sg0 jk0 seed sighash authRoot keyIdx sig sibs hsig
+  lmsVerifyL_fst sg0 seed sighash authRoot keyIdx sig sibs hsig
 
 /-! ## Inputs and outputs -/
 
