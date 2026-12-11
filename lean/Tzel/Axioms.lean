@@ -265,3 +265,11 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.TxPrivacy.tx_privacy_le_std
 #print axioms Tzel.Spec.TxPrivacy.tx_privacy_std
 #print axioms Tzel.Spec.TxPrivacy.unshield_privacy_le
+-- Derived nonce with H_mnon a random oracle: IND$ + |Key|/|CT| (ROADMAP E1)
+#print axioms Tzel.Spec.NonceRO.prog_run_eq
+#print axioms Tzel.Spec.NonceRO.prog_agree
+#print axioms Tzel.Spec.NonceRO.roNonceAdvantage_le_bad
+#print axioms Tzel.Spec.NonceRO.roNonceAdvantage_le
+#print axioms Tzel.Spec.NonceRO.demAdvantage_le
+#print axioms Tzel.Spec.NonceRO.noteAdvantage_le
+#print axioms Tzel.Spec.NonceRO.noteEnc_ro_le
