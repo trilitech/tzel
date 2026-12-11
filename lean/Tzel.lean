@@ -33,3 +33,7 @@ import Tzel.Impl.Completeness
 import Tzel.Impl.Theft
 import Tzel.Impl.Ledger
 import Tzel.Impl.TraceShape
+import Tzel.Spec.Redirect
+import Tzel.Impl.Redirect
+import Tzel.Spec.TweakTransfer
+import Tzel.Spec.LmsGxmssBlake

@@ -143,3 +143,18 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Impl.transfer_hashes_public
 #print axioms Tzel.Impl.unshield_hashes_public
 #print axioms Tzel.Impl.shield_hashes_const
+-- Track B additions
+-- C1/C2/C4 end to end: Pr[redirect] <= GXMSS advantage of an explicit reduction + Pr[hash break] (ROADMAP B4 (3))
+#print axioms Tzel.Spec.Redirect.runWithSigningKernel_relabel
+#print axioms Tzel.Spec.Redirect.redirect_bound
+#print axioms Tzel.Spec.Redirect.redirect_bound_hash
+#print axioms Tzel.Spec.Redirect.break_hash
+#print axioms Tzel.Spec.Redirect.unintended_bound
+#print axioms Tzel.Impl.Redirect.guest_redirect_bound
+#print axioms Tzel.Impl.Redirect.guest_unintended_bound
+-- B4 (2): the instance over one domain-separated hash B, advantages against B (ROADMAP B4 (2))
+#print axioms Tzel.Spec.TweakTransfer.ud_advantage_eq
+#print axioms Tzel.Spec.TweakTransfer.pre_advantage_eq
+#print axioms Tzel.Spec.GxmssBlake.tcr_advantage_le
+#print axioms Tzel.Spec.GxmssBlake.enc_advantage_le
+#print axioms Tzel.Spec.GxmssBlake.tzel_lms_strong_unforgeability_blake
