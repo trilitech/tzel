@@ -171,6 +171,16 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.CRFinder.cr_le_finder
 #print axioms Tzel.Impl.LmsBlake.hashBytes_eq_iff_rfc
 #print axioms Tzel.Impl.LmsBlake.guest_redirect_bound_bytes
+-- Break term on BLAKE2s: explicit extraction of a note-hash collision or tag hit from a break
+#print axioms Tzel.Spec.BreakExtract.extract_valid
+#print axioms Tzel.Spec.BreakExtract.break_le_finders
+#print axioms Tzel.Impl.NoteBlake.toBytes_maskFelt
+#print axioms Tzel.Impl.NoteBlake.merkle_bytes
+#print axioms Tzel.Impl.NoteBlake.commit_bytes
+#print axioms Tzel.Impl.NoteBlake.owner_bytes
+#print axioms Tzel.Impl.NoteBlake.sigh_bytes
+#print axioms Tzel.Impl.NoteBlake.break_le_blake
+#print axioms Tzel.Impl.LmsBlake.guest_redirect_bound_hashBytes
 -- Track C additions
 -- Note encryption, many notes to many recipients: <= sum of one-note bounds (ROADMAP E1)
 #print axioms Tzel.Spec.NoteEncMulti.multi_le_sum_oneTime

@@ -1,6 +1,7 @@
 import Tzel.Impl.LmsBytes
 import Tzel.Impl.Redirect
 import Tzel.Spec.CRFinder
+import Tzel.Impl.NoteBlake
 import Tzel.Impl.Blake2sSpec
 
 /-!
@@ -201,5 +202,60 @@ theorem guest_redirect_bound_bytes (sg : ProbComp Felt)
   · exact cr_le_finder B hashBytes allBytes hth allBytes_injective _
   · exact tcr_le_finder B hashBytes allBytes hth allBytes_injective _ _
   · exact tcr_le_finder B hashBytes allBytes hth allBytes_injective _ _
+
+open GXMSS GXMSS.Unforgeability GXMSS.Interval.Unforgeability GXMSS.IntervalMerkle
+  GXMSS.Reductions GXMSS.Interval.Reductions GXMSS.Interval.Reductions.Chain SyncSignatureAlg
+  Tzel.Spec.TweakTransfer Tzel.Spec.Redirect Tzel.Impl.Redirect Tzel.Spec.CRFinder Tzel.Spec.BreakExtract
+  Tzel.Impl.NoteBlake TweakableHash OracleComp ENNReal in
+/-- **The guest redirect bound on BLAKE2s** (ROADMAP B4/C1/C2): the
+probability that an adversary redirects an owner's funds in the guest's
+redirect game is at most an explicit function of the advantages of
+explicit adversaries against BLAKE2s alone:
+* four collision finders for plain BLAKE2s-256 (`hashBytes`, equal to RFC
+  7693 BLAKE2s on these short inputs: `hashBytes_eq_iff_rfc`) for the LMS
+  terms of `powerOfTwoReductionBound`;
+* undetectability and preimage advantages of `guestB = hashBytes ∘ allBytes`
+  (these games sample a hidden input, so they are about BLAKE2s on the
+  input distribution `allBytes` induces, not a keyless property of
+  `hashBytes`);
+* four collision finders for 251-bit-truncated RFC BLAKE2s with TzEL's
+  personalizations (`mrklSP__`, `cmmtSP__`, `ownrSP__`, `sighSP__`) and one
+  finder of a `sighSP__` input whose digest is a domain-tag felt. -/
+theorem guest_redirect_bound_hashBytes (sg : ProbComp Felt)
+    (K qs : ℕ) (A : GuestRedirectAdversary) (hq : RedirectQueryBound qs A.toSpec) :
+    let B := guestB sg
+    let P := instB B lmsPrims.coef lmsPrims.idCanonical
+    let E := enc (lmsOf B lmsPrims.coef lmsPrims.idCanonical) sg
+    let adv := redirectReduction notePrims A.toSpec
+    𝒟[guestRedirectExperiment (GXMSS.scheme P E K) A] {true} ≤
+      powerOfTwoReductionBound gH gW gV
+        (crFinderAdvantage hashBytes (tcrFinder B allBytes _ (tcrReduction B P.thf _
+          (merkleTargetCollisionAdversary P E K (Interval.full gH) adv))))
+        (crFinderAdvantage hashBytes (crFinderOf B allBytes
+          (encReduction B lmsPrims.coef lmsPrims.idCanonical qs K
+            (encodingTargetCollisionReduction P E qs K (Interval.full gH) adv))))
+        (crFinderAdvantage hashBytes (tcrFinder B allBytes _ (tcrReduction B P.thf _
+          (sameMessageRandomizerChainTargetCollisionReduction P E K (Interval.full gH) adv))))
+        (crFinderAdvantage hashBytes (tcrFinder B allBytes _ (tcrReduction B P.thf _
+          (chainCutTargetCollisionReduction P E K (Interval.full gH) adv))))
+        (SM_DT_UD_Advantage (udReduction P.thf B outerTw P.digestInput P.digestInput.injective
+          _ embB_injective _ _ _
+          (chainUndetectabilityReduction P E K (Interval.full gH) (by decide) (by decide) adv)))
+        (SM_DT_PRE_Advantage (preReduction P.thf B outerTw P.digestInput P.digestInput.injective
+          _ embB_injective _
+          (chainPreimageReduction P E K (Interval.full gH) (by decide) (by decide) adv))) +
+      (crFinderAdvantage (blakeT pMerkle)
+          ((breakFinder notePrims (GXMSS.scheme P E K) A.toSpec selMerkle).map enc2) +
+        crFinderAdvantage (blakeT pCommit)
+          ((breakFinder notePrims (GXMSS.scheme P E K) A.toSpec selCommit).map enc5) +
+        crFinderAdvantage (blakeT pOwner)
+          ((breakFinder notePrims (GXMSS.scheme P E K) A.toSpec selOwner).map enc3) +
+        crFinderAdvantage (blakeT pSigh)
+          ((breakFinder notePrims (GXMSS.scheme P E K) A.toSpec selSigh).map enc2) +
+        tagHitBytesAdvantage (tagBytesFinder (breakTagFinder notePrims (GXMSS.scheme P E K) A.toSpec))) := by
+  intro B P E adv
+  exact (guest_redirect_bound_bytes sg K qs A hq).trans
+    (add_le_add le_rfl (break_le_blake _ _ lmsPrims))
+
 
 end Tzel.Impl.LmsBlake
