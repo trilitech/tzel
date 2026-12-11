@@ -77,6 +77,15 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   derived from `ask` (VCV-io's PRF-derived GXMSS; verifier unchanged, so
   `tzel_verify_gxmss` still applies). `tzel_honest_ots_eq`: the derived
   signer's chain values are TzEL's `sign` from the derived `x_q[i]`.
+* **LMS unforgeability from the hash** (`Spec/LmsGxmssBlake.lean`, ROADMAP
+  B4 (2)). Every hash site, and `junk`, is one abstract hash `B` (BLAKE2s)
+  under distinct domain-separation prefixes.
+  `tzel_lms_strong_unforgeability_blake`: the DKKW bound with every term an
+  advantage against `B` of an explicit reduction: SM-TCR with twice the
+  target counts (`tcr_advantage_le`, loss 1; a leaf is two hashes), collision
+  resistance under `D_MESG` (`enc_advantage_le`, loss 1, `coef` injective),
+  SM-UD and SM-PRE unchanged (`Spec/TweakTransfer.lean`). Byte-level
+  injectivity of the `(prefix, payload)` encoding is assumed, not proved.
 * **Kernel ledger model** (`Spec/Ledger.lean`, ROADMAP A3–A5, D2). A
   state machine for the ledger as the TezosX kernel runs it
   (`tezosx-tzel-runtime/src/apply.rs` and `tzel_core::apply_*`): append-only
@@ -107,6 +116,15 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   circuits, and `guest_theft_bound` states it for the concrete guest
   (adversaries output guest inputs that `verify` accepts). The unshield payout and posted notes are
   bound to the owner's intent too (`unshield_payout_intended`).
+* **No redirect, end to end** (`Spec/Redirect.lean`, `Impl/Redirect.lean`,
+  ROADMAP C1, C2, C4). The signing oracle signs statements the adversary
+  chooses. Pr[an accepted transfer, unshield or shield under the owner's key
+  whose statement was never signed] ≤ GXMSS SUF advantage of
+  `redirectReduction` + Pr[hash break] (`redirect_bound`,
+  `redirect_bound_hash`; `break_hash` turns a break into a `NoteCR`,
+  sighash, `TagFree` or `ofU64` failure). `unintended_bound`: when the owner
+  signs only intended statements, Pr[accepted ∧ unintended] has the same
+  bound. `guest_redirect_bound`, `guest_unintended_bound` for the guest.
 * **Ledger theorems for the guest** (`Impl/Ledger.lean`). Transitions carry
   guest inputs accepted by the guest's `verify`; every guest run is a run of
   the spec ledger (via the soundness theorems), so `guest_no_inflation` and
