@@ -288,6 +288,14 @@ CHUNK payload = 0x02 || RLP(TzelTx)
 ```
 
 Under 4 KB, so one `NEW_CHUNK(1)` + one `CHUNK` message is enough.
+The same bytes work whether or not the Michelson runtime flag is on.
+With it off, the legacy parser tries the bytes as an Ethereum transaction
+first. Only if that fails, and only once TzEL has been activated, does it
+read them as a TzEL operation, so that clearing the flag cannot close the
+forced exit. A `TzelTx` is a 3-item RLP list, while EIP-1559 needs 9 or 12
+items, so the two cannot be confused. If stage one reboots between the
+chunks, the open chunk buffer is stored and carried into the next run of
+the same level.
 
 **Stage-one handling.** This happens in `parse_multi_runtime_chunk` and then
 `Mode::handle_input`'s `DelayedInput` arm (`inbox.rs:228-238`), where
