@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 206
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 226
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -250,7 +250,16 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   `H_mnon(k, pt)` is asked, which means recovering `k`), and the whole
   one-note IND-CPA bound becomes KEM IND-CPA + KDF PRG + IND$ terms +
   |Key|/|CT|, with no joint assumption (`noteEnc_ro_le`). The many-note and
-  CCA bounds keep the standard-model derived-nonce term.
+  CCA bounds have random-oracle versions without the derived-nonce term:
+  many notes (`Spec/NoteEncMultiRO.lean`, `noteEnc_multi_ro_le`), one note
+  under chosen-ciphertext attack with the decryption oracle and `H_mnon`
+  (`Spec/NoteEncCCARO.lean`, `noteEnc_cca_ro_le`: the KEM reductions simulate
+  `H_mnon` lazily, the INT-CTXT terms are taken with `H_mnon` random, the DEM
+  IND-CPA term is `Spec/NonceRO.lean`'s), and adaptive many-note CCA
+  (`Spec/NoteEncMultiCCARO.lean`, `noteEnc_multi_cca_ro_le`). The proofs
+  average the standard-model hops over a uniform table of `H_mnon`; lazy
+  sampling is a uniform table (`lazy_eager`, proved here because VCV-io's
+  version sits in a module the project does not build).
 * **Outgoing ciphertexts** (`Spec/OutgoingRecovery.lean`, ROADMAP E2).
   Without `outgoing_seed`, ≤ q outputs with distinct `cm`: ≤ 2 PRF
   advantages of `H_ovk` + q one-time AEAD terms (`outgoing_ind_cpa_le`).
