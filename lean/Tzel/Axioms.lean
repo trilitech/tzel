@@ -132,3 +132,9 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.Keys.full_view_ask_guess_le
 #print axioms Tzel.Spec.Keys.view_nk_guess_le
 #print axioms Tzel.Spec.Keys.detect_view_independent
+-- Detection server's view is simulatable from the tags (ROADMAP E4)
+#print axioms Tzel.Spec.Detection.serverOn_ideal_eq
+#print axioms Tzel.Spec.Detection.detection_server_simulatable
+-- Sender-recovery ciphertexts confidential without outgoing_seed (ROADMAP E2)
+#print axioms Tzel.Spec.Outgoing.ideal_mapM_fresh
+#print axioms Tzel.Spec.Outgoing.outgoing_ind_cpa_le
