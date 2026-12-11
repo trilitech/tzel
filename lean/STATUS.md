@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 190
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 206
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -243,8 +243,14 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   (`noteEnc_cca_le_base`). Adaptive many-note CCA (`n` recipients,
   decryption oracles for all, `q` challenges): ≤ the sum of `q·n` one-note
   CCA advantages of explicit reductions (`Spec/NoteEncMultiCCA.lean`,
-  `multi_cca_le`, `noteEnc_multi_cca_le`). Still open: a random-oracle
-  proof of the joint derived-nonce term.
+  `multi_cca_le`, `noteEnc_multi_cca_le`). Random-oracle model
+  (`Spec/NonceRO.lean`): with `H_mnon` a random oracle the distinguisher may
+  query, the derived-nonce advantage is ≤ the AEAD's one-time IND$
+  advantage + |Key|/|CT| (`roNonceAdvantage_le`: identical until
+  `H_mnon(k, pt)` is asked, which means recovering `k`), and the whole
+  one-note IND-CPA bound becomes KEM IND-CPA + KDF PRG + IND$ terms +
+  |Key|/|CT|, with no joint assumption (`noteEnc_ro_le`). The many-note and
+  CCA bounds keep the standard-model derived-nonce term.
 * **Outgoing ciphertexts** (`Spec/OutgoingRecovery.lean`, ROADMAP E2).
   Without `outgoing_seed`, ≤ q outputs with distinct `cm`: ≤ 2 PRF
   advantages of `H_ovk` + q one-time AEAD terms (`outgoing_ind_cpa_le`).
@@ -263,8 +269,16 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   `nk_spend` + q one-time commitment-hiding terms (`unlinkability_le`).
   With `rcm = H_rcm(rseed)` as in the code, each hiding term gains two PRG
   advantages of `H_rcm` (`unlinkability_seed_le`).
-  Not covered: the other public data of a transaction (ciphertexts, tags,
-  root, fees, unshield amounts), and several transactions.
+  Whole transaction (`Spec/TxPrivacy.lean`): the statement also carries each
+  output's detection data, memo ciphertext and `outgoing_ct`, and a public
+  part (root, fee; for an unshield `v_pub`, asset and recipient) that is
+  equal in both worlds. ≤ per world (ZK + PRF of `H_nf` + E2's bound + E1's
+  many-note bound) + per output (hiding + 2 PRG of `H_rcm`)
+  (`tx_privacy_le_std`), plus the probability of a repeated output commitment
+  in each world for the game the protocol runs (`tx_privacy_std`); unshield:
+  `unshield_privacy_le`. Recipients are fixed per output and equal in both
+  worlds (hiding the receiving address would need FrodoKEM anonymity); one
+  transaction.
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
   compares every result. The inputs cover:

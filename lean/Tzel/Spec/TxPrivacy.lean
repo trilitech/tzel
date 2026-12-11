@@ -67,7 +67,9 @@ in both worlds, so it is part of every hybrid unchanged.
 * The observer holds no recipient key, in particular no detection key; a detection server's view
   is E4 (`Spec/Detection.lean`).
 * One transaction, chosen non-adaptively; the spender's keys are not reused across transactions.
-* The derived-nonce term inside the memo bound is the joint assumption of `Spec/NoteEnc.lean`.
+* The memo bound is E1's standard-model many-note bound, whose derived-nonce term is the joint
+  assumption of `Spec/NoteEnc.lean`; `Spec/NonceRO.lean` removes it in the random-oracle model
+  for one note (`noteEnc_ro_le`), not yet for the many-note bound used here.
 * Repeated output commitments are not excluded by the ledger; `tx_privacy_coll_le` charges their
   probability (`collExp`), which is a collision of `H_commit` on fresh `rseed`s.
 -/
