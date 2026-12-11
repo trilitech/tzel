@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 226
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 237
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -287,7 +287,13 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   in each world for the game the protocol runs (`tx_privacy_std`); unshield:
   `unshield_privacy_le`. Recipients are fixed per output and equal in both
   worlds (hiding the receiving address would need FrodoKEM anonymity); one
-  transaction.
+  transaction. With `H_mnon` a random oracle the observer may query
+  (`Spec/TxPrivacyRO.lean`): the same bound with E1's random-oracle many-note
+  bound for the memos, so no derived-nonce assumption (`tx_privacy_ro_le`,
+  `tx_privacy_ro`). The ZK, PRF, E2 and hiding reductions there draw a whole
+  table of `H_mnon` before running the standard reduction (equal in law to
+  lazy sampling, but not efficient as written); E1's reduction simulates
+  `H_mnon` by forwarding to its own oracle.
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
   compares every result. The inputs cover:

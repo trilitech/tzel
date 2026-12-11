@@ -296,3 +296,15 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.MultiCCARO.roCcaExp_redAdvRO
 #print axioms Tzel.Spec.MultiCCARO.roMulti_cca_le
 #print axioms Tzel.Spec.MultiCCARO.noteEnc_multi_cca_ro_le
+-- Whole-transaction privacy with H_mnon a random oracle: no derived-nonce assumption (ROADMAP E5)
+#print axioms Tzel.Spec.TxPrivacyRO.two_stage
+#print axioms Tzel.Spec.TxPrivacyRO.zkExp_mixZ
+#print axioms Tzel.Spec.TxPrivacyRO.prfReal_mixP
+#print axioms Tzel.Spec.TxPrivacyRO.outExp_mixO
+#print axioms Tzel.Spec.TxPrivacyRO.uniWorld_mixW
+#print axioms Tzel.Spec.TxPrivacyRO.roWorld_eager
+#print axioms Tzel.Spec.TxPrivacyRO.roColl_eager
+#print axioms Tzel.Spec.TxPrivacyRO.tab_memRedRO
+#print axioms Tzel.Spec.TxPrivacyRO.roMultiHybrid_memRedRO
+#print axioms Tzel.Spec.TxPrivacyRO.tx_privacy_ro_le
+#print axioms Tzel.Spec.TxPrivacyRO.tx_privacy_ro
