@@ -181,3 +181,13 @@ open Tzel Tzel.Spec Tzel.Impl
 -- Note encryption under chosen-ciphertext attack: KEM/DEM composition (ROADMAP E1)
 #print axioms Tzel.Spec.NoteEncCCA.cca_le
 #print axioms Tzel.Spec.NoteEncCCA.noteEnc_cca_le
+-- IND-CCA with a delta-correct KEM; DEM CCA from IND-CPA + INT-CTXT (ROADMAP E1)
+#print axioms Tzel.Spec.NoteEncCCA.ccaExp_world_le
+#print axioms Tzel.Spec.NoteEncCCA.cca_le_fail
+#print axioms Tzel.Spec.NoteEncCCA.noteEnc_cca_le_fail
+#print axioms Tzel.Spec.NoteEncCCA.demExp_cpaExp_le
+#print axioms Tzel.Spec.NoteEncCCA.dem_cca_le
+#print axioms Tzel.Spec.NoteEncCCA.noteEnc_cca_le_int
+-- Unlinkability of nullifiers, commitments and proof, leanVM ZK as a hypothesis (ROADMAP E5)
+#print axioms Tzel.Spec.Unlinkability.uniWorld_eq
+#print axioms Tzel.Spec.Unlinkability.unlinkability_le

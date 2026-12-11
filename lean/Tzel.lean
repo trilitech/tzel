@@ -20,9 +20,11 @@ import Tzel.Spec.LmsGxmssPrf
 import Tzel.Spec.NoteEnc
 import Tzel.Spec.NoteEncMulti
 import Tzel.Spec.NoteEncCCA
+import Tzel.Spec.DemCCA
 import Tzel.Spec.KeyHierarchy
 import Tzel.Spec.Detection
 import Tzel.Spec.OutgoingRecovery
+import Tzel.Spec.Unlinkability
 import Tzel.Impl.Blake2s
 import Tzel.Impl.Hashes
 import Tzel.Impl.Merkle
