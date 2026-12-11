@@ -158,6 +158,13 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.GxmssBlake.tcr_advantage_le
 #print axioms Tzel.Spec.GxmssBlake.enc_advantage_le
 #print axioms Tzel.Spec.GxmssBlake.tzel_lms_strong_unforgeability_blake
+-- B4/C1/C2 for the guest: coef injective, lmsPrims is lmsOf guestB, guest bound in hash advantages, byte layout injective
+#print axioms Tzel.Impl.LmsBlake.lmsPrims_coef_injective
+#print axioms Tzel.Impl.LmsBlake.inst_guest
+#print axioms Tzel.Impl.LmsBlake.guest_redirect_bound_blake
+#print axioms Tzel.Impl.LmsBytes.guestB_eval_bytes
+#print axioms Tzel.Impl.LmsBytes.siteBytes_injective
+#print axioms Tzel.Impl.LmsBytes.guestB_collision_bytes
 -- Track C additions
 -- Note encryption, many notes to many recipients: <= sum of one-note bounds (ROADMAP E1)
 #print axioms Tzel.Spec.NoteEncMulti.multi_le_sum_oneTime
