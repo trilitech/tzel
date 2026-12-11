@@ -279,3 +279,12 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.NonceRO.noteExp_roStepAdv
 #print axioms Tzel.Spec.NonceRO.roMulti_le
 #print axioms Tzel.Spec.NonceRO.noteEnc_multi_ro_le
+-- IND-CCA with H_mnon a random oracle: no derived-nonce assumption (ROADMAP E1)
+#print axioms Tzel.Spec.CCARO.lazy_eager
+#print axioms Tzel.Spec.CCARO.roCcaExp_eager
+#print axioms Tzel.Spec.CCARO.kemExp_kemRedRO_eq
+#print axioms Tzel.Spec.CCARO.cpaExp_eager
+#print axioms Tzel.Spec.CCARO.roDem_le
+#print axioms Tzel.Spec.CCARO.fixD_demRedRO
+#print axioms Tzel.Spec.CCARO.roCca_le
+#print axioms Tzel.Spec.CCARO.noteEnc_cca_ro_le
