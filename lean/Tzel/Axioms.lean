@@ -117,3 +117,18 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.NoteEnc.nonceAdvantage_split
 #print axioms Tzel.Spec.NoteEnc.tzDem_split_ind_cpa_le
 #print axioms Tzel.Spec.NoteEnc.noteEnc_split_ind_cpa_le
+
+-- Track C additions
+-- Note encryption, many notes to many recipients: <= sum of one-note bounds (ROADMAP E1)
+#print axioms Tzel.Spec.NoteEncMulti.multi_le_sum_oneTime
+#print axioms Tzel.Spec.NoteEncMulti.noteEnc_multi_ind_cpa_le
+#print axioms Tzel.Spec.NoteEncMulti.noteEnc_multi_ind_cpa_le_mul
+-- Key hierarchy: inclusions, PRF => PRG levels, separations (ROADMAP E3)
+#print axioms Tzel.Spec.Keys.capabilities_derive
+#print axioms Tzel.Spec.Keys.detectRoot_derives_dkD
+#print axioms Tzel.Spec.Keys.prg2_eq_prf
+#print axioms Tzel.Spec.Keys.prg3_eq_prf
+#print axioms Tzel.Spec.Keys.view_spend_pseudorandom
+#print axioms Tzel.Spec.Keys.full_view_ask_guess_le
+#print axioms Tzel.Spec.Keys.view_nk_guess_le
+#print axioms Tzel.Spec.Keys.detect_view_independent
