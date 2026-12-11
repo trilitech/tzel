@@ -143,6 +143,25 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Impl.transfer_hashes_public
 #print axioms Tzel.Impl.unshield_hashes_public
 #print axioms Tzel.Impl.shield_hashes_const
+-- E6: hash counts of every run (rejected ones too), instrumented verify = verify
+#print axioms Tzel.Impl.lmsVerifyC_cost
+#print axioms Tzel.Impl.InputNoteWitness.verifyC_cost
+#print axioms Tzel.Impl.TransferHeader.verifyC_fst
+#print axioms Tzel.Impl.transfer_count
+#print axioms Tzel.Impl.transfer_count_le
+#print axioms Tzel.Impl.UnshieldHeader.verifyC_fst
+#print axioms Tzel.Impl.unshield_count
+#print axioms Tzel.Impl.unshield_count_public
+#print axioms Tzel.Impl.unshield_count_le
+#print axioms Tzel.Impl.ShieldTx.verifyC_fst
+#print axioms Tzel.Impl.shield_count
+#print axioms Tzel.Impl.shield_count_le
+-- B4 range side-condition: every LMS hash the guest makes has a defined (injective) byte layout
+#print axioms Tzel.Impl.LmsCalls.lmsVerifyL_fst
+#print axioms Tzel.Impl.LmsCalls.lmsVerifyL_sites
+#print axioms Tzel.Impl.LmsCalls.lmsVerify_calls_bytes
+#print axioms Tzel.Impl.LmsCalls.chainL_fst
+#print axioms Tzel.Impl.LmsCalls.chain_calls_bytes
 -- Track B additions
 -- C1/C2/C4 end to end: Pr[redirect] <= GXMSS advantage of an explicit reduction + Pr[hash break] (ROADMAP B4 (3))
 #print axioms Tzel.Spec.Redirect.runWithSigningKernel_relabel
