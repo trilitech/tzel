@@ -207,3 +207,8 @@ open Tzel Tzel.Spec Tzel.Impl
 -- Unlinkability of nullifiers, commitments and proof, leanVM ZK as a hypothesis (ROADMAP E5)
 #print axioms Tzel.Spec.Unlinkability.uniWorld_eq
 #print axioms Tzel.Spec.Unlinkability.unlinkability_le
+-- Note-encryption IND-CCA on the CPA bound's assumptions (ROADMAP E1)
+#print axioms Tzel.Spec.NoteEncCCA.cpaAdvantage_le
+#print axioms Tzel.Spec.NoteEncCCA.tzKem_ind_cca_le
+#print axioms Tzel.Spec.NoteEncCCA.noteEnc_cca_le_std
+#print axioms Tzel.Spec.NoteEncCCA.noteEnc_cca_le_base

@@ -11,6 +11,14 @@ ciphertext, other than the challenge, that decrypts. That event is the integrity
 `intAdvantage`: the probability that, given one encryption of a message of its choice, the
 adversary submits a valid new ciphertext (multi-query INT-CTXT, the oracle answering `none`).
 The identical-until-bad step is VCV-io's `AgreeUntilBad`, vendored in `Tzel/Common/UntilBad.lean`.
+
+The CCA bound then shares the CPA bound's assumptions (`Spec/NoteEnc.lean`):
+* `cpaAdvantage_le`: the DEM IND-CPA term is at most the AEAD's one-time IND-CPA advantage plus
+  twice the derived-nonce advantage, through `tzDem_ind_cpa_le`;
+* `tzKem_ind_cca_le`: IND-CCA of the KEM followed by the KDF is at most IND-CCA of the KEM plus
+  the PRG advantage of the KDF;
+* `noteEnc_cca_le_base` puts it together: KEM correctness error and IND-CCA, KDF PRG, AEAD
+  one-time IND-CPA and INT-CTXT, derived nonce.
 -/
 
 namespace Tzel.Spec.NoteEncCCA
@@ -238,5 +246,231 @@ theorem noteEnc_cca_le_int {SS PK SK CK Key Nonce Pt CT : Type} [DecidableEq CK]
   intro D
   refine (noteEnc_cca_le_fail kem kdf mnon aead aeadDec A).trans ?_
   exact add_le_add (add_le_add (add_le_add le_rfl (dem_cca_le _ D)) le_rfl) le_rfl
+
+/-! ## The DEM IND-CPA term in terms of the CPA bound's assumptions -/
+
+section ToCPA
+
+variable {Key Nonce Pt CT : Type} [DecidableEq Nonce] [DecidableEq CT] [SampleableType Key]
+  [Inhabited Pt]
+
+/-- The decryption `Spec/NoteEnc.lean`'s `tzDem` carries; encryption does not use it. -/
+def dec0 : Key → Nonce → CT → Pt := fun _ _ _ => default
+
+/-- A DEM adversary of the rejecting-oracle experiment, as a one-time IND-CPA adversary of
+`tzDem`: it answers its own decryption queries with `none`. -/
+def toCpa (mnon : Key → Pt → Nonce) (aead : Key → Nonce → Pt → CT)
+    (B : DemAdversary Pt (Nonce × CT)) :
+    (NoteEnc.tzDem mnon aead (dec0 (Key := Key))).IND_CPA_OneTime_Adversary where
+  State := B.State
+  chooseMessages := B.choose
+  distinguish st e := simulateQ (decImpl fun _ => pure none) (B.guess st e)
+
+omit [DecidableEq Nonce] [DecidableEq CT] [Inhabited Pt] in
+theorem cpaAdvantage_eq (mnon : Key → Pt → Nonce) (aead : Key → Nonce → Pt → CT)
+    (aeadDec : Key → Nonce → CT → Option Pt) [Inhabited Pt] (B : DemAdversary Pt (Nonce × CT)) :
+    cpaAdvantage (tzDemR mnon aead aeadDec) B =
+      (NoteEnc.tzDem mnon aead (dec0 (Key := Key))).IND_CPA_OneTime_Advantage
+        ProbCompRuntime.probComp (toCpa mnon aead B) := by
+  let E : Bool → ProbComp Bool := fun b => do
+    let k ← $ᵗ Key
+    let x ← B.choose
+    let c ← (NoteEnc.tzDem mnon aead (dec0 (Key := Key))).encrypt k (if b then x.2.1 else x.1)
+    simulateQ (decImpl fun _ => pure none) (B.guess x.2.2 c)
+  have hg : DEMScheme.IND_CPA_OneTime_Game ProbCompRuntime.probComp (toCpa mnon aead B) =
+      (do
+        let b ← ($ᵗ Bool : ProbComp Bool)
+        let z ← if b then E true else E false
+        pure (b == z)) := by
+    simp only [DEMScheme.IND_CPA_OneTime_Game, ProbCompRuntime.probComp_liftProbComp, toCpa, E,
+      bind_assoc]
+    refine bind_congr fun b => ?_
+    cases b <;> simp
+  have hE : ∀ b, E b =ᵈ cpaExp (tzDemR mnon aead aeadDec) B (!b) := by
+    intro b
+    simp only [E, cpaExp]
+    refine (OracleComp.EvalDistEq.bind_bind_swap _ _ _).trans ?_
+    refine EvalDistEq.bind_right _ fun x => EvalDistEq.bind_right _ fun k => ?_
+    cases b <;> rfl
+  rw [DEMScheme.IND_CPA_OneTime_Advantage, ProbCompRuntime.probComp_evalDist, hg,
+    evalDist_boolBias_bind_uniformBool, (hE true).evalDist_eq, (hE false).evalDist_eq,
+    cpaAdvantage, Measure.boolDist_comm]
+  rfl
+
+omit [DecidableEq Nonce] [DecidableEq CT] in
+/-- **The DEM IND-CPA term of the CCA bound, from the CPA bound's assumptions:** the AEAD's
+one-time IND-CPA advantage plus twice the derived-nonce advantage (`Spec/NoteEnc.lean`). -/
+theorem cpaAdvantage_le [Countable Key] [SampleableType Nonce] (mnon : Key → Pt → Nonce)
+    (aead : Key → Nonce → Pt → CT) (aeadDec : Key → Nonce → CT → Option Pt)
+    (B : DemAdversary Pt (Nonce × CT)) :
+    cpaAdvantage (tzDemR mnon aead aeadDec) B ≤
+      NoteEnc.aeadAdvantage (Key := Key) aead
+          (NoteEnc.aeadReduction mnon aead dec0 (toCpa mnon aead B)) +
+        2 * NoteEnc.nonceAdvantage mnon aead
+          (NoteEnc.nonceReduction mnon aead dec0 (toCpa mnon aead B)) := by
+  rw [cpaAdvantage_eq mnon aead aeadDec B]
+  exact NoteEnc.tzDem_ind_cpa_le mnon aead dec0 (toCpa mnon aead B)
+
+/-- **TzEL note encryption, IND-CCA, on the CPA bound's assumptions.** Twice FrodoKEM's
+correctness error, two IND-CCA advantages of the KEM followed by the KDF, two one-time INT-CTXT
+advantages of ChaCha20-Poly1305, and the CPA bound's DEM terms: the AEAD's one-time IND-CPA
+advantage and twice the derived-nonce advantage (`Spec/NoteEnc.lean`). -/
+theorem noteEnc_cca_le_std {SS PK SK CK : Type} [DecidableEq CK] [Countable Key]
+    [SampleableType Nonce] (kem : KEMScheme ProbComp SS PK SK CK) (kdf : SS → Key)
+    (mnon : Key → Pt → Nonce) (aead : Key → Nonce → Pt → CT)
+    (aeadDec : Key → Nonce → CT → Option Pt) (A : CCAAdversary PK Pt (CK × (Nonce × CT))) :
+    let D := demRed (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A
+    ccaAdvantage (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A ≤
+      𝒟[kemFail kem] {true} +
+        (NoteEnc.tzKem kem kdf).IND_CCA_Advantage ProbCompRuntime.probComp
+          (kemRed (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A true) +
+        (intAdvantage (tzDemR mnon aead aeadDec) D true +
+          (NoteEnc.aeadAdvantage (Key := Key) aead
+              (NoteEnc.aeadReduction mnon aead dec0 (toCpa mnon aead D)) +
+            2 * NoteEnc.nonceAdvantage mnon aead
+              (NoteEnc.nonceReduction mnon aead dec0 (toCpa mnon aead D))) +
+          intAdvantage (tzDemR mnon aead aeadDec) D false) +
+        (NoteEnc.tzKem kem kdf).IND_CCA_Advantage ProbCompRuntime.probComp
+          (kemRed (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A false) +
+        𝒟[kemFail kem] {true} := by
+  intro D
+  refine (noteEnc_cca_le_int kem kdf mnon aead aeadDec A).trans ?_
+  exact add_le_add (add_le_add (add_le_add le_rfl
+    (add_le_add (add_le_add le_rfl (cpaAdvantage_le mnon aead aeadDec D)) le_rfl)) le_rfl) le_rfl
+
+end ToCPA
+
+/-! ## The KEM-then-KDF term from the KEM and the KDF -/
+
+section KDF
+
+variable {SS PK SK CK Key : Type} [DecidableEq CK]
+
+/-- Decapsulation queries of the KEM-then-KDF adversary, answered through `kdf`. -/
+def kdfImpl (kdf : SS → Key) :
+    QueryImpl (unifSpec + (CK →ₒ Option Key)) (OracleComp (unifSpec + (CK →ₒ Option SS))) :=
+  QueryImpl.add ⟨fun t => (unifSpec + (CK →ₒ Option SS)).query (Sum.inl t)⟩
+    ⟨fun c => Option.map kdf <$> (unifSpec + (CK →ₒ Option SS)).query (Sum.inr c)⟩
+
+/-- The KEM IND-CCA adversary: run `B`, hashing the challenge shared secret and the answers of
+the decapsulation oracle with `kdf`. -/
+def kemCcaRed (kem : KEMScheme ProbComp SS PK SK CK) (kdf : SS → Key)
+    (B : (NoteEnc.tzKem kem kdf).IND_CCA_Adversary) : kem.IND_CCA_Adversary where
+  State := B.State
+  preChallenge pk := simulateQ (kdfImpl kdf) (B.preChallenge pk)
+  postChallenge st c ss := simulateQ (kdfImpl kdf) (B.postChallenge st c (kdf ss))
+
+omit [DecidableEq CK] in
+theorem kdf_sim (kdf : SS → Key)
+    (dec : CK → ProbComp (Option SS)) {α : Type}
+    (oa : OracleComp (unifSpec + (CK →ₒ Option Key)) α) :
+    simulateQ (QueryImpl.add unifSpec.passthrough ⟨dec⟩) (simulateQ (kdfImpl kdf) oa) =
+      simulateQ (QueryImpl.add unifSpec.passthrough ⟨fun (c : CK) => Option.map kdf <$> dec c⟩) oa := by
+  refine QueryImpl.simulateQ_simulateQ_eq_of_apply (fun t => ?_) oa
+  rcases t with t | c
+  · simp only [kdfImpl, QueryImpl.add_eq_hAdd, QueryImpl.add_apply_inl]
+    erw [simulateQ_spec_query]
+    simp
+  · simp only [kdfImpl, QueryImpl.add_eq_hAdd, QueryImpl.add_apply_inr]
+    erw [simulateQ_map, simulateQ_spec_query]
+    rfl
+
+/-- The PRG distinguisher against `kdf`: the KEM-then-KDF experiment with challenge key `y`. -/
+def kdfCcaRed (kem : KEMScheme ProbComp SS PK SK CK) (kdf : SS → Key)
+    (B : (NoteEnc.tzKem kem kdf).IND_CCA_Adversary) : PRGScheme.PRGAdversary Key := fun y => do
+  let ks ← kem.keygen
+  let st ← simulateQ ((NoteEnc.tzKem kem kdf).IND_CCA_preChallengeImpl ks.2) (B.preChallenge ks.1)
+  let ck ← kem.encaps ks.1
+  simulateQ ((NoteEnc.tzKem kem kdf).IND_CCA_postChallengeImpl ks.2 ck.1) (B.postChallenge st ck.1 y)
+
+/-- **KDF step under CCA.** IND-CCA of the KEM followed by the KDF is at most IND-CCA of the KEM
+plus the PRG advantage of the KDF. -/
+theorem tzKem_ind_cca_le [SampleableType SS] [SampleableType Key]
+    (kem : KEMScheme ProbComp SS PK SK CK) (kdf : SS → Key)
+    (B : (NoteEnc.tzKem kem kdf).IND_CCA_Adversary) :
+    (NoteEnc.tzKem kem kdf).IND_CCA_Advantage ProbCompRuntime.probComp B ≤
+      kem.IND_CCA_Advantage ProbCompRuntime.probComp (kemCcaRed kem kdf B) +
+        PRGScheme.prgAdvantage ⟨kdf⟩ (kdfCcaRed kem kdf B) := by
+  have hpre : ∀ pk sk, simulateQ (kem.IND_CCA_preChallengeImpl sk)
+      ((kemCcaRed kem kdf B).preChallenge pk) =
+        simulateQ ((NoteEnc.tzKem kem kdf).IND_CCA_preChallengeImpl sk) (B.preChallenge pk) := by
+    intro pk sk
+    refine (kdf_sim kdf (kem.decaps sk) _).trans ?_
+    simp only [KEMScheme.IND_CCA_preChallengeImpl, NoteEnc.tzKem, map_eq_bind_pure_comp,
+      Function.comp_def]
+    rfl
+  have hpost : ∀ sk st c ss, simulateQ (kem.IND_CCA_postChallengeImpl sk c)
+      ((kemCcaRed kem kdf B).postChallenge st c ss) =
+        simulateQ ((NoteEnc.tzKem kem kdf).IND_CCA_postChallengeImpl sk c)
+          (B.postChallenge st c (kdf ss)) := by
+    intro sk st c ss
+    refine (kdf_sim kdf (fun c' => if c' = c then pure none else kem.decaps sk c') _).trans ?_
+    simp only [KEMScheme.IND_CCA_postChallengeImpl, NoteEnc.tzKem, map_eq_bind_pure_comp,
+      Function.comp_def]
+    congr 2
+    refine QueryImpl.ext fun c' => ?_
+    by_cases h : c' = c <;> simp [h]
+  have hT : kemExp kem (kemCcaRed kem kdf B) true =ᵈ kemExp (NoteEnc.tzKem kem kdf) B true := by
+    simp only [kemExp, hpre, hpost, ite_true]
+    refine EvalDistEq.bind_right _ fun ks => EvalDistEq.bind_right _ fun st => ?_
+    simp only [NoteEnc.tzKem, bind_assoc, pure_bind]
+    refine EvalDistEq.bind_right _ fun ck => ?_
+    exact (OracleComp.EvalDistEq.bind_const _ _).trans (OracleComp.EvalDistEq.bind_const _ _).symm
+  have hR : kemExp kem (kemCcaRed kem kdf B) false =ᵈ
+      PRGScheme.prgRealExperiment ⟨kdf⟩ (kdfCcaRed kem kdf B) := by
+    simp only [kemExp, hpre, hpost, Bool.false_eq_true, ite_false,
+      PRGScheme.prgRealExperiment, kdfCcaRed]
+    refine EvalDistEq.trans ?_ (OracleComp.EvalDistEq.bind_bind_swap _ _ _).symm
+    refine EvalDistEq.bind_right _ fun ks => ?_
+    refine EvalDistEq.trans ?_ (OracleComp.EvalDistEq.bind_bind_swap _ _ _).symm
+    refine EvalDistEq.bind_right _ fun st => ?_
+    refine EvalDistEq.trans ?_ (OracleComp.EvalDistEq.bind_bind_swap _ _ _).symm
+    exact EvalDistEq.rfl
+  have hI : kemExp (NoteEnc.tzKem kem kdf) B false =ᵈ
+      PRGScheme.prgIdealExperiment (kdfCcaRed kem kdf B) := by
+    simp only [kemExp, Bool.false_eq_true, ite_false, PRGScheme.prgIdealExperiment, kdfCcaRed]
+    refine EvalDistEq.trans ?_ (OracleComp.EvalDistEq.bind_bind_swap _ _ _).symm
+    refine EvalDistEq.bind_right _ fun ks => ?_
+    refine EvalDistEq.trans ?_ (OracleComp.EvalDistEq.bind_bind_swap _ _ _).symm
+    refine EvalDistEq.bind_right _ fun st => ?_
+    refine EvalDistEq.trans ?_ (OracleComp.EvalDistEq.bind_bind_swap _ _ _).symm
+    simp only [NoteEnc.tzKem, bind_assoc, pure_bind]
+    exact EvalDistEq.rfl
+  rw [kem_advantage_eq, kem_advantage_eq, PRGScheme.prgAdvantage, ← hT.evalDist_eq,
+    ← hR.evalDist_eq, ← hI.evalDist_eq]
+  exact Measure.boolDist_triangle _ _ _
+
+end KDF
+
+/-- **TzEL note encryption, IND-CCA, on base assumptions only:** FrodoKEM's correctness error
+and IND-CCA, the KDF as a PRG, ChaCha20-Poly1305's one-time IND-CPA and INT-CTXT, and the
+derived-nonce term, each for a named reduction. The DEM terms are those of the CPA bound
+(`Spec/NoteEnc.lean` `noteEnc_ind_cpa_le`), which has the KEM's IND-CPA where this has IND-CCA. -/
+theorem noteEnc_cca_le_base {SS PK SK CK Key Nonce Pt CT : Type} [DecidableEq CK]
+    [DecidableEq Nonce] [DecidableEq CT] [SampleableType SS] [SampleableType Key] [Countable Key]
+    [SampleableType Nonce] [Inhabited Pt]
+    (kem : KEMScheme ProbComp SS PK SK CK) (kdf : SS → Key)
+    (mnon : Key → Pt → Nonce) (aead : Key → Nonce → Pt → CT)
+    (aeadDec : Key → Nonce → CT → Option Pt) (A : CCAAdversary PK Pt (CK × (Nonce × CT))) :
+    let D := demRed (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A
+    let Kt := kemRed (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A true
+    let Kf := kemRed (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A false
+    ccaAdvantage (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A ≤
+      𝒟[kemFail kem] {true} +
+        (kem.IND_CCA_Advantage ProbCompRuntime.probComp (kemCcaRed kem kdf Kt) +
+          PRGScheme.prgAdvantage ⟨kdf⟩ (kdfCcaRed kem kdf Kt)) +
+        (intAdvantage (tzDemR mnon aead aeadDec) D true +
+          (NoteEnc.aeadAdvantage (Key := Key) aead
+              (NoteEnc.aeadReduction mnon aead dec0 (toCpa mnon aead D)) +
+            2 * NoteEnc.nonceAdvantage mnon aead
+              (NoteEnc.nonceReduction mnon aead dec0 (toCpa mnon aead D))) +
+          intAdvantage (tzDemR mnon aead aeadDec) D false) +
+        (kem.IND_CCA_Advantage ProbCompRuntime.probComp (kemCcaRed kem kdf Kf) +
+          PRGScheme.prgAdvantage ⟨kdf⟩ (kdfCcaRed kem kdf Kf)) +
+        𝒟[kemFail kem] {true} := by
+  intro D Kt Kf
+  refine (noteEnc_cca_le_std kem kdf mnon aead aeadDec A).trans ?_
+  exact add_le_add (add_le_add (add_le_add (add_le_add le_rfl (tzKem_ind_cca_le kem kdf Kt))
+    le_rfl) (tzKem_ind_cca_le kem kdf Kf)) le_rfl
 
 end Tzel.Spec.NoteEncCCA
