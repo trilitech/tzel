@@ -206,9 +206,15 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   ≤ 2δ + 2 KEM IND-CCA + one-time DEM IND-CCA, with δ the KEM's correctness
   error (`Spec/NoteEncCCA.lean`, `noteEnc_cca_le_fail`); the DEM term is
   ≤ one-time IND-CPA + 2 INT-CTXT terms, by identical-until-bad
-  (`Spec/DemCCA.lean`, `dem_cca_le`, `noteEnc_cca_le_int`). Not covered:
-  a CCA or adaptive many-note game, and linking that DEM IND-CPA term to
-  the AEAD and derived-nonce terms of the CPA bound.
+  (`Spec/DemCCA.lean`, `dem_cca_le`, `noteEnc_cca_le_int`). The DEM IND-CPA
+  term reduces to the CPA bound's AEAD and derived-nonce terms, and the
+  KEM-then-KDF term to KEM IND-CCA + the KDF's PRG advantage, so the CCA
+  bound rests on the CPA bound's assumptions with IND-CCA for the KEM
+  (`noteEnc_cca_le_base`). Adaptive many-note CCA (`n` recipients,
+  decryption oracles for all, `q` challenges): ≤ the sum of `q·n` one-note
+  CCA advantages of explicit reductions (`Spec/NoteEncMultiCCA.lean`,
+  `multi_cca_le`, `noteEnc_multi_cca_le`). Still open: a random-oracle
+  proof of the joint derived-nonce term.
 * **Outgoing ciphertexts** (`Spec/OutgoingRecovery.lean`, ROADMAP E2).
   Without `outgoing_seed`, ≤ q outputs with distinct `cm`: ≤ 2 PRF
   advantages of `H_ovk` + q one-time AEAD terms (`outgoing_ind_cpa_le`).
@@ -225,6 +231,8 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   and proof: ≤ 2 leanVM zero-knowledge advantages (a hypothesis, for a
   simulator given the public outputs) + 2 PRF advantages of `H_nf` keyed by
   `nk_spend` + q one-time commitment-hiding terms (`unlinkability_le`).
+  With `rcm = H_rcm(rseed)` as in the code, each hiding term gains two PRG
+  advantages of `H_rcm` (`unlinkability_seed_le`).
   Not covered: the other public data of a transaction (ciphertexts, tags,
   root, fees, unshield amounts), and several transactions.
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
