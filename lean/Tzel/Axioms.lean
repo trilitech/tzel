@@ -117,3 +117,13 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.NoteEnc.nonceAdvantage_split
 #print axioms Tzel.Spec.NoteEnc.tzDem_split_ind_cpa_le
 #print axioms Tzel.Spec.NoteEnc.noteEnc_split_ind_cpa_le
+
+-- Track B additions
+-- C1/C2/C4 end to end: Pr[redirect] <= GXMSS advantage of an explicit reduction + Pr[hash break] (ROADMAP B4 (3))
+#print axioms Tzel.Spec.Redirect.runWithSigningKernel_relabel
+#print axioms Tzel.Spec.Redirect.redirect_bound
+#print axioms Tzel.Spec.Redirect.redirect_bound_hash
+#print axioms Tzel.Spec.Redirect.break_hash
+#print axioms Tzel.Spec.Redirect.unintended_bound
+#print axioms Tzel.Impl.Redirect.guest_redirect_bound
+#print axioms Tzel.Impl.Redirect.guest_unintended_bound
