@@ -141,6 +141,19 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   chain is the one loop whose length depends on private data
   (`cfChain_eq_steps`: `3 - a_i` steps on chain `i`); the target sum makes the
   total 180 (`lmsVerify_chain_steps`).
+* **BLAKE2s is RFC 7693** (`Spec/Blake2s.lean`, `Impl/Blake2sSpec.lean`,
+  ROADMAP B6). The spec transcribes RFC 7693, including the parameter
+  block's salt and personalization, and evaluates the RFC Appendix C vector
+  and five `hashlib` vectors (empty, two blocks, personalized, keyed, 16-byte
+  digest) by `decide +kernel`. The guest mirror's compression equals RFC `F`
+  for every input (`compress_eq`); its plain BLAKE2s-256 equals the RFC
+  digest for every message under `2^64 - 64` bytes (`hashBytes_spec`,
+  `hashPrefix_spec`, which covers every LMS hash); the personalized felt
+  hashes are RFC BLAKE2s of the felts' bytes, masked to 251 bits
+  (`hash1WithIv_spec`, `hash2WithIv_spec`, `hash3WithIv_spec`,
+  `commitF_spec`), and the guest's `IV_*` are the RFC initial states for
+  TzEL's personalizations (`guest_ivs`). That the mirror equals the Rust
+  guest is still checked by the difftest only.
 * **Ledger theorems for the guest** (`Impl/Ledger.lean`). Transitions carry
   guest inputs accepted by the guest's `verify`; every guest run is a run of
   the spec ledger (via the soundness theorems), so `guest_no_inflation` and
@@ -234,11 +247,10 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 
 ## Not done / deferred
 
-* **Hash byte layouts are tested, not proved.** These are BLAKE2s itself,
-  `phase6` / `header_word` versus the RFC 8554 byte strings, and the
-  felt-hash word packing. Differential testing against the guest covers
-  them. Proving them in Lean is possible (bit-vector lemmas without
-  `bv_decide`) but was not done.
+* **Some hash byte layouts are tested, not proved:** `phase6` /
+  `header_word` versus the RFC 8554 byte strings. Differential testing
+  against the guest covers them. BLAKE2s itself and the felt-hash packing
+  are proved (ROADMAP B6).
 * **Circuit completeness is proved for the Lean mirror of each `verify`
   only** (see Done). The `main.rs` word-level witness reader is not
   modelled, so that a well-typed honest witness decodes is covered only by

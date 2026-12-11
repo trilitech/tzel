@@ -143,3 +143,12 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Impl.transfer_hashes_public
 #print axioms Tzel.Impl.unshield_hashes_public
 #print axioms Tzel.Impl.shield_hashes_const
+-- B6: the in-circuit BLAKE2s equals RFC 7693
+#print axioms Tzel.Blake2s.compress_eq
+#print axioms Tzel.Blake2s.hashBytes_spec
+#print axioms Tzel.Blake2s.hashPrefix_spec
+#print axioms Tzel.Impl.hash1WithIv_spec
+#print axioms Tzel.Impl.hash2WithIv_spec
+#print axioms Tzel.Impl.hash3WithIv_spec
+#print axioms Tzel.Impl.commitF_spec
+#print axioms Tzel.Impl.guest_ivs

@@ -1,6 +1,7 @@
 import Tzel.Common.CR
 import Tzel.Common.Felt
 import Tzel.Spec.Hashes
+import Tzel.Spec.Blake2s
 import Tzel.Spec.Merkle
 import Tzel.Spec.Lmots
 import Tzel.Spec.Lms
@@ -20,6 +21,7 @@ import Tzel.Spec.LmsGxmssPrf
 import Tzel.Spec.NoteEnc
 import Tzel.Impl.Blake2s
 import Tzel.Impl.Hashes
+import Tzel.Impl.Blake2sSpec
 import Tzel.Impl.Merkle
 import Tzel.Impl.Lmots
 import Tzel.Impl.Lms
