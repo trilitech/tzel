@@ -1,28 +1,19 @@
-import Tzel.Impl.Redirect
-import Tzel.Spec.LmsGxmssBlake
+import Tzel.Impl.Lms
 import Mathlib.Data.List.GetD
 
 /-!
-# Impl.LmsBlake — the guest's LMS as the GXMSS instance over one hash
+# Impl.LmsBlake — the guest's digit extraction is injective
 
-ROADMAP B4, C1, C2.  `lmsPrims_coef_injective`: the guest's digit extraction
-`coef Q = coefRfc Q.toBytes` (RFC 8554 base-4 unpacking of the 32 digest
-bytes) is injective, so the `coef` hypothesis of
-`tzel_lms_strong_unforgeability_blake` is a lemma for the guest.
-
-`guestB sg jk`: the guest's LMS hash calls as one tweakable hash over the
-domain-separation prefixes (`jk`, any function, on pairs TzEL never hashes).
-`inst_guest`, `enc_guest`: the GXMSS instance and encoding built from
-`lmsPrims` (with `junk := junkOf (guestB sg jk)`) are those of
-`lmsOf (guestB sg jk)`.  `guest_redirect_bound_blake`: the guest-level
-end-to-end redirect bound with every GXMSS term an advantage against
-`guestB`.  `Impl/LmsBytes.lean` shows `guestB` is BLAKE2s of an injective
-byte layout at the pairs TzEL hashes.
+ROADMAP B4.  `lmsPrims_coef_injective`: the guest's `coef Q = coefRfc
+Q.toBytes` (RFC 8554 base-4 unpacking of the 32 digest bytes) is injective,
+so the `coef` hypothesis of `tzel_lms_strong_unforgeability_blake` is a lemma
+for the guest.  `Impl/LmsBytes.lean` and `Impl/LmsGuest.lean` build the
+guest's hash `guestB` and its bounds.
 -/
 
 namespace Tzel.Impl.LmsBlake
 
-open Tzel Tzel.Spec Tzel.Spec.Gxmss Tzel.Spec.GxmssBlake Tzel.Impl
+open Tzel Tzel.Spec Tzel.Impl
 
 /-! ## `coef` is injective -/
 
@@ -97,91 +88,5 @@ theorem toBytes_injective : Function.Injective Felt.toBytes := by
 
 theorem lmsPrims_coef_injective : Function.Injective lmsPrims.coef := fun _ _ h =>
   toBytes_injective (coefRfc_inj _ _ (Felt.toBytes_length _) (Felt.toBytes_length _) h)
-
-/-! ## The guest's LMS hashes are one domain-separated hash -/
-
-/-- The guest's hash calls as one tweakable hash over the domain-separation
-prefixes: each prefix with its payload shape is the guest's call; any other
-(prefix, payload) pair, which TzEL never hashes, is `jk`. -/
-def guestB (sg : ProbComp Felt) (jk : Felt → BTw → BIn Felt → Felt) :
-    TweakableHash Felt BTw (BIn Felt) Felt where
-  seedGen := sg
-  eval I t x := match t, x with
-    | .chain q i j, .inl (.digest y) => chainF I q i j y
-    | .mesg q, .inl (.pair C m) => lmsPrims.mesg I q C m
-    | .pblc q, .inl (.vec v) => lmsPrims.pblc I q (List.ofFn v)
-    | .leaf r, .inr k => lmsPrims.leaf I r k
-    | .intr r, .inl (.pair l r') => lmsPrims.intr I r l r'
-    | t, x => jk I t x
-
-attribute [local irreducible] chainF lmsHash86 lmsHash54 pblcHash lmsInterior in
-/-- The guest's tweakable hash is that of `lmsOf (guestB …)`. -/
-theorem thfEval_guest (sg : ProbComp Felt) (jk : Felt → BTw → BIn Felt → Felt) :
-    thfEval lmsPrims (junkOf (guestB sg jk)) =
-      thfEval (lmsOf (guestB sg jk) lmsPrims.coef lmsPrims.idCanonical) (junkOf (guestB sg jk)) := by
-  funext I t x
-  rcases t with ⟨q, i, j⟩ | ⟨_ | z, t⟩ <;> rcases x with y | ⟨l, r⟩ | ys
-  case tree.succ.pair =>
-    simp only [thfEval]
-    split <;> rfl
-  case tree.zero.vec =>
-    show lmsPrims.leaf I _ (lmsPrims.pblc I t (List.ofFn ys)) =
-      lmsPrims.leaf I _ (lmsPrims.pblc I t (List.ofFn fun i => (List.ofFn ys).getD i default))
-    congr 3
-    funext i
-    rw [List.getD_eq_getElem _ _ (by rw [List.length_ofFn]; exact i.2), List.getElem_ofFn]
-  all_goals rfl
-
-theorem inst_guest (sg : ProbComp Felt) (jk : Felt → BTw → BIn Felt → Felt) :
-    inst lmsPrims (junkOf (guestB sg jk)) sg =
-      instB (guestB sg jk) lmsPrims.coef lmsPrims.idCanonical := by
-  unfold instB inst
-  rw [thfEval_guest]
-  rfl
-
-theorem enc_guest (sg : ProbComp Felt) (jk : Felt → BTw → BIn Felt → Felt) :
-    enc lmsPrims sg = enc (lmsOf (guestB sg jk) lmsPrims.coef lmsPrims.idCanonical) sg := rfl
-
-open GXMSS GXMSS.Unforgeability GXMSS.Interval.Unforgeability GXMSS.IntervalMerkle
-  GXMSS.Reductions GXMSS.Interval.Reductions GXMSS.Interval.Reductions.Chain SyncSignatureAlg
-  Tzel.Spec.TweakTransfer Tzel.Spec.Redirect Tzel.Impl.Redirect TweakableHash OracleComp ENNReal in
-/-- **C1/C2/C4 end to end for the guest, in advantages against the hash.**
-Pr[a guest-level prover with the owner's public key and a statement-signing
-oracle gets the guest to accept a transfer, unshield or shield under the
-owner's key whose statement was never signed] ≤ DKKW's bound with every term
-an advantage against the guest's domain-separated hash `guestB` (SM-TCR with
-twice the targets, collision resistance under `D_MESG`, SM-UD, SM-PRE) of an
-explicit reduction, + Pr[hash break]. -/
-theorem guest_redirect_bound_blake (sg : ProbComp Felt) (jk : Felt → BTw → BIn Felt → Felt)
-    (K qs : ℕ) (A : GuestRedirectAdversary) (hq : RedirectQueryBound qs A.toSpec) :
-    let B := guestB sg jk
-    let P := instB B lmsPrims.coef lmsPrims.idCanonical
-    let E := enc (lmsOf B lmsPrims.coef lmsPrims.idCanonical) sg
-    let adv := redirectReduction notePrims A.toSpec
-    𝒟[guestRedirectExperiment (GXMSS.scheme P E K) A] {true} ≤
-      powerOfTwoReductionBound gH gW gV
-        (SM_DT_TCR_Advantage (tcrReduction B P.thf _
-          (merkleTargetCollisionAdversary P E K (Interval.full gH) adv)))
-        (crAdvantage B (encReduction B lmsPrims.coef lmsPrims.idCanonical qs K
-          (encodingTargetCollisionReduction P E qs K (Interval.full gH) adv)))
-        (SM_DT_TCR_Advantage (tcrReduction B P.thf _
-          (sameMessageRandomizerChainTargetCollisionReduction P E K (Interval.full gH) adv)))
-        (SM_DT_TCR_Advantage (tcrReduction B P.thf _
-          (chainCutTargetCollisionReduction P E K (Interval.full gH) adv)))
-        (SM_DT_UD_Advantage (udReduction P.thf B outerTw P.digestInput P.digestInput.injective
-          _ embB_injective _ _ _
-          (chainUndetectabilityReduction P E K (Interval.full gH) (by decide) (by decide) adv)))
-        (SM_DT_PRE_Advantage (preReduction P.thf B outerTw P.digestInput P.digestInput.injective
-          _ embB_injective _
-          (chainPreimageReduction P E K (Interval.full gH) (by decide) (by decide) adv))) +
-      𝒟[breakExperiment notePrims lmsPrims (GXMSS.scheme P E K) A.toSpec] {true} := by
-  intro B P E adv
-  have h := guest_redirect_bound (junkOf B) sg K A
-  rw [inst_guest sg jk, enc_guest sg jk] at h
-  refine h.trans ?_
-  gcongr ?_ + _
-  exact tzel_lms_strong_unforgeability_blake B lmsPrims.coef lmsPrims.idCanonical
-    lmsPrims_coef_length lmsPrims_coef_range lmsPrims_coef_injective K qs adv
-    (redirectReduction_queryBound notePrims hq)
 
 end Tzel.Impl.LmsBlake

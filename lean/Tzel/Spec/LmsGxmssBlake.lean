@@ -80,19 +80,27 @@ def junkOf (B : TweakableHash F BTw (BIn F) F) : F → Tw → In F → F :=
 
 /-- The payload of the outer hash evaluation. -/
 def outerMsg (B : TweakableHash F BTw (BIn F) F) (I : F) : Tw → In F → BIn F
-  | .tree 0 e, .vec ys => .inr (B.eval I (.pblc e) (.inl (.vec ys)))
+  | .tree 0 e, .vec ys => if e < 2 ^ gH then .inr (B.eval I (.pblc e) (.inl (.vec ys))) else .inl (.vec ys)
   | _, x => .inl x
 
 theorem thf_eq [Inhabited F] (B : TweakableHash F BTw (BIn F) F) (coef : F → List Nat)
     (idc : F → Bool) (I : F) (t : Tw) (x : In F) :
     thfEval (lmsOf B coef idc) (junkOf B) I t x = B.eval I (outerTw t) (outerMsg B I t x) := by
   rcases t with ⟨q, i, j⟩ | ⟨_ | z, t⟩ <;> rcases x with y | ⟨l, r⟩ | ys
-  all_goals try rfl
-  · show B.eval I (.leaf (leafNode t)) (.inr (B.eval I (.pblc t)
+  case chain.digest =>
+    show (if _ then _ else _) = _
+    split <;> rfl
+  case tree.zero.vec =>
+    show (if _ then _ else _) = B.eval I _ (if _ then _ else _)
+    by_cases he : t < 2 ^ gH
+    · rw [if_pos he, if_pos he]
+      show B.eval I (.leaf (leafNode t)) (.inr (B.eval I (.pblc t)
         (.inl (.vec fun i => (List.ofFn ys).getD i default)))) = _
-    congr
-    funext i
-    rw [List.getD_eq_getElem _ _ (by rw [List.length_ofFn]; exact i.2), List.getElem_ofFn]
+      congr
+      funext i
+      rw [List.getD_eq_getElem _ _ (by rw [List.length_ofFn]; exact i.2), List.getElem_ofFn]
+    · rw [if_neg he, if_neg he]; rfl
+  all_goals try rfl
   · show (if z + 1 ≤ gH ∧ t < 2 ^ (gH - (z + 1)) then _ else _) =
       B.eval I (if InRange z t then _ else _) _
     by_cases h : InRange z t
@@ -147,21 +155,23 @@ variable [Inhabited F] [DecidableEq F]
 
 /-- A leaf target: the tweak `(0, e)` on a vector of chain ends. -/
 def isLeafVec : Tw → In F → Option (Nat × (Fin gV → F))
-  | .tree 0 e, .vec ys => some (e, ys)
+  | .tree 0 e, .vec ys => if e < 2 ^ gH then some (e, ys) else none
   | _, _ => none
 
 theorem isLeafVec_some {t : Tw} {x : In F} {e : Nat} {ys : Fin gV → F}
     (h : isLeafVec t x = some (e, ys)) : t = .tree 0 e ∧ x = .vec ys := by
   rcases t with ⟨q, i, j⟩ | ⟨_ | z, t⟩ <;> rcases x with y | ⟨l, r⟩ | ys' <;>
     simp [isLeafVec] at h
-  obtain ⟨rfl, rfl⟩ := h
+  obtain ⟨-, rfl, rfl⟩ := h
   exact ⟨rfl, rfl⟩
 
 theorem outerMsg_eq (B : TweakableHash F BTw (BIn F) F) (I : F) (t : Tw) (x : In F) :
     outerMsg B I t x = match isLeafVec t x with
       | some (e, ys) => .inr (B.eval I (.pblc e) (.inl (.vec ys)))
       | none => .inl x := by
-  rcases t with ⟨q, i, j⟩ | ⟨_ | z, t⟩ <;> rcases x with y | ⟨l, r⟩ | ys <;> rfl
+  rcases t with ⟨q, i, j⟩ | ⟨_ | z, t⟩ <;> rcases x with y | ⟨l, r⟩ | ys <;> try rfl
+  simp only [outerMsg, isLeafVec]
+  split <;> rfl
 
 /-- The `B` targets one instance target registers. -/
 def regs (B : TweakableHash F BTw (BIn F) F) (pk : F) (p : Tw × In F) : List (BTw × BIn F) :=
@@ -314,6 +324,10 @@ theorem extractTCR_collision (B : TweakableHash F BTw (BIn F) F) (coef : F → L
   | some p =>
     obtain ⟨e, ys⟩ := p
     obtain ⟨rfl, rfl⟩ := isLeafVec_some hl
+    have he : e < 2 ^ gH := by
+      simp only [isLeafVec] at hl; split at hl
+      · assumption
+      · cases hl
     simp only [hl] at heq
     have h0 := hoff 0 (by simp [regs, hl])
     have h1 := hoff 1 (by simp [regs, hl])
@@ -327,7 +341,7 @@ theorem extractTCR_collision (B : TweakableHash F BTw (BIn F) F) (coef : F → L
         exact SM_DT_TCR_isCollision_of_collision h0 (by simpa using hne) hk
       · rename_i hk
         refine SM_DT_TCR_isCollision_of_collision h1 ?_ heq
-        simp only [outerMsg, ne_eq, Sum.inr.injEq]
+        simp only [outerMsg, if_pos he, ne_eq, Sum.inr.injEq]
         exact hk
 
 /-- Registering a fresh instance target's `B` targets, from a `B` history that
