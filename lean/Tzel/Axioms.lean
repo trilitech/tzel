@@ -273,3 +273,9 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.NonceRO.demAdvantage_le
 #print axioms Tzel.Spec.NonceRO.noteAdvantage_le
 #print axioms Tzel.Spec.NonceRO.noteEnc_ro_le
+-- Many notes with H_mnon a random oracle: sum of one-note random-oracle bounds (ROADMAP E1)
+#print axioms Tzel.Spec.NonceRO.noteExp_prog
+#print axioms Tzel.Spec.NonceRO.embed_kemKeys
+#print axioms Tzel.Spec.NonceRO.noteExp_roStepAdv
+#print axioms Tzel.Spec.NonceRO.roMulti_le
+#print axioms Tzel.Spec.NonceRO.noteEnc_multi_ro_le
