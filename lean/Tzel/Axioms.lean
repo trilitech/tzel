@@ -308,3 +308,10 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.TxPrivacyRO.roMultiHybrid_memRedRO
 #print axioms Tzel.Spec.TxPrivacyRO.tx_privacy_ro_le
 #print axioms Tzel.Spec.TxPrivacyRO.tx_privacy_ro
+-- Many-note IND-CCA from multi-user security: q terms, no factor n (ROADMAP E1)
+#print axioms Tzel.Spec.MultiUser.nest_run
+#print axioms Tzel.Spec.MultiUser.gImpl_liftM
+#print axioms Tzel.Spec.MultiUser.mGame_rAdv
+#print axioms Tzel.Spec.MultiUser.multi_cca_le_mu
+#print axioms Tzel.Spec.MultiUser.mu_le_su
+#print axioms Tzel.Spec.MultiUser.multi_cca_le_mu_su

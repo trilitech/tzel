@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 237
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 243
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -259,7 +259,13 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   (`Spec/NoteEncMultiCCARO.lean`, `noteEnc_multi_cca_ro_le`). The proofs
   average the standard-model hops over a uniform table of `H_mnon`; lazy
   sampling is a uniform table (`lazy_eager`, proved here because VCV-io's
-  version sits in a module the project does not build).
+  version sits in a module the project does not build). Without the factor
+  `n` (`Spec/NoteEncMultiUser.lean`): the many-note CCA advantage is ≤ `q`
+  multi-user advantages, the multi-user notion being the many-note game with
+  one challenge (`multi_cca_le_mu`; the reduction forwards challenge `j` and
+  encrypts the others itself, refusing them at decryption); multi-user ≤ `n`
+  single-user (`mu_le_su`); together the `q·n` form (`multi_cca_le_mu_su`).
+  The multi-user notion covers the whole note encryption, not the KEM alone.
 * **Outgoing ciphertexts** (`Spec/OutgoingRecovery.lean`, ROADMAP E2).
   Without `outgoing_seed`, ≤ q outputs with distinct `cm`: ≤ 2 PRF
   advantages of `H_ovk` + q one-time AEAD terms (`outgoing_ind_cpa_le`).
