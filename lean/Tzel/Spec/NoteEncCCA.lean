@@ -15,7 +15,7 @@ message) plus one one-time DEM IND-CCA advantage. `noteEnc_cca_le` instantiates 
 KEM-then-KDF and derived-nonce ChaCha20-Poly1305.
 
 Limits:
-* perfect KEM correctness is a hypothesis; ML-KEM has a negligible failure probability, which
+* perfect KEM correctness is a hypothesis; FrodoKEM has a negligible failure probability, which
   this statement does not account for;
 * the one-time DEM IND-CCA term is left as an assumption; for an AEAD it follows from IND-CPA
   and ciphertext integrity, a reduction not done here;
