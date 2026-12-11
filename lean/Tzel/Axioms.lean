@@ -127,3 +127,9 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.Redirect.unintended_bound
 #print axioms Tzel.Impl.Redirect.guest_redirect_bound
 #print axioms Tzel.Impl.Redirect.guest_unintended_bound
+-- B4 (2): the instance over one domain-separated hash B, advantages against B (ROADMAP B4 (2))
+#print axioms Tzel.Spec.TweakTransfer.ud_advantage_eq
+#print axioms Tzel.Spec.TweakTransfer.pre_advantage_eq
+#print axioms Tzel.Spec.GxmssBlake.tcr_advantage_le
+#print axioms Tzel.Spec.GxmssBlake.enc_advantage_le
+#print axioms Tzel.Spec.GxmssBlake.tzel_lms_strong_unforgeability_blake

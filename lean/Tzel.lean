@@ -32,3 +32,5 @@ import Tzel.Impl.Theft
 import Tzel.Impl.Ledger
 import Tzel.Spec.Redirect
 import Tzel.Impl.Redirect
+import Tzel.Spec.TweakTransfer
+import Tzel.Spec.LmsGxmssBlake

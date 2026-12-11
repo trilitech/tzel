@@ -26,9 +26,10 @@ The instance:
     `H(I || 2^15+q || D_LEAF || H(I || q || D_PBLC || ends))`.  RFC 8554
     hashes twice where GXMSS hashes once, so the two hashes are composed
     into one tweakable-hash evaluation;
-  * tree tweak `(z, t)`, `z ≥ 1`, on a pair: the interior node
-    `H(I || 2^(15-z)+t || D_INTR || left || right)`, so GXMSS's
-    level/index address is the RFC heap node number;
+  * tree tweak `(z, t)`, `1 ≤ z ≤ 15`, `t < 2^(15-z)`, on a pair: the interior
+    node `H(I || 2^(15-z)+t || D_INTR || left || right)`, so GXMSS's
+    level/index address is the RFC heap node number (out-of-range tree
+    tweaks, which name no node, go to `junk`);
   * any other combination: a `junk` function, a parameter.  It is never
     evaluated by signing or verifying, but the hash-property games range over
     it, so the concrete instantiation must make it a domain-separated hash.
@@ -88,7 +89,9 @@ instance [DecidableEq F] : DecidableEq (In F)
 def thfEval (L : LmsHashes F) (junk : F → Tw → In F → F) : F → Tw → In F → F
   | I, .chain q i j, .digest x => L.chain I q i j x
   | I, .tree 0 e, .vec ys => L.leaf I (leafNode e) (L.pblc I e (List.ofFn ys))
-  | I, .tree (z + 1) t, .pair l r => L.intr I (2 ^ (gH - (z + 1)) + t) l r
+  | I, .tree (z + 1) t, .pair l r =>
+      if z + 1 ≤ gH ∧ t < 2 ^ (gH - (z + 1)) then L.intr I (2 ^ (gH - (z + 1)) + t) l r
+      else junk I (.tree (z + 1) t) (.pair l r)
   | I, t, x => junk I t x
 
 theorem thfEval_chain (L : LmsHashes F) (junk : F → Tw → In F → F) (I : F) (q i j : Nat) (x : F) :
@@ -98,8 +101,10 @@ theorem thfEval_leaf (L : LmsHashes F) (junk : F → Tw → In F → F) (I : F) 
     (ys : Fin gV → F) :
     thfEval L junk I (.tree 0 e) (.vec ys) = L.leaf I (leafNode e) (L.pblc I e (List.ofFn ys)) := rfl
 
-theorem thfEval_node (L : LmsHashes F) (junk : F → Tw → In F → F) (I : F) (z t : Nat) (l r : F) :
-    thfEval L junk I (.tree (z + 1) t) (.pair l r) = L.intr I (2 ^ (gH - (z + 1)) + t) l r := rfl
+theorem thfEval_node (L : LmsHashes F) (junk : F → Tw → In F → F) (I : F) (z t : Nat) (l r : F)
+    (hz : z + 1 ≤ gH) (ht : t < 2 ^ (gH - (z + 1))) :
+    thfEval L junk I (.tree (z + 1) t) (.pair l r) = L.intr I (2 ^ (gH - (z + 1)) + t) l r := by
+  simp [thfEval, hz, ht]
 
 /-- The GXMSS hash instance of TzEL's LMS.  `seedGen` samples the
 identifier `I` (in TzEL: the canonical padded `pub_seed`). -/
@@ -190,10 +195,11 @@ theorem recoverAll_getElem [Inhabited F] (Fh : F → Nat → Nat → Nat → F �
 
 /-- GXMSS node hashing of the instance at natural height and index. -/
 theorem nodeExtension_eq (L : LmsHashes F) (junk : F → Tw → In F → F) (sg : ProbComp F) (I : F)
-    (z t : Nat) (hz : z + 1 < gH + 1) (ht : t < 2 ^ gH) (l r : F) :
+    (z t : Nat) (hz : z + 1 < gH + 1) (ht : t < 2 ^ (gH - (z + 1))) (l r : F) :
     (inst L junk sg).nodeExtension I (z + 1) t l r = L.intr I (2 ^ (gH - (z + 1)) + t) l r := by
-  simp only [GXMSS.HashInstance.nodeExtension, hz, ht, dite_true]
-  rfl
+  have ht' : t < 2 ^ gH := lt_of_lt_of_le ht (Nat.pow_le_pow_right (by norm_num) (by omega))
+  simp only [GXMSS.HashInstance.nodeExtension, hz, ht', dite_true]
+  exact thfEval_node L junk I z t l r (by omega) ht
 
 theorem climb_nil {Y : Type} (nh : Nat → Nat → Y → Y → Y) (idx : Nat) (node : Y) :
     PerfectMerkleTree.climb nh idx node [] = node := by
@@ -234,13 +240,12 @@ theorem authWalk_eq_climb (L : LmsHashes F) (junk : F → Tw → In F → F) (sg
       have hmod : (2 ^ (gH - k) + idx) % 2 = idx % 2 := by rw [hpow]; omega
       have hdiv : (2 ^ (gH - k) + idx) / 2 = 2 ^ (gH - (k + 1)) + idx / 2 := by rw [hpow]; omega
       have hidx2 : idx / 2 < 2 ^ (gH - (k + 1)) := by rw [hpow] at hidx; omega
-      have hbound : idx / 2 < 2 ^ gH := lt_of_lt_of_le hidx2 (Nat.pow_le_pow_right (by norm_num) (by omega))
       simp only [authWalk, hmod, hdiv]
       rw [climb_cons]
       have hnode : ∀ l r, (inst L junk sg).nodeExtension I (1 + k) (idx / 2) l r =
           L.intr I (2 ^ (gH - (k + 1)) + idx / 2) l r := by
         intro l r
-        rw [show 1 + k = k + 1 by omega, nodeExtension_eq L junk sg I k (idx / 2) (by omega) hbound]
+        rw [show 1 + k = k + 1 by omega, nodeExtension_eq L junk sg I k (idx / 2) (by omega) hidx2]
       rw [ih ss _ (idx / 2) (k + 1) (by simpa using hl) (by omega) hidx2]
       have hfun : (fun h i => (inst L junk sg).nodeExtension I (h + (k + 1)) i) =
           (fun h i => (fun h i => (inst L junk sg).nodeExtension I (h + k) i) (h + 1) i) := by
