@@ -14,11 +14,11 @@ Mirrors the word-level API the guest uses:
   `leanvm_guest::hash_prefix_with::<LEN>` (`blake2s.rs:286`) and
   `Template::digest_prefix::<LEN>` (`blake2s.rs:201`).
 
-The proofs never unfold these definitions: the `Spec` layer treats every hash
-as an abstract function and the refinement proofs are agnostic to the hash.
-Correctness of this implementation is established by the conformance test
-against the Rust guest (`lean/conformance/`), including the zero-input smoke
-vector.
+The circuit proofs never unfold these definitions: the `Spec` layer treats
+every hash as an abstract function and the refinement proofs are agnostic to
+the hash.  `Impl/Blake2sSpec.lean` proves this implementation equal to RFC
+7693 as transcribed in `Spec/Blake2s.lean` (ROADMAP B6).  That it mirrors the
+Rust guest is checked by the conformance test (`lean/difftest/`).
 -/
 
 namespace Tzel.Blake2s

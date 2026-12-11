@@ -181,3 +181,12 @@ open Tzel Tzel.Spec Tzel.Impl
 -- Note encryption under chosen-ciphertext attack: KEM/DEM composition (ROADMAP E1)
 #print axioms Tzel.Spec.NoteEncCCA.cca_le
 #print axioms Tzel.Spec.NoteEncCCA.noteEnc_cca_le
+-- B6: the in-circuit BLAKE2s equals RFC 7693
+#print axioms Tzel.Blake2s.compress_eq
+#print axioms Tzel.Blake2s.hashBytes_spec
+#print axioms Tzel.Blake2s.hashPrefix_spec
+#print axioms Tzel.Impl.hash1WithIv_spec
+#print axioms Tzel.Impl.hash2WithIv_spec
+#print axioms Tzel.Impl.hash3WithIv_spec
+#print axioms Tzel.Impl.commitF_spec
+#print axioms Tzel.Impl.guest_ivs
