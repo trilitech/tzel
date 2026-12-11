@@ -94,6 +94,12 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   for distinct pairs under one `I`, and `guestB_eval_bytes` shows `guestB` is
   BLAKE2s of them; so a `guestB` collision there is a BLAKE2s collision
   (`guestB_collision_bytes`).
+  The guest stays in that range (`Impl/LmsCalls.lean`): `lmsVerifyL` is
+  `lms_verify` with each hash call logged (`lmsVerifyL_fst`), and every logged
+  call has `q < 2^15`, `i < 133`, `j < 3` and node numbers below `2^16`
+  (`lmsVerifyL_sites`), so it is BLAKE2s of a defined `siteBytes`
+  (`lmsVerify_calls_bytes`); likewise each step of the signer's `chain` with
+  `to ≤ 256` (`chain_calls_bytes`).
 * **Kernel ledger model** (`Spec/Ledger.lean`, ROADMAP A3–A5, D2). A
   state machine for the ledger as the TezosX kernel runs it
   (`tezosx-tzel-runtime/src/apply.rs` and `tzel_core::apply_*`): append-only
@@ -169,6 +175,13 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   chain is the one loop whose length depends on private data
   (`cfChain_eq_steps`: `3 - a_i` steps on chain `i`); the target sum makes the
   total 180 (`lmsVerify_chain_steps`).
+  Rejected runs (`Impl/TraceRejected.lean`): each `verify` has an
+  instrumented twin `verifyC` returning (result, hashes so far), equal to
+  `verify` on the result (`*_verifyC_fst`). A rejected run's count is a
+  function of `N`, the error code and the index of the rejecting input or
+  output (`transfer_count`, `unshield_count`; shield: of the error code,
+  `shield_count`) and at most the accepted count (`*_count_le`). A rejected
+  run panics in `main.rs` and yields no proof.
 * **BLAKE2s is RFC 7693** (`Spec/Blake2s.lean`, `Impl/Blake2sSpec.lean`,
   ROADMAP B6). The spec transcribes RFC 7693, including the parameter
   block's salt and personalization, and evaluates the RFC Appendix C vector
@@ -307,11 +320,11 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   only** (see Done). The `main.rs` word-level witness reader is not
   modelled, so that a well-typed honest witness decodes is covered only by
   the difftest's valid witnesses.
-* **Trace shape is modelled only as hash-call counts of accepted runs.**
+* **Trace shape is modelled only as hash-call counts.**
   The count is a model written beside the code, not extracted from it, and
   the control flow itself depends on private digits (only the counts do not).
-  Non-hash rows are not counted. Rejected runs are not modelled: they yield no
-  proof, and a count for them would need a cost for partial runs.
+  Non-hash rows are not counted. A rejected run's count depends on which
+  check failed and where (private), but such a run yields no proof.
 * **Kernel-side rules are only stated, not modelled.** These are root set,
   nullifier set, `auth_domain`, registry, fee floor, and pool balances.
   `shieldDebit` captures the kernel's shield pool-debit rule as a spec.

@@ -42,9 +42,8 @@ Headlines, for well-formed accepted runs:
 chain steps run depends on the private digits, and only their number is fixed.
 The model counts hash calls only.  It does not count BLAKE2s compression
 blocks (fixed per call site, because message lengths are fixed), memory or
-arithmetic rows, or rejected runs.  A rejected run yields no proof, so it
-reveals no table heights; stating its count would need a cost for partial runs
-(an instrumented interpreter), which this model does not have.
+arithmetic rows.  Rejected runs are counted in `Impl/TraceRejected.lean`
+(instrumented `verifyC`; a rejected run yields no proof).
 -/
 
 namespace Tzel.Impl
