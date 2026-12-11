@@ -120,6 +120,18 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   `reuse_forges_new_digits`: there are such vectors that neither signature
   alone dominates, so the target sum does not stop the forger. The existence
   of a message with such digits (a property of `H_mesg`) is not proved.
+* **What a delegated prover can do** (`Spec/Leakage.lean`, ROADMAP C5).
+  The witness reveals every spent note and every output opening, unique
+  under CR (`witness_reveals_inputs`, `witness_reveals_outputs`). From
+  `nk_spend` and the public leaf `(cm, pos)` the prover computes the
+  nullifier of every note of the address (`prover_predicts_nullifier`); under
+  CR of `H_nf` the test is exact (`nullifier_test_exact`), so it learns the
+  address's spent state (`prover_learns_spent_state`). Liveness: an accepted
+  transfer or unshield that publishes an owner note's nullifier is intended
+  or a forgery (`owner_nullifier_consumed_only_by_intended`, `_unshield`), so
+  the prover can withhold but not burn the owner's notes
+  (`prover_withholds_or_intended`). The prover model is definitional
+  (`prover_output_determined`); timing and ordering are not modelled.
 * **Ledger theorems for the guest** (`Impl/Ledger.lean`). Transitions carry
   guest inputs accepted by the guest's `verify`; every guest run is a run of
   the spec ledger (via the soundness theorems), so `guest_no_inflation` and

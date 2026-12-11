@@ -127,3 +127,13 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.lmots_reuse_forgery_honest
 #print axioms Tzel.Spec.lmots_reuse_forgery_cr
 #print axioms Tzel.Spec.reuse_forges_new_digits
+-- C5: what the delegated prover can do (learn, predict nullifiers, withhold)
+#print axioms Tzel.Spec.witness_reveals_inputs
+#print axioms Tzel.Spec.witness_reveals_outputs
+#print axioms Tzel.Spec.prover_predicts_nullifier
+#print axioms Tzel.Spec.nullifier_test_exact
+#print axioms Tzel.Spec.prover_learns_spent_state
+#print axioms Tzel.Spec.prover_output_determined
+#print axioms Tzel.Spec.owner_nullifier_consumed_only_by_intended
+#print axioms Tzel.Spec.owner_nullifier_consumed_only_by_intended_unshield
+#print axioms Tzel.Spec.prover_withholds_or_intended
