@@ -1,7 +1,9 @@
-import Tzel.Impl.Transfer
+import Tzel.Impl.Unshield
+import Tzel.Impl.Shield
+import Tzel.Spec.Ledger
 
 /-!
-# Impl.TraceShape — hash counts of an accepted transfer depend only on `N` (ROADMAP E6)
+# Impl.TraceShape — hash counts of accepted runs depend only on public data (ROADMAP E6)
 
 leanVM's proof reveals the public outputs and the table heights.  The heights
 must not leak private witness values (the guest test
@@ -28,16 +30,21 @@ those steps, and `cfChain_eq_steps` shows it is exactly the number of steps
 the sum is constant: on an accepted run the target-sum check forces
 `Σ (3 - a_i) = 180` (`lmsVerify_chain_steps`).
 
-Headline: `transfer_hashes_public`.  If the guest accepts a well-formed
-transfer, the hash count is `254 N + 27`.
+Headlines, for well-formed accepted runs:
+* `transfer_hashes_public` — `254 N + 27`;
+* `unshield_hashes_public` — `254 N + 16 + 4 k`, `k` the number of non-zero
+  change commitments in the public outputs (an enabled slot hashes, a disabled
+  one does not; `cm ≠ 0` reveals which, unless a commitment is zero, the
+  `¬ CommitNonzero` disjunct);
+* `shield_hashes_const` — `221`.
 
 **Not covered.**  The control flow itself is *not* witness-independent: which
 chain steps run depends on the private digits, and only their number is fixed.
 The model counts hash calls only.  It does not count BLAKE2s compression
 blocks (fixed per call site, because message lengths are fixed), memory or
-arithmetic rows, or rejected runs (a rejected proof is never published).
-Unshield and shield are not done; unshield's `commitment_or_zero` hashes only
-for an enabled slot, which is public through `cm ≠ 0`.
+arithmetic rows, or rejected runs.  A rejected run yields no proof, so it
+reveals no table heights; stating its count would need a cost for partial runs
+(an instrumented interpreter), which this model does not have.
 -/
 
 namespace Tzel.Impl
@@ -193,5 +200,95 @@ theorem transfer_hashes_public (h : TransferHeader) (inputs : List InputNoteWitn
   simp only [TransferHeader.hashes, hsum, outputHashes]
   rw [show h.outputs.length = 4 from hwf]
   omega
+
+/-! ## Unshield -/
+
+/-- Hash calls of an accepted `commitment_or_zero`: `deriveRcm` (2),
+`ownerTag`, `commit` for an enabled slot, none for a disabled one. -/
+def UnshieldChangeSlot.hashes (c : UnshieldChangeSlot) : Nat := if c.hasChange ≠ 0 then 4 else 0
+
+/-- Hash calls of an accepted `UnshieldHeader::verify`: the two change slots,
+the fee note, the sighash fold (one call per public value after the tag), the
+inputs. -/
+def UnshieldHeader.hashes (h : UnshieldHeader) (inputs : List InputNoteWitness) : Nat :=
+  h.change1.hashes + h.change2.hashes + outputHashes + (2 + inputs.length + 10) +
+    (inputs.map fun i => i.hashes (h.sighash inputs h.change1.cmOut h.change2.cmOut)).sum
+
+/-- Enabled change slots as the public outputs show them: `cm ≠ 0`. -/
+def unshieldPublicSlots (pub : UnshieldPublic Felt) : Nat :=
+  (if pub.cmC1 = Felt.zero then 0 else 1) + (if pub.cmC2 = Felt.zero then 0 else 1)
+
+/-- (`CommitNonzero`) A slot hashes exactly when its published commitment is
+non-zero. -/
+theorem UnshieldChangeSlot.hashes_public (hz : Spec.Ledger.CommitNonzero notePrims)
+    (c : UnshieldChangeSlot) : c.hashes = if c.cmOut = Felt.zero then 0 else 4 := by
+  by_cases hc : c.hasChange = 0
+  · simp [UnshieldChangeSlot.hashes, UnshieldChangeSlot.cmOut, hc]
+  · have hne : c.cmOut ≠ Felt.zero := by
+      simp only [UnshieldChangeSlot.cmOut, ne_eq, hc, not_false_eq_true, ite_true]
+      exact hz c.d_j c.v c.asset c.rseed c.authRoot c.authPubSeed c.nkTag
+    simp [UnshieldChangeSlot.hashes, hc, hne]
+
+/-- **E6 for unshield.**  If the guest accepts a well-formed unshield, it makes
+`254 N + 16 + 4 k` felt-hash calls, with `N` the number of inputs and `k` the
+number of non-zero change commitments, both read from the public outputs; or a
+note commitment equals zero (a preimage of zero, `CommitNonzero` fails). -/
+theorem unshield_hashes_public (h : UnshieldHeader) (inputs : List InputNoteWitness)
+    (hiwf : ∀ i ∈ inputs, i.WF) {r : Felt × Felt × Felt} (hv : h.verify inputs = .ok r) :
+    h.hashes inputs = 254 * (h.pub inputs).nfs.length + 16 + 4 * unshieldPublicSlots (h.pub inputs) ∨
+      ¬ Spec.Ledger.CommitNonzero notePrims := by
+  by_cases hz : Spec.Ledger.CommitNonzero notePrims
+  swap
+  · exact Or.inr hz
+  refine Or.inl ?_
+  unfold UnshieldHeader.verify at hv
+  obtain ⟨-, hv⟩ := ite_err_ok.mp hv
+  obtain ⟨-, hv⟩ := ite_err_ok.mp hv
+  obtain ⟨-, hv⟩ := ite_err_ok.mp hv
+  obtain ⟨-, hv⟩ := ite_err_ok.mp hv
+  obtain ⟨-, hv⟩ := ite_err_ok.mp hv
+  obtain ⟨c1, hc1, hv⟩ := bind_eq_ok.mp hv
+  obtain ⟨c2, hc2, hv⟩ := bind_eq_ok.mp hv
+  obtain ⟨_, -, hv⟩ := bind_eq_ok.mp hv
+  obtain ⟨inAcc, hin, -⟩ := bind_eq_ok.mp hv
+  have e1 := (commitmentOrZero_sound _ _ _ hc1).1
+  have e2 := (commitmentOrZero_sound _ _ _ hc2).1
+  rw [e1, e2] at hin
+  have hall := inputLoop_each _ _ _ inputs [] (0, 0) inAcc hin
+  have hsum : (inputs.map fun i => i.hashes (h.sighash inputs h.change1.cmOut h.change2.cmOut)).sum =
+      253 * inputs.length := by
+    have : (inputs.map fun i => i.hashes (h.sighash inputs h.change1.cmOut h.change2.cmOut)) =
+        inputs.map fun _ => 253 := by
+      apply List.map_congr_left
+      intro i hi
+      obtain ⟨r, hr⟩ := hall i hi
+      exact InputNoteWitness.hashes_const (hiwf i hi) hr
+    rw [this, List.map_const', List.sum_replicate, smul_eq_mul, Nat.mul_comm]
+  simp only [UnshieldHeader.hashes, hsum, outputHashes, UnshieldChangeSlot.hashes_public hz,
+    unshieldPublicSlots, UnshieldHeader.pub, List.length_map]
+  by_cases h1 : h.change1.cmOut = Felt.zero <;> by_cases h2 : h.change2.cmOut = Felt.zero <;>
+    simp [h1, h2] <;> omega
+
+/-! ## Shield -/
+
+/-- Hash calls of an accepted `ShieldTx::verify`: two notes (`ownerTag`,
+`deriveRcm` (2), `commit` each), the pubkey-hash fold (4), the sighash fold
+(11), `lms_verify`. -/
+def ShieldTx.hashes (t : ShieldTx) : Nat :=
+  2 * (1 + 2 + 1) + 4 + 11 + lmsVerifyHashes t.sighash t.authPubSeed t.authIdx t.authSig t.authSiblings
+
+/-- **E6 for shield.**  An accepted well-formed shield makes 221 felt-hash
+calls, whatever its witness. -/
+theorem shield_hashes_const (t : ShieldTx) (hwf : t.WF) {r : List Felt} (hv : t.verify = .ok r) :
+    t.hashes = 221 := by
+  unfold ShieldTx.verify at hv
+  obtain ⟨-, hv⟩ := ite_err_ok.mp hv
+  obtain ⟨-, hv⟩ := ite_err_ok.mp hv
+  obtain ⟨-, hv⟩ := ite_err_ok.mp hv
+  obtain ⟨-, hv⟩ := ite_err_ok.mp hv
+  obtain ⟨-, hv⟩ := ite_err_ok.mp hv
+  obtain ⟨u, hu, -⟩ := bind_eq_ok.mp hv
+  have hc := lmsVerify_chain_steps hu
+  simp only [ShieldTx.hashes, lmsVerifyHashes, hc, hwf.2, AUTH_DEPTH]
 
 end Tzel.Impl

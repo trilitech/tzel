@@ -137,7 +137,9 @@ open Tzel Tzel.Spec Tzel.Impl
 #print axioms Tzel.Spec.owner_nullifier_consumed_only_by_intended
 #print axioms Tzel.Spec.owner_nullifier_consumed_only_by_intended_unshield
 #print axioms Tzel.Spec.prover_withholds_or_intended
--- E6 (minimal): hash count of an accepted transfer depends only on N
+-- E6: hash counts of accepted runs depend only on public data
 #print axioms Tzel.Impl.cfChain_eq_steps
 #print axioms Tzel.Impl.lmsVerify_chain_steps
 #print axioms Tzel.Impl.transfer_hashes_public
+#print axioms Tzel.Impl.unshield_hashes_public
+#print axioms Tzel.Impl.shield_hashes_const

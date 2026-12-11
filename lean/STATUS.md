@@ -132,12 +132,15 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   the prover can withhold but not burn the owner's notes
   (`prover_withholds_or_intended`). The prover model is definitional
   (`prover_output_determined`); timing and ordering are not modelled.
-* **Trace shape, minimal** (`Impl/TraceShape.lean`, ROADMAP E6). A cost
-  model counting the felt-hash calls of an accepted transfer, written from
-  the code (`TransferHeader.hashes`). `transfer_hashes_public`: on well-formed
-  accepted inputs it is `254 N + 27`. The LM-OTS chain is the one loop whose
-  length depends on private data (`cfChain_eq_steps`: `3 - a_i` steps on
-  chain `i`); the target sum makes the total 180 (`lmsVerify_chain_steps`).
+* **Trace shape, hash counts** (`Impl/TraceShape.lean`, ROADMAP E6). A
+  cost model counting the felt-hash calls of accepted runs, written from the
+  code. On well-formed accepted runs: transfer `254 N + 27`
+  (`transfer_hashes_public`); unshield `254 N + 16 + 4 k`, `k` the number of
+  non-zero change commitments in the public outputs, or a commitment is zero
+  (`unshield_hashes_public`); shield 221 (`shield_hashes_const`). The LM-OTS
+  chain is the one loop whose length depends on private data
+  (`cfChain_eq_steps`: `3 - a_i` steps on chain `i`); the target sum makes the
+  total 180 (`lmsVerify_chain_steps`).
 * **Ledger theorems for the guest** (`Impl/Ledger.lean`). Transitions carry
   guest inputs accepted by the guest's `verify`; every guest run is a run of
   the spec ledger (via the soundness theorems), so `guest_no_inflation` and
@@ -240,10 +243,11 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   only** (see Done). The `main.rs` word-level witness reader is not
   modelled, so that a well-typed honest witness decodes is covered only by
   the difftest's valid witnesses.
-* **Trace shape is modelled only as hash-call counts, for transfer only.**
+* **Trace shape is modelled only as hash-call counts of accepted runs.**
   The count is a model written beside the code, not extracted from it, and
   the control flow itself depends on private digits (only the counts do not).
-  Unshield, shield and non-hash rows are not covered.
+  Non-hash rows are not counted. Rejected runs are not modelled: they yield no
+  proof, and a count for them would need a cost for partial runs.
 * **Kernel-side rules are only stated, not modelled.** These are root set,
   nullifier set, `auth_domain`, registry, fee floor, and pool balances.
   `shieldDebit` captures the kernel's shield pool-debit rule as a spec.
