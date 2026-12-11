@@ -9,7 +9,7 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Project:** Lean v4.36.0 and Mathlib v4.36.0. `lake build` builds the
   whole theory and the `tzel-conformance` executable. There is no `sorry`,
   `admit` or `native_decide`. Every headline theorem uses only `propext`,
-  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 135
+  `Classical.choice` and `Quot.sound` (`scripts/check_axioms.sh`, 143
   theorems audited).
 * **Spec layer** (from `specs/spec.md` and the whitepaper, generic over the
   felt type):
@@ -193,9 +193,12 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   assumptions only (`nonceAdvantage_split`, `noteEnc_split_ind_cpa_le`).
   Many notes to a fixed list of recipients: ≤ the sum of the one-note
   bounds (`Spec/NoteEncMulti.lean`). IND-CCA, with rejecting decryption:
-  ≤ 2 KEM IND-CCA + one-time DEM IND-CCA, for a perfectly correct KEM
-  (`Spec/NoteEncCCA.lean`, `noteEnc_cca_le`). Not covered: the DEM CCA term
-  from AEAD security, FrodoKEM's correctness error, and the hiding of `cm`.
+  ≤ 2δ + 2 KEM IND-CCA + one-time DEM IND-CCA, with δ the KEM's correctness
+  error (`Spec/NoteEncCCA.lean`, `noteEnc_cca_le_fail`); the DEM term is
+  ≤ one-time IND-CPA + 2 INT-CTXT terms, by identical-until-bad
+  (`Spec/DemCCA.lean`, `dem_cca_le`, `noteEnc_cca_le_int`). Not covered:
+  a CCA or adaptive many-note game, and linking that DEM IND-CPA term to
+  the AEAD and derived-nonce terms of the CPA bound.
 * **Outgoing ciphertexts** (`Spec/OutgoingRecovery.lean`, ROADMAP E2).
   Without `outgoing_seed`, ≤ q outputs with distinct `cm`: ≤ 2 PRF
   advantages of `H_ovk` + q one-time AEAD terms (`outgoing_ind_cpa_le`).
@@ -207,6 +210,13 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 * **Detection server** (`Spec/Detection.lean`, ROADMAP E4). Its view (detect
   key, `ek_v`, detection data, note ciphertext) is indistinguishable from one
   with a dummy plaintext (`detection_server_simulatable`).
+* **Unlinkability** (`Spec/Unlinkability.lean`, ROADMAP E5). Two transactions
+  of the same shape are indistinguishable from their nullifiers, commitments
+  and proof: ≤ 2 leanVM zero-knowledge advantages (a hypothesis, for a
+  simulator given the public outputs) + 2 PRF advantages of `H_nf` keyed by
+  `nk_spend` + q one-time commitment-hiding terms (`unlinkability_le`).
+  Not covered: the other public data of a transaction (ciphertexts, tags,
+  root, fees, unshield amounts), and several transactions.
 * **Conformance:** `lake exe tzel-conformance` together with `difftest/`
   (Rust, links the guest library) runs random and mutated inputs and
   compares every result. The inputs cover:

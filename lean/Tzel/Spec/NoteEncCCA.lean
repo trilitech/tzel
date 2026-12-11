@@ -14,11 +14,12 @@ most two KEM IND-CCA advantages (VCV-io's `KEMScheme.IND_CCA_Advantage`, one per
 message) plus one one-time DEM IND-CCA advantage. `noteEnc_cca_le` instantiates it with TzEL's
 KEM-then-KDF and derived-nonce ChaCha20-Poly1305.
 
+`cca_le_fail` drops perfect correctness: the bound gains twice the correctness error
+`𝒟[kemFail kem] {true}` (an honest encapsulation not decapsulating to its key; FrodoKEM's δ).
+`noteEnc_cca_le_fail` is the TzEL instance, with the error of the KEM before the KDF.
+`Spec/DemCCA.lean` bounds the DEM term by one-time IND-CPA plus two INT-CTXT terms.
+
 Limits:
-* perfect KEM correctness is a hypothesis; FrodoKEM has a negligible failure probability, which
-  this statement does not account for;
-* the one-time DEM IND-CCA term is left as an assumption; for an AEAD it follows from IND-CPA
-  and ciphertext integrity, a reduction not done here;
 * one ciphertext to one recipient; the many-note hybrid (`NoteEncMulti`) is IND-CPA only;
 * the random-oracle treatment of the KDF and nonce derivation (BLAKE2s) is not joint with the
   AEAD; the KEM-then-KDF advantage is the hypothesis.
@@ -306,6 +307,18 @@ theorem demExp_demRed [SampleableType K] (kem : KEMScheme ProbComp K PK SK CK)
 def KemCorrect (kem : KEMScheme ProbComp K PK SK CK) : Prop :=
   ∀ ks ∈ support kem.keygen, ∀ ck ∈ support (kem.encaps ks.1), kem.decaps ks.2 ck.1 = pure (some ck.2)
 
+/-- When the challenge decapsulates correctly, the game's decryption oracle is the hybrid's. -/
+theorem handler_eq (kem : KEMScheme ProbComp K PK SK CK) (dem : DemR K M CD) (ks : PK × SK)
+    (ck : CK × K) (e : CD) (hgood : kem.decaps ks.2 ck.1 = pure (some ck.2)) :
+    (fun c' => if c' = (ck.1, e) then pure none else pkeDec kem dem ks.2 c') =
+      postDec kem dem ks.2 ck.1 ck.2 e := by
+  funext ct
+  by_cases h₁ : ct = (ck.1, e)
+  · simp [h₁, postDec]
+  · by_cases h₂ : ct.1 = ck.1
+    · simp [h₁, h₂, pkeDec, postDec, hgood]
+    · simp [h₁, h₂, postDec]
+
 theorem ccaExp_eq_world [SampleableType K] (kem : KEMScheme ProbComp K PK SK CK)
     (dem : DemR K M CD) (A : CCAAdversary PK M (CK × CD)) (hcorr : KemCorrect kem) (c : Bool) :
     ccaExp kem dem A c =ᵈ world kem dem A true c := by
@@ -315,17 +328,77 @@ theorem ccaExp_eq_world [SampleableType K] (kem : KEMScheme ProbComp K PK SK CK)
   refine OracleComp.EvalDistEq.bind_congr_of_support _ fun ck hck => ?_
   refine EvalDistEq.trans ?_ (OracleComp.EvalDistEq.bind_const _ _).symm
   refine EvalDistEq.bind_right _ fun e => ?_
-  have h : (decImpl fun c' => if c' = (ck.1, e) then pure none else pkeDec kem dem ks.2 c') =
-      decImpl (postDec kem dem ks.2 ck.1 ck.2 e) := by
-    simp only [decImpl]
-    congr 2
-    funext ct
-    by_cases h₁ : ct = (ck.1, e)
-    · simp [h₁, postDec]
-    · by_cases h₂ : ct.1 = ck.1
-      · simp [h₁, h₂, pkeDec, postDec, hcorr ks hks ck hck]
-      · simp [h₁, h₂, postDec]
-  rw [h]
+  rw [congrArg decImpl (handler_eq kem dem ks ck e (hcorr ks hks ck hck))]
+
+open Classical in
+/-- The KEM's decryption-failure experiment: an honest encapsulation does not decapsulate to its
+key. Its probability of `true` is the correctness error δ. -/
+noncomputable def kemFail (kem : KEMScheme ProbComp K PK SK CK) : ProbComp Bool := do
+  let ks ← kem.keygen
+  let ck ← kem.encaps ks.1
+  pure (decide (kem.decaps ks.2 ck.1 ≠ pure (some ck.2)))
+
+/-- The real-key hybrid is the game up to the correctness error. -/
+theorem ccaExp_world_le [SampleableType K] (kem : KEMScheme ProbComp K PK SK CK)
+    (dem : DemR K M CD) (A : CCAAdversary PK M (CK × CD)) (c : Bool) :
+    𝒟[ccaExp kem dem A c].boolDist 𝒟[world kem dem A true c] ≤ 𝒟[kemFail kem] {true} := by
+  classical
+  let G : PK × SK → M × M × A.State → CK × K → ProbComp Bool := fun ks x ck => do
+    let e ← dem.enc ck.2 (pick c x)
+    simulateQ (decImpl (postDec kem dem ks.2 ck.1 ck.2 e)) (A.guess x.2.2 (ck.1, e))
+  let F : PK × SK → M × M × A.State → CK × K → ProbComp Bool := fun ks x ck => do
+    let e ← dem.enc ck.2 (pick c x)
+    simulateQ (decImpl fun c' => if c' = (ck.1, e) then pure none else pkeDec kem dem ks.2 c')
+      (A.guess x.2.2 (ck.1, e))
+  let Bd : PK × SK → CK × K → ProbComp Bool := fun ks ck =>
+    pure (decide (kem.decaps ks.2 ck.1 ≠ pure (some ck.2)))
+  have hc : ccaExp kem dem A c = (do
+      let ks ← kem.keygen
+      let x ← simulateQ (decImpl (pkeDec kem dem ks.2)) (A.choose ks.1)
+      let ck ← kem.encaps ks.1
+      F ks x ck) := by
+    simp only [ccaExp, pkeEnc, bind_assoc, pure_bind, F]
+  have hw : world kem dem A true c =ᵈ (do
+      let ks ← kem.keygen
+      let x ← simulateQ (decImpl (pkeDec kem dem ks.2)) (A.choose ks.1)
+      let ck ← kem.encaps ks.1
+      G ks x ck) := by
+    simp only [world, ite_true, G]
+    refine EvalDistEq.bind_right _ fun ks => EvalDistEq.bind_right _ fun x =>
+      EvalDistEq.bind_right _ fun ck => OracleComp.EvalDistEq.bind_const _ _
+  have hf : kemFail kem =ᵈ (do
+      let ks ← kem.keygen
+      let x ← simulateQ (decImpl (pkeDec kem dem ks.2)) (A.choose ks.1)
+      let ck ← kem.encaps ks.1
+      Bd ks ck) := by
+    simp only [kemFail, Bd]
+    refine EvalDistEq.bind_right _ fun ks => (OracleComp.EvalDistEq.bind_const _ _).symm
+  have step : ∀ (ks : PK × SK) (x : M × M × A.State) (ck : CK × K), ∀ (P Q : ProbComp Bool),
+      (kem.decaps ks.2 ck.1 = pure (some ck.2) → P = Q) →
+      𝒟[P] {true} ≤ 𝒟[Q] {true} + 𝒟[Bd ks ck] {true} := by
+    intro ks x ck P Q hPQ
+    by_cases hg : kem.decaps ks.2 ck.1 = pure (some ck.2)
+    · rw [hPQ hg]
+      exact le_self_add
+    · have : 𝒟[Bd ks ck] {true} = 1 := by simp [Bd, hg]
+      rw [this]
+      exact prob_le_one.trans le_add_self
+  rw [hc, hw.evalDist_eq, hf.evalDist_eq, Measure.boolDist, ENNReal.absDiff_le_iff]
+  constructor
+  · refine OracleComp.evalDist_bind_apply_le_add_of_support _ _ _ _
+      (measurableSet_singleton true) fun ks _ => ?_
+    refine OracleComp.evalDist_bind_apply_le_add_of_support _ _ _ _
+      (measurableSet_singleton true) fun x _ => ?_
+    refine OracleComp.evalDist_bind_apply_le_add_of_support _ _ _ _
+      (measurableSet_singleton true) fun ck _ => ?_
+    exact step ks x ck _ _ fun hg => by simp only [F, G, congrArg decImpl (handler_eq kem dem ks ck _ hg)]
+  · refine OracleComp.evalDist_bind_apply_le_add_of_support _ _ _ _
+      (measurableSet_singleton true) fun ks _ => ?_
+    refine OracleComp.evalDist_bind_apply_le_add_of_support _ _ _ _
+      (measurableSet_singleton true) fun x _ => ?_
+    refine OracleComp.evalDist_bind_apply_le_add_of_support _ _ _ _
+      (measurableSet_singleton true) fun ck _ => ?_
+    exact step ks x ck _ _ fun hg => by simp only [F, G, congrArg decImpl (handler_eq kem dem ks ck _ hg)]
 
 /-- **KEM/DEM IND-CCA.** With a perfectly correct KEM, the IND-CCA advantage against the
 KEM/DEM scheme is at most two KEM IND-CCA advantages plus one one-time DEM IND-CCA advantage. -/
@@ -341,6 +414,36 @@ theorem cca_le [SampleableType K] (kem : KEMScheme ProbComp K PK SK CK) (dem : D
     kemExp_kemRed, Measure.boolDist_comm 𝒟[world kem dem A true false]]
   exact (Measure.boolDist_triangle _ 𝒟[world kem dem A false false] _).trans
     (add_le_add (Measure.boolDist_triangle _ _ _) le_rfl)
+
+/-- **KEM/DEM IND-CCA with a δ-correct KEM.** As `cca_le`, plus twice the correctness error
+`𝒟[kemFail kem] {true}`. -/
+theorem cca_le_fail [SampleableType K] (kem : KEMScheme ProbComp K PK SK CK) (dem : DemR K M CD)
+    (A : CCAAdversary PK M (CK × CD)) :
+    ccaAdvantage kem dem A ≤
+      𝒟[kemFail kem] {true} +
+        kem.IND_CCA_Advantage ProbCompRuntime.probComp (kemRed kem dem A true) +
+        demAdvantage dem (demRed kem dem A) +
+        kem.IND_CCA_Advantage ProbCompRuntime.probComp (kemRed kem dem A false) +
+        𝒟[kemFail kem] {true} := by
+  rw [ccaAdvantage, kem_advantage_eq, kem_advantage_eq, demAdvantage, demExp_demRed,
+    demExp_demRed, kemExp_kemRed, kemExp_kemRed, kemExp_kemRed, kemExp_kemRed,
+    Measure.boolDist_comm 𝒟[world kem dem A true false]]
+  have h1 := ccaExp_world_le kem dem A true
+  have h2 := ccaExp_world_le kem dem A false
+  rw [Measure.boolDist_comm] at h2
+  calc _ ≤ 𝒟[ccaExp kem dem A true].boolDist 𝒟[world kem dem A true true] +
+        𝒟[world kem dem A true true].boolDist 𝒟[world kem dem A false true] +
+        𝒟[world kem dem A false true].boolDist 𝒟[world kem dem A false false] +
+        𝒟[world kem dem A false false].boolDist 𝒟[world kem dem A true false] +
+        𝒟[world kem dem A true false].boolDist 𝒟[ccaExp kem dem A false] := by
+        refine (Measure.boolDist_triangle _ 𝒟[world kem dem A true false] _).trans
+          (add_le_add ?_ le_rfl)
+        refine (Measure.boolDist_triangle _ 𝒟[world kem dem A false false] _).trans
+          (add_le_add ?_ le_rfl)
+        refine (Measure.boolDist_triangle _ 𝒟[world kem dem A false true] _).trans
+          (add_le_add ?_ le_rfl)
+        exact Measure.boolDist_triangle _ _ _
+    _ ≤ _ := by gcongr
 
 section TzEL
 
@@ -377,6 +480,55 @@ theorem noteEnc_cca_le [DecidableEq Nonce] [DecidableEq CT] [SampleableType Key]
         (NoteEnc.tzKem kem kdf).IND_CCA_Advantage ProbCompRuntime.probComp
           (kemRed (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A false) :=
   cca_le _ _ A (tzKem_correct kem kdf hcorr)
+
+omit [DecidableEq CK] [DecidableEq CD] in
+/-- Applying the KDF after decapsulation does not add decryption failures. -/
+theorem kemFail_tzKem_le (kem : KEMScheme ProbComp SS PK SK CK) (kdf : SS → Key) :
+    𝒟[kemFail (NoteEnc.tzKem kem kdf)] {true} ≤ 𝒟[kemFail kem] {true} := by
+  classical
+  have e : kemFail (NoteEnc.tzKem kem kdf) = (kem.keygen >>= fun ks => kem.encaps ks.1 >>= fun ck =>
+      pure (decide ((Option.map kdf <$> kem.decaps ks.2 ck.1) ≠ pure (some (kdf ck.2))))) := by
+    simp only [kemFail, NoteEnc.tzKem, bind_assoc, pure_bind, map_eq_bind_pure_comp,
+      Function.comp_def]
+    exact bind_congr fun ks => bind_congr fun ck => congrArg pure (by congr 1)
+  have e' : kemFail kem = (kem.keygen >>= fun ks => kem.encaps ks.1 >>= fun ck =>
+      pure (decide (kem.decaps ks.2 ck.1 ≠ pure (some ck.2)))) := rfl
+  rw [e, e']
+  have h0 : 𝒟[kem.keygen >>= fun (ks : PK × SK) =>
+      kem.encaps ks.1 >>= fun _ => (pure false : ProbComp Bool)] {true} = 0 := by
+    rw [← prEvent_eq_evalDist_singleton]
+    simp
+  refine (OracleComp.evalDist_bind_apply_le_add_of_support _ _
+    (fun (ks : PK × SK) => kem.encaps ks.1 >>= fun ck =>
+      (pure (decide (kem.decaps ks.2 ck.1 ≠ pure (some ck.2))) : ProbComp Bool))
+    (fun (ks : PK × SK) => kem.encaps ks.1 >>= fun _ => (pure false : ProbComp Bool))
+    (measurableSet_singleton true) fun ks _ =>
+      OracleComp.evalDist_bind_apply_le_add_of_support _ _ _ (fun _ => pure false)
+        (measurableSet_singleton true) fun ck _ => ?_).trans (by rw [h0, add_zero])
+  by_cases hg : kem.decaps ks.2 ck.1 = pure (some ck.2)
+  · simp [hg]
+  · simp only [hg, ne_eq, not_false_eq_true, decide_true]
+    refine prob_le_one.trans ?_
+    simp
+
+/-- **TzEL note encryption is IND-CCA with a δ-correct KEM.** As `noteEnc_cca_le`, with the
+correctness error of the underlying KEM (FrodoKEM) added twice. -/
+theorem noteEnc_cca_le_fail [DecidableEq Nonce] [DecidableEq CT] [SampleableType Key]
+    (kem : KEMScheme ProbComp SS PK SK CK) (kdf : SS → Key) (mnon : Key → Pt → Nonce)
+    (aead : Key → Nonce → Pt → CT) (aeadDec : Key → Nonce → CT → Option Pt)
+    (A : CCAAdversary PK Pt (CK × (Nonce × CT))) :
+    ccaAdvantage (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A ≤
+      𝒟[kemFail kem] {true} +
+        (NoteEnc.tzKem kem kdf).IND_CCA_Advantage ProbCompRuntime.probComp
+          (kemRed (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A true) +
+        demAdvantage (tzDemR mnon aead aeadDec)
+          (demRed (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A) +
+        (NoteEnc.tzKem kem kdf).IND_CCA_Advantage ProbCompRuntime.probComp
+          (kemRed (NoteEnc.tzKem kem kdf) (tzDemR mnon aead aeadDec) A false) +
+        𝒟[kemFail kem] {true} := by
+  have h := kemFail_tzKem_le kem kdf
+  refine (cca_le_fail _ _ A).trans ?_
+  exact add_le_add (add_le_add (add_le_add (add_le_add h le_rfl) le_rfl) le_rfl) h
 
 end TzEL
 
