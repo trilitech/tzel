@@ -42,3 +42,5 @@ import Tzel.Spec.Redirect
 import Tzel.Impl.Redirect
 import Tzel.Spec.TweakTransfer
 import Tzel.Spec.LmsGxmssBlake
+import Tzel.Impl.LmsBlake
+import Tzel.Impl.LmsBytes
