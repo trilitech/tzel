@@ -121,3 +121,9 @@ open Tzel Tzel.Spec Tzel.Impl
 -- Track A additions
 -- C3 for unshield: the posted notes are the owner's
 #print axioms Tzel.Spec.unshield_notes_intended
+-- B5: two signatures under one one-time key give a forgery
+#print axioms Tzel.Spec.recoverAll_forge
+#print axioms Tzel.Spec.lmots_reuse_forgery
+#print axioms Tzel.Spec.lmots_reuse_forgery_honest
+#print axioms Tzel.Spec.lmots_reuse_forgery_cr
+#print axioms Tzel.Spec.reuse_forges_new_digits

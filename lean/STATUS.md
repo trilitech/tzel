@@ -109,6 +109,17 @@ guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
   circuits, and `guest_theft_bound` states it for the concrete guest
   (adversaries output guest inputs that `verify` accepts). The unshield payout and posted notes are
   bound to the owner's intent too (`unshield_payout_intended`).
+* **Reusing a one-time key is catastrophic** (`Spec/LmotsReuse.lean`,
+  ROADMAP B5). From two TzEL-accepted signatures under one `(I, q)`, the
+  explicit forger `lmotsForge` hashes, on each chain, the signature with the
+  smaller digit forward. `lmots_reuse_forgery`: the result is accepted on any
+  message whose digits, checksum included, meet the target sum and are `≥`
+  the pointwise minimum of the two signed digit vectors
+  (`lmots_reuse_forgery_honest`: the owner signed twice;
+  `lmots_reuse_forgery_cr`: any two accepted signatures, under CR).
+  `reuse_forges_new_digits`: there are such vectors that neither signature
+  alone dominates, so the target sum does not stop the forger. The existence
+  of a message with such digits (a property of `H_mesg`) is not proved.
 * **Ledger theorems for the guest** (`Impl/Ledger.lean`). Transitions carry
   guest inputs accepted by the guest's `verify`; every guest run is a run of
   the spec ledger (via the soundness theorems), so `guest_no_inflation` and
