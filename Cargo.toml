@@ -72,3 +72,8 @@ opt-level = 3
 
 [profile.dev.package.tzel-core]
 opt-level = 3
+
+# Upstream leanVM's verifier with one local addition, `Bytecode::{to,from}_prepared` (branch `prepared-bytecode` on
+# 317edd7e45, not upstream yet): the verifier ships its programs prepared and skips rehashing them at each run.
+[patch."https://github.com/leanEthereum/leanVM"]
+verifier = { path = "../leanVM-prepared/crates/verifier" }

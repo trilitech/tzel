@@ -3203,7 +3203,6 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 [[package]]
 name = "verifier"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=317edd7e45181a6ff693a623ffe190eb69729d9b#317edd7e45181a6ff693a623ffe190eb69729d9b"
 
 [[package]]
 name = "version_check"

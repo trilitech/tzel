@@ -1,7 +1,10 @@
 //! Compiles the TzEL guest (`circuit/guests/tzel.py`) into the fixed table of programs the verifier accepts: one per
-//! statement kind and input count. Each program's stacked bytecode (what `Bytecode::new` takes) is written,
-//! zstd-compressed, to `OUT_DIR`, and `programs.rs` lists them with their Fiat-Shamir IVs. The pinned program hashes
-//! in `tzel_core::ProgramHashes::leanvm` are checked against this table by the crate's tests.
+//! statement kind and input count. Each program is written to `OUT_DIR` in leanVM's prepared form
+//! (`Bytecode::to_prepared`: its Fiat-Shamir IV and grouped values), zstd-compressed, which the verifier reads back
+//! without hashing the bytecode; `programs.rs` lists them with their IVs.
+//!
+//! The build checks that the programs' hashes are the pinned `tzel_core::ProgramHashes::leanvm`: the verifier then
+//! trusts the embedded forms, made here from `Bytecode::new`, instead of rehashing them at every verification.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -29,9 +32,10 @@ fn main() {
     let guest = std::fs::read_to_string(&guest_path).expect("read circuit/guests/tzel.py");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let mut table = String::from(
-        "/// The programs: (kind, input count, Fiat-Shamir IV, zstd stacked bytecode).\n",
+        "/// The programs: (kind, input count, Fiat-Shamir IV, zstd prepared bytecode).\n",
     );
     table.push_str("pub(crate) static PROGRAMS: [(u8, usize, [u8; 32], &[u8]); 11] = [\n");
+    let mut ivs: BTreeMap<u8, Vec<[u8; 32]>> = BTreeMap::new();
     for (kind, n) in PROGRAMS {
         let map: BTreeMap<String, String> = [
             ("KIND_PLACEHOLDER".to_string(), kind.to_string()),
@@ -40,15 +44,13 @@ fn main() {
         .into();
         let ast = zkdsl_compiler::parse_with_replacements(&guest, &map).expect("parse the guest");
         let program = isa::Program::from(zkdsl_compiler::compile(&ast));
-        let bytes: Vec<u8> = program
-            .stacked_bytecode()
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        let compressed = zstd::encode_all(&bytes[..], 19).expect("zstd");
+        let bytecode = program.bytecode();
+        let prepared = bytecode.to_prepared();
+        let compressed = zstd::encode_all(&prepared[..], 19).expect("zstd");
         let file = format!("program_{kind}_{n}.zst");
         std::fs::write(out.join(&file), compressed).expect("write program");
-        let iv = program.bytecode().fiat_shamir_iv();
+        let iv = bytecode.fiat_shamir_iv();
+        ivs.entry(kind).or_default().push(iv);
         writeln!(
             table,
             "    ({kind}, {n}, {iv:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\"))),"
@@ -56,5 +58,20 @@ fn main() {
         .unwrap();
     }
     table.push_str("];\n");
+    // The pinned program hashes (`programs::program_hash`): a kind's hash over its programs' IVs.
+    let pinned = tzel_core::ProgramHashes::leanvm();
+    for (kind, pin) in [
+        (1u8, pinned.transfer),
+        (2, pinned.unshield),
+        (3, pinned.shield),
+    ] {
+        let ivs: Vec<&[u8]> = ivs[&kind].iter().map(|iv| iv.as_slice()).collect();
+        let hash = tzel_core::statement_hashes::hash(&ivs, b"tzelPRGM", u64::from(kind));
+        assert!(
+            hash == pin,
+            "the compiled kind-{kind} programs hash to {hash:02x?}, not the pinned ProgramHashes::leanvm; \
+             update the pin if the guest or leanVM changed on purpose"
+        );
+    }
     std::fs::write(out.join("programs.rs"), table).expect("write programs.rs");
 }

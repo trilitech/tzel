@@ -3,7 +3,7 @@
 //!
 //! The guest `circuit/guests/tzel.py` compiles to one program per statement
 //! kind and input count (transfers and unshields of 1 to 5 inputs, the
-//! shield): 11 programs, compiled at build time (`build.rs`). A proof is
+//! shield): 11 programs, compiled at build time (`build.rs`), and embedded in leanVM's prepared form. A proof is
 //! checked against the program its output preimage selects:
 //!
 //! - the kind is the one whose program hash the preimage holds, which the
@@ -28,8 +28,8 @@ include!(concat!(env!("OUT_DIR"), "/programs.rs"));
 /// The tag of a kind's program hash.
 pub const PROGRAM_HASH_TAG: &[u8; 8] = b"tzelPRGM";
 
-/// The largest stacked bytecode accepted (a shield's, 2^15 instructions).
-const MAX_STACKED_BYTES: usize = 8 << 19;
+/// The largest prepared program accepted (a shield's is about 1 MiB).
+const MAX_PREPARED_BYTES: usize = 8 << 20;
 
 /// A statement a proof is checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,14 +60,12 @@ pub fn bytecode(kind: u8, n_inputs: usize) -> Result<&'static lean_verifier::Byt
         return Ok(b);
     }
     let (_, _, iv, compressed) = PROGRAMS[i];
-    let bytes = zstd::bulk::decompress(compressed, MAX_STACKED_BYTES)
+    let prepared = zstd::bulk::decompress(compressed, MAX_PREPARED_BYTES)
         .map_err(|e| format!("decompress program: {e}"))?;
-    let words: Vec<u64> = bytes
-        .chunks_exact(8)
-        .map(|w| u64::from_le_bytes(w.try_into().expect("8 bytes")))
-        .collect();
-    let bytecode =
-        lean_verifier::Bytecode::new(&words).map_err(|e| format!("program bytecode: {e:?}"))?;
+    // The prepared form was made from the compiled bytecode at build time, where the programs' hashes were checked
+    // against the pinned ones (`build.rs`): it is read back without rehashing the bytecode.
+    let bytecode = lean_verifier::Bytecode::from_prepared(&prepared)
+        .map_err(|e| format!("program bytecode: {e:?}"))?;
     if bytecode.fiat_shamir_iv() != iv {
         return Err("program bytecode does not match its IV".into());
     }

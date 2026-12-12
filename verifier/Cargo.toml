@@ -21,6 +21,7 @@ zstd = { version = "0.13", default-features = false }
 [build-dependencies]
 # The guest is compiled into the program table at build time, on the host.
 isa.workspace = true
+tzel-core = { path = "../core" }
 zkdsl_compiler.workspace = true
 zstd = { version = "0.13", default-features = false }
 
