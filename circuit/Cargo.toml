@@ -1,0 +1,23 @@
+[package]
+name = "tzel-circuit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "TzEL's statements as a leanVM zkDSL guest: the guest, its witness streams, native checks and proving"
+
+[lib]
+name = "tzel_circuit"
+path = "src/lib.rs"
+
+[dependencies]
+tzel-hashes = { path = "../hashes" }
+isa.workspace = true
+lean-verifier.workspace = true
+zkdsl_compiler.workspace = true
+lean-primitives.workspace = true
+lean-vm-core.workspace = true
+
+[dev-dependencies]
+experimental_dispatch.workspace = true
+keccak256.workspace = true

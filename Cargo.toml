@@ -5,7 +5,9 @@ members = [
   "apps/ledger",
   "apps/prover",
   "apps/wallet",
+  "circuit",
   "core",
+  "hashes",
   "services/tzel",
   "tezos/rollup-kernel",
   "verifier",
@@ -45,6 +47,16 @@ parallel = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec619
 zk = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
 leanvm_guest = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
 tzel-host = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
+# Upstream leanVM (leanEthereum/leanVM), as a library: the zkDSL compiler, the ISA, the portable verifier and the
+# provers. The TzEL guest and its host code live in `circuit/`. Bumping the rev can change the compiled programs and
+# so their Fiat-Shamir IVs; the pinned program-hash tests in tzel-verifier catch that.
+isa = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+lean-verifier = { package = "verifier", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+zkdsl_compiler = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+lean-primitives = { package = "stable_primitives", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+lean-vm-core = { package = "stable_lean_vm_core", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+experimental_dispatch = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
 libc = "0.2"
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
