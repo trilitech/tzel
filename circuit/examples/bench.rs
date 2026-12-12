@@ -1,10 +1,11 @@
-//! Proving cost of the guest per statement, input count and rate: `PROVER=stable|experimental`, `REPEAT` (default
+//! Proving cost of the guest per statement, input count and rate: `PROVER=stable|experimental`, `ZK=1` (zk mode,
+//! stable prover only), `REPEAT` (default
 //! 3, the median kept), `RATES` (default `1,2,3,4`), `INPUTS` (default `1,2,3,4,5`), `KINDS` (default
 //! `transfer,unshield,shield`).
 
 use tzel_circuit::notes::{GUEST, Statement};
 use tzel_circuit::sample::{self, Seeded};
-use tzel_circuit::{Measured, compile, prove_and_verify};
+use tzel_circuit::{Measured, compile, prove_and_verify, prove_and_verify_zk};
 
 fn list<T: std::str::FromStr>(var: &str, default: &str) -> Vec<T>
 where
@@ -17,13 +18,17 @@ where
 fn bench(label: &str, tx: &impl Statement) {
     let repeat: usize = list("REPEAT", "3")[0];
     let experimental = std::env::var("PROVER").is_ok_and(|p| p == "experimental");
+    let zk = std::env::var("ZK").is_ok_and(|z| z == "1");
+    assert!(!(zk && experimental), "zk mode runs on the stable prover only");
     tx.check().expect("a valid statement");
     let program = compile(GUEST, &tx.replacements());
     let (streams, pi) = (tx.streams(), tx.public_outputs().public_input());
     for rate in list::<usize>("RATES", "1,2,3,4") {
         let mut runs: Vec<Measured> = (0..repeat)
             .map(|_| {
-                if experimental {
+                if zk {
+                    prove_and_verify_zk(&program, &streams, pi, rate)
+                } else if experimental {
                     prove_and_verify::<experimental_dispatch::ExperimentalProver>(&program, &streams, pi, rate)
                 } else {
                     prove_and_verify::<lean_vm_core::StableProver>(&program, &streams, pi, rate)
@@ -32,7 +37,8 @@ fn bench(label: &str, tx: &impl Statement) {
             .collect::<Result<_, _>>()
             .unwrap();
         runs.sort_by_key(|m| m.prove);
-        println!("{label}, rate 1/{}: {}", 1 << rate, runs[repeat / 2]);
+        let mode = if zk { "zk" } else { "plain" };
+        println!("{label}, {mode}, rate 1/{}: {}", 1 << rate, runs[repeat / 2]);
     }
 }
 

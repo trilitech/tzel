@@ -139,6 +139,27 @@ pub fn prove_and_verify<P: isa::Prover>(
     })
 }
 
+/// [`prove_and_verify`] in zk mode: a [`prove_zk`] proof, then [`verify_zk`], with the timings.
+pub fn prove_and_verify_zk(
+    program: &Program,
+    streams: &Streams,
+    public_input: [F128; 2],
+    log_inv_rate: usize,
+) -> Result<Measured, String> {
+    let t = Instant::now();
+    let (proof, stats) = prove_zk(program, streams, public_input, log_inv_rate)?;
+    let prove = t.elapsed();
+    let t = Instant::now();
+    verify_zk(program, &public_input, &proof).map_err(|e| format!("verify: {e:?}"))?;
+    Ok(Measured {
+        stats,
+        bytecode_len: program.prog.len(),
+        proof_bytes: proof.len(),
+        prove,
+        verify: t.elapsed(),
+    })
+}
+
 /// A zk-mode proof of `program` on `streams` and `public_input` (leanVM's `prove_zk`, the stable prover), its
 /// randomness drawn from a fresh OS-seeded stream ([`lean_vm_core::cpu::os_zk_stream`]), with the run's statistics.
 pub fn prove_zk(
