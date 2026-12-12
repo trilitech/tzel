@@ -51,7 +51,7 @@ fmt_gb() { echo "$(( $1 / 1048576 )).$(( ($1 % 1048576) * 10 / 1048576 ))"; }
 
 if [ "$RECURSIVE" = "1" ]; then
     echo ""
-    echo "--- ZK STARK mode (leanVM zero-knowledge) ---"
+    echo "--- leanVM STARK (plain mode: not zero-knowledge yet) ---"
     echo ""
 
     declare -a CAIRO_PROVES CIRCUIT_PROVES TOTAL_PROVES VERIFY_TIMES PROOF_SIZES PEAK_MEMS
@@ -78,7 +78,7 @@ if [ "$RECURSIVE" = "1" ]; then
     done
 
     echo ""
-    echo "=== Results (depth=$DEPTH, ZK STARK) ==="
+    echo "=== Results (depth=$DEPTH, plain STARK) ==="
     echo ""
     printf "  %-18s %10s %12s %10s %8s %10s %10s\n" \
         "Operation" "Cairo" "Circuit" "Total" "Verify" "Proof" "Peak RSS"

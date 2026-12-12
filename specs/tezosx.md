@@ -187,7 +187,11 @@ proof alone.
    multiplication and BLAKE2s on integer SIMD lanes (leanVM fork 5be051f),
    one verification costs 3.98e9 PVM ticks honest and 4.33e9 worst case,
    measured under the reference interpreter (§9.1 of the detailed
-   design). **Decision: the kernel's WASM verifier is the reference and
+   design). Since the move to the zkDSL guest on upstream leanVM
+   (Keccak-256 hash layer, programs shipped prepared), one verification
+   costs 2.9e8 to 3.2e8 WASM instructions, 2.68e9 PVM ticks for a one-input
+   transfer, 2.83e9 for the shield, 3.08e9 for a five-input transfer. Proofs are plain, not zero-knowledge, until
+   leanVM's zk mode is adopted. **Decision: the kernel's WASM verifier is the reference and
    is priced at its worst-case WASM cost; nodes may run a native build of
    it in their fast paths, as an optional node optimisation; no protocol
    change.**
@@ -223,7 +227,8 @@ proof alone.
      finishing. With the proofs of a run held within its 30e9-tick budget,
      replaying a disputed run takes no longer than any full EVM run today
      (~5.5 h or more). That is well inside the dispute window.
-2. **DAL budget.** A ~450 KiB ZK proof spans several DAL slots. Throughput
+2. **DAL budget.** A ~175-200 KiB proof (about 450 KiB before the zkDSL
+   guest) spans several DAL slots. Throughput
    is then bounded by DAL slots per level and by import ticks.
 3. **Unsigned operations and spam.** Prevalidating means a full verification
    per submission, which makes the sequencer's mempool a DoS target. Possible
@@ -233,8 +238,8 @@ proof alone.
    match sites in Tezos X code, and two-runtime assumptions go away
    (`RoutingDecision::Transitive` becomes reachable). This needs agreement
    with the Tezos X maintainers.
-5. **WebAssembly build break.** The guest crate's `asm!` barrier currently
-   fails to compile for wasm32, which blocks any kernel build.
+5. **WebAssembly build break.** Resolved: the verifier now depends only on
+   upstream leanVM's portable verifier, and the kernel builds for wasm32.
 
 ## Phases
 
