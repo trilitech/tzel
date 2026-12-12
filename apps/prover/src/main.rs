@@ -1,13 +1,12 @@
 //! TzEL proof generator: the zkDSL TzEL guest (`tzel-circuit`) proved by
-//! upstream leanVM.
+//! leanVM in zk mode.
 //!
 //! Modes:
 //!   reprove <executable.json>          — prove, write the bundle to --output
 //!   reprove <executable.json> --verify — verify a bundle
 //!
-//! Upstream leanVM proves in plain mode only: proofs are NOT zero-knowledge
-//! yet (`tzel_verifier::ZERO_KNOWLEDGE`). `prove_and_package` is the switch
-//! point for the fork's zk prover.
+//! Proofs are zero-knowledge (`prove_zk`, OS-seeded randomness), as
+//! `tzel_verifier::ZERO_KNOWLEDGE` requires.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,8 +42,7 @@ struct Cli {
     #[arg(long)]
     sample: bool,
 
-    /// Accepted for compatibility: every proof is plain (not zero-knowledge)
-    /// until leanVM's zk mode is adopted.
+    /// Accepted for compatibility and ignored: every proof is zero-knowledge.
     #[arg(long)]
     debug_single_level: bool,
 
@@ -162,7 +160,7 @@ fn main() -> Result<()> {
     }
 
     if cli.debug_single_level {
-        eprintln!("--debug-single-level: every proof is plain for now");
+        eprintln!("--debug-single-level is ignored: every proof is zero-knowledge");
     }
     eprintln!("Loading circuit from {:?}", cli.executable);
     let t_total = Instant::now();
@@ -238,18 +236,15 @@ fn main() -> Result<()> {
 /// Prove `witness` and package the proof with its output preimage, then
 /// verify the bundle as a verifier would.
 ///
-/// The zk switch point: upstream leanVM's stable prover is plain. When the
-/// fork's zk prover is adopted, prove with it here (with OS randomness) and
-/// set `tzel_verifier::ZERO_KNOWLEDGE`.
+/// Proved in zk mode (`tzel_circuit::prove_zk`), with a fresh OS-seeded stream.
 fn prove_and_package(
     witness: &Witness,
     output_preimage: Vec<F>,
 ) -> Result<(ProofBundle, u128, u128, usize)> {
     let public = witness.public_outputs();
     let program = tzel_circuit::program(public.kind, public.n_inputs);
-    eprintln!("WARNING: leanVM proves in plain mode: this proof is NOT zero-knowledge");
     let t_prove = Instant::now();
-    let (raw_proof_bytes, stats) = tzel_circuit::prove::<lean_vm_core::StableProver>(
+    let (raw_proof_bytes, stats) = tzel_circuit::prove_zk(
         &program,
         &witness.streams(),
         public.public_input(),

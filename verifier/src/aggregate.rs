@@ -7,6 +7,11 @@
 //! shape is canonical, so the operator publishes every proof alone and the
 //! kernel refuses every batch. The API is kept so callers compile; the
 //! `aggregation` kernel feature stays off.
+//!
+//! When migrated, the tree is proved and verified in leanVM's PLAIN mode
+//! (`verify_execution`), not zk mode: its witness is the transaction proofs,
+//! which are public. Only transaction proofs are zero-knowledge
+//! (`bundle::ZERO_KNOWLEDGE`).
 
 use anyhow::{anyhow, Result};
 use tzel_core::kernel_wire::KernelBatchShape;

@@ -12,21 +12,21 @@ pub struct ProofBundle {
     pub output_preimage: Vec<RawF>,
 }
 
-/// Magic prefix inside the zstd-compressed payload identifying a proof of the
-/// zkDSL TzEL guest (`circuit/guests/tzel.py`) by upstream leanVM, in plain
-/// mode. The RISC-V guest's proofs (`LVM1`) are no longer accepted.
-pub const LEANVM_PROOF_MAGIC: &[u8; 4] = b"LVK1";
+/// Magic prefix inside the zstd-compressed payload identifying a zk-mode
+/// proof of the zkDSL TzEL guest (`circuit/guests/tzel.py`) by leanVM. Plain
+/// proofs (`LVK1`) and the RISC-V guest's (`LVM1`) are not accepted.
+pub const LEANVM_PROOF_MAGIC: &[u8; 4] = b"LVZ1";
 
 /// Maximum allowed decompressed STARK proof size (2 MiB; valid proofs are
 /// about 175-200 KiB at rate 1/2).
 pub const MAX_DECOMPRESSED_PROOF_BYTES: usize = 2 * 1024 * 1024;
 
-/// Whether proofs must be zero-knowledge. The switch point for zk mode:
-/// upstream leanVM proves in plain mode only, so this is `false` and a proof
-/// does not hide its witness. When the fork's zk mode lands, verify with its
-/// zk verifier in `verify_leanvm`, give zk proofs their own magic, and set
-/// this to `true` to refuse plain ones.
-pub const ZERO_KNOWLEDGE: bool = false;
+/// Whether a transaction's proof must be zero-knowledge: it is verified with
+/// leanVM's zk-mode verifier (`verify_execution_zk`), which refuses a plain
+/// proof. This covers the per-transaction prover and verifier only. A batch
+/// root (`aggregate`) and any recursion over transaction proofs stay plain:
+/// their witness is the transaction proofs, which are public already.
+pub const ZERO_KNOWLEDGE: bool = true;
 
 /// Magic number of a standard (zstd 1.x) frame.
 const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
@@ -43,7 +43,7 @@ impl ProofBundle {
         }
     }
 
-    /// Encode a raw leanVM proof with the `LVK1` magic tag and zstd compression.
+    /// Encode a raw leanVM proof with the `LVZ1` magic tag and zstd compression.
     pub fn encode_leanvm_proof_bytes(raw_leanvm_proof: &[u8]) -> Result<Vec<u8>> {
         let mut tagged = Vec::with_capacity(LEANVM_PROOF_MAGIC.len() + raw_leanvm_proof.len());
         tagged.extend_from_slice(LEANVM_PROOF_MAGIC);
@@ -66,7 +66,7 @@ impl ProofBundle {
         let statement = self.statement()?;
         let bytecode = programs::bytecode(statement.kind, statement.n_inputs)
             .map_err(|e| anyhow!("circuit verification FAILED: {e}"))?;
-        lean_verifier::verify_execution(bytecode, &statement.sighash, raw_leanvm_proof)
+        lean_verifier::verify_execution_zk(bytecode, &statement.sighash, raw_leanvm_proof)
             .map_err(|e| anyhow!("circuit verification FAILED: {e:?}"))?;
         Ok(())
     }
@@ -78,7 +78,7 @@ impl ProofBundle {
 }
 
 /// The raw leanVM proof inside a TzEL proof's bytes: zstd-decompressed, with
-/// the `LVK1` header removed.
+/// the `LVZ1` header removed.
 pub(crate) fn decompress_leanvm_proof(proof_bytes: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read;
     // Exactly one standard frame. Legacy (pre-1.0) frames ignore the window
@@ -113,6 +113,6 @@ pub(crate) fn decompress_leanvm_proof(proof_bytes: &[u8]) -> Result<Vec<u8>> {
     }
     let raw = proof_bytes
         .strip_prefix(LEANVM_PROOF_MAGIC)
-        .ok_or_else(|| anyhow!("circuit verification FAILED: missing LVK1 proof header"))?;
+        .ok_or_else(|| anyhow!("circuit verification FAILED: missing LVZ1 proof header"))?;
     Ok(raw.to_vec())
 }

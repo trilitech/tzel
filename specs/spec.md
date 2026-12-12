@@ -10,7 +10,7 @@ A UTXO-based private transaction system with:
 
 - **Merkle commitment tree** for note storage
 - **Nullifiers** for double-spend prevention
-- **STARKs from leanVM**: the circuits are one zkDSL guest (`circuit/guests/tzel.py`) compiled for upstream leanVM, one program per operation and input count. There is one proof per transaction, with no recursion. Proofs are currently made in leanVM's plain mode, which is **not zero-knowledge**; zero knowledge is pending. See [Proof System](#proof-system).
+- **STARKs from leanVM**: the circuits are one zkDSL guest (`circuit/guests/tzel.py`) compiled for upstream leanVM, one program per operation and input count. There is one proof per transaction, with no recursion. Transaction proofs are made in leanVM's zk mode. See [Proof System](#proof-system).
 - **Post-quantum cryptography**: Keccak-256 for every hash a circuit computes (`circuit/HASHES.md`), BLAKE2s for client-side derivations, FrodoKEM-976-SHAKE for memos/detection, LMS / LM-OTS (RFC 8554's structure over the Keccak hash layer) for spend authorization verified inside the STARK, STARKs for proofs. No elliptic curves.
 - **Delegated proving**: untrusted provers generate the STARK proof; the LMS signature is included in the witness and verified inside the STARK, so the proof itself proves spend authorization
 - **Unlinkable spend authorization**: each spend uses a fresh one-time LM-OTS key from the address's LMS tree of one-time public keys. The tree root stays private inside the STARK, so on-chain outputs cannot be linked back to the spender's address.
@@ -374,7 +374,7 @@ Consumes N private notes, queues an L1 withdrawal of `v_pub` units of `asset_pub
 
 The shield, transfer and unshield circuits are one zkDSL program, `circuit/guests/tzel.py`, compiled with upstream leanVM's zkDSL compiler ([leanEthereum/leanVM](https://github.com/leanEthereum/leanVM), pinned by git revision in `Cargo.toml`) into one program per operation kind and input count: transfers and unshields of 1 to 5 inputs, and the shield, 11 programs. leanVM is a hash-based STARK over GF(2^128) with a Keccak-f[1600] instruction. Every hash the circuits compute is a Keccak-256 role of `circuit/HASHES.md`, implemented once in `hashes/` and shared by `tzel-core` and the circuit.
 
-**Zero knowledge is pending.** Upstream leanVM proves in plain mode, so a proof does not hide its witness. The switch points are `tzel_verifier::ZERO_KNOWLEDGE` and the prover's `prove_and_package`.
+**Zero knowledge.** Transaction proofs are made in leanVM's zk mode (`prove_zk`, with fresh OS randomness per proof; the fork's zk-mode branch) and verified with `verify_execution_zk`, which refuses a plain proof (`tzel_verifier::ZERO_KNOWLEDGE`). Aggregation, when migrated, stays plain: its witness is the transaction proofs, which are public.
 
 ### Statement
 
@@ -392,10 +392,10 @@ output_preimage = [1, 3 + k, program_hash, k, public_outputs[0..k]]
 
 A proof bundle carries `proof_bytes` and `output_preimage`. The reference verifier (`tzel_verifier::ProofBundle::verify`):
 
-1. zstd-decompresses `proof_bytes` (exactly one standard frame, at most 2 MiB of output) and strips the 4-byte magic `LVK1`;
+1. zstd-decompresses `proof_bytes` (exactly one standard frame, at most 2 MiB of output) and strips the 4-byte magic `LVZ1`;
 2. parses `output_preimage`: the framing, the operation named by `program_hash`, `N` from `k`, integer outputs below `2^64`;
 3. rebuilds the sighash from the public outputs;
-4. verifies the leanVM proof against the program of that operation and `N` (compiled into the verifier at build time from `circuit/guests/tzel.py`; its bytecode seeds the transcript), with the sighash as public input.
+4. verifies the zk-mode leanVM proof against the program of that operation and `N` (compiled into the verifier at build time from `circuit/guests/tzel.py`; its bytecode seeds the transcript), with the sighash as public input.
 
 The verifier then checks the program hash for the operation type ([Program binding](#program-binding-all-proof-verified-transactions)) and the ledger checks the public outputs against the request.
 

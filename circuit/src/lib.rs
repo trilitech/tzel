@@ -139,6 +139,30 @@ pub fn prove_and_verify<P: isa::Prover>(
     })
 }
 
+/// A zk-mode proof of `program` on `streams` and `public_input` (leanVM's `prove_zk`, the stable prover), its
+/// randomness drawn from a fresh OS-seeded stream ([`lean_vm_core::cpu::os_zk_stream`]), with the run's statistics.
+pub fn prove_zk(
+    program: &Program,
+    streams: &Streams,
+    public_input: [F128; 2],
+    log_inv_rate: usize,
+) -> Result<(Vec<u8>, Stats), String> {
+    <lean_vm_core::StableProver as isa::Prover>::init();
+    let mut rng = lean_vm_core::cpu::os_zk_stream();
+    lean_vm_core::cpu::prove_zk(program, &streams.0, public_input, log_inv_rate, &mut rng)
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// Verify a zk-mode proof of `program` on `public_input`.
+pub fn verify_zk(
+    program: &Program,
+    public_input: &[F128; 2],
+    proof: &[u8],
+) -> Result<lean_verifier::Summary, lean_verifier::VerifierError> {
+    let pi = lean_verifier::Digest::from_halves(public_input[0].into(), public_input[1].into());
+    lean_verifier::verify_execution_zk(program.bytecode(), &pi.0, proof)
+}
+
 /// Verify a proof of `program` on `public_input`.
 pub fn verify(
     program: &Program,

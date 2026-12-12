@@ -73,7 +73,14 @@ opt-level = 3
 [profile.dev.package.tzel-core]
 opt-level = 3
 
-# Upstream leanVM's verifier with one local addition, `Bytecode::{to,from}_prepared` (branch `prepared-bytecode` on
-# 317edd7e45, not upstream yet): the verifier ships its programs prepared and skips rehashing them at each run.
+# leanVM in zk mode: the fork's zk-mode branch (1505813f0c, on upstream aa7745c18b) with the prepared-bytecode commit
+# cherry-picked (local branch `zk-prepared`, ../leanVM-zk-prepared). Every leanVM crate comes from it, so the
+# prover, the compiler and the verifier agree.
 [patch."https://github.com/leanEthereum/leanVM"]
-verifier = { path = "../leanVM-prepared/crates/verifier" }
+isa = { path = "../leanVM-zk-prepared/crates/isa" }
+verifier = { path = "../leanVM-zk-prepared/crates/verifier" }
+zkdsl_compiler = { path = "../leanVM-zk-prepared/crates/zkdsl_compiler" }
+keccak256 = { path = "../leanVM-zk-prepared/crates/keccak256" }
+stable_primitives = { path = "../leanVM-zk-prepared/crates/stable_prover/primitives" }
+stable_lean_vm_core = { path = "../leanVM-zk-prepared/crates/stable_prover/lean_vm_core" }
+experimental_dispatch = { path = "../leanVM-zk-prepared/crates/experimental_dispatch" }

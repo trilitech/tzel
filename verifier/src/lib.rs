@@ -513,12 +513,12 @@ mod tests {
     }
 
     /// A proof of `witness` as the prover app makes it: the bundle of the
-    /// LVK1 proof bytes and the bootloader-framed output preimage.
+    /// LVZ1 zk-mode proof bytes and the bootloader-framed output preimage.
     fn prove_witness(witness: &impl tzel_circuit::notes::Statement) -> Proof {
         use tzel_circuit::notes::Field;
         let public = witness.public_outputs();
         let program = tzel_circuit::program(public.kind, public.n_inputs);
-        let (raw, _) = tzel_circuit::prove::<lean_vm_core::StableProver>(
+        let (raw, _) = tzel_circuit::prove_zk(
             &program,
             &witness.streams(),
             public.public_input(),
@@ -564,6 +564,34 @@ mod tests {
         verifier
             .validate(&shield, CircuitKind::Shield)
             .expect("a shield proof validates");
+
+        // A plain (not zero-knowledge) proof of a valid witness: rejected.
+        use tzel_circuit::notes::Statement as _;
+        let witness = tzel_circuit::sample::random_transfer(7, 2);
+        let public = witness.public_outputs();
+        let (plain, _) = tzel_circuit::prove::<lean_vm_core::StableProver>(
+            &tzel_circuit::program(public.kind, public.n_inputs),
+            &witness.streams(),
+            public.public_input(),
+            tzel_circuit::LOG_INV_RATE,
+        )
+        .unwrap();
+        let Proof::Stark {
+            output_preimage, ..
+        } = &transfer
+        else {
+            unreachable!()
+        };
+        let err = verifier
+            .validate(
+                &Proof::Stark {
+                    proof_bytes: ProofBundle::encode_leanvm_proof_bytes(&plain).unwrap(),
+                    output_preimage: output_preimage.clone(),
+                },
+                CircuitKind::Transfer,
+            )
+            .unwrap_err();
+        assert!(err.contains("circuit verification FAILED"), "{err}");
 
         // Any changed public output changes the sighash: rejected.
         let Proof::Stark {
