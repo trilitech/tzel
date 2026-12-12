@@ -608,6 +608,11 @@ pub fn public_balance_key(owner: &str, label: &str) -> Result<String, String> {
     if owner.is_empty() {
         return Err("public balance owner must not be empty".into());
     }
+    // The parser splits at the first ':', so an owner holding one would make
+    // two (owner, label) pairs share a key.
+    if owner.contains(':') {
+        return Err("public balance owner must not contain ':'".into());
+    }
     if label.is_empty() {
         return Err("public balance label must not be empty".into());
     }
@@ -2887,6 +2892,23 @@ mod tests {
     use std::sync::OnceLock;
 
     const TEST_L1_RECIPIENT: &str = "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx";
+
+    // Found by a Schematic Super supertest: ("a", "b:c") and ("a:b", "c")
+    // used to share the key "public:a:b:c".
+    #[test]
+    fn public_balance_key_refuses_owner_colons() {
+        assert!(public_balance_key("a:b", "c").is_err());
+        let key = public_balance_key("a", "b:c").unwrap();
+        assert_eq!(parse_public_balance_key(&key), Some(("a", "b:c")));
+    }
+
+    proptest! {
+        #[test]
+        fn public_balance_key_roundtrips(owner in "[^:]{1,40}", label in ".{1,40}") {
+            let key = public_balance_key(&owner, &label).unwrap();
+            prop_assert_eq!(parse_public_balance_key(&key), Some((owner.as_str(), label.as_str())));
+        }
+    }
 
     fn truncate_felt(mut f: F) -> F {
         f[31] &= 0x07;
