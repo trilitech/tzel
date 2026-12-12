@@ -88,6 +88,20 @@ fn withdrawal_recipient() -> String {
     std::env::var("TZEL_FIXTURE_RECIPIENT").unwrap_or_else(|_| WITHDRAWAL_RECIPIENT.into())
 }
 
+/// The auth domain the proofs are bound to: the local-dev default, or
+/// `TZEL_FIXTURE_AUTH_DOMAIN` (64 hex digits), e.g. the one a Tezos X kernel
+/// derives from its chain ids and deployment salt.
+fn fixture_auth_domain() -> Result<F, String> {
+    match std::env::var("TZEL_FIXTURE_AUTH_DOMAIN") {
+        Err(_) => Ok(default_auth_domain()),
+        Ok(h) => {
+            let v = hex::decode(h.trim()).map_err(|e| format!("TZEL_FIXTURE_AUTH_DOMAIN: {e}"))?;
+            v.try_into()
+                .map_err(|_| "TZEL_FIXTURE_AUTH_DOMAIN must be 32 bytes".to_string())
+        }
+    }
+}
+
 fn main() -> Result<(), String> {
     let fixture = build_fixture()?;
     // `TZEL_FIXTURE_PATH` writes the fixture elsewhere (absolute, or
@@ -107,7 +121,7 @@ fn main() -> Result<(), String> {
 }
 
 fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
-    let auth_domain = default_auth_domain();
+    let auth_domain = fixture_auth_domain()?;
     let program_hashes = leanvm_program_hashes();
     let wallet = load_base_wallet_fixture()?;
 
