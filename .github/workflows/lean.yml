@@ -4,9 +4,11 @@ name: lean model
 #
 # - drift:    lean/scripts/drift_check.sh re-hashes the modeled leanVM guest
 #             and SDK sources at the pinned trilitech/leanVM commit and
-#             compares them with lean/MANIFEST.toml, so a circuit edit (a
-#             bump of the leanVM rev in Cargo.toml) forces a re-review of the
-#             Lean Impl mirror.
+#             compares them with lean/MANIFEST.toml, so a circuit edit forces
+#             a re-review of the Lean Impl mirror. PENDING MIGRATION: TzEL now
+#             builds the zkDSL guest (circuit/), which the model does not
+#             describe yet; the check also pins circuit/guests/tzel.py,
+#             circuit/HASHES.md and hashes/src/lib.rs.
 # - build:    `lake build` (Mathlib from its cache) of the Spec / Impl theory
 #             and of the `tzel-conformance` executable, then the axiom audit
 #             (no sorry / admit / native_decide; standard axioms only) and
@@ -14,7 +16,8 @@ name: lean model
 # - difftest: the Rust differential test (lean/difftest) runs random and
 #             mutated inputs, including full shield / transfer / unshield
 #             witnesses, through the leanVM guest library and through the Lean
-#             executable and requires identical results.
+#             executable and requires identical results. It still tests the
+#             OLD RISC-V guest (the one the model describes), not circuit/.
 
 on:
   push:
@@ -22,11 +25,15 @@ on:
     paths:
       - "lean/**"
       - "Cargo.toml"
+      - "circuit/**"
+      - "hashes/**"
       - ".github/workflows/lean.yml"
   pull_request:
     paths:
       - "lean/**"
       - "Cargo.toml"
+      - "circuit/**"
+      - "hashes/**"
       - ".github/workflows/lean.yml"
   workflow_dispatch:
 

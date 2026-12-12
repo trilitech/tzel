@@ -1,5 +1,16 @@
 # lean/MANIFEST.toml
 #
+# ============================== PENDING MIGRATION ==============================
+# The Lean model describes the RISC-V TzEL guest of the trilitech/leanVM fork
+# at the [leanvm] commit below (BLAKE2s statement hashes, felt amounts, the
+# sighash fold, ZK proofs). TzEL no longer builds that guest: it proves the
+# zkDSL guest circuit/guests/tzel.py on upstream leanVM, over the Keccak hash
+# layer of circuit/HASHES.md (implemented in hashes/). Until the Impl mirrors
+# are ported, the [Impl] theorems are about the old guest, NOT the shipped
+# circuit; [pending] pins the new circuit sources so that their edits are
+# still noticed. See lean/STATUS.md, "Pending migration".
+# ===============================================================================
+#
 # Drift-detection manifest: maps each modeled leanVM source file to its Lean
 # [Impl] mirror(s) and pins the source file's SHA-256. CI runs
 # lean/scripts/drift_check.sh, which re-hashes each source and fails if it
@@ -10,13 +21,31 @@
 # It is a speed bump that forces re-review, not a security guarantee; cosmetic
 # edits trigger false alarms by design.
 #
-# The circuit sources live in the trilitech/leanVM fork. `source` paths are
-# relative to that repository, read at the commit in [leanvm]. That commit
-# must match the leanVM rev pinned in the root Cargo.toml; the drift check
-# fails if they differ.
+# The modeled sources live in the trilitech/leanVM fork. `source` paths are
+# relative to that repository, read at the commit in [leanvm]. While the
+# migration is pending that commit is no longer TzEL's leanVM dependency, so
+# the drift check does not compare it with the root Cargo.toml.
 #
 # Only the [Impl] layer mirrors source files. The [Spec] layer is derived from
 # specs/spec.md and docs/whitepaper.tex and has no source correspondence.
+
+[migration]
+status = "pending"
+
+# The circuit TzEL now builds, which no Lean mirror models yet. Paths are
+# relative to this repository. A change to one of these files fails the drift
+# check until its pin is bumped, as for a mirrored source.
+[[pending]]
+source = "circuit/guests/tzel.py"
+sha256 = "31fac2977b72493d326f33241e9762d201ed589ea6c9f0b35faf0074f9f92e25"
+
+[[pending]]
+source = "circuit/HASHES.md"
+sha256 = "9f724710a526f1c0a34003ed5fa8d6e3e945baea87d2f0e2c4ec8b3bc207d115"
+
+[[pending]]
+source = "hashes/src/lib.rs"
+sha256 = "a3ded4bdaa309126b92506408688dcc3c3bf278b95c89a8fc3de84948b16ad4b"
 
 [leanvm]
 repo = "https://github.com/trilitech/leanVM"

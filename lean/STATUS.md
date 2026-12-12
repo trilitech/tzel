@@ -1,8 +1,95 @@
 # Lean model: status
 
-Snapshot of the Lean port (branch `multiasset-leanvm`). The model mirrors
+Snapshot of the Lean port (branch `multiasset-leanvm`). PENDING MIGRATION
+(below): the model mirrors the old RISC-V
 guest `lib.rs` at SHA-256 `50fe42c5…0f9be7` and `main.rs` at
 `3b198ca4…e853f` (see `MANIFEST.toml`).
+
+## Pending migration
+
+TzEL now proves the zkDSL guest `circuit/guests/tzel.py` on upstream leanVM.
+Every statement hash is now `keccak256(fields ‖ le64(low) ‖ tag)`
+(`circuit/HASHES.md`, `hashes/`):
+
+* Merkle nodes carry their level.
+* The nullifier is a single hash, and the sighash is one hash per kind.
+* The owner tag is taken over the 16-byte LMS `I`, and the LMS layouts are new.
+* Amounts are 16-byte fields.
+* The guest requires a primary non-tez asset.
+* Proofs are plain, not zero-knowledge.
+
+Note encryption, its KDF, and the key derivations are unchanged.
+Nothing in `lean/` has been edited, so everything still builds. But the
+following results no longer describe the code. `MANIFEST.toml` is in
+`[migration] status = "pending"`, and `drift_check.sh` pins the new sources.
+
+* **Invalidated: all of `Tzel/Impl/*`.** Every file mirrors the old guest:
+  * `Blake2s`, `Blake2sSpec`, `Hashes` (`sighashFold`, `nullifier`,
+    `ownerTag`, `commit_eq`, the IVs, `ctOrder`/`ctRoute`/`assetClass`);
+  * `Merkle` (`merkleVerify_refines`);
+  * `Lmots` and `Lms` (`lmsVerify_refines`, `chain_eq`; `coef_eq` and
+    `cksm_eq` are still right);
+  * `LmsBlake`, `LmsBytes`, `LmsCalls`, `LmsGuest`, `NoteBlake`;
+  * `Spend`, `Transfer`, `Unshield`, `Shield` (`*_sound`, `*_sighash_eq`,
+    the public-output layouts);
+  * `Soundness` (`*_or_break`), `Completeness` (`*_complete`; it also needs
+    `primary ≠ tez`), `Delegation`, `Theft`, `Redirect`
+    (`guest_theft_bound`, `guest_redirect_bound`, `guest_unintended_bound`),
+    `Ledger` (`guest_no_inflation`, `guest_no_double_spend`);
+  * `TraceShape` and `TraceRejected`, whose hash counts are wrong now.
+* **Invalidated as a model: Spec definitions with the old hash structure.**
+  The proofs stand for the old `spec.md`.
+  * `Spec/Hashes` (`NoteHashes`):
+    * The two-level nullifier becomes one hash.
+    * `sigh`, `fold` and `taggedFold` become one hash of the fields, the kind
+      and `n`.
+    * `merkle` needs a level.
+    * `owner` takes `I`. `Inj3 owner` in `pubSeed` is false for the code.
+  * `Spec/Merkle` (`merkle_binding`): needs a level-indexed node hash; the
+    proofs carry over.
+  * `Spec/Spend` (`fold_binding`, `taggedFold_binding`, `TagFree`): obsolete.
+  * `Spec/Transfer`, `Unshield`, `Shield`:
+    * `*Sighash`, `pubkeyHash`, `*_sighash_binding`, `shield_pool_binding`.
+    * The shield sighash dropped `asset_producer` and changed its field
+      order.
+    * `TransferPhi` and `UnshieldPhi` lack `primary ≠ tez`; the code is
+      stricter.
+  * `Spec/Separation`: the statements still hold, but they now follow from
+    CR plus distinct tags, not from `TagFree`.
+  * `Spec/BreakExtract` (`extract`, `break_le_finders`): it walks the fold;
+    needs a rewrite.
+  * `Spec/Ledger` and `Frontier` (`fullRoot`, `kernel_root_eq_fullRoot`,
+    `treeBinding_kernelRoot`): use the level-tagged tree.
+  * `Spec/Delegation`, `Leakage`, `Theft`, `Redirect` (`statement_binding`,
+    `redirect_bound_hash`, `break_hash`): survive in substance, but are
+    phrased with the fold and `TagFree`.
+* **Assumption only: abstract over the hash, re-instantiate the CR
+  hypotheses for Keccak with tags.**
+  * `Spec/Lmots`, `Lms`, `LmotsReuse`, `LmsGxmss`, `LmsGxmssBlake` (a
+    misnomer now), `CRFinder`, `TweakTransfer`. The `I ‖ site` encoding
+    injectivity has to be re-proved for the new layout.
+  * `Unlinkability`, `TxPrivacy`, `TxPrivacyRO`: they type-check, but their
+    zk term is vacuous while proofs are plain.
+  * `Common/Felt`: amounts are 16 bytes now.
+* **Unaffected:**
+  * `Common/CR`, `Split`, `UntilBad`;
+  * `LmsGxmssPrf` (the signer's private elements are unchanged);
+  * the note encryption, KDF and CCA files (`NoteEnc*`, `DemCCA`, `NonceRO`,
+    `OutgoingRecovery`);
+  * `KeyHierarchy`, `Detection`;
+  * `Spec/Blake2s`, though it no longer models any circuit hash.
+* **Tooling:**
+  * `Conformance/Main.lean` and its smoke vector run the old guest's
+    commands.
+  * `difftest` compares Lean with the old fork's `tzel-guest`, not with
+    `tzel-circuit`.
+
+A migration needs:
+
+* a new `NoteHashes` and a matching `spec.md`;
+* Keccak CR hypotheses and proofs that the role encodings are injective;
+* Impl mirrors of `tzel.py` and `hashes/src/lib.rs`, with refinement proofs;
+* Conformance and difftest retargeted at `tzel-hashes` and `tzel-circuit`.
 
 ## Done
 

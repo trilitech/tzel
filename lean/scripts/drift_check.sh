@@ -9,6 +9,13 @@
 # that commit. It also checks that this commit is the leanVM rev pinned in
 # the root Cargo.toml, so the Lean model tracks the code TzEL builds.
 #
+# PENDING MIGRATION ([migration] status = "pending" in MANIFEST.toml): TzEL
+# now builds the zkDSL guest circuit/guests/tzel.py, which the Lean model
+# does not describe yet. The script then skips the Cargo.toml comparison,
+# still checks the old pins (the Lean model's own reference), checks the
+# [[pending]] pins of the new circuit sources in this repository, and prints
+# a PENDING MIGRATION banner.
+#
 # Drift means the circuit source moved out of sync with its Lean mirror.
 # Resolving it requires (a) re-reading the affected Lean Impl mirror(s) and
 # updating them (and the proofs) if the change had semantic impact, and
@@ -36,9 +43,10 @@ with open(f"{repo_root}/Cargo.toml", "rb") as f:
 
 repo = data["leanvm"]["repo"]
 rev = data["leanvm"]["rev"]
+pending = data.get("migration", {}).get("status") == "pending"
 
-pinned = cargo["workspace"]["dependencies"]["leanvm"]
-if pinned.get("git") != repo or pinned.get("rev") != rev:
+pinned = cargo["workspace"]["dependencies"].get("leanvm", {})
+if not pending and (pinned.get("git") != repo or pinned.get("rev") != rev):
     print("PIN MISMATCH: lean/MANIFEST.toml [leanvm] does not match the leanvm")
     print("dependency in the root Cargo.toml.")
     print(f"  MANIFEST.toml: {repo} @ {rev}")
@@ -62,6 +70,20 @@ for entry in mirrors:
     if actual != entry["sha256"]:
         failures.append((rel_path, entry["sha256"], actual, entry["lean"]))
 
+for entry in data.get("pending", []) if pending else []:
+    rel_path = entry["source"]
+    with open(f"{repo_root}/{rel_path}", "rb") as f:
+        actual = hashlib.sha256(f.read()).hexdigest()
+    if actual != entry["sha256"]:
+        failures.append((rel_path, entry["sha256"], actual, ["(none yet: migration pending)"]))
+
+if pending:
+    print("PENDING MIGRATION: the Lean model describes the RISC-V guest of")
+    print(f"{repo} @ {rev[:12]}, not the zkDSL guest TzEL builds")
+    print("(circuit/guests/tzel.py, circuit/HASHES.md). Its [Impl] theorems are")
+    print("not about the shipped circuit until the mirrors are ported.")
+    print()
+
 if failures:
     print("DRIFT DETECTED — circuit source changed since lean/MANIFEST.toml was last")
     print("updated; the Lean model may no longer reflect the circuit it claims to model.")
@@ -79,4 +101,6 @@ if failures:
     sys.exit(1)
 
 print(f"OK: all {len(mirrors)} circuit source / Lean mirror pins match (leanVM @ {rev[:12]}).")
+if pending:
+    print(f"OK: all {len(data.get('pending', []))} pending-migration pins match.")
 PY
