@@ -28,15 +28,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ansi_term"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d52a9bb7ec0cf484c551830a7ce27bd20d67eac647e1befb56b0be4ee39a55d2"
-dependencies = [
- "winapi",
-]
-
-[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -185,19 +176,6 @@ name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
-
-[[package]]
-name = "bench"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-dependencies = [
- "libc",
- "primitives",
- "tikv-jemallocator",
- "tracing",
- "tracing-forest",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "bit-set"
@@ -810,16 +788,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
-name = "fiat_shamir"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-dependencies = [
- "parallel",
- "primitives",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "fiat_shamir_prover"
 version = "0.1.0"
 source = "git+https://github.com/leanEthereum/leanVM?rev=317edd7e45181a6ff693a623ffe190eb69729d9b#317edd7e45181a6ff693a623ffe190eb69729d9b"
@@ -842,19 +810,6 @@ checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
-]
-
-[[package]]
-name = "flock"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-dependencies = [
- "fiat_shamir",
- "parallel",
- "pcs",
- "primitives",
- "thiserror 2.0.18",
- "tracing",
 ]
 
 [[package]]
@@ -1396,27 +1351,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
-name = "leanvm"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-dependencies = [
- "fiat_shamir",
- "flock",
- "parallel",
- "pcs",
- "primitives",
- "rand_core 0.9.5",
- "thiserror 2.0.18",
- "tracing",
- "zk",
-]
-
-[[package]]
-name = "leanvm_guest"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-
-[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1678,14 +1612,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "parallel"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1731,19 +1657,6 @@ dependencies = [
  "regex",
  "regex-syntax 0.6.29",
  "syn 1.0.109",
-]
-
-[[package]]
-name = "pcs"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-dependencies = [
- "fiat_shamir",
- "parallel",
- "primitives",
- "rand_core 0.9.5",
- "thiserror 2.0.18",
- "tracing",
 ]
 
 [[package]]
@@ -1807,15 +1720,6 @@ checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
 dependencies = [
  "proc-macro2",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "primitives"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-dependencies = [
- "parallel",
- "serde",
 ]
 
 [[package]]
@@ -2816,26 +2720,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tikv-jemalloc-sys"
-version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a2825c78386b4ae0314074867860ba9577875de945f05992c38815cbec327f0"
-dependencies = [
- "cc",
- "libc",
-]
-
-[[package]]
-name = "tikv-jemallocator"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "249f09e49ab1609436f34c776e84231bead18d6a955f119f939bdc1d847561bd"
-dependencies = [
- "libc",
- "tikv-jemalloc-sys",
-]
-
-[[package]]
 name = "time"
 version = "0.3.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3009,19 +2893,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tracing-forest"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f09cb459317a3811f76644334473239d696cd8efc606963ae7d1c308cead3b74"
-dependencies = [
- "ansi_term",
- "smallvec",
- "thiserror 2.0.18",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "tracing-log"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3108,31 +2979,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "tzel-guest"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-dependencies = [
- "leanvm_guest",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "tzel-hashes"
 version = "0.1.0"
 dependencies = [
  "sha3",
-]
-
-[[package]]
-name = "tzel-host"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-dependencies = [
- "bench",
- "leanvm",
- "leanvm_guest",
- "tzel-guest",
- "tzel-statement",
 ]
 
 [[package]]
@@ -3155,12 +3005,12 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
- "leanvm",
  "serde_json",
+ "stable_lean_vm_core",
  "tracing",
  "tracing-subscriber",
+ "tzel-circuit",
  "tzel-core",
- "tzel-host",
  "tzel-verifier",
 ]
 
@@ -3188,7 +3038,6 @@ dependencies = [
  "chacha20poly1305",
  "clap",
  "hex",
- "leanvm",
  "nom",
  "rand 0.9.2",
  "serde",
@@ -3199,17 +3048,8 @@ dependencies = [
  "tezos_data_encoding 0.6.0",
  "tokio",
  "tzel-core",
- "tzel-host",
  "tzel-verifier",
  "ureq",
-]
-
-[[package]]
-name = "tzel-statement"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-dependencies = [
- "leanvm_guest",
 ]
 
 [[package]]
@@ -3218,12 +3058,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
- "leanvm",
+ "isa",
  "serde",
  "serde_json",
+ "stable_lean_vm_core",
+ "tzel-circuit",
  "tzel-core",
- "tzel-host",
- "tzel-statement",
+ "verifier",
+ "zkdsl_compiler",
  "zstd",
 ]
 
@@ -3542,28 +3384,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "winapi"
-version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
-dependencies = [
- "winapi-i686-pc-windows-gnu",
- "winapi-x86_64-pc-windows-gnu",
-]
-
-[[package]]
-name = "winapi-i686-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
-
-[[package]]
-name = "winapi-x86_64-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
-
-[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3869,19 +3689,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "zk"
-version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5be051f947ec6199a5a59128c9322e97161e18fb#5be051f947ec6199a5a59128c9322e97161e18fb"
-dependencies = [
- "fiat_shamir",
- "pcs",
- "primitives",
- "rand_chacha 0.9.0",
- "rand_core 0.9.5",
- "thiserror 2.0.18",
 ]
 
 [[package]]

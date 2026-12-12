@@ -33,20 +33,6 @@ transmute_undefined_repr = "allow"
 cognitive_complexity = "allow"
 
 [workspace.dependencies]
-# leanVM and the TzEL guest/host/statement crates come from the trilitech/leanVM
-# fork (branch `tzel`), pinned by commit. Bumping the rev can change the guest
-# ELF and so the program hash; the pinned-digest tests in tzel-host and
-# tzel-verifier catch that.
-bench = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-leanvm = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-primitives = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-fiat_shamir = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-pcs = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-flock = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-parallel = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-zk = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-leanvm_guest = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-tzel-host = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
 # Upstream leanVM (leanEthereum/leanVM), as a library: the zkDSL compiler, the ISA, the portable verifier and the
 # provers. The TzEL guest and its host code live in `circuit/`. Bumping the rev can change the compiled programs and
 # so their Fiat-Shamir IVs; the pinned program-hash tests in tzel-verifier catch that.

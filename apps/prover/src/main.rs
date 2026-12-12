@@ -1,8 +1,13 @@
-//! TzEL proof generator (`leanVM` ZK STARK prover by default).
+//! TzEL proof generator: the zkDSL TzEL guest (`tzel-circuit`) proved by
+//! upstream leanVM.
 //!
 //! Modes:
-//!   reprove <executable.json>                       — generate ZK STARK proof via leanVM, write bundle to --output
-//!   reprove <executable.json> --debug-single-level  — non-ZK plain STARK proof (debug only)
+//!   reprove <executable.json>          — prove, write the bundle to --output
+//!   reprove <executable.json> --verify — verify a bundle
+//!
+//! Upstream leanVM proves in plain mode only: proofs are NOT zero-knowledge
+//! yet (`tzel_verifier::ZERO_KNOWLEDGE`). `prove_and_package` is the switch
+//! point for the fork's zk prover.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,15 +15,17 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use clap::Parser;
-use leanvm::{Program, Proof as LeanProof, Prover, Randomness, Rate};
 use tracing_subscriber::fmt;
-use tzel_core::{CircuitKind, F};
+use tzel_circuit::args::Witness;
+use tzel_circuit::hashes::kind;
+use tzel_circuit::notes::{Field, Statement};
+use tzel_core::{u64_to_felt, CircuitKind, F};
 use tzel_verifier::{compute_executable_program_hash, ProofBundle};
 
 #[derive(Parser)]
 #[command(
     name = "reprove",
-    about = "Generate privacy proofs for TzEL circuits using leanVM ZK STARKs"
+    about = "Generate privacy proofs for TzEL circuits with leanVM"
 )]
 struct Cli {
     /// Path to a circuit executable (.executable.json or circuit name)
@@ -36,7 +43,8 @@ struct Cli {
     #[arg(long)]
     sample: bool,
 
-    /// DEBUG ONLY: non-ZK plain STARK proof
+    /// Accepted for compatibility: every proof is plain (not zero-knowledge)
+    /// until leanVM's zk mode is adopted.
     #[arg(long)]
     debug_single_level: bool,
 
@@ -65,64 +73,55 @@ fn infer_circuit_kind(executable: &Path) -> Result<CircuitKind> {
     CircuitKind::from_executable_path(executable).map_err(|e| anyhow!("{e}"))
 }
 
-fn build_leanvm_run(
+/// The statement kind of a circuit.
+fn statement_kind(circuit: CircuitKind) -> u8 {
+    match circuit {
+        CircuitKind::Shield => kind::SHIELD,
+        CircuitKind::Transfer => kind::TRANSFER,
+        CircuitKind::Unshield => kind::UNSHIELD,
+    }
+}
+
+/// The witness to prove: parsed from the argument file, or a sample.
+fn build_witness(
     executable: &Path,
     args_file: Option<&Path>,
     allow_sample: bool,
-) -> Result<(Vec<F>, tzel_host::Run)> {
+) -> Result<Witness> {
     let circuit = infer_circuit_kind(executable)?;
-    let (preimage_felts, run) = if let Some(path) = args_file {
+    if let Some(path) = args_file {
         let content = fs::read_to_string(path)?;
         let args: Vec<String> = serde_json::from_str(&content)?;
-        match circuit {
-            CircuitKind::Shield => tzel_host::parse_cairo_shield_args(&args)
-                .map_err(|e| anyhow!("{e}"))?,
-            CircuitKind::Transfer => tzel_host::parse_cairo_transfer_args(&args)
-                .map_err(|e| anyhow!("{e}"))?,
-            CircuitKind::Unshield => tzel_host::parse_cairo_unshield_args(&args)
-                .map_err(|e| anyhow!("{e}"))?,
-        }
+        tzel_circuit::args::parse_args(statement_kind(circuit), &args).map_err(|e| anyhow!("{e}"))
     } else if allow_sample {
-        match circuit {
+        use tzel_circuit::sample;
+        Ok(match circuit {
             CircuitKind::Shield => {
-                let (tx, run) = tzel_host::build_exact_shield(tzel_host::ASSET_TEZ);
-                let out = tx.verify().map_err(|e| anyhow!("{e}"))?;
-                let pre = tzel_host::wrap_bootloader_output_preimage(
-                    tzel_host::PROGRAM_HASH_SHIELD,
-                    &out,
-                );
-                (pre, run)
+                let mut rng = sample::Seeded::new(1);
+                let domain = rng.value();
+                Witness::Shield(sample::shield(
+                    &mut rng, domain, 400_000, [0; 32], 100_000, 1,
+                ))
             }
-            CircuitKind::Transfer => {
-                let (hdr, inputs, run) = tzel_host::build_exact_transfer(1, false);
-                let pub_outputs = tzel_host::transfer_public_outputs(&hdr, &inputs);
-                let pre = tzel_host::wrap_bootloader_output_preimage(
-                    tzel_host::PROGRAM_HASH_TRANSFER,
-                    &pub_outputs,
-                );
-                (pre, run)
-            }
-            CircuitKind::Unshield => {
-                let (hdr, inputs, run) = tzel_host::build_exact_unshield(1, false);
-                let cms = hdr.verify(&inputs).map_err(|e| anyhow!("{e}"))?;
-                let pub_outputs = tzel_host::unshield_public_outputs(&hdr, &inputs, cms);
-                let pre = tzel_host::wrap_bootloader_output_preimage(
-                    tzel_host::PROGRAM_HASH_UNSHIELD,
-                    &pub_outputs,
-                );
-                (pre, run)
-            }
-        }
+            CircuitKind::Transfer => Witness::Transfer(sample::random_transfer(1, 1)),
+            CircuitKind::Unshield => Witness::Unshield(sample::random_unshield(1, 1)),
+        })
     } else {
-        return Err(anyhow!(
+        Err(anyhow!(
             "--arguments-file is required (or pass --sample to prove a built-in sample transaction)"
-        ));
-    };
-    let output_preimage = preimage_felts
+        ))
+    }
+}
+
+/// The public outputs as felts, in the guest's order.
+fn public_felts(fields: &[Field]) -> Vec<F> {
+    fields
         .iter()
-        .map(tzel_host::felt_to_bytes_le)
-        .collect();
-    Ok((output_preimage, run))
+        .map(|f| match f {
+            Field::Value(v) => *v,
+            Field::U64(x) => u64_to_felt(*x),
+        })
+        .collect()
 }
 
 fn verify_bundle_for_program_hash(bundle: &ProofBundle, expected_program_hash: &F) -> Result<()> {
@@ -162,24 +161,27 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.debug_single_level {
+        eprintln!("--debug-single-level: every proof is plain for now");
+    }
     eprintln!("Loading circuit from {:?}", cli.executable);
     let t_total = Instant::now();
 
-    let (output_preimage, run) = build_leanvm_run(
-        &cli.executable,
-        cli.arguments_file.as_deref(),
-        cli.sample,
-    )?;
+    let witness = build_witness(&cli.executable, cli.arguments_file.as_deref(), cli.sample)?;
+    // The statement holds: the guest would fail to prove it otherwise.
+    let public = witness
+        .check()
+        .map_err(|e| anyhow!("invalid witness: {e:?}"))?;
+    let output_preimage =
+        tzel_verifier::output_preimage(public.kind, &public_felts(&public.fields));
 
     // INSECURE SANDBOX/CI ONLY (gated by --cfg tzel_insecure_sandbox; no
     // prod build sets it).
     #[cfg(tzel_insecure_sandbox)]
     if std::env::var("TZEL_PROVE_MODE").as_deref() == Ok("stub") {
         eprintln!("INSECURE SANDBOX stub: witness check only, no proving");
-        let bundle = ProofBundle::from_proof_parts(
-            b"kernel-test-skip-verify".to_vec(),
-            output_preimage,
-        );
+        let bundle =
+            ProofBundle::from_proof_parts(b"kernel-test-skip-verify".to_vec(), output_preimage);
         if let Some(path) = &cli.output {
             fs::write(path, serde_json::to_string(&bundle)?)?;
         }
@@ -187,20 +189,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let program = Program::from_elf(tzel_host::ELF).expect("compiled-in tzel.elf must be valid");
-    let (bundle, prove_ms, verify_ms, cycles) = prove_and_package(
-        &program,
-        &run,
-        output_preimage,
-        cli.debug_single_level,
-    )?;
+    let (bundle, prove_ms, verify_ms, cycles) = prove_and_package(&witness, output_preimage)?;
 
     let proof_size = bundle.proof_bytes.len();
     let peak_mem_kb = get_peak_memory_kb();
 
     eprintln!(
         "leanVM {} Prove: {}ms, Verify: {}ms, Cycles: {}",
-        if cli.debug_single_level { "Plain" } else { "ZK" },
+        if tzel_verifier::ZERO_KNOWLEDGE {
+            "ZK"
+        } else {
+            "Plain"
+        },
         prove_ms,
         verify_ms,
         cycles
@@ -235,55 +235,42 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Prove `witness` and package the proof with its output preimage, then
+/// verify the bundle as a verifier would.
+///
+/// The zk switch point: upstream leanVM's stable prover is plain. When the
+/// fork's zk prover is adopted, prove with it here (with OS randomness) and
+/// set `tzel_verifier::ZERO_KNOWLEDGE`.
 fn prove_and_package(
-    program: &Program,
-    run: &tzel_host::Run,
+    witness: &Witness,
     output_preimage: Vec<F>,
-    debug_single_level: bool,
 ) -> Result<(ProofBundle, u128, u128, usize)> {
+    let public = witness.public_outputs();
+    let program = tzel_circuit::program(public.kind, public.n_inputs);
+    eprintln!("WARNING: leanVM proves in plain mode: this proof is NOT zero-knowledge");
     let t_prove = Instant::now();
-    let proven = if debug_single_level {
-        eprintln!("WARNING: single-level mode is NOT zero-knowledge");
-        Prover::new(Rate::MIN)
-            .prove(program, &run.advice)
-            .map_err(|e| anyhow!("leanVM prove failed: {e}"))?
-    } else {
-        eprintln!("Running leanVM ZK STARK prove...");
-        Prover::new(Rate::MIN)
-            .zero_knowledge(Randomness::Os)
-            .prove(program, &run.advice)
-            .map_err(|e| anyhow!("leanVM ZK prove failed: {e}"))?
-    };
-    if proven.output != run.expected {
-        return Err(anyhow!(
-            "leanVM guest output digest did not match host expected digest"
-        ));
-    }
+    let (raw_proof_bytes, stats) = tzel_circuit::prove::<lean_vm_core::StableProver>(
+        &program,
+        &witness.streams(),
+        public.public_input(),
+        tzel_circuit::LOG_INV_RATE,
+    )
+    .map_err(|e| anyhow!("leanVM prove failed: {e}"))?;
     let prove_ms = t_prove.elapsed().as_millis();
 
-    let raw_proof_bytes = proven.proof.to_bytes();
     let compressed = ProofBundle::encode_leanvm_proof_bytes(&raw_proof_bytes)?;
     let bundle = ProofBundle::from_proof_parts(compressed, output_preimage);
 
     let t_verify = Instant::now();
-    if debug_single_level {
-        let decoded = LeanProof::from_bytes(&raw_proof_bytes)
-            .map_err(|e| anyhow!("decode leanVM proof: {e}"))?;
-        program
-            .verify(proven.output, &decoded)
-            .map_err(|e| anyhow!("leanVM verify failed: {e}"))?;
-    } else {
-        bundle.verify()?;
-    }
+    bundle.verify()?;
     let verify_ms = t_verify.elapsed().as_millis();
 
-    Ok((bundle, prove_ms, verify_ms, proven.stats.cycles()))
+    Ok((bundle, prove_ms, verify_ms, stats.cycles))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tzel_core::u64_to_felt;
 
     fn f(value: u64) -> F {
         u64_to_felt(value)
@@ -311,7 +298,7 @@ mod tests {
     #[test]
     fn missing_arguments_file_without_sample_flag_is_rejected() {
         let executable = Path::new("tzel_run_shield.executable.json");
-        let err = build_leanvm_run(executable, None, false)
+        let err = build_witness(executable, None, false)
             .err()
             .expect("missing --arguments-file without --sample should fail")
             .to_string();
@@ -322,19 +309,19 @@ mod tests {
     }
 
     #[test]
-    fn debug_single_level_bundle_is_rejected_by_zk_verifier() {
-        let executable = Path::new("tzel_run_shield.executable.json");
-        let (output_preimage, run) = build_leanvm_run(executable, None, true).unwrap();
-        let program = Program::from_elf(tzel_host::ELF).unwrap();
-        let (bundle, _, _, _) =
-            prove_and_package(&program, &run, output_preimage, true).unwrap();
-        let expected_hash = compute_executable_program_hash(executable).unwrap();
-        let err = verify_bundle_for_program_hash(&bundle, &expected_hash)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("non-ZK STARK proof rejected"),
-            "non-ZK debug bundle must be rejected by ProofBundle::verify, got: {err}"
-        );
+    fn sample_bundles_verify_under_their_executable() {
+        for name in [
+            "tzel_run_shield.executable.json",
+            "run_transfer.executable.json",
+            "unshield",
+        ] {
+            let executable = Path::new(name);
+            let witness = build_witness(executable, None, true).unwrap();
+            let public = witness.check().unwrap();
+            let pre = tzel_verifier::output_preimage(public.kind, &public_felts(&public.fields));
+            let (bundle, _, _, _) = prove_and_package(&witness, pre).unwrap();
+            let expected_hash = compute_executable_program_hash(executable).unwrap();
+            verify_bundle_for_program_hash(&bundle, &expected_hash).unwrap();
+        }
     }
 }

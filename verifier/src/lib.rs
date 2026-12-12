@@ -1,5 +1,6 @@
 pub mod aggregate;
 mod bundle;
+pub mod programs;
 
 use tzel_core::{
     kernel_wire::{
@@ -9,7 +10,8 @@ use tzel_core::{
     validate_single_task_program_hash, CircuitKind, ProgramHashes, Proof,
 };
 
-pub use bundle::{ProofBundle, LEANVM_PROOF_MAGIC};
+pub use bundle::{ProofBundle, LEANVM_PROOF_MAGIC, ZERO_KNOWLEDGE};
+pub use programs::{output_preimage, statement_of_preimage, Statement};
 
 #[derive(Debug, Clone)]
 pub struct DirectProofVerifier {
@@ -199,12 +201,10 @@ fn stringify_bundle_verify_error(e: anyhow::Error) -> String {
     e.to_string()
 }
 
+/// The canonical program hashes (`ProgramHashes::leanvm`), which the tests
+/// check against the compiled program table (`programs`).
 pub fn leanvm_program_hashes() -> ProgramHashes {
-    ProgramHashes {
-        shield: tzel_statement::felt_to_bytes_le(&tzel_statement::PROGRAM_HASH_SHIELD),
-        transfer: tzel_statement::felt_to_bytes_le(&tzel_statement::PROGRAM_HASH_TRANSFER),
-        unshield: tzel_statement::felt_to_bytes_le(&tzel_statement::PROGRAM_HASH_UNSHIELD),
-    }
+    ProgramHashes::leanvm()
 }
 
 pub fn compute_executable_program_hash(
@@ -220,7 +220,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use serde::Deserialize;
-    use tzel_core::{u64_to_felt, F};
+    use tzel_core::{felt_to_u64, u64_to_felt, F};
 
     use super::*;
 
@@ -262,72 +262,26 @@ mod tests {
     }
 
     #[test]
-    fn test_core_program_hashes_leanvm_matches_host_constants() {
-        assert_eq!(ProgramHashes::leanvm(), leanvm_program_hashes());
+    fn test_core_program_hashes_leanvm_match_the_compiled_programs() {
+        assert_eq!(ProgramHashes::leanvm(), programs::compiled_program_hashes());
     }
 
-    /// `tzel_core::lms` (wallet signer, kernel config verifier) and the
-    /// guest's word-level `lms_verify` (in-circuit verifier) must agree
-    /// byte for byte on keys, leaves, interior nodes and signatures.
+    /// The table compiled at build time is the circuit crate's programs.
     #[test]
-    fn test_core_lms_signatures_verify_in_guest() {
-        use tzel_host::exact;
-        let to_felt = tzel_host::felt_from_bytes_le;
-        let ask_j = tzel_core::hash(b"cross-impl lms");
-        let pub_seed = tzel_core::derive_auth_pub_seed(&ask_j);
-        let id = exact::lms_id(&to_felt(&pub_seed)).unwrap();
-        for q in [0u32, 1, 6, 1234, (tzel_core::AUTH_TREE_SIZE - 1) as u32] {
-            let msg = tzel_core::hash(&q.to_le_bytes());
-            let sig = tzel_core::auth_sign(&ask_j, q, &msg);
-            let leaf = tzel_core::auth_leaf_hash(&ask_j, q);
-            // Leaf from the guest's own public-key hash and leaf functions.
-            let sig_felts: Vec<_> = sig.iter().map(to_felt).collect();
-            let digits = exact::lmots_digits(&id, q, &sig_felts[0], &to_felt(&msg));
+    fn test_program_table_is_the_circuit_programs() {
+        for (kind, n) in [(1u8, 1usize), (1, 5), (2, 3), (3, 0)] {
+            let program = tzel_circuit::program(kind, n);
             assert_eq!(
-                exact::lmots_verifier_steps(&digits),
-                tzel_core::LMOTS_TARGET_SUM
+                programs::fiat_shamir_iv(kind, n).unwrap(),
+                program.bytecode().fiat_shamir_iv()
             );
-            let y: [_; tzel_core::LMOTS_P] = sig_felts[1..].try_into().unwrap();
-            let k = exact::lmots_public_key_hash(&id, q, &y, &digits);
-            assert_eq!(exact::lms_leaf(&id, q, &k), to_felt(&leaf));
-            // Full verification against an arbitrary path: core computes the
-            // root, the guest must reach the same one.
-            let path: Vec<F> = (0..tzel_core::AUTH_DEPTH as u8)
-                .map(|l| tzel_core::hash(&[l, 7]))
-                .collect();
-            let root = tzel_core::auth_root_from_leaf(&pub_seed, q, &leaf, &path).unwrap();
-            let sig_arr: [_; exact::AUTH_SIG_FELTS] = sig_felts.clone().try_into().unwrap();
-            let path_arr: [_; exact::AUTH_DEPTH] = path
-                .iter()
-                .map(to_felt)
-                .collect::<Vec<_>>()
-                .try_into()
-                .unwrap();
-            exact::lms_verify(
-                &to_felt(&msg),
-                &to_felt(&root),
-                &to_felt(&pub_seed),
-                u64::from(q),
-                &sig_arr,
-                &path_arr,
-            )
-            .expect("core signature must verify in the guest");
-            // And a tampered message must not.
-            let mut bad = msg;
-            bad[0] ^= 1;
-            assert!(exact::lms_verify(
-                &to_felt(&bad),
-                &to_felt(&root),
-                &to_felt(&pub_seed),
-                u64::from(q),
-                &sig_arr,
-                &path_arr
-            )
-            .is_err());
+            assert_eq!(
+                programs::bytecode(kind, n).unwrap().fiat_shamir_iv(),
+                program.bytecode().fiat_shamir_iv()
+            );
         }
-        assert_eq!(exact::AUTH_DEPTH, tzel_core::AUTH_DEPTH);
-        assert_eq!(exact::AUTH_SIG_FELTS, tzel_core::AUTH_SIG_FELTS);
-        assert_eq!(exact::LMOTS_TARGET_SUM, tzel_core::LMOTS_TARGET_SUM);
+        assert!(programs::bytecode(1, 6).is_err());
+        assert!(programs::bytecode(3, 1).is_err());
     }
 
     #[test]
@@ -558,66 +512,95 @@ mod tests {
         assert!(err.contains("circuit verification FAILED"));
     }
 
-    #[test]
-    fn test_leanvm_zk_stark_proof_validates_through_direct_verifier() {
-        let program = leanvm::Program::from_elf(tzel_host::ELF).expect("valid tzel.elf");
-        let (hdr, inputs, run) = tzel_host::build_exact_transfer(2, true);
-        let proven = leanvm::Prover::new(leanvm::Rate::MIN)
-            .zero_knowledge(leanvm::Randomness::Os)
-            .prove(&program, &run.advice)
-            .expect("leanVM ZK proof succeeds");
-        assert_eq!(proven.output, run.expected);
-
-        let pub_outputs = tzel_host::transfer_public_outputs(&hdr, &inputs);
-        let preimage_felts = tzel_host::wrap_bootloader_output_preimage(
-            tzel_host::PROGRAM_HASH_TRANSFER,
-            &pub_outputs,
-        );
-        let output_preimage: Vec<F> = preimage_felts
+    /// A proof of `witness` as the prover app makes it: the bundle of the
+    /// LVK1 proof bytes and the bootloader-framed output preimage.
+    fn prove_witness(witness: &impl tzel_circuit::notes::Statement) -> Proof {
+        use tzel_circuit::notes::Field;
+        let public = witness.public_outputs();
+        let program = tzel_circuit::program(public.kind, public.n_inputs);
+        let (raw, _) = tzel_circuit::prove::<lean_vm_core::StableProver>(
+            &program,
+            &witness.streams(),
+            public.public_input(),
+            tzel_circuit::LOG_INV_RATE,
+        )
+        .expect("the guest proves a valid witness");
+        let outputs: Vec<F> = public
+            .fields
             .iter()
-            .map(tzel_host::felt_to_bytes_le)
+            .map(|f| match f {
+                Field::Value(v) => *v,
+                Field::U64(x) => u64_to_felt(*x),
+            })
             .collect();
-        let proof_bytes = ProofBundle::encode_leanvm_proof_bytes(&proven.proof.to_bytes()).unwrap();
-
-        let proof = Proof::Stark {
-            proof_bytes,
-            output_preimage: output_preimage.clone(),
-        };
-        let verifier = DirectProofVerifier::verified_leanvm(false);
-        verifier
-            .validate(&proof, CircuitKind::Transfer)
-            .expect("leanVM ZK STARK transfer proof should validate");
-
-        // Wrong circuit must be rejected.
-        assert!(verifier.validate(&proof, CircuitKind::Unshield).is_err());
-
-        // Non-ZK (plain STARK) proof must be rejected by DirectProofVerifier.
-        let plain_proven = leanvm::Prover::new(leanvm::Rate::MIN)
-            .prove(&program, &run.advice)
-            .expect("leanVM plain proof succeeds");
-        let plain_proof = Proof::Stark {
-            proof_bytes: ProofBundle::encode_leanvm_proof_bytes(&plain_proven.proof.to_bytes())
-                .unwrap(),
-            output_preimage,
-        };
-        let err = verifier
-            .validate(&plain_proof, CircuitKind::Transfer)
-            .unwrap_err();
-        assert!(
-            err.contains("non-ZK STARK proof rejected"),
-            "non-ZK proof must be rejected, got: {err}"
-        );
-
-        // Tampered output_preimage must be rejected.
-        let mut tampered = proof.clone();
-        if let Proof::Stark {
-            output_preimage, ..
-        } = &mut tampered
-        {
-            output_preimage[4] = f(999);
+        Proof::Stark {
+            proof_bytes: ProofBundle::encode_leanvm_proof_bytes(&raw).unwrap(),
+            output_preimage: output_preimage(public.kind, &outputs),
         }
+    }
+
+    #[test]
+    fn test_stark_proofs_validate_through_direct_verifier() {
+        let verifier = DirectProofVerifier::verified_leanvm(false);
+        let transfer = prove_witness(&tzel_circuit::sample::random_transfer(7, 2));
+        verifier
+            .validate(&transfer, CircuitKind::Transfer)
+            .expect("a transfer proof validates");
+        // Wrong circuit must be rejected.
         let err = verifier
-            .validate(&tampered, CircuitKind::Transfer)
+            .validate(&transfer, CircuitKind::Unshield)
+            .unwrap_err();
+        assert!(err.contains("unexpected circuit program hash"), "{err}");
+
+        let unshield = prove_witness(&tzel_circuit::sample::random_unshield(8, 1));
+        verifier
+            .validate(&unshield, CircuitKind::Unshield)
+            .expect("an unshield proof validates");
+        let mut rng = tzel_circuit::sample::Seeded::new(9);
+        let (domain, asset) = (rng.value(), rng.value());
+        let shield = prove_witness(&tzel_circuit::sample::shield(
+            &mut rng, domain, 400_000, asset, 100_000, 1,
+        ));
+        verifier
+            .validate(&shield, CircuitKind::Shield)
+            .expect("a shield proof validates");
+
+        // Any changed public output changes the sighash: rejected.
+        let Proof::Stark {
+            proof_bytes,
+            output_preimage,
+        } = &transfer
+        else {
+            unreachable!()
+        };
+        for at in 4..output_preimage.len() {
+            let mut tampered = output_preimage.clone();
+            tampered[at][0] ^= 1;
+            let err = verifier
+                .validate(
+                    &Proof::Stark {
+                        proof_bytes: proof_bytes.clone(),
+                        output_preimage: tampered,
+                    },
+                    CircuitKind::Transfer,
+                )
+                .unwrap_err();
+            assert!(err.contains("circuit verification FAILED"), "{at}: {err}");
+        }
+        // A proof of one input count under the outputs of another: the
+        // program differs (and so does the sighash).
+        let mut fewer = output_preimage.clone();
+        fewer.remove(6);
+        fewer[1] = u64_to_felt(felt_to_u64(&fewer[1]).unwrap() - 1);
+        fewer[3] = u64_to_felt(felt_to_u64(&fewer[3]).unwrap() - 1);
+        let err = verifier
+            .validate(
+                &Proof::Stark {
+                    proof_bytes: proof_bytes.clone(),
+                    output_preimage: fewer,
+                },
+                CircuitKind::Transfer,
+            )
             .unwrap_err();
         assert!(err.contains("circuit verification FAILED"), "{err}");
     }

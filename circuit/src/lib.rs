@@ -8,6 +8,7 @@ use isa::{Program, Stats};
 use lean_primitives::field::{F128, g_pow};
 
 pub use tzel_hashes as hashes;
+pub mod args;
 pub mod notes;
 pub mod sample;
 pub mod shield;
@@ -60,6 +61,15 @@ pub fn compile(src: &str, replacements: &[(&str, String)]) -> Program {
     let ast = zkdsl_compiler::parse_with_replacements(src, &map).unwrap_or_else(|e| panic!("parse: {e}"));
     Program::from(zkdsl_compiler::compile(&ast))
 }
+
+/// The program of statement `kind` (`hashes::kind`) over `n_inputs` inputs (0 for a shield): the guest compiled
+/// with its placeholders filled. One of the fixed table of programs a verifier accepts.
+pub fn program(kind: u8, n_inputs: usize) -> Program {
+    compile(notes::GUEST, &[("KIND_PLACEHOLDER", kind.to_string()), ("N_INPUTS", n_inputs.to_string())])
+}
+
+/// The rate TzEL proofs are made at: `2^-1`.
+pub const LOG_INV_RATE: usize = 1;
 
 /// What one proof cost.
 pub struct Measured {
