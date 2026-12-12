@@ -1,5 +1,4 @@
 use crate::*;
-use ml_kem::{ml_kem_768, KeyExport};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -29,7 +28,10 @@ pub struct InteropTransferStep {
     pub nullifiers: Vec<F>,
     pub fee: u64,
     // Multiasset 4-slot layout: 1 = recipient/change, 2 = recipient/change,
-    // 3 = change_2 (empty in this tez-only scenario), 4 = producer-fee.
+    // 3 = change_2 (a zero-value tez change note, exactly what the wallet
+    // emits for a single-asset transfer), 4 = producer-fee. Every slot is
+    // a real note: apply_transfer appends all four and binds
+    // memo_ct_hash(enc_i) for each.
     #[serde(with = "hex_f")]
     pub cm_1: F,
     #[serde(with = "hex_f")]
@@ -41,6 +43,7 @@ pub struct InteropTransferStep {
     pub enc_1: EncryptedNote,
     pub enc_2: EncryptedNote,
     pub enc_3: EncryptedNote,
+    pub enc_4: EncryptedNote,
     #[serde(with = "hex_f")]
     pub memo_ct_hash_1: F,
     #[serde(with = "hex_f")]
@@ -49,6 +52,11 @@ pub struct InteropTransferStep {
     pub memo_ct_hash_3: F,
     #[serde(with = "hex_f")]
     pub memo_ct_hash_4: F,
+    /// transfer_sighash over the public outputs above, as computed by the
+    /// generating implementation. The other implementation recomputes it
+    /// from the same fields and must get the same value.
+    #[serde(with = "hex_f")]
+    pub sighash: F,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -76,6 +84,10 @@ pub struct InteropUnshieldStep {
     pub enc_fee: EncryptedNote,
     #[serde(with = "hex_f")]
     pub memo_ct_hash_fee: F,
+    /// unshield_sighash over the public outputs above (recipient bound as
+    /// hash(recipient)), as computed by the generating implementation.
+    #[serde(with = "hex_f")]
+    pub sighash: F,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -83,6 +95,13 @@ pub struct InteropExpected {
     pub withdrawals: Vec<WithdrawalRecord>,
     pub tree_size: usize,
     pub nullifier_count: usize,
+    /// Commitment-tree root after the whole flow, computed by the
+    /// generating implementation's own Merkle tree.
+    #[serde(with = "hex_f")]
+    pub final_root: F,
+    /// Length of the ledger's root history after the flow: the initial
+    /// empty-tree root plus one snapshot per applied transaction.
+    pub root_history_len: usize,
 }
 
 /// An end-to-end multiasset (FA2) round-trip: an FA2 shield (a non-tez
@@ -174,6 +193,7 @@ fn commit_for_address_asset(address: &PaymentAddress, v: u64, rseed: &F, asset: 
     commit(&address.d_j, v, asset, &rcm, &otag)
 }
 
+#[cfg(test)]
 fn commit_for_address(address: &PaymentAddress, v: u64, rseed: &F) -> F {
     commit_for_address_asset(address, v, rseed, &ASSET_TEZ)
 }
@@ -187,10 +207,8 @@ fn deterministic_note_asset(
     view_seed: u8,
     asset: &F,
 ) -> (F, EncryptedNote, F) {
-    let ek_v = ml_kem_768::EncapsulationKey::new(address.ek_v.as_slice().try_into().unwrap())
-        .expect("valid ek_v");
-    let ek_d = ml_kem_768::EncapsulationKey::new(address.ek_d.as_slice().try_into().unwrap())
-        .expect("valid ek_d");
+    let ek_v = Ek::from_bytes(&address.ek_v).expect("valid ek_v");
+    let ek_d = Ek::from_bytes(&address.ek_d).expect("valid ek_d");
     let enc = encrypt_note_deterministic(
         v,
         rseed,
@@ -217,6 +235,44 @@ fn deterministic_note(
     view_seed: u8,
 ) -> (F, EncryptedNote, F) {
     deterministic_note_asset(address, v, rseed, memo, detect_seed, view_seed, &ASSET_TEZ)
+}
+
+/// The transfer sighash recomputed from the step's public outputs. The
+/// cross-implementation tests use it to check the other side's value.
+pub fn interop_transfer_sighash(auth_domain: &F, t: &InteropTransferStep) -> F {
+    transfer_sighash(
+        auth_domain,
+        &t.root,
+        &t.nullifiers,
+        t.fee,
+        &t.cm_1,
+        &t.cm_2,
+        &t.cm_3,
+        &t.cm_4,
+        &t.memo_ct_hash_1,
+        &t.memo_ct_hash_2,
+        &t.memo_ct_hash_3,
+        &t.memo_ct_hash_4,
+    )
+}
+
+/// The unshield sighash recomputed from the step's public outputs.
+pub fn interop_unshield_sighash(auth_domain: &F, u: &InteropUnshieldStep) -> F {
+    unshield_sighash(
+        auth_domain,
+        &u.root,
+        &u.nullifiers,
+        u.v_pub,
+        &u.asset_pub,
+        u.fee,
+        &hash(u.recipient.as_bytes()),
+        &u.cm_change,
+        &u.memo_ct_hash_change,
+        &u.cm_change_2,
+        &u.memo_ct_hash_change_2,
+        &u.cm_fee,
+        &u.memo_ct_hash_fee,
+    )
 }
 
 pub fn generate_interop_scenario() -> InteropScenario {
@@ -261,6 +317,7 @@ pub fn generate_interop_scenario() -> InteropScenario {
     let transfer_rseed_1 = fixed_felt(0x22);
     let transfer_rseed_2 = fixed_felt(0x23);
     let transfer_rseed_3 = fixed_felt(0x25);
+    let transfer_rseed_change_2 = fixed_felt(0x27);
     let (transfer_cm_1, transfer_enc_1, transfer_mh_1) = deterministic_note(
         &alice_addr1.payment,
         99_999,
@@ -277,6 +334,16 @@ pub fn generate_interop_scenario() -> InteropScenario {
         0x33,
         0x43,
     );
+    // Slot 3 (change_2): zero-value tez change note to alice's change
+    // address, as the wallet emits for a single-asset transfer.
+    let (transfer_cm_change_2, transfer_enc_change_2, transfer_mh_change_2) = deterministic_note(
+        &alice_addr1.payment,
+        0,
+        &transfer_rseed_change_2,
+        b"interop-change-2",
+        0x37,
+        0x47,
+    );
     let (transfer_cm_3, transfer_enc_3, transfer_mh_3) = deterministic_note(
         &producer_addr0.payment,
         1,
@@ -288,6 +355,7 @@ pub fn generate_interop_scenario() -> InteropScenario {
 
     tree.append(transfer_cm_1);
     tree.append(transfer_cm_2);
+    tree.append(transfer_cm_change_2);
     tree.append(transfer_cm_3);
     let root_after_transfer = tree.root();
 
@@ -304,7 +372,10 @@ pub fn generate_interop_scenario() -> InteropScenario {
 
     let fa2 = generate_fa2_flow(&alice_addr0, &producer_addr0);
 
-    InteropScenario {
+    tree.append(unshield_fee_cm);
+    let final_root = tree.root();
+
+    let mut scenario = InteropScenario {
         auth_domain,
         initial_alice_balance,
         shield: InteropShieldStep {
@@ -324,18 +395,20 @@ pub fn generate_interop_scenario() -> InteropScenario {
             root: root_after_shield,
             nullifiers: vec![shield_nf],
             fee: MIN_TX_FEE,
-            // slot 3 (change_2) empty; producer-fee in slot 4
+            // slot 3 = zero-value change_2 note; producer-fee in slot 4
             cm_1: transfer_cm_1,
             cm_2: transfer_cm_2,
-            cm_3: ZERO,
+            cm_3: transfer_cm_change_2,
             cm_4: transfer_cm_3,
             enc_1: transfer_enc_1,
             enc_2: transfer_enc_2,
-            enc_3: transfer_enc_3,
+            enc_3: transfer_enc_change_2,
+            enc_4: transfer_enc_3,
             memo_ct_hash_1: transfer_mh_1,
             memo_ct_hash_2: transfer_mh_2,
-            memo_ct_hash_3: ZERO,
+            memo_ct_hash_3: transfer_mh_change_2,
             memo_ct_hash_4: transfer_mh_3,
+            sighash: ZERO,
         },
         unshield: InteropUnshieldStep {
             root: root_after_transfer,
@@ -352,6 +425,7 @@ pub fn generate_interop_scenario() -> InteropScenario {
             cm_fee: unshield_fee_cm,
             enc_fee: unshield_fee_enc,
             memo_ct_hash_fee: unshield_fee_mh,
+            sighash: ZERO,
         },
         expected: InteropExpected {
             withdrawals: vec![WithdrawalRecord {
@@ -359,11 +433,17 @@ pub fn generate_interop_scenario() -> InteropScenario {
                 recipient: INTEROP_L1_RECIPIENT.into(),
                 amount: 99_999,
             }],
-            tree_size: 6,
+            tree_size: 7,
             nullifier_count: 2,
+            final_root,
+            // initial root + shield + transfer + unshield
+            root_history_len: 4,
         },
         fa2: Some(fa2),
-    }
+    };
+    scenario.transfer.sighash = interop_transfer_sighash(&auth_domain, &scenario.transfer);
+    scenario.unshield.sighash = interop_unshield_sighash(&auth_domain, &scenario.unshield);
+    scenario
 }
 
 /// The canonical FA2 ticketer used by the interop scenario. Its
@@ -416,8 +496,10 @@ fn generate_fa2_flow(
         0x56,
         0x66,
     );
+    tree.append(fee_cm);
+    let final_root = tree.root();
 
-    InteropFa2Flow {
+    let mut flow = InteropFa2Flow {
         ticketer: INTEROP_FA2_TICKETER.into(),
         asset_id,
         shield: InteropShieldStep {
@@ -448,6 +530,7 @@ fn generate_fa2_flow(
             cm_fee: fee_cm,
             enc_fee: fee_enc,
             memo_ct_hash_fee: fee_mh,
+            sighash: ZERO,
         },
         expected: InteropExpected {
             withdrawals: vec![WithdrawalRecord {
@@ -458,8 +541,13 @@ fn generate_fa2_flow(
             // 2 shield notes (recipient + producer) + 1 unshield fee note.
             tree_size: 3,
             nullifier_count: 1,
+            final_root,
+            // initial root + shield + unshield
+            root_history_len: 3,
         },
-    }
+    };
+    flow.unshield.sighash = interop_unshield_sighash(&default_auth_domain(), &flow.unshield);
+    flow
 }
 
 pub fn generate_interop_scenario_json() -> String {
@@ -492,7 +580,18 @@ mod tests {
             scenario.transfer.cm_2,
             commit_for_address(&bob_addr0.payment, 200_000, &fixed_felt(0x23))
         );
-        assert_eq!(scenario.transfer.cm_3, ZERO);
+        assert_eq!(
+            scenario.transfer.cm_3,
+            commit_for_address(&alice_addr1.payment, 0, &fixed_felt(0x27))
+        );
+        assert_eq!(
+            scenario.transfer.memo_ct_hash_3,
+            memo_ct_hash(&scenario.transfer.enc_3)
+        );
+        assert_eq!(
+            scenario.transfer.memo_ct_hash_4,
+            memo_ct_hash(&scenario.transfer.enc_4)
+        );
         assert_eq!(
             scenario.transfer.cm_4,
             commit_for_address(&producer_addr0.payment, 1, &fixed_felt(0x25))
@@ -527,7 +626,8 @@ mod tests {
         assert_eq!(scenario.transfer.fee, MIN_TX_FEE);
         tree.append(scenario.transfer.cm_1);
         tree.append(scenario.transfer.cm_2);
-        // slot 3 (change_2) is empty; producer-fee is slot 4
+        // slot 3 = zero-value change_2 note; producer-fee is slot 4
+        tree.append(scenario.transfer.cm_3);
         tree.append(scenario.transfer.cm_4);
         assert_eq!(scenario.unshield.root, tree.root());
         assert_eq!(
@@ -556,6 +656,7 @@ mod tests {
             }]
         );
         assert_eq!(scenario.expected.tree_size, tree.leaves.len());
+        assert_eq!(scenario.expected.final_root, tree.root());
         assert_eq!(scenario.expected.nullifier_count, 2);
     }
 
@@ -593,7 +694,7 @@ mod tests {
                 amount: 99_999,
             }]
         );
-        assert_eq!(reparsed.expected.tree_size, 6);
+        assert_eq!(reparsed.expected.tree_size, 7);
         assert_eq!(reparsed.expected.nullifier_count, 2);
 
         // The FA2 flow round-trips through JSON with its non-tez asset_id.
@@ -654,6 +755,7 @@ mod tests {
         tree.append(fa2.unshield.cm_fee);
 
         assert_eq!(fa2.expected.tree_size, tree.leaves.len());
+        assert_eq!(fa2.expected.final_root, tree.root());
         assert_eq!(fa2.expected.nullifier_count, 1);
         assert_eq!(
             fa2.expected.withdrawals,
@@ -684,19 +786,52 @@ mod tests {
         let f = |n: u64| u64_to_felt(n);
         assert_eq!(
             hex::encode(shield_sighash(
-                &f(1), &f(2), 10, 3, 4, &f(5), &f(6), &f(7), &f(8), &f(0), &f(0)
+                &f(1),
+                &f(2),
+                10,
+                3,
+                4,
+                &f(5),
+                &f(6),
+                &f(7),
+                &f(8),
+                &f(0),
+                &f(0)
             )),
             "fbd968dd9f9d00603a75c08046c200d3d8d6fb7e7119187c84e37837585f4b04"
         );
         assert_eq!(
             hex::encode(transfer_sighash(
-                &f(1), &f(2), &[f(3)], 4, &f(5), &f(6), &f(0), &f(7), &f(8), &f(9), &f(0), &f(10)
+                &f(1),
+                &f(2),
+                &[f(3)],
+                4,
+                &f(5),
+                &f(6),
+                &f(0),
+                &f(7),
+                &f(8),
+                &f(9),
+                &f(0),
+                &f(10)
             )),
             "cb2f332c6f6047f457a611cab39719e3378f864124504d6334ae70536a2f0401"
         );
         assert_eq!(
             hex::encode(unshield_sighash(
-                &f(1), &f(2), &[f(3)], 10, &f(0), 4, &f(5), &f(6), &f(7), &f(0), &f(0), &f(8), &f(9)
+                &f(1),
+                &f(2),
+                &[f(3)],
+                10,
+                &f(0),
+                4,
+                &f(5),
+                &f(6),
+                &f(7),
+                &f(0),
+                &f(0),
+                &f(8),
+                &f(9)
             )),
             "360b52a6051b21dbe78b12baf6a933f769b9a4b081481e9186c78aeaa07ca507"
         );
@@ -707,7 +842,17 @@ mod tests {
         let fa2 = derive_asset_id("KT1BuEZtb68c1Q4yjtckcNjGELqWt56Xyesc");
         assert_eq!(
             hex::encode(shield_sighash(
-                &f(1), &f(2), 10, 3, 4, &f(5), &f(6), &f(7), &f(8), &fa2, &ZERO
+                &f(1),
+                &f(2),
+                10,
+                3,
+                4,
+                &f(5),
+                &f(6),
+                &f(7),
+                &f(8),
+                &fa2,
+                &ZERO
             )),
             "bcc633ff2b15f460d810b0e307a6ab6e0001521645bc7c404eb1071a5e75b603"
         );
@@ -720,5 +865,4 @@ mod tests {
             "fce43f618a4cb4dfcabb5a7d1b472125d025f98899c4c2a350b0c7c8a65b3807"
         );
     }
-
 }

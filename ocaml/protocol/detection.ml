@@ -1,12 +1,12 @@
 (* Fuzzy Message Detection and memo encryption.
 
    Detection (FMD):
-     (ss_d, ct_d) = ML-KEM.Encaps(ek_d_j)
+     (ss_d, ct_d) = FrodoKEM.Encaps(ek_d_j)
      tag_u16      = LE16(H(ss_d)[0], H(ss_d)[1]) & ((1 << k) - 1)
      tag          = LE16(tag_u16)
 
    Memo encryption:
-     (ss_v, ct_v) = ML-KEM.Encaps(ek_v_j)
+     (ss_v, ct_v) = FrodoKEM.Encaps(ek_v_j)
      nonce        = H_mnon(H(ss_v) || plaintext)[0..12)
      encrypted_data = ChaCha20-Poly1305(key=H(ss_v), nonce, plaintext=(v:8 || rseed:32 || memo:1024))
 *)
@@ -34,9 +34,11 @@ let equal_u16_ct a b =
 
 (* Check a detection tag (server-side with dk_d) *)
 let check_tag ~dk_d ~ct_d ~expected_tag =
-  let ss_d = Mlkem.decaps dk_d ct_d in
-  let computed = compute_tag ss_d in
-  equal_u16_ct computed expected_tag
+  match Kem.decaps dk_d ct_d with
+  | Error _ -> false  (* malformed ciphertext: not ours, skip *)
+  | Ok ss_d ->
+    let computed = compute_tag ss_d in
+    equal_u16_ct computed expected_tag
 
 (* Encode plaintext for memo encryption: v:8 || rseed:32 || memo:1024 *)
 let encode_plaintext (v : int64) (rseed : Felt.t) (memo : bytes) =
@@ -53,9 +55,10 @@ let encode_plaintext (v : int64) (rseed : Felt.t) (memo : bytes) =
   Bytes.blit memo 0 pt 40 len;
   pt
 
-(* Decode plaintext *)
+(* Decode plaintext; None unless it is exactly [plaintext_size] bytes. *)
 let decode_plaintext pt =
-  assert (Bytes.length pt >= plaintext_size);
+  if Bytes.length pt <> plaintext_size then None
+  else
   let v = ref 0L in
   for i = 7 downto 0 do
     v := Int64.logor (Int64.shift_left !v 8)
@@ -63,7 +66,7 @@ let decode_plaintext pt =
   done;
   let rseed = Bytes.sub pt 8 32 in
   let memo = Bytes.sub pt 40 memo_size in
-  (!v, rseed, memo)
+  Some (!v, rseed, memo)
 
 let derive_note_aead_nonce ~(aead_key : bytes) ~(plaintext : bytes) =
   let input = Bytes.create (Bytes.length aead_key + Bytes.length plaintext) in
@@ -83,11 +86,14 @@ let encrypt_memo ~(ss_v : bytes) ~(v : int64) ~(rseed : Felt.t) ~(memo : bytes) 
 
 (* Decrypt memo data *)
 let decrypt_memo ~(ss_v : bytes) ~(nonce : bytes) ~(encrypted_data : bytes) =
+  (* Untrusted lengths: reject rather than let the AEAD raise. *)
+  if Bytes.length nonce <> 12 || Bytes.length encrypted_data <> ciphertext_data_size then None
+  else
   let key_bytes = Hash.hash_bytes ss_v in
   let key = Mirage_crypto.Chacha20.of_secret (Bytes.to_string key_bytes) in
   match Mirage_crypto.Chacha20.authenticate_decrypt ~key ~nonce:(Bytes.to_string nonce)
     (Bytes.to_string encrypted_data) with
-  | Some pt -> Some (decode_plaintext (Bytes.of_string pt))
+  | Some pt -> decode_plaintext (Bytes.of_string pt)
   | None -> None
 
 (* Create a "no memo" marker (0xF6 followed by zeros) per ZIP 302 *)
@@ -103,19 +109,19 @@ let text_memo s =
   Bytes.blit_string s 0 m 0 len;
   m
 
-(* Full note encryption: create detection ciphertext, tag, and encrypted memo.
-   Requires ML-KEM encapsulation (currently stubbed). *)
-let encrypt_note ~(ek_v : Mlkem.encapsulation_key) ~(ek_d : Mlkem.encapsulation_key)
+(* Full note encryption: create detection ciphertext, tag, and encrypted memo. *)
+let encrypt_note ~(ek_v : Kem.encapsulation_key) ~(ek_d : Kem.encapsulation_key)
     ~(v : int64) ~(rseed : Felt.t) ~(memo : bytes) =
-  let (ss_d, ct_d) = Mlkem.encaps ek_d in
+  let (ss_d, ct_d) = Kem.encaps ek_d in
   let tag = compute_tag ss_d in
-  let (ss_v, ct_v) = Mlkem.encaps ek_v in
+  let (ss_v, ct_v) = Kem.encaps ek_v in
   let (nonce, encrypted_data) = encrypt_memo ~ss_v ~v ~rseed ~memo in
   let outgoing_ct = Bytes.make Encoding.outgoing_recovery_ct_size '\x00' in
   let enc : Encoding.encrypted_note = { ct_d; tag; ct_v; nonce; encrypted_data; outgoing_ct } in
   enc
 
 (* Decrypt a note (recipient with dk_v) *)
-let decrypt_note ~(dk_v : Mlkem.decapsulation_key) (enc : Encoding.encrypted_note) =
-  let ss_v = Mlkem.decaps dk_v enc.ct_v in
-  decrypt_memo ~ss_v ~nonce:enc.nonce ~encrypted_data:enc.encrypted_data
+let decrypt_note ~(dk_v : Kem.decapsulation_key) (enc : Encoding.encrypted_note) =
+  match Kem.decaps dk_v enc.ct_v with
+  | Error _ -> None  (* malformed ciphertext: skip *)
+  | Ok ss_v -> decrypt_memo ~ss_v ~nonce:enc.nonce ~encrypted_data:enc.encrypted_data

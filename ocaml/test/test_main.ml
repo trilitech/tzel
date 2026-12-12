@@ -3,8 +3,23 @@ let hex_of_bytes b =
   Bytes.iter (fun c -> Buffer.add_string buf (Printf.sprintf "%02x" (Char.code c))) b;
   Buffer.contents buf
 
+let bytes_of_hex h = Bytes.of_string (Hex.to_string (`Hex h))
+
+let credit_deposit_ok ledger ?asset_id ~pubkey_hash ~amount () =
+  match Tzel.Ledger.credit_deposit ledger ?asset_id ~pubkey_hash ~amount () with
+  | Ok () -> ()
+  | Error e -> Alcotest.failf "credit_deposit: %s" e
+
 let withdrawal_list =
   Alcotest.(list (pair string int64))
+
+let check_error_contains what substr = function
+  | Ok _ -> Alcotest.failf "%s: expected an error containing %S, got Ok" what substr
+  | Error e ->
+    let n = String.length substr and m = String.length e in
+    let rec go i = i + n <= m && (String.sub e i n = substr || go (i + 1)) in
+    if not (go 0) then
+      Alcotest.failf "%s: expected an error containing %S, got %S" what substr e
 
 let test_l1_recipient = "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx"
 let test_alt_l1_recipient = "tz1gjaF81ZRRvdzjobyfVNsAeSC6PScjfQwN"
@@ -47,7 +62,7 @@ let test_blake2s_deterministic () =
 
 let test_blake2s_all_personalizations () =
   let personals = ["mrklSP__"; "nulfSP__"; "cmmtSP__"; "nkspSP__";
-                    "nktgSP__"; "ownrSP__"; "wotsSP__";
+                    "nktgSP__"; "ownrSP__"; "lmsCSP__";
                     "sighSP__"; "memoSP__"] in
   let hashes = List.map (fun p ->
     hex_of_bytes (Tzel.Blake2s.hash_string ~personal:p "same")) personals in
@@ -148,15 +163,10 @@ let test_felt_tag_constants () =
   check "view"     "7765697600000000000000000000000000000000000000000000000000000000";
   check "detect"   "7463657465640000000000000000000000000000000000000000000000000000";
   check "rcm"      "6d63720000000000000000000000000000000000000000000000000000000000";
-  check "mlkem-v"  "762d6d656b6c6d00000000000000000000000000000000000000000000000000";
-  check "mlkem-v2" "32762d6d656b6c6d000000000000000000000000000000000000000000000000";
-  check "mlkem-d"  "642d6d656b6c6d00000000000000000000000000000000000000000000000000";
-  check "mlkem-d2" "32642d6d656b6c6d000000000000000000000000000000000000000000000000";
-  check "xmss-sk"  "6b732d73736d7800000000000000000000000000000000000000000000000000";
-  check "xmss-ps"  "73702d73736d7800000000000000000000000000000000000000000000000000";
-  check "xmss-ch"  "68632d73736d7800000000000000000000000000000000000000000000000000";
-  check "xmss-lt"  "746c2d73736d7800000000000000000000000000000000000000000000000000";
-  check "xmss-tr"  "72742d73736d7800000000000000000000000000000000000000000000000000"
+  check "frodo-v"  "762d6f646f726600000000000000000000000000000000000000000000000000";
+  check "frodo-d"  "642d6f646f726600000000000000000000000000000000000000000000000000";
+  check "lms-I"    "492d736d6c000000000000000000000000000000000000000000000000000000";
+  check "lms-seed" "646565732d736d6c000000000000000000000000000000000000000000000000"
 
 let test_hash1 () =
   let f = Tzel.Felt.of_u64 42 in
@@ -199,11 +209,6 @@ let test_hash_owner () =
   let nt = Tzel.Felt.of_u64 2 in
   let ot = Tzel.Hash.hash_owner ar ps nt in
   Alcotest.(check bool) "non-zero" true (not (Tzel.Felt.is_zero ot))
-
-let test_hash_wots () =
-  let data = Tzel.Felt.of_u64 42 in
-  let h = Tzel.Hash.hash_wots data in
-  Alcotest.(check bool) "non-zero" true (not (Tzel.Felt.is_zero h))
 
 let test_hash_sighash () =
   let a = Tzel.Felt.of_u64 1 in
@@ -331,123 +336,194 @@ let test_account_id () =
   Alcotest.(check bool) "different" false (Tzel.Felt.equal id1 id3)
 
 (* ══════════════════════════════════════════════════════════════════════
-   WOTS+ w=4
+   LMS / LM-OTS (RFC 8554 with BLAKE2s-256), mirroring core/src/lms.rs
    ══════════════════════════════════════════════════════════════════════ *)
 
-let sample_wots_pub_seed seed =
-  Tzel.Hash.hash2 Tzel.Hash.tag_xmss_ps seed
+let lms_ask n = Tzel.Felt.of_u64 n
 
-let test_wots_sign_verify () =
-  let seed = Tzel.Felt.of_u64 42 in
-  let pub_seed = sample_wots_pub_seed seed in
-  let key_idx = 0 in
-  let pk = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx in
-  let leaf = Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx pk in
-  Alcotest.(check int) "pk length" 133 (Array.length pk);
-  let sighash = Tzel.Hash.hash_tag "test-sighash" in
-  let signature = Tzel.Wots.sign ~seed ~pub_seed ~key_idx sighash in
-  Alcotest.(check int) "sig length" 133 (Array.length signature);
-  Alcotest.(check bool) "verify" true
-    (Tzel.Wots.verify ~pub_seed ~key_idx signature sighash leaf)
+let flip_bit (f : Tzel.Felt.t) byte =
+  let g = Bytes.copy f in
+  Bytes.set_uint8 g byte (Bytes.get_uint8 g byte lxor 1);
+  g
 
-let test_wots_sign_verify_high_indices () =
-  let seed = Tzel.Felt.of_u64 42 in
-  let pub_seed = sample_wots_pub_seed seed in
-  let sighash = Tzel.Hash.hash_tag "test-sighash-hi" in
-  List.iter (fun key_idx ->
-    let pk = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx in
-    let leaf = Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx pk in
-    let signature = Tzel.Wots.sign ~seed ~pub_seed ~key_idx sighash in
-    Alcotest.(check bool) (Printf.sprintf "verify-%d" key_idx) true
-      (Tzel.Wots.verify ~pub_seed ~key_idx signature sighash leaf)
-  ) [256; 65535]
+let test_lms_parameters () =
+  Alcotest.(check int) "p" 133 Tzel.Lms.p;
+  Alcotest.(check int) "chain_len" 3 Tzel.Lms.chain_len;
+  Alcotest.(check int) "auth_depth" 15 Tzel.Lms.auth_depth;
+  Alcotest.(check int) "keys depth" Tzel.Lms.auth_depth Tzel.Keys.auth_depth;
+  Alcotest.(check int) "sig felts" 134 Tzel.Lms.auth_sig_felts;
+  (* p = ceil(256/w) + ceil((floor(log2(3*128)) + 1)/w); ls = 16 - v*w *)
+  let u = 256 / Tzel.Lms.w in
+  let max_sum = Tzel.Lms.chain_len * u in
+  let rec bits n = if n = 0 then 0 else 1 + bits (n lsr 1) in
+  let v = (bits max_sum + Tzel.Lms.w - 1) / Tzel.Lms.w in
+  Alcotest.(check int) "p consistent" Tzel.Lms.p (u + v);
+  Alcotest.(check int) "ls consistent" Tzel.Lms.ls (16 - (v * Tzel.Lms.w));
+  Alcotest.(check int) "target sum reachable" 0 (Tzel.Lms.target_sum mod 3)
 
-let test_wots_wrong_message () =
-  let seed = Tzel.Felt.of_u64 42 in
-  let pub_seed = sample_wots_pub_seed seed in
-  let key_idx = 0 in
-  let pk = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx in
-  let leaf = Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx pk in
-  let sighash = Tzel.Hash.hash_tag "test-sighash" in
-  let wrong = Tzel.Hash.hash_tag "wrong-sighash" in
-  let signature = Tzel.Wots.sign ~seed ~pub_seed ~key_idx sighash in
-  Alcotest.(check bool) "reject wrong msg" false
-    (Tzel.Wots.verify ~pub_seed ~key_idx signature wrong leaf)
+let test_lms_coef_is_msb_first () =
+  let s = Bytes.of_string "\x12" in
+  Alcotest.(check (list int)) "w=2 digits" [0; 1; 0; 2]
+    (List.init 4 (fun i -> Tzel.Lms.coef s i))
 
-let test_wots_fold_deterministic () =
-  let seed = Tzel.Felt.of_u64 100 in
-  let pub_seed = sample_wots_pub_seed seed in
-  let pk1 = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx:0 in
-  let pk2 = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx:0 in
-  Alcotest.(check bool) "leaf deterministic" true
-    (Tzel.Felt.equal
-       (Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx:0 pk1)
-       (Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx:0 pk2))
+let test_lms_checksum_digits () =
+  (* All-zero Q: checksum 384 << 6 -> trailing digits 1,2,0,0,0 *)
+  let d = Tzel.Lms.digits_of (Bytes.make 32 '\x00') in
+  Alcotest.(check bool) "zero msg digits" true
+    (Array.for_all (( = ) 0) (Array.sub d 0 128));
+  Alcotest.(check (list int)) "zero checksum digits" [1; 2; 0; 0; 0]
+    (Array.to_list (Array.sub d 128 5));
+  let d = Tzel.Lms.digits_of (Bytes.make 32 '\xff') in
+  Alcotest.(check bool) "max msg digits" true
+    (Array.for_all (( = ) 3) (Array.sub d 0 128));
+  Alcotest.(check (list int)) "max checksum digits" [0; 0; 0; 0; 0]
+    (Array.to_list (Array.sub d 128 5))
 
-let test_wots_different_seeds () =
-  let seed1 = Tzel.Felt.of_u64 1 in
-  let seed2 = Tzel.Felt.of_u64 2 in
-  let pub_seed1 = sample_wots_pub_seed seed1 in
-  let pub_seed2 = sample_wots_pub_seed seed2 in
-  let pk1 = Tzel.Wots.keygen ~seed:seed1 ~pub_seed:pub_seed1 ~key_idx:0 in
-  let pk2 = Tzel.Wots.keygen ~seed:seed2 ~pub_seed:pub_seed2 ~key_idx:0 in
-  Alcotest.(check bool) "different seeds -> different leaves" false
-    (Tzel.Felt.equal
-       (Tzel.Wots.pk_to_leaf ~pub_seed:pub_seed1 ~key_idx:0 pk1)
-       (Tzel.Wots.pk_to_leaf ~pub_seed:pub_seed2 ~key_idx:0 pk2))
+let test_lms_pub_seed_shape () =
+  let ps = Tzel.Lms.derive_auth_pub_seed (lms_ask 7) in
+  Alcotest.(check string) "upper 16 bytes zero"
+    (String.make 32 '0') (hex_of_bytes (Bytes.sub ps 16 16));
+  Alcotest.(check bool) "I non-zero" false
+    (Bytes.equal (Bytes.sub ps 0 16) (Bytes.make 16 '\x00'));
+  Alcotest.(check bool) "secret seed differs from pub seed" false
+    (Bytes.equal ps (Tzel.Lms.derive_auth_secret_seed (lms_ask 7)))
 
-let test_wots_wrong_key () =
-  let seed1 = Tzel.Felt.of_u64 1 in
-  let seed2 = Tzel.Felt.of_u64 2 in
-  let pub_seed2 = sample_wots_pub_seed seed2 in
-  let pk2 = Tzel.Wots.keygen ~seed:seed2 ~pub_seed:pub_seed2 ~key_idx:0 in
-  let leaf2 = Tzel.Wots.pk_to_leaf ~pub_seed:pub_seed2 ~key_idx:0 pk2 in
-  let sighash = Tzel.Hash.hash_tag "msg" in
-  let pub_seed1 = sample_wots_pub_seed seed1 in
-  let sig1 = Tzel.Wots.sign ~seed:seed1 ~pub_seed:pub_seed1 ~key_idx:0 sighash in
-  Alcotest.(check bool) "wrong key rejects" false
-    (Tzel.Wots.verify ~pub_seed:pub_seed2 ~key_idx:0 sig1 sighash leaf2)
+let test_lms_chain_step_layout () =
+  (* chain_step pub_seed q i j tmp = H(I || u32be q || u16be i || u8 j || tmp) *)
+  let ps = Tzel.Lms.derive_auth_pub_seed (lms_ask 3) in
+  let tmp = Tzel.Hash.hash_tag "chain-tmp" in
+  let buf = Buffer.create 55 in
+  Buffer.add_bytes buf (Bytes.sub ps 0 16);
+  Buffer.add_string buf "\x00\x01\x02\x03";
+  Buffer.add_string buf "\x00\x84";
+  Buffer.add_char buf '\x02';
+  Buffer.add_bytes buf tmp;
+  let expected = Tzel.Blake2s.hash (Buffer.to_bytes buf) in
+  Alcotest.(check string) "chain_step"
+    (hex_of_bytes expected)
+    (hex_of_bytes (Tzel.Lms.chain_step ps 0x010203 132 2 tmp));
+  Alcotest.(check int) "full 256-bit output" 32
+    (Bytes.length (Tzel.Lms.chain_step ps 0 0 0 tmp))
 
-let test_wots_keygen_deterministic () =
-  let seed = Tzel.Felt.of_u64 42 in
-  let pub_seed = sample_wots_pub_seed seed in
-  let pk1 = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx:0 in
-  let pk2 = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx:0 in
-  let all_eq = ref true in
-  for i = 0 to 132 do
-    if not (Tzel.Felt.equal pk1.(i) pk2.(i)) then all_eq := false
+let test_lms_sign_verify_roundtrip_and_binding () =
+  let ask_j = lms_ask 7 in
+  let pub_seed = Tzel.Lms.derive_auth_pub_seed ask_j in
+  let msg = Tzel.Hash.hash_tag "lms roundtrip" in
+  List.iter (fun q ->
+    let sig_vals = Tzel.Lms.auth_sign ask_j q msg in
+    let leaf = Tzel.Lms.auth_leaf_hash ask_j q in
+    Alcotest.(check int) "sig length" Tzel.Lms.auth_sig_felts (Array.length sig_vals);
+    (match Tzel.Lms.auth_recover_leaf pub_seed q msg sig_vals with
+     | Ok l -> Alcotest.(check string) "recovered leaf" (hex_of_bytes leaf) (hex_of_bytes l)
+     | Error e -> Alcotest.fail e);
+    Alcotest.(check bool) "verify" true
+      (Tzel.Lms.verify_against_leaf ~auth_pub_seed:pub_seed ~key_idx:q sig_vals msg leaf);
+    let other_q = q lxor 1 in
+    Alcotest.(check bool) "wrong index" false
+      (Tzel.Lms.verify_against_leaf ~auth_pub_seed:pub_seed ~key_idx:other_q sig_vals msg
+         (Tzel.Lms.auth_leaf_hash ask_j other_q));
+    Alcotest.(check bool) "wrong message" false
+      (Tzel.Lms.verify_against_leaf ~auth_pub_seed:pub_seed ~key_idx:q sig_vals
+         (flip_bit msg 5) leaf);
+    List.iter (fun idx ->
+      let bad = Array.copy sig_vals in
+      bad.(idx) <- flip_bit bad.(idx) 0;
+      Alcotest.(check bool) (Printf.sprintf "tampered sig[%d]" idx) false
+        (Tzel.Lms.verify_against_leaf ~auth_pub_seed:pub_seed ~key_idx:q bad msg leaf)
+    ) [0; 1; Tzel.Lms.p];
+    let other_seed = Tzel.Lms.derive_auth_pub_seed (lms_ask 8) in
+    Alcotest.(check bool) "wrong identifier" false
+      (Tzel.Lms.verify_against_leaf ~auth_pub_seed:other_seed ~key_idx:q sig_vals msg leaf)
+  ) [0; 1; 255; Tzel.Lms.auth_tree_size - 1]
+
+let test_lms_rejects_malformed_inputs () =
+  let ask_j = lms_ask 9 in
+  let pub_seed = Tzel.Lms.derive_auth_pub_seed ask_j in
+  let msg = Tzel.Hash.hash_tag "malformed" in
+  let sig_vals = Tzel.Lms.auth_sign ask_j 3 msg in
+  let is_error = function Ok _ -> false | Error _ -> true in
+  let padded = Bytes.copy pub_seed in
+  Bytes.set_uint8 padded 31 1;
+  Alcotest.(check bool) "non-zero padding" true
+    (is_error (Tzel.Lms.auth_recover_leaf padded 3 msg sig_vals));
+  Alcotest.(check bool) "index out of range" true
+    (is_error (Tzel.Lms.auth_recover_leaf pub_seed Tzel.Lms.auth_tree_size msg sig_vals));
+  Alcotest.(check bool) "short signature" true
+    (is_error (Tzel.Lms.auth_recover_leaf pub_seed 3 msg
+                 (Array.sub sig_vals 0 (Tzel.Lms.auth_sig_felts - 1))));
+  let short_elem = Array.copy sig_vals in
+  short_elem.(1) <- Bytes.sub short_elem.(1) 0 31;
+  Alcotest.(check bool) "31-byte signature element" true
+    (is_error (Tzel.Lms.auth_recover_leaf pub_seed 3 msg short_elem));
+  let long_elem = Array.copy sig_vals in
+  long_elem.(0) <- Bytes.cat long_elem.(0) (Bytes.make 1 '\x00');
+  Alcotest.(check bool) "33-byte signature element" true
+    (is_error (Tzel.Lms.auth_recover_leaf pub_seed 3 msg long_elem));
+  let leaf = Tzel.Lms.auth_leaf_hash ask_j 3 in
+  Alcotest.(check bool) "short path" true
+    (is_error (Tzel.Lms.auth_root_from_leaf pub_seed 3 leaf
+                 (Array.make (Tzel.Lms.auth_depth - 1) Tzel.Felt.zero)))
+
+let test_lms_target_sum () =
+  let ask_j = lms_ask 17 in
+  let pub_seed = Tzel.Lms.derive_auth_pub_seed ask_j in
+  let id = Bytes.sub pub_seed 0 16 in
+  let seed = Tzel.Lms.derive_auth_secret_seed ask_j in
+  let msg = Tzel.Hash.hash_tag "target sum" in
+  let q = 4 in
+  let sig_vals = Tzel.Lms.auth_sign ask_j q msg in
+  let digits = Tzel.Lms.digits_of (Tzel.Lms.message_digest id q sig_vals.(0) msg) in
+  Alcotest.(check int) "chain work" Tzel.Lms.target_sum
+    (Tzel.Lms.verifier_chain_steps digits);
+  (* A valid RFC 8554 signature off the target sum recovers the right leaf
+     generically but is rejected by the TzEL verifier. *)
+  let rec find a =
+    let c = Tzel.Lms.signing_randomizer seed q msg a in
+    if Tzel.Lms.meets_target_sum id q c msg then find (a + 1) else c in
+  let c = find 0 in
+  let y = Tzel.Lms.ots_sign_with_c id seed q c msg in
+  (match Tzel.Lms.ots_recover_public_key_hash id q c y msg with
+   | Ok k ->
+     Alcotest.(check string) "generic leaf"
+       (hex_of_bytes (Tzel.Lms.auth_leaf_hash ask_j q))
+       (hex_of_bytes (Tzel.Lms.leaf_hash id q k))
+   | Error e -> Alcotest.fail e);
+  Alcotest.(check bool) "off-target rejected" true
+    (match Tzel.Lms.auth_recover_leaf pub_seed q msg (Array.append [| c |] y) with
+     | Ok _ -> false | Error _ -> true);
+  (* The target is hit roughly 1 time in 23. *)
+  let hits = ref 0 in
+  for a = 0 to 1999 do
+    if Tzel.Lms.meets_target_sum id 0 (Tzel.Lms.signing_randomizer seed 0 msg a) msg
+    then incr hits
   done;
-  Alcotest.(check bool) "keygen deterministic" true !all_eq
+  Alcotest.(check bool) (Printf.sprintf "hits = %d" !hits) true
+    (!hits >= 40 && !hits < 200)
 
-let test_wots_decompose_roundtrip () =
-  (* Sign and verify implicitly tests decompose_sighash correctness *)
-  let seed = Tzel.Felt.of_u64 77 in
-  let pub_seed = sample_wots_pub_seed seed in
-  let key_idx = 0 in
-  let pk = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx in
-  let leaf = Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx pk in
-  (* Test with various sighash values *)
-  for i = 0 to 9 do
-    let sh = Tzel.Hash.hash_tag (Printf.sprintf "sighash-%d" i) in
-    let sig_vals = Tzel.Wots.sign ~seed ~pub_seed ~key_idx sh in
-    Alcotest.(check bool) (Printf.sprintf "verify-%d" i) true
-      (Tzel.Wots.verify ~pub_seed ~key_idx sig_vals sh leaf)
-  done
+let test_lms_deterministic_signing () =
+  let ask_j = lms_ask 13 in
+  let msg = Tzel.Hash.hash_tag "stable" in
+  let s1 = Tzel.Lms.auth_sign ask_j 2 msg in
+  let s2 = Tzel.Lms.auth_sign ask_j 2 msg in
+  Alcotest.(check bool) "same" true (Array.for_all2 Tzel.Felt.equal s1 s2);
+  Alcotest.(check bool) "different key index -> different C" false
+    (Tzel.Felt.equal s1.(0) (Tzel.Lms.auth_sign ask_j 3 msg).(0))
 
-let test_wots_signature_binds_to_auth_leaf () =
+let test_lms_signature_binds_to_auth_leaf () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 123) in
   let ask_j = Tzel.Keys.derive_ask keys 0 in
   let key_idx = 7 in
-  let seed = Tzel.Keys.derive_wots_seed ask_j key_idx in
   let pub_seed = Tzel.Keys.derive_auth_pub_seed ask_j in
-  let sighash = Tzel.Hash.hash_tag "bind-wots-auth-leaf" in
-  let sig_vals = Tzel.Wots.sign ~seed ~pub_seed ~key_idx sighash in
-  let recovered_pk = Tzel.Wots.recover_pk ~pub_seed ~key_idx sig_vals sighash in
-  let recovered_leaf = Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx recovered_pk in
+  let sighash = Tzel.Hash.hash_tag "bind-lms-auth-leaf" in
+  let sig_vals = Tzel.Lms.auth_sign ask_j key_idx sighash in
+  let recovered_leaf =
+    match Tzel.Lms.auth_recover_leaf pub_seed key_idx sighash sig_vals with
+    | Ok l -> l | Error e -> Alcotest.fail e in
   Alcotest.(check bool) "recovered leaf matches expected leaf" true
     (Tzel.Felt.equal recovered_leaf (Tzel.Keys.auth_leaf_hash ask_j key_idx));
-  Alcotest.(check bool) "recovered leaf is deterministic" true
-    (Tzel.Felt.equal recovered_leaf (Tzel.Keys.auth_leaf_hash ask_j key_idx));
+  Alcotest.(check bool) "matches leaf from K" true
+    (Tzel.Lms.auth_leaf_from_ots_pk_hash pub_seed key_idx
+       (Tzel.Lms.auth_ots_public_key_hash ask_j key_idx) = Ok recovered_leaf);
   let wrong_leaf = Tzel.Keys.auth_leaf_hash ask_j (key_idx + 1) in
   Alcotest.(check bool) "wrong leaf rejected" false
     (Tzel.Felt.equal wrong_leaf recovered_leaf)
@@ -611,23 +687,10 @@ let test_key_derive_nk_spend_tag () =
   let nt1 = Tzel.Keys.derive_nk_tag ns1 in
   Alcotest.(check bool) "different nk_spend -> different nk_tag" false (Tzel.Felt.equal nt0 nt1)
 
-let test_key_derive_wots_seed () =
-  let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 1) in
-  let ask_j = Tzel.Keys.derive_ask keys 0 in
-  let s0 = Tzel.Keys.derive_wots_seed ask_j 0 in
-  let s1 = Tzel.Keys.derive_wots_seed ask_j 1 in
-  Alcotest.(check bool) "different i -> different seed" false (Tzel.Felt.equal s0 s1)
-
-let test_key_auth_seed_helpers_agree () =
+let test_key_auth_pub_seeds_differ () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 3) in
-  let ask0 = Tzel.Keys.derive_ask keys 0 in
-  let ask1 = Tzel.Keys.derive_ask keys 1 in
-  let auth_seed = Tzel.Keys.derive_auth_key_seed ask0 9 in
-  let wots_seed = Tzel.Keys.derive_wots_seed ask0 9 in
-  let pub_seed0 = Tzel.Keys.derive_auth_pub_seed ask0 in
-  let pub_seed1 = Tzel.Keys.derive_auth_pub_seed ask1 in
-  Alcotest.(check bool) "auth seed equals wots seed" true
-    (Tzel.Felt.equal auth_seed wots_seed);
+  let pub_seed0 = Tzel.Keys.derive_auth_pub_seed (Tzel.Keys.derive_ask keys 0) in
+  let pub_seed1 = Tzel.Keys.derive_auth_pub_seed (Tzel.Keys.derive_ask keys 1) in
   Alcotest.(check bool) "pub seeds differ across addresses" false
     (Tzel.Felt.equal pub_seed0 pub_seed1)
 
@@ -653,7 +716,7 @@ let expect_failure_contains label needle f =
   | Failure msg ->
     Alcotest.(check bool) label true (string_contains msg needle)
 
-let enable_full_xmss_rebuild_trap () =
+let enable_full_auth_rebuild_trap () =
   match Sys.getenv_opt "TZEL_ALLOW_FULL_XMSS_REBUILD" with
   | Some _ ->
     Alcotest.fail
@@ -667,8 +730,8 @@ let derive_test_address keys j =
   let nk_spend = Tzel.Keys.derive_nk_spend keys d_j in
   let nk_tag = Tzel.Keys.derive_nk_tag nk_spend in
   let auth_root = test_auth_root d_j auth_pub_seed in
-  let (ek_v, dk_v) = Tzel.Mlkem.derive_view_keypair keys.view_root j in
-  let (ek_d, dk_d) = Tzel.Mlkem.derive_detect_keypair keys.detect_root j in
+  let (ek_v, dk_v) = Tzel.Kem.derive_view_keypair keys.view_root j in
+  let (ek_d, dk_d) = Tzel.Kem.derive_detect_keypair keys.detect_root j in
   { Tzel.Keys.index = j; d_j; auth_root; auth_pub_seed; nk_tag; nk_spend; ask_j;
     ek_v; dk_v; ek_d; dk_d }
 
@@ -684,7 +747,7 @@ let test_key_auth_leaf_small_merkle () =
   Alcotest.(check bool) "auth path verifies" true
     (Tzel.Merkle.verify_path ~depth leaf 5 path root)
 
-let rec reduce_xmss_tree pub_seed level start leaves =
+let rec reduce_auth_tree pub_seed level start leaves =
   match leaves with
   | [leaf] -> leaf
   | _ ->
@@ -693,94 +756,92 @@ let rec reduce_xmss_tree pub_seed level start leaves =
       | [left] -> List.rev (left :: acc)
       | left :: right :: rest ->
         let node =
-          Tzel.Keys.xmss_node_hash pub_seed 0 level
+          Tzel.Lms.auth_tree_node_hash pub_seed level
             ((start lsr (level + 1)) + node_idx)
             left right
         in
         pair (node_idx + 1) (node :: acc) rest
     in
-    reduce_xmss_tree pub_seed (level + 1) start (pair 0 [] leaves)
+    reduce_auth_tree pub_seed (level + 1) start (pair 0 [] leaves)
 
-let recompute_xmss_root_from_path pub_seed key_idx leaf path =
+let recompute_auth_root_from_path pub_seed key_idx leaf path =
   let rec go level idx current = function
     | [] -> current
     | sibling :: rest ->
       let node_idx = idx lsr 1 in
       let parent =
         if idx land 1 = 0 then
-          Tzel.Keys.xmss_node_hash pub_seed 0 level node_idx current sibling
+          Tzel.Lms.auth_tree_node_hash pub_seed level node_idx current sibling
         else
-          Tzel.Keys.xmss_node_hash pub_seed 0 level node_idx sibling current
+          Tzel.Lms.auth_tree_node_hash pub_seed level node_idx sibling current
       in
       go (level + 1) (idx lsr 1) parent rest
   in
   go 0 key_idx leaf path
 
-let test_key_xmss_subtree_root_small_depth () =
+let test_key_lms_subtree_root_small_depth () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 17) in
   let ask_j = Tzel.Keys.derive_ask keys 0 in
   let pub_seed = Tzel.Keys.derive_auth_pub_seed ask_j in
   let depth = 4 in
   let leaves = List.init (1 lsl depth) (fun i -> Tzel.Keys.auth_leaf_hash ask_j i) in
-  let manual_root = reduce_xmss_tree pub_seed 0 0 leaves in
-  let subtree_root = Tzel.Keys.xmss_subtree_root ask_j pub_seed 0 depth in
-  Alcotest.(check bool) "small xmss root matches manual reduction" true
+  let manual_root = reduce_auth_tree pub_seed 0 0 leaves in
+  let subtree_root = Tzel.Lms.subtree_root ask_j 0 depth in
+  Alcotest.(check bool) "small lms root matches manual reduction" true
     (Tzel.Felt.equal manual_root subtree_root)
 
-let test_key_xmss_subtree_root_height_zero_is_leaf () =
+let test_key_lms_subtree_root_height_zero_is_leaf () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 18) in
   let ask_j = Tzel.Keys.derive_ask keys 0 in
-  let pub_seed = Tzel.Keys.derive_auth_pub_seed ask_j in
   let key_idx = 7 in
   let leaf = Tzel.Keys.auth_leaf_hash ask_j key_idx in
-  let subtree_root = Tzel.Keys.xmss_subtree_root ask_j pub_seed key_idx 0 in
+  let subtree_root = Tzel.Lms.subtree_root ask_j key_idx 0 in
   Alcotest.(check bool) "height-0 subtree root is the auth leaf" true
     (Tzel.Felt.equal leaf subtree_root)
 
-let test_key_xmss_root_and_path_inner_small_depth () =
+let test_key_lms_root_and_path_inner_small_depth () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 19) in
   let ask_j = Tzel.Keys.derive_ask keys 0 in
   let pub_seed = Tzel.Keys.derive_auth_pub_seed ask_j in
   let depth = 4 in
   for idx = 0 to (1 lsl depth) - 1 do
-    let (root, path) = Tzel.Keys.xmss_root_and_path_inner ask_j pub_seed 0 depth idx in
+    let (root, path) = Tzel.Lms.root_and_path_inner ask_j 0 depth idx in
     let leaf = Tzel.Keys.auth_leaf_hash ask_j idx in
     let path = Option.get path in
-    let recomputed = recompute_xmss_root_from_path pub_seed idx leaf path in
-    Alcotest.(check bool) (Printf.sprintf "xmss path %d" idx) true
+    let recomputed = recompute_auth_root_from_path pub_seed idx leaf path in
+    Alcotest.(check bool) (Printf.sprintf "lms path %d" idx) true
       (Tzel.Felt.equal root recomputed)
   done
 
-let test_key_xmss_root_and_path_inner_nonzero_start () =
+let test_key_lms_root_and_path_inner_nonzero_start () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 21) in
   let ask_j = Tzel.Keys.derive_ask keys 0 in
   let pub_seed = Tzel.Keys.derive_auth_pub_seed ask_j in
   let start = 8 in
   let depth = 3 in
   for idx = start to start + (1 lsl depth) - 1 do
-    let (root, path) = Tzel.Keys.xmss_root_and_path_inner ask_j pub_seed start depth idx in
+    let (root, path) = Tzel.Lms.root_and_path_inner ask_j start depth idx in
     let leaf = Tzel.Keys.auth_leaf_hash ask_j idx in
     let path = Option.get path in
-    let recomputed = recompute_xmss_root_from_path pub_seed idx leaf path in
-    Alcotest.(check bool) (Printf.sprintf "offset xmss path %d" idx) true
+    let recomputed = recompute_auth_root_from_path pub_seed idx leaf path in
+    Alcotest.(check bool) (Printf.sprintf "offset lms path %d" idx) true
       (Tzel.Felt.equal root recomputed)
   done
 
-let test_key_xmss_root_and_path_inner_outside_subtree_returns_none () =
+let test_key_lms_root_and_path_inner_outside_subtree_returns_none () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 23) in
   let ask_j = Tzel.Keys.derive_ask keys 0 in
-  let pub_seed = Tzel.Keys.derive_auth_pub_seed ask_j in
   let start = 8 in
   let depth = 3 in
   let target = 3 in
-  let (root, path) = Tzel.Keys.xmss_root_and_path_inner ask_j pub_seed start depth target in
-  let subtree_root = Tzel.Keys.xmss_subtree_root ask_j pub_seed start depth in
+  let (root, path) = Tzel.Lms.root_and_path_inner ask_j start depth target in
+  let subtree_root = Tzel.Lms.subtree_root ask_j start depth in
   Alcotest.(check bool) "outside-subtree query returns no path" true
     (Option.is_none path);
   Alcotest.(check bool) "outside-subtree root still matches subtree root" true
     (Tzel.Felt.equal root subtree_root)
 
-let test_key_xmss_subtree_root_nonzero_start () =
+let test_key_lms_subtree_root_nonzero_start () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 25) in
   let ask_j = Tzel.Keys.derive_ask keys 0 in
   let pub_seed = Tzel.Keys.derive_auth_pub_seed ask_j in
@@ -789,34 +850,50 @@ let test_key_xmss_subtree_root_nonzero_start () =
   let leaves =
     List.init (1 lsl depth) (fun i -> Tzel.Keys.auth_leaf_hash ask_j (start + i))
   in
-  let manual_root = reduce_xmss_tree pub_seed 0 start leaves in
-  let subtree_root = Tzel.Keys.xmss_subtree_root ask_j pub_seed start depth in
-  Alcotest.(check bool) "offset xmss subtree root matches manual reduction" true
+  let manual_root = reduce_auth_tree pub_seed 0 start leaves in
+  let subtree_root = Tzel.Lms.subtree_root ask_j start depth in
+  Alcotest.(check bool) "offset lms subtree root matches manual reduction" true
     (Tzel.Felt.equal manual_root subtree_root)
 
-let test_key_xmss_node_hash_domain_separation () =
+let test_key_lms_node_hash_domain_separation () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 29) in
   let ask_j = Tzel.Keys.derive_ask keys 0 in
   let pub_seed = Tzel.Keys.derive_auth_pub_seed ask_j in
+  let other_seed = Tzel.Keys.derive_auth_pub_seed (Tzel.Keys.derive_ask keys 1) in
   let left = Tzel.Keys.auth_leaf_hash ask_j 0 in
   let right = Tzel.Keys.auth_leaf_hash ask_j 1 in
-  let base = Tzel.Keys.xmss_node_hash pub_seed 0 0 0 left right in
-  let diff_level = Tzel.Keys.xmss_node_hash pub_seed 0 1 0 left right in
-  let diff_node = Tzel.Keys.xmss_node_hash pub_seed 0 0 1 left right in
-  let diff_key = Tzel.Keys.xmss_node_hash pub_seed 1 0 0 left right in
+  let base = Tzel.Lms.auth_tree_node_hash pub_seed 0 0 left right in
+  let diff_level = Tzel.Lms.auth_tree_node_hash pub_seed 1 0 left right in
+  let diff_node = Tzel.Lms.auth_tree_node_hash pub_seed 0 1 left right in
+  let diff_id = Tzel.Lms.auth_tree_node_hash other_seed 0 0 left right in
+  let swapped = Tzel.Lms.auth_tree_node_hash pub_seed 0 0 right left in
   Alcotest.(check bool) "level participates" false (Tzel.Felt.equal base diff_level);
   Alcotest.(check bool) "node index participates" false (Tzel.Felt.equal base diff_node);
-  Alcotest.(check bool) "key index participates" false (Tzel.Felt.equal base diff_key)
+  Alcotest.(check bool) "identifier participates" false (Tzel.Felt.equal base diff_id);
+  Alcotest.(check bool) "child order participates" false (Tzel.Felt.equal base swapped)
 
-let test_key_wots_pk_matches_auth_leaf_hash () =
-  let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 23) in
-  let ask_j = Tzel.Keys.derive_ask keys 0 in
+let test_key_lms_root_from_leaf_matches_small_subtree () =
+  (* Climbing 3 levels from leaf 5 with auth_root_from_leaf's node
+     numbering reaches the height-3 subtree root. *)
+  let ask_j = Tzel.Felt.of_u64 11 in
   let pub_seed = Tzel.Keys.derive_auth_pub_seed ask_j in
-  let key_idx = 7 in
-  let pk = Tzel.Keys.wots_pk ask_j key_idx in
-  let leaf = Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx pk in
-  Alcotest.(check bool) "wots pk leaf matches auth leaf helper" true
-    (Tzel.Felt.equal leaf (Tzel.Keys.auth_leaf_hash ask_j key_idx))
+  let id = Bytes.sub pub_seed 0 16 in
+  let leaves = Array.init 8 (fun i -> Tzel.Keys.auth_leaf_hash ask_j i) in
+  let l1 = Array.init 4 (fun i ->
+    Tzel.Lms.auth_tree_node_hash pub_seed 0 i leaves.(2 * i) leaves.(2 * i + 1)) in
+  let l2 = Array.init 2 (fun i ->
+    Tzel.Lms.auth_tree_node_hash pub_seed 1 i l1.(2 * i) l1.(2 * i + 1)) in
+  let l3 = Tzel.Lms.auth_tree_node_hash pub_seed 2 0 l2.(0) l2.(1) in
+  Alcotest.(check bool) "subtree root" true
+    (Tzel.Felt.equal l3 (Tzel.Lms.subtree_root ask_j 0 3));
+  let node = ref (Tzel.Lms.auth_tree_size + 5) in
+  let tmp = ref leaves.(5) in
+  List.iter (fun sib ->
+    tmp :=
+      if !node land 1 = 1 then Tzel.Lms.interior_hash id (!node / 2) sib !tmp
+      else Tzel.Lms.interior_hash id (!node / 2) !tmp sib;
+    node := !node / 2) [leaves.(4); l1.(3); l2.(0)];
+  Alcotest.(check bool) "heap numbering" true (Tzel.Felt.equal !tmp l3)
 
 let test_owner_tag_binding () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 99) in
@@ -842,12 +919,12 @@ let test_owner_tag_binds_root_and_pub_seed () =
     (Tzel.Felt.equal base diff_seed)
 
 let test_key_full_depth_wrappers_trap () =
-  enable_full_xmss_rebuild_trap ();
+  enable_full_auth_rebuild_trap ();
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 303) in
   let ask_j = Tzel.Keys.derive_ask keys 0 in
   let check op f =
     expect_failure_contains op
-      (Printf.sprintf "unexpected full depth-16 XMSS rebuild via %s" op)
+      (Printf.sprintf "unexpected full depth-15 LMS auth-tree rebuild via %s" op)
       f
   in
   check "build_auth_tree" (fun () -> ignore (Tzel.Keys.build_auth_tree ask_j));
@@ -1144,18 +1221,29 @@ let test_build_transfer_public () =
     ~d_j:producer.d_j ~auth_root:producer.auth_root
     ~auth_pub_seed:producer.auth_pub_seed ~nk_tag:producer.nk_tag
     ~v:1L ~rseed:(Tzel.Felt.of_u64 777) () in
+  (* slot 3 (change_2): zero-value tez change note, as the Rust wallet
+     emits for single-asset transfers *)
+  let change_2 = Tzel.Transaction.build_output
+    ~d_j:addr.d_j ~auth_root:addr.auth_root ~auth_pub_seed:addr.auth_pub_seed ~nk_tag:addr.nk_tag
+    ~v:0L ~rseed:(Tzel.Felt.of_u64 888) () in
   let auth_domain = Tzel.Felt.of_u64 1 in
   let root = Tzel.Hash.hash_tag "root" in
   let nfs = [Tzel.Hash.hash_tag "nf0"] in
-  let mh = Tzel.Felt.zero in
+  let mh n = Tzel.Hash.hash_tag (Printf.sprintf "mh%d" n) in
   let (pub, sighash) = Tzel.Transaction.build_transfer_public
-    ~auth_domain ~root ~nullifiers:nfs ~fee:100L ~out1 ~out2 ~out3
-    ~memo_ct_hash_1:mh ~memo_ct_hash_2:mh ~memo_ct_hash_3:mh in
+    ~auth_domain ~root ~nullifiers:nfs ~fee:100L
+    ~out1 ~out2 ~out3:change_2 ~out4:out3
+    ~memo_ct_hash_1:(mh 1) ~memo_ct_hash_2:(mh 2)
+    ~memo_ct_hash_3:(mh 3) ~memo_ct_hash_4:(mh 4) in
   Alcotest.(check bool) "cm_1 (recipient) matches" true (Tzel.Felt.equal pub.cm_1 out1.cm);
   Alcotest.(check bool) "cm_2 (change_1) matches" true (Tzel.Felt.equal pub.cm_2 out2.cm);
-  (* slot 3 (change_2) is empty in the tez-only port; producer is slot 4 *)
-  Alcotest.(check bool) "cm_3 (change_2) is zero" true (Tzel.Felt.is_zero pub.cm_3);
+  Alcotest.(check bool) "cm_3 (change_2) matches" true (Tzel.Felt.equal pub.cm_3 change_2.cm);
+  Alcotest.(check bool) "cm_3 (change_2) is a real note" false (Tzel.Felt.is_zero pub.cm_3);
   Alcotest.(check bool) "cm_4 (producer) matches" true (Tzel.Felt.equal pub.cm_4 out3.cm);
+  Alcotest.(check bool) "memo slots in order" true
+    (List.for_all2 Tzel.Felt.equal
+       [pub.memo_ct_hash_1; pub.memo_ct_hash_2; pub.memo_ct_hash_3; pub.memo_ct_hash_4]
+       [mh 1; mh 2; mh 3; mh 4]);
   Alcotest.(check int64) "fee" 100L pub.fee;
   Alcotest.(check bool) "sighash non-zero" true (not (Tzel.Felt.is_zero sighash))
 
@@ -1264,7 +1352,7 @@ let test_memo_encode_decode () =
   let memo = Tzel.Detection.text_memo "Payment for invoice #42" in
   let pt = Tzel.Detection.encode_plaintext v rseed memo in
   Alcotest.(check int) "plaintext size" Tzel.Detection.plaintext_size (Bytes.length pt);
-  let (v', rseed', memo') = Tzel.Detection.decode_plaintext pt in
+  let (v', rseed', memo') = Option.get (Tzel.Detection.decode_plaintext pt) in
   Alcotest.(check int64) "value" v v';
   Alcotest.(check bool) "rseed" true (Bytes.equal rseed rseed');
   Alcotest.(check bool) "memo" true (Bytes.equal memo memo')
@@ -1274,7 +1362,7 @@ let test_memo_encode_decode_zero () =
   let rseed = Tzel.Felt.zero in
   let memo = Tzel.Detection.no_memo () in
   let pt = Tzel.Detection.encode_plaintext v rseed memo in
-  let (v', rseed', memo') = Tzel.Detection.decode_plaintext pt in
+  let (v', rseed', memo') = Option.get (Tzel.Detection.decode_plaintext pt) in
   Alcotest.(check int64) "value zero" 0L v';
   Alcotest.(check bool) "rseed zero" true (Tzel.Felt.is_zero rseed');
   Alcotest.(check int) "memo marker" 0xF6 (Bytes.get_uint8 memo' 0)
@@ -1284,7 +1372,7 @@ let test_memo_encode_max_value () =
   let rseed = Tzel.Felt.of_u64 1 in
   let memo = Tzel.Detection.no_memo () in
   let pt = Tzel.Detection.encode_plaintext v rseed memo in
-  let (v', _, _) = Tzel.Detection.decode_plaintext pt in
+  let (v', _, _) = Option.get (Tzel.Detection.decode_plaintext pt) in
   Alcotest.(check int64) "max value roundtrip" v v'
 
 let test_no_memo () =
@@ -1302,62 +1390,108 @@ let test_text_memo_padding () =
   Alcotest.(check int) "byte 1" (Char.code 'i') (Bytes.get_uint8 m 1);
   Alcotest.(check int) "byte 2 zero" 0 (Bytes.get_uint8 m 2)
 
-let test_mlkem_seed_derivation () =
+let test_kem_seed_derivation () =
   let view_root = Tzel.Hash.hash_tag "test-view-root" in
   let detect_root = Tzel.Hash.hash_tag "test-detect-root" in
-  let vs = Tzel.Mlkem.derive_view_seed view_root 0 in
-  let ds = Tzel.Mlkem.derive_detect_seed detect_root 0 in
-  Alcotest.(check int) "view seed length" 64 (Bytes.length vs);
-  Alcotest.(check int) "detect seed length" 64 (Bytes.length ds);
-  let vs2 = Tzel.Mlkem.derive_view_seed view_root 1 in
+  let vs = Tzel.Kem.derive_view_seed view_root 0 in
+  let ds = Tzel.Kem.derive_detect_seed detect_root 0 in
+  Alcotest.(check int) "view seed length" 88 (Bytes.length vs);
+  Alcotest.(check int) "detect seed length" 88 (Bytes.length ds);
+  let vs2 = Tzel.Kem.derive_view_seed view_root 1 in
   Alcotest.(check bool) "different index -> different seed" true
     (not (Bytes.equal vs vs2))
 
-let test_mlkem_keygen_deterministic () =
-  let seed = Bytes.make 64 '\x42' in
-  let (ek1, dk1) = Tzel.Mlkem.keygen_det seed in
-  let (ek2, dk2) = Tzel.Mlkem.keygen_det seed in
-  Alcotest.(check int) "ek size" 1184 (Bytes.length ek1);
-  Alcotest.(check int) "dk size" 2400 (Bytes.length dk1);
+let test_kem_keygen_deterministic () =
+  let seed = Bytes.make 88 '\x42' in
+  let (ek1, dk1) = Tzel.Kem.keygen_det seed in
+  let (ek2, dk2) = Tzel.Kem.keygen_det seed in
+  Alcotest.(check int) "ek size" 15632 (Bytes.length ek1);
+  Alcotest.(check int) "dk size" 31296 (Bytes.length dk1);
   Alcotest.(check bool) "ek deterministic" true (Bytes.equal ek1 ek2);
   Alcotest.(check bool) "dk deterministic" true (Bytes.equal dk1 dk2);
-  let seed2 = Bytes.make 64 '\x43' in
-  let (ek3, _) = Tzel.Mlkem.keygen_det seed2 in
+  let seed2 = Bytes.make 88 '\x43' in
+  let (ek3, _) = Tzel.Kem.keygen_det seed2 in
   Alcotest.(check bool) "different seed -> different ek" true
     (not (Bytes.equal ek1 ek3))
 
-let test_mlkem_encaps_decaps () =
-  let seed = Bytes.make 64 '\x99' in
-  let (ek, dk) = Tzel.Mlkem.keygen_det seed in
-  let (ss1, ct) = Tzel.Mlkem.encaps ek in
-  let ss2 = Tzel.Mlkem.decaps dk ct in
-  Alcotest.(check int) "ss size" 32 (Bytes.length ss1);
-  Alcotest.(check int) "ct size" 1088 (Bytes.length ct);
+let test_kem_encaps_decaps () =
+  let seed = Bytes.make 88 '\x99' in
+  let (ek, dk) = Tzel.Kem.keygen_det seed in
+  let (ss1, ct) = Tzel.Kem.encaps ek in
+  let ss2 = Result.get_ok (Tzel.Kem.decaps dk ct) in
+  Alcotest.(check int) "ss size" 24 (Bytes.length ss1);
+  Alcotest.(check int) "ct size" 15792 (Bytes.length ct);
   Alcotest.(check bool) "encaps/decaps roundtrip" true (Bytes.equal ss1 ss2)
 
-let test_mlkem_encaps_derand () =
-  let seed = Bytes.make 64 '\xAA' in
-  let (ek, dk) = Tzel.Mlkem.keygen_det seed in
+let test_kem_encaps_derand () =
+  let seed = Bytes.make 88 '\xAA' in
+  let (ek, dk) = Tzel.Kem.keygen_det seed in
   let coins = Bytes.make 32 '\xBB' in
-  let (ss1, ct1) = Tzel.Mlkem.encaps_derand ek coins in
-  let (ss2, ct2) = Tzel.Mlkem.encaps_derand ek coins in
+  let (ss1, ct1) = Tzel.Kem.encaps_derand ek coins in
+  let (ss2, ct2) = Tzel.Kem.encaps_derand ek coins in
   Alcotest.(check bool) "derand ss deterministic" true (Bytes.equal ss1 ss2);
   Alcotest.(check bool) "derand ct deterministic" true (Bytes.equal ct1 ct2);
-  let ss3 = Tzel.Mlkem.decaps dk ct1 in
+  let ss3 = Result.get_ok (Tzel.Kem.decaps dk ct1) in
   Alcotest.(check bool) "derand decaps" true (Bytes.equal ss1 ss3)
 
-let test_mlkem_derive_keypairs () =
+let test_kem_implicit_rejection () =
+  let (ek, dk) = Tzel.Kem.keygen_det (Bytes.make 88 '\x05') in
+  let (ss, ct) = Tzel.Kem.encaps_derand ek (Bytes.make 32 '\x02') in
+  let bad = Bytes.copy ct in
+  Bytes.set_uint8 bad 100 (Bytes.get_uint8 bad 100 lxor 1);
+  let ss_bad = Result.get_ok (Tzel.Kem.decaps dk bad) in
+  Alcotest.(check int) "rejected ss size" 24 (Bytes.length ss_bad);
+  Alcotest.(check bool) "tampered ct -> unrelated ss" true (not (Bytes.equal ss ss_bad))
+
+(* First three entries of the official FrodoKEM-976-SHAKE KAT file
+   (PQCkemKAT_31296_shake.rsp, microsoft/PQCrypto-LWEKE). [keygen] and
+   [coins] are the KAT DRBG outputs for each entry's seed; pk/sk/ct are
+   pinned by unkeyed BLAKE2s-256. Same vectors as core/src/kem.rs. *)
+let test_kem_official_kat () =
+  let kats = [
+    ("7c9935a0b07694aa0c6d10e4db6b1add2fd81a25ccb148032dcd739936737f2db505d7cfad1b497499323c8686325e4792f267aafa3f87ca60d01cb54f29202a3e784ccb7ebcdcfd45542b7f6af778742e0f4479175084aa",
+     "ee716762c15e3b72aa7650a63b9a510040b03c0fe70475c0463bbc45a0ba5b7980dd46eef82fb062035077d042f306bb6391040e0dd965f1fda9d183ca9fccb48fc010b184ab0033",
+     "acc7ceb38b651bad0006b605255a10441a52c94fd0db9e0e6a595e0067ff829c",
+     "f0a9ded6219b4846b3b023e6327a86f83008e806bf0a6e2966c0c247a8c049cc",
+     "dee7835d1023f72b8825070723129c9dc2e8c1c075477b4208c2ed41e906834a",
+     "5b6e5a69a3d5f8e75eea3a6e95595ed0278da55b8b373142");
+    ("d60b93492a1d8c1c7ba6fc0b733137f3406cee8110a93f170e7a78658af326d9588522d326e7f105f11c4e8d97e119e193af42dc28409f4f7572ada538b52c1f3d5002e4ee109bf1180b888e06209ca3d0117516617f46b3",
+     "1b173c1d5cd430851e4e35b198537f51b3fd7ae44ebea860f024d6ad7d4cd4ccfd202fe068b9326f0cff10230dd79662547f323ecd60b0bd38719903747a73609652a98ce7e84973",
+     "e0eead29036f53d1a560cea1b2a89fc1d2c2b4c7781bda4df131fd07a1870a4b",
+     "c7b0db9557e4409d86e4075424fe7ae133289cdaae2ac828bf7f797ab0ab04d3",
+     "cf6dc7ac288e20d30269205ec49b5841bbb703b3236230defaaa715b6b3cce13",
+     "42955e28b1a8b344bb274b50f579724f18d343c77254e5c1");
+    ("4b622de1350119c45a9f2e2ef3dc5df50a759d138cdfbd64c81cc7cc2f513345d5a45a4ced06403c5557e87113cb30ea3dc2f39481734de9e18bcbfbecc6719f137746e7455652af6fb764833242f064faaadd993b49fe63",
+     "f083b6f2b057e36504c6281ee1a2c283819fb30d2d375ce73127d82fbdde795a88b19fdf32452f88979c1d9350c56fd4a36ec665d29fa6fc191b9f98cf3a65fd6a93acb8088c9d07",
+     "2780b1c80e69231ef1b8dfe164c0ba8545ef5a37afa307fd8a9c0e49ce64444c",
+     "d25323f8e22d3d71e809e652fec33182c425ca726990aa24e0de94a87fdf0d51",
+     "bc57885a463993eecb24cbe86cdb663a1b9000f2a7995127a2b896d4b370131f",
+     "51c991e2a4a25b9b6cfc14ee318c2c83acc74121764254f0");
+  ] in
+  let b2s b = hex_of_bytes (Tzel.Blake2s.hash b) in
+  List.iteri (fun i (keygen, coins, pk_h, sk_h, ct_h, ss_hex) ->
+      let name s = Printf.sprintf "kat[%d] %s" i s in
+      let (ek, dk) = Tzel.Kem.keygen_det (bytes_of_hex keygen) in
+      let (ss, ct) = Tzel.Kem.encaps_with_coins ek (bytes_of_hex coins) in
+      Alcotest.(check string) (name "pk") pk_h (b2s ek);
+      Alcotest.(check string) (name "sk") sk_h (b2s dk);
+      Alcotest.(check string) (name "ct") ct_h (b2s ct);
+      Alcotest.(check string) (name "ss") ss_hex (hex_of_bytes ss);
+      Alcotest.(check string) (name "decaps") ss_hex (hex_of_bytes (Result.get_ok (Tzel.Kem.decaps dk ct))))
+    kats
+
+let test_kem_derive_keypairs () =
   let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 42) in
-  let (ek_v, dk_v) = Tzel.Mlkem.derive_view_keypair keys.view_root 0 in
-  let (ek_d, dk_d) = Tzel.Mlkem.derive_detect_keypair keys.detect_root 0 in
-  Alcotest.(check int) "view ek size" 1184 (Bytes.length ek_v);
-  Alcotest.(check int) "detect ek size" 1184 (Bytes.length ek_d);
-  let (ss_v, ct_v) = Tzel.Mlkem.encaps ek_v in
+  let (ek_v, dk_v) = Tzel.Kem.derive_view_keypair keys.view_root 0 in
+  let (ek_d, dk_d) = Tzel.Kem.derive_detect_keypair keys.detect_root 0 in
+  Alcotest.(check int) "view ek size" 15632 (Bytes.length ek_v);
+  Alcotest.(check int) "detect ek size" 15632 (Bytes.length ek_d);
+  let (ss_v, ct_v) = Tzel.Kem.encaps ek_v in
   Alcotest.(check bool) "view roundtrip" true
-    (Bytes.equal ss_v (Tzel.Mlkem.decaps dk_v ct_v));
-  let (ss_d, ct_d) = Tzel.Mlkem.encaps ek_d in
+    (Bytes.equal ss_v (Result.get_ok (Tzel.Kem.decaps dk_v ct_v)));
+  let (ss_d, ct_d) = Tzel.Kem.encaps ek_d in
   Alcotest.(check bool) "detect roundtrip" true
-    (Bytes.equal ss_d (Tzel.Mlkem.decaps dk_d ct_d))
+    (Bytes.equal ss_d (Result.get_ok (Tzel.Kem.decaps dk_d ct_d)))
 
 let test_full_note_encrypt_decrypt () =
   let bob_keys = Tzel.Keys.derive (Tzel.Felt.of_u64 200) in
@@ -1416,16 +1550,16 @@ let test_decrypt_wrong_key () =
 
 let test_encoding_encrypted_note () =
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\x01';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\x01';
     tag = 42;
-    ct_v = Bytes.make 1088 '\x02';
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\x02';
     nonce = Bytes.make 12 '\x04';
     encrypted_data = Bytes.make 1080 '\x03';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x05';
   } in
   let wire = Tzel.Encoding.encode_encrypted_note enc in
   Alcotest.(check int) "wire size" Tzel.Encoding.encrypted_note_size (Bytes.length wire);
-  let dec = Tzel.Encoding.decode_encrypted_note wire in
+  let dec = Result.get_ok (Tzel.Encoding.decode_encrypted_note wire) in
   Alcotest.(check int) "tag" 42 dec.tag;
   Alcotest.(check bool) "ct_d" true (Bytes.equal enc.ct_d dec.ct_d);
   Alcotest.(check bool) "ct_v" true (Bytes.equal enc.ct_v dec.ct_v);
@@ -1436,30 +1570,30 @@ let test_encoding_encrypted_note () =
 let test_encoding_published_note () =
   let cm = Tzel.Hash.hash_tag "test-cm" in
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\xAA'; tag = 1023;
-    ct_v = Bytes.make 1088 '\xBB'; nonce = Bytes.make 12 '\xDD';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\xAA'; tag = 1023;
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\xBB'; nonce = Bytes.make 12 '\xDD';
     encrypted_data = Bytes.make 1080 '\xCC';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\xEE';
   } in
   let pn = { Tzel.Encoding.pn_cm = cm; pn_enc = enc } in
   let wire = Tzel.Encoding.encode_published_note pn in
   Alcotest.(check int) "size" Tzel.Encoding.published_note_size (Bytes.length wire);
-  let dec = Tzel.Encoding.decode_published_note wire in
+  let dec = Result.get_ok (Tzel.Encoding.decode_published_note wire) in
   Alcotest.(check bool) "cm" true (Tzel.Felt.equal cm dec.pn_cm);
   Alcotest.(check int) "tag" 1023 dec.pn_enc.tag
 
 let test_encoding_note_memo () =
   let cm = Tzel.Hash.hash_tag "test-cm" in
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\x00'; tag = 7;
-    ct_v = Bytes.make 1088 '\x00'; nonce = Bytes.make 12 '\x00';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\x00'; tag = 7;
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\x00'; nonce = Bytes.make 12 '\x00';
     encrypted_data = Bytes.make 1080 '\x00';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x00';
   } in
   let nm = { Tzel.Encoding.nm_index = 42L; nm_cm = cm; nm_enc = enc } in
   let wire = Tzel.Encoding.encode_note_memo nm in
   Alcotest.(check int) "size" Tzel.Encoding.note_memo_size (Bytes.length wire);
-  let dec = Tzel.Encoding.decode_note_memo wire in
+  let dec = Result.get_ok (Tzel.Encoding.decode_note_memo wire) in
   Alcotest.(check int64) "index" 42L dec.nm_index;
   Alcotest.(check bool) "cm" true (Tzel.Felt.equal cm dec.nm_cm)
 
@@ -1500,7 +1634,7 @@ let test_payment_address_wire () =
   } in
   let encoded = Tzel.Encoding.encode_payment_address wire_addr in
   Alcotest.(check int) "size" Tzel.Encoding.payment_address_size (Bytes.length encoded);
-  let decoded = Tzel.Encoding.decode_payment_address encoded in
+  let decoded = Result.get_ok (Tzel.Encoding.decode_payment_address encoded) in
   Alcotest.(check bool) "d_j" true (Tzel.Felt.equal wire_addr.d_j decoded.d_j);
   Alcotest.(check bool) "auth_root" true (Tzel.Felt.equal wire_addr.auth_root decoded.auth_root);
   Alcotest.(check bool) "auth_pub_seed" true (Tzel.Felt.equal wire_addr.auth_pub_seed decoded.auth_pub_seed);
@@ -1510,8 +1644,8 @@ let test_payment_address_wire () =
 
 let test_memo_ct_hash_deterministic () =
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\x11'; tag = 42;
-    ct_v = Bytes.make 1088 '\x22'; nonce = Bytes.make 12 '\x44';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\x11'; tag = 42;
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\x22'; nonce = Bytes.make 12 '\x44';
     encrypted_data = Bytes.make 1080 '\x33';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x55';
   } in
@@ -1521,8 +1655,8 @@ let test_memo_ct_hash_deterministic () =
 
 let test_encoding_json_encrypted_note () =
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\x01'; tag = 42;
-    ct_v = Bytes.make 1088 '\x02'; nonce = Bytes.make 12 '\x04';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\x01'; tag = 42;
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\x02'; nonce = Bytes.make 12 '\x04';
     encrypted_data = Bytes.make 1080 '\x03';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x05';
   } in
@@ -1537,8 +1671,8 @@ let test_encoding_json_encrypted_note () =
 let test_encoding_json_published_note () =
   let cm = Tzel.Hash.hash_tag "cm" in
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.make 1088 '\x00'; tag = 0;
-    ct_v = Bytes.make 1088 '\x00'; nonce = Bytes.make 12 '\x00';
+    ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\x00'; tag = 0;
+    ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\x00'; nonce = Bytes.make 12 '\x00';
     encrypted_data = Bytes.make 1080 '\x00';
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x00';
   } in
@@ -1554,7 +1688,7 @@ let test_encoding_json_payment_address () =
     d_j = Tzel.Felt.of_u64 1; auth_root = Tzel.Felt.of_u64 2;
     auth_pub_seed = Tzel.Felt.of_u64 3;
     nk_tag = Tzel.Felt.of_u64 3;
-    ek_v = Bytes.make 1184 '\x00'; ek_d = Bytes.make 1184 '\x00';
+    ek_v = Bytes.make Tzel.Encoding.kem_ek_size '\x00'; ek_d = Bytes.make Tzel.Encoding.kem_ek_size '\x00';
   } in
   let json = Tzel.Encoding.payment_address_to_json addr in
   match json with
@@ -1607,10 +1741,10 @@ let test_shield_flow () =
   let producer = derive_test_address producer_keys 0 in
   let (pub, mch, prod_mch) =
     build_test_shield ~auth_domain ~recipient:bob ~producer
-      ~v_pub:5000L ~fee:100L ~producer_fee:1L
+      ~v_pub:5000L ~fee:100_000L ~producer_fee:1L
   in
-  Tzel.Ledger.credit_deposit ledger
-    ~pubkey_hash:pub.pubkey_hash ~amount:5101L ();
+  credit_deposit_ok ledger
+    ~pubkey_hash:pub.pubkey_hash ~amount:105_001L ();
   let result =
     Tzel.Ledger.apply_shield ledger ~pub
       ~memo_ct_hash:mch ~producer_memo_ct_hash:prod_mch
@@ -1633,15 +1767,15 @@ let test_shield_balance_underfund () =
   let producer = derive_test_address producer_keys 0 in
   let (pub, mch, prod_mch) =
     build_test_shield ~auth_domain ~recipient ~producer
-      ~v_pub:500L ~fee:50L ~producer_fee:1L
+      ~v_pub:500L ~fee:100_000L ~producer_fee:1L
   in
-  Tzel.Ledger.credit_deposit ledger
+  credit_deposit_ok ledger
     ~pubkey_hash:pub.pubkey_hash ~amount:100L ();
   let result =
     Tzel.Ledger.apply_shield ledger ~pub
       ~memo_ct_hash:mch ~producer_memo_ct_hash:prod_mch
   in
-  Alcotest.(check bool) "underfund rejected" true (Result.is_error result)
+  check_error_contains "underfund rejected" "too small for v + fee + producer_fee" result
 
 let test_shield_balance_overfund_keeps_residual () =
   (* Under the deposit-pool design, overfunding is fine: the surplus stays
@@ -1654,10 +1788,10 @@ let test_shield_balance_overfund_keeps_residual () =
   let producer = derive_test_address producer_keys 0 in
   let (pub, mch, prod_mch) =
     build_test_shield ~auth_domain ~recipient ~producer
-      ~v_pub:500L ~fee:50L ~producer_fee:1L
+      ~v_pub:500L ~fee:100_000L ~producer_fee:1L
   in
-  (* Exact debit is 551; overfund the pool to 552. Shield drains 551, leaves 1. *)
-  Tzel.Ledger.credit_deposit ledger ~pubkey_hash:pub.pubkey_hash ~amount:552L ();
+  (* Exact debit is 100_501; overfund the pool to 100_502. Shield drains 100_501, leaves 1. *)
+  credit_deposit_ok ledger ~pubkey_hash:pub.pubkey_hash ~amount:100_502L ();
   let result =
     Tzel.Ledger.apply_shield ledger ~pub
       ~memo_ct_hash:mch ~producer_memo_ct_hash:prod_mch
@@ -1675,18 +1809,18 @@ let test_shield_memo_mismatch () =
   let producer = derive_test_address producer_keys 0 in
   let (pub, _mch, prod_mch) =
     build_test_shield ~auth_domain ~recipient ~producer
-      ~v_pub:500L ~fee:50L ~producer_fee:1L
+      ~v_pub:500L ~fee:100_000L ~producer_fee:1L
   in
-  Tzel.Ledger.credit_deposit ledger
-    ~pubkey_hash:pub.pubkey_hash ~amount:551L ();
+  credit_deposit_ok ledger
+    ~pubkey_hash:pub.pubkey_hash ~amount:100_501L ();
   let wrong_mch = Tzel.Felt.of_u64 999 in
   let result =
     Tzel.Ledger.apply_shield ledger ~pub
       ~memo_ct_hash:wrong_mch ~producer_memo_ct_hash:prod_mch
   in
-  Alcotest.(check bool) "memo mismatch" true (Result.is_error result)
+  check_error_contains "memo mismatch" "proof memo_ct_hash mismatch" result
 
-let make_transfer_pub ~auth_domain ~root ~nullifiers ?(fee=0L)
+let make_transfer_pub ~auth_domain ~root ~nullifiers ?(fee=Tzel.Ledger.min_tx_fee)
     ?(cm_1=Tzel.Felt.zero) ?(cm_2=Tzel.Felt.zero) ?(cm_3=Tzel.Felt.zero) ?(cm_4=Tzel.Felt.zero)
     ?(mh_1=Tzel.Felt.zero) ?(mh_2=Tzel.Felt.zero) ?(mh_3=Tzel.Felt.zero) ?(mh_4=Tzel.Felt.zero) () : Tzel.Transaction.transfer_public =
   { auth_domain; root; nullifiers; fee;
@@ -1708,9 +1842,10 @@ let test_ledger_transfer () =
   let tpub = make_transfer_pub ~auth_domain ~root ~nullifiers:[nf]
     ~cm_1:cm1 ~cm_2:cm2 ~cm_3:cm3 () in
   let result = Tzel.Ledger.apply_transfer ledger tpub
+    ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
   Alcotest.(check bool) "transfer ok" true (Result.is_ok result);
-  Alcotest.(check int) "tree size" 5 (Tzel.Ledger.tree_size ledger)
+  Alcotest.(check int) "tree size" 6 (Tzel.Ledger.tree_size ledger)
 
 let test_ledger_transfer_wrong_domain () =
   let auth_domain = Tzel.Hash.hash_tag "domain1" in
@@ -1719,20 +1854,22 @@ let test_ledger_transfer_wrong_domain () =
   let mch = Tzel.Felt.zero in
   let tpub = make_transfer_pub
     ~auth_domain:(Tzel.Hash.hash_tag "wrong-domain")
-    ~root ~nullifiers:[] () in
+    ~root ~nullifiers:[Tzel.Hash.hash_tag "nf-test_ledger_transfer_wrong_domain"] () in
   let result = Tzel.Ledger.apply_transfer ledger tpub
+    ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "wrong domain" true (Result.is_error result)
+  check_error_contains "wrong domain" "proof auth_domain mismatch" result
 
 let test_ledger_transfer_unknown_root () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
   let ledger = Tzel.Ledger.create ~auth_domain in
   let fake_root = Tzel.Hash.hash_tag "fake-root" in
   let mch = Tzel.Felt.zero in
-  let tpub = make_transfer_pub ~auth_domain ~root:fake_root ~nullifiers:[] () in
+  let tpub = make_transfer_pub ~auth_domain ~root:fake_root ~nullifiers:[Tzel.Hash.hash_tag "nf-test_ledger_transfer_unknown_root"] () in
   let result = Tzel.Ledger.apply_transfer ledger tpub
+    ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "unknown root" true (Result.is_error result)
+  check_error_contains "unknown root" "invalid root" result
 
 let test_ledger_nullifier_double_spend () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -1745,6 +1882,7 @@ let test_ledger_nullifier_double_spend () =
     ~cm_2:(Tzel.Hash.hash_tag "cm2")
     ~cm_3:(Tzel.Hash.hash_tag "cm3") () in
   ignore (Tzel.Ledger.apply_transfer ledger tpub
+    ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch);
   (* Use same nullifier again *)
   let new_root = Tzel.Ledger.current_root ledger in
@@ -1753,8 +1891,9 @@ let test_ledger_nullifier_double_spend () =
     ~cm_2:(Tzel.Hash.hash_tag "cm5")
     ~cm_3:(Tzel.Hash.hash_tag "cm6") () in
   let result = Tzel.Ledger.apply_transfer ledger tpub2
+    ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "double spend rejected" true (Result.is_error result)
+  check_error_contains "double spend rejected" "already spent" result
 
 let test_ledger_duplicate_nullifier_in_tx () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -1764,27 +1903,35 @@ let test_ledger_duplicate_nullifier_in_tx () =
   let nf = Tzel.Hash.hash_tag "nf" in
   let tpub = make_transfer_pub ~auth_domain ~root ~nullifiers:[nf; nf] () in
   let result = Tzel.Ledger.apply_transfer ledger tpub
+    ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "duplicate nf in tx rejected" true (Result.is_error result)
+  check_error_contains "duplicate nf in tx rejected" "duplicate nullifier" result
 
 let test_ledger_transfer_memo_mismatch () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
   let ledger = Tzel.Ledger.create ~auth_domain in
   let root = Tzel.Ledger.current_root ledger in
   let mch = Tzel.Felt.zero in
-  let tpub = make_transfer_pub ~auth_domain ~root ~nullifiers:[] () in
+  let tpub = make_transfer_pub ~auth_domain ~root ~nullifiers:[Tzel.Hash.hash_tag "nf-test_ledger_transfer_memo_mismatch"] () in
   let wrong = Tzel.Felt.of_u64 1 in
   let r1 = Tzel.Ledger.apply_transfer ledger tpub
+    ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:wrong ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "memo1 mismatch" true (Result.is_error r1);
+  check_error_contains "memo1 mismatch" "proof memo_ct_hash_1 mismatch" r1;
   let r2 = Tzel.Ledger.apply_transfer ledger tpub
+    ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:wrong ~memo_ct_hash_3:mch in
-  Alcotest.(check bool) "memo2 mismatch" true (Result.is_error r2);
+  check_error_contains "memo2 mismatch" "proof memo_ct_hash_2 mismatch" r2;
   let r3 = Tzel.Ledger.apply_transfer ledger tpub
+    ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:wrong in
-  Alcotest.(check bool) "memo3 mismatch" true (Result.is_error r3)
+  (* the caller's [memo_ct_hash_3] is the producer note, record slot 4 *)
+  check_error_contains "memo3 (producer) mismatch" "proof memo_ct_hash_4 mismatch" r3;
+  let r_c2 = Tzel.Ledger.apply_transfer ledger ~memo_ct_hash_change_2:wrong tpub
+    ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
+  check_error_contains "memo_change_2 mismatch" "proof memo_ct_hash_3 mismatch" r_c2
 
-let make_unshield_pub ~auth_domain ~root ~nullifiers ?(v_pub=0L) ?(asset_pub=Tzel.Felt.zero) ?(fee=0L)
+let make_unshield_pub ~auth_domain ~root ~nullifiers ?(v_pub=0L) ?(asset_pub=Tzel.Felt.zero) ?(fee=Tzel.Ledger.min_tx_fee)
     ~recipient_string
     ?(cm_change=Tzel.Felt.zero) ?(mh_change=Tzel.Felt.zero)
     ?(cm_change_2=Tzel.Felt.zero) ?(mh_change_2=Tzel.Felt.zero)
@@ -1803,10 +1950,10 @@ let test_ledger_unshield () =
   let cm_fee = Tzel.Hash.hash_tag "fee-cm" in
   let nf = Tzel.Hash.hash_tag "nf" in
   let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[nf]
-    ~v_pub:5000L ~fee:1L ~recipient_string:test_l1_recipient
+    ~v_pub:5000L ~fee:100_000L ~recipient_string:test_l1_recipient
     ~cm_fee () in
   let result = Tzel.Ledger.apply_unshield ledger
-    ~recipient_string:test_l1_recipient upub
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
     ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
   Alcotest.(check bool) "unshield ok" true (Result.is_ok result);
   Alcotest.(check withdrawal_list) "withdrawal queued" [(test_l1_recipient, 5000L)]
@@ -1821,16 +1968,47 @@ let test_ledger_unshield_with_change () =
   let cm_change = Tzel.Hash.hash_tag "change-cm" in
   let cm_fee = Tzel.Hash.hash_tag "fee-cm" in
   let nf = Tzel.Hash.hash_tag "nf" in
+  let mh_change = Tzel.Hash.hash_tag "change-mh" in
   let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[nf]
-    ~v_pub:3000L ~fee:1L ~recipient_string:test_l1_recipient
-    ~cm_change ~mh_change:mch ~cm_fee () in
+    ~v_pub:3000L ~fee:100_000L ~recipient_string:test_l1_recipient
+    ~cm_change ~mh_change ~cm_fee () in
   let result = Tzel.Ledger.apply_unshield ledger
-    ~recipient_string:test_l1_recipient upub
-    ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
+    ~memo_ct_hash_change:mh_change ~memo_ct_hash_fee:mch in
   Alcotest.(check bool) "unshield with change ok" true (Result.is_ok result);
   Alcotest.(check int) "tree has change + fee" 2 (Tzel.Ledger.tree_size ledger);
   Alcotest.(check withdrawal_list) "withdrawal queued" [(test_l1_recipient, 3000L)]
     (Tzel.Ledger.withdrawals ledger)
+
+(* Rust prepare_unshield: a non-zero change commitment with no encrypted
+   change note (memo hash zero on both sides) is rejected with "change cm
+   without encrypted note" (resp. change_2), with nothing applied. *)
+let test_ledger_unshield_change_cm_without_note () =
+  let auth_domain = Tzel.Hash.hash_tag "domain" in
+  let mch = Tzel.Felt.zero in
+  let cm_fee = Tzel.Hash.hash_tag "fee-cm" in
+  let check name upub needle =
+    let ledger = Tzel.Ledger.create ~auth_domain in
+    let upub = { upub with Tzel.Transaction.root = Tzel.Ledger.current_root ledger } in
+    check_error_contains name needle
+      (Tzel.Ledger.apply_unshield ledger
+         ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
+         ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch);
+    Alcotest.(check withdrawal_list) (name ^ ": no withdrawal") []
+      (Tzel.Ledger.withdrawals ledger);
+    Alcotest.(check int) (name ^ ": tree unchanged") 0 (Tzel.Ledger.tree_size ledger);
+    Alcotest.(check int) (name ^ ": no nullifier") 0
+      (Hashtbl.length ledger.nullifier_set)
+  in
+  let base = make_unshield_pub ~auth_domain ~root:mch
+    ~nullifiers:[Tzel.Hash.hash_tag "nf-change-no-note"]
+    ~v_pub:3000L ~fee:100_000L ~recipient_string:test_l1_recipient ~cm_fee () in
+  check "change cm without note"
+    { base with cm_change = Tzel.Hash.hash_tag "change-cm" }
+    "change cm without encrypted note";
+  check "change_2 cm without note"
+    { base with cm_change_2 = Tzel.Hash.hash_tag "change-2-cm" }
+    "change_2 cm without encrypted note"
 
 let test_ledger_unshield_rejects_invalid_l1_recipient () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -1838,11 +2016,11 @@ let test_ledger_unshield_rejects_invalid_l1_recipient () =
   let root = Tzel.Ledger.current_root ledger in
   let nf = Tzel.Hash.hash_tag "nf-invalid" in
   let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[nf]
-    ~v_pub:1000L ~fee:1L ~recipient_string:test_bad_checksum_l1_recipient () in
+    ~v_pub:1000L ~fee:100_000L ~recipient_string:test_bad_checksum_l1_recipient () in
   let result = Tzel.Ledger.apply_unshield ledger
-    ~recipient_string:test_bad_checksum_l1_recipient upub
+    ~recipient_string:test_bad_checksum_l1_recipient ~memo_ct_hash_change_2:Tzel.Felt.zero upub
     ~memo_ct_hash_change:Tzel.Felt.zero ~memo_ct_hash_fee:Tzel.Felt.zero in
-  Alcotest.(check bool) "invalid recipient" true (Result.is_error result);
+  check_error_contains "invalid recipient" "invalid L1 withdrawal recipient" result;
   Alcotest.(check withdrawal_list) "no withdrawal queued" []
     (Tzel.Ledger.withdrawals ledger);
   Alcotest.(check int) "tree unchanged" 0 (Tzel.Ledger.tree_size ledger);
@@ -1853,24 +2031,26 @@ let test_ledger_unshield_wrong_recipient () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
   let ledger = Tzel.Ledger.create ~auth_domain in
   let root = Tzel.Ledger.current_root ledger in
-  let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[]
-    ~v_pub:1000L ~fee:1L ~recipient_string:test_l1_recipient () in
+  let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[Tzel.Hash.hash_tag "nf-test_ledger_unshield_wrong_recipient"]
+    ~v_pub:1000L ~fee:100_000L ~recipient_string:test_l1_recipient
+    ~cm_fee:(Tzel.Hash.hash_tag "fee") () in
   let result = Tzel.Ledger.apply_unshield ledger
-    ~recipient_string:test_alt_l1_recipient upub
+    ~recipient_string:test_alt_l1_recipient ~memo_ct_hash_change_2:Tzel.Felt.zero upub
     ~memo_ct_hash_change:Tzel.Felt.zero ~memo_ct_hash_fee:Tzel.Felt.zero in
-  Alcotest.(check bool) "wrong recipient" true (Result.is_error result)
+  check_error_contains "wrong recipient" "proof recipient mismatch" result
 
 let test_ledger_unshield_wrong_domain () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
   let ledger = Tzel.Ledger.create ~auth_domain in
   let root = Tzel.Ledger.current_root ledger in
   let upub = make_unshield_pub
-    ~auth_domain:(Tzel.Hash.hash_tag "wrong") ~root ~nullifiers:[]
-    ~v_pub:1000L ~fee:1L ~recipient_string:test_l1_recipient () in
+    ~auth_domain:(Tzel.Hash.hash_tag "wrong") ~root ~nullifiers:[Tzel.Hash.hash_tag "nf-test_ledger_unshield_wrong_domain"]
+    ~v_pub:1000L ~fee:100_000L ~recipient_string:test_l1_recipient
+    ~cm_fee:(Tzel.Hash.hash_tag "fee") () in
   let result = Tzel.Ledger.apply_unshield ledger
-    ~recipient_string:test_l1_recipient upub
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:Tzel.Felt.zero upub
     ~memo_ct_hash_change:Tzel.Felt.zero ~memo_ct_hash_fee:Tzel.Felt.zero in
-  Alcotest.(check bool) "wrong domain" true (Result.is_error result)
+  check_error_contains "wrong domain" "proof auth_domain mismatch" result
 
 let test_ledger_unshield_change_memo_mismatch () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -1881,17 +2061,109 @@ let test_ledger_unshield_change_memo_mismatch () =
   let mch = Tzel.Felt.zero in
   let nf = Tzel.Hash.hash_tag "nf-change-mismatch" in
   let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[nf]
-    ~v_pub:1000L ~fee:1L ~recipient_string:test_l1_recipient
-    ~cm_change ~mh_change:mch ~cm_fee ~mh_fee:mch () in
+    ~v_pub:1000L ~fee:100_000L ~recipient_string:test_l1_recipient
+    ~cm_change ~mh_change:(Tzel.Hash.hash_tag "change-mh") ~cm_fee ~mh_fee:mch () in
   let result = Tzel.Ledger.apply_unshield ledger
-    ~recipient_string:test_l1_recipient upub
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
     ~memo_ct_hash_change:(Tzel.Felt.of_u64 999) ~memo_ct_hash_fee:mch in
-  Alcotest.(check bool) "change memo mismatch" true (Result.is_error result);
+  check_error_contains "change memo mismatch" "proof memo_ct_hash_change mismatch" result;
   Alcotest.(check withdrawal_list) "no withdrawal queued" []
     (Tzel.Ledger.withdrawals ledger);
   Alcotest.(check int) "tree unchanged" 0 (Tzel.Ledger.tree_size ledger);
   Alcotest.(check bool) "nullifier not recorded" false
     (Hashtbl.mem ledger.nullifier_set (Tzel.Felt.to_hex nf))
+
+let test_ledger_unshield_change_2_memo_mismatch () =
+  let auth_domain = Tzel.Hash.hash_tag "domain" in
+  let ledger = Tzel.Ledger.create ~auth_domain in
+  let root = Tzel.Ledger.current_root ledger in
+  let cm_change_2 = Tzel.Hash.hash_tag "change-2" in
+  let cm_fee = Tzel.Hash.hash_tag "fee" in
+  let mch = Tzel.Felt.zero in
+  let nf = Tzel.Hash.hash_tag "nf-change-2-mismatch" in
+  let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[nf]
+    ~v_pub:1000L ~fee:100_000L ~recipient_string:test_l1_recipient
+    ~cm_change_2 ~mh_change_2:(Tzel.Felt.of_u64 42) ~cm_fee ~mh_fee:mch () in
+  let result = Tzel.Ledger.apply_unshield ledger
+    ~recipient_string:test_l1_recipient
+    ~memo_ct_hash_change_2:(Tzel.Felt.of_u64 999) upub
+    ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
+  check_error_contains "change_2 memo mismatch" "proof memo_ct_hash_change_2 mismatch" result;
+  Alcotest.(check withdrawal_list) "no withdrawal queued" []
+    (Tzel.Ledger.withdrawals ledger);
+  Alcotest.(check int) "tree unchanged" 0 (Tzel.Ledger.tree_size ledger);
+  Alcotest.(check bool) "nullifier not recorded" false
+    (Hashtbl.mem ledger.nullifier_set (Tzel.Felt.to_hex nf))
+
+let test_ledger_unshield_zero_change_rejects_nonzero_memo_hash () =
+  let auth_domain = Tzel.Hash.hash_tag "domain" in
+  let ledger = Tzel.Ledger.create ~auth_domain in
+  let root = Tzel.Ledger.current_root ledger in
+  let cm_fee = Tzel.Hash.hash_tag "fee" in
+  let mch = Tzel.Felt.zero in
+  let nonzero = Tzel.Felt.of_u64 999 in
+  let nf = Tzel.Hash.hash_tag "nf-zero-change-nonzero-memo" in
+  let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[nf]
+    ~v_pub:1000L ~fee:100_000L ~recipient_string:test_l1_recipient
+    ~cm_fee ~mh_fee:mch () in
+  (* Non-zero caller memo_ct_hash_change with zero cm_change rejected *)
+  let r1 = Tzel.Ledger.apply_unshield ledger
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
+    ~memo_ct_hash_change:nonzero ~memo_ct_hash_fee:mch in
+  check_error_contains "nonzero memo_ct_hash_change with zero cm_change rejected"
+    "change note data provided with zero cm_change" r1;
+  (* Non-zero caller memo_ct_hash_change_2 with zero cm_change_2 rejected *)
+  let r2 = Tzel.Ledger.apply_unshield ledger
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:nonzero upub
+    ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
+  check_error_contains "nonzero memo_ct_hash_change_2 with zero cm_change_2 rejected"
+    "change_2 note data provided with zero cm_change_2" r2;
+  (* Non-zero pub.memo_ct_hash_change with zero cm_change rejected even if caller matches *)
+  let upub_bad1 = { upub with memo_ct_hash_change = nonzero } in
+  let r3 = Tzel.Ledger.apply_unshield ledger
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub_bad1
+    ~memo_ct_hash_change:nonzero ~memo_ct_hash_fee:mch in
+  check_error_contains "nonzero pub.memo_ct_hash_change with zero cm_change rejected"
+    "change note data provided with zero cm_change" r3;
+  (* Non-zero pub.memo_ct_hash_change_2 with zero cm_change_2 rejected even if caller matches *)
+  let upub_bad2 = { upub with memo_ct_hash_change_2 = nonzero } in
+  let r4 = Tzel.Ledger.apply_unshield ledger
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:nonzero upub_bad2
+    ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
+  check_error_contains "nonzero pub.memo_ct_hash_change_2 with zero cm_change_2 rejected"
+    "change_2 note data provided with zero cm_change_2" r4;
+  (* No change note held (caller hash zero) but the proof commits to a
+     non-zero change memo hash: Rust "should be 0 when no change". *)
+  let r5 = Tzel.Ledger.apply_unshield ledger
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub_bad1
+    ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
+  check_error_contains "nonzero pub.memo_ct_hash_change without a change note"
+    "proof memo_ct_hash_change should be 0 when no change" r5;
+  let r6 = Tzel.Ledger.apply_unshield ledger
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub_bad2
+    ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
+  check_error_contains "nonzero pub.memo_ct_hash_change_2 without a change_2 note"
+    "proof memo_ct_hash_change_2 should be 0 when no change_2" r6;
+  Alcotest.(check bool) "nullifier not recorded" false
+    (Hashtbl.mem ledger.nullifier_set (Tzel.Felt.to_hex nf))
+
+let test_ledger_unshield_accepts_kt1_recipient () =
+  let auth_domain = Tzel.Hash.hash_tag "domain" in
+  let ledger = Tzel.Ledger.create ~auth_domain in
+  let root = Tzel.Ledger.current_root ledger in
+  let mch = Tzel.Felt.zero in
+  let cm_fee = Tzel.Hash.hash_tag "fee-kt1" in
+  let nf = Tzel.Hash.hash_tag "nf-kt1" in
+  let kt1_recipient = "KT1BuEZtb68c1Q4yjtckcNjGELqWt56Xyesc" in
+  let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[nf]
+    ~v_pub:2000L ~fee:100_000L ~recipient_string:kt1_recipient
+    ~cm_fee () in
+  let result = Tzel.Ledger.apply_unshield ledger
+    ~recipient_string:kt1_recipient ~memo_ct_hash_change_2:mch upub
+    ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
+  Alcotest.(check bool) "kt1 unshield ok" true (Result.is_ok result);
+  Alcotest.(check withdrawal_list) "kt1 withdrawal queued" [(kt1_recipient, 2000L)]
+    (Tzel.Ledger.withdrawals ledger)
 
 let test_ledger_unshield_fee_memo_mismatch () =
   let auth_domain = Tzel.Hash.hash_tag "domain" in
@@ -1901,12 +2173,12 @@ let test_ledger_unshield_fee_memo_mismatch () =
   let mch = Tzel.Felt.zero in
   let nf = Tzel.Hash.hash_tag "nf-fee-mismatch" in
   let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[nf]
-    ~v_pub:1000L ~fee:1L ~recipient_string:test_l1_recipient
+    ~v_pub:1000L ~fee:100_000L ~recipient_string:test_l1_recipient
     ~cm_fee ~mh_fee:mch () in
   let result = Tzel.Ledger.apply_unshield ledger
-    ~recipient_string:test_l1_recipient upub
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
     ~memo_ct_hash_change:mch ~memo_ct_hash_fee:(Tzel.Felt.of_u64 999) in
-  Alcotest.(check bool) "fee memo mismatch" true (Result.is_error result);
+  check_error_contains "fee memo mismatch" "proof memo_ct_hash_fee mismatch" result;
   Alcotest.(check withdrawal_list) "no withdrawal queued" []
     (Tzel.Ledger.withdrawals ledger);
   Alcotest.(check int) "tree unchanged" 0 (Tzel.Ledger.tree_size ledger)
@@ -1973,7 +2245,7 @@ let test_fa2_shield_dual_pool () =
   let fa2 = Tzel.Asset_registry.derive_asset_id fa2_ticketer in
   let (pub, recipient_note, producer_note, mch, prod_mch) =
     build_fa2_shield ~auth_domain ~asset_new:fa2 ~recipient ~producer
-      ~v_pub:5000L ~fee:100L ~producer_fee:3L
+      ~v_pub:5000L ~fee:100_000L ~producer_fee:3L
   in
   (* The recipient note commits to the FA2 asset; the producer-fee note
      stays tez (asset_producer pinned to ASSET_TEZ). *)
@@ -1981,9 +2253,9 @@ let test_fa2_shield_dual_pool () =
   Alcotest.(check bool) "pub.asset_producer = tez" true (Tzel.Felt.is_zero pub.asset_producer);
   Alcotest.(check bool) "recipient note carries fa2" true (Tzel.Felt.equal recipient_note.asset fa2);
   Alcotest.(check bool) "producer note carries tez" true (Tzel.Felt.is_zero producer_note.asset);
-  (* Fund the FA2 pool with v+fee=5100 and the tez pool with producer_fee=3. *)
-  Tzel.Ledger.credit_deposit ledger ~asset_id:fa2 ~pubkey_hash:pub.pubkey_hash ~amount:5100L ();
-  Tzel.Ledger.credit_deposit ledger ~pubkey_hash:pub.pubkey_hash ~amount:3L ();
+  (* Fund the FA2 pool with v=5000 and the tez pool with fee+producer_fee=100_003. *)
+  credit_deposit_ok ledger ~asset_id:fa2 ~pubkey_hash:pub.pubkey_hash ~amount:5000L ();
+  credit_deposit_ok ledger ~pubkey_hash:pub.pubkey_hash ~amount:100_003L ();
   let result =
     Tzel.Ledger.apply_shield ledger ~pub ~memo_ct_hash:mch ~producer_memo_ct_hash:prod_mch
   in
@@ -2005,15 +2277,41 @@ let test_fa2_shield_requires_tez_pool () =
   let fa2 = Tzel.Asset_registry.derive_asset_id fa2_ticketer in
   let (pub, _rn, _pn, mch, prod_mch) =
     build_fa2_shield ~auth_domain ~asset_new:fa2 ~recipient ~producer
-      ~v_pub:5000L ~fee:100L ~producer_fee:3L
+      ~v_pub:5000L ~fee:100_000L ~producer_fee:3L
   in
-  Tzel.Ledger.credit_deposit ledger ~asset_id:fa2 ~pubkey_hash:pub.pubkey_hash ~amount:5100L ();
+  credit_deposit_ok ledger ~asset_id:fa2 ~pubkey_hash:pub.pubkey_hash ~amount:5100L ();
   let result =
     Tzel.Ledger.apply_shield ledger ~pub ~memo_ct_hash:mch ~producer_memo_ct_hash:prod_mch
   in
-  Alcotest.(check bool) "rejected: no tez pool" true (Result.is_error result);
+  check_error_contains "rejected: no tez pool" "no tez deposit pool" result;
   Alcotest.(check bool) "fa2 pool intact after rejection" true
     (Tzel.Ledger.deposit_balance ledger ~asset_id:fa2 ~pubkey_hash:pub.pubkey_hash () = Some 5100L);
+  Alcotest.(check int) "tree unchanged" 0 (Tzel.Ledger.tree_size ledger)
+
+let test_fa2_shield_debit_overflow_rejected () =
+  (* Regression test: Int64.add fee producer_fee (for FA2 tez debit) or
+     Int64.add v_pub fee (for tez shield debit) wrapping around to a negative
+     value must be rejected by checked_add_nonneg instead of bypassing the
+     balance >= debit check. *)
+  let auth_domain = Tzel.Hash.hash_tag "test-domain" in
+  let ledger = Tzel.Ledger.create ~auth_domain in
+  let recipient = derive_test_address (Tzel.Keys.derive (Tzel.Felt.of_u64 12)) 0 in
+  let producer = derive_test_address (Tzel.Keys.derive (Tzel.Felt.of_u64 700)) 0 in
+  let fa2 = Tzel.Asset_registry.derive_asset_id fa2_ticketer in
+  let (pub, _rn, _pn, mch, prod_mch) =
+    build_fa2_shield ~auth_domain ~asset_new:fa2 ~recipient ~producer
+      ~v_pub:5000L ~fee:Int64.max_int ~producer_fee:2L
+  in
+  credit_deposit_ok ledger ~asset_id:fa2 ~pubkey_hash:pub.pubkey_hash ~amount:5000L ();
+  credit_deposit_ok ledger ~pubkey_hash:pub.pubkey_hash ~amount:10L ();
+  let result =
+    Tzel.Ledger.apply_shield ledger ~pub ~memo_ct_hash:mch ~producer_memo_ct_hash:prod_mch
+  in
+  check_error_contains "rejected: fee + producer_fee overflow" "shield debit overflow" result;
+  Alcotest.(check bool) "fa2 pool intact" true
+    (Tzel.Ledger.deposit_balance ledger ~asset_id:fa2 ~pubkey_hash:pub.pubkey_hash () = Some 5000L);
+  Alcotest.(check bool) "tez pool intact" true
+    (Tzel.Ledger.deposit_balance ledger ~pubkey_hash:pub.pubkey_hash () = Some 10L);
   Alcotest.(check int) "tree unchanged" 0 (Tzel.Ledger.tree_size ledger)
 
 let test_fa2_unshield_records_asset () =
@@ -2025,10 +2323,10 @@ let test_fa2_unshield_records_asset () =
   let nf = Tzel.Hash.hash_tag "fa2-nf" in
   let fa2 = Tzel.Asset_registry.derive_asset_id fa2_ticketer in
   let upub = make_unshield_pub ~auth_domain ~root ~nullifiers:[nf]
-    ~v_pub:4000L ~asset_pub:fa2 ~fee:1L ~recipient_string:test_l1_recipient
+    ~v_pub:4000L ~asset_pub:fa2 ~fee:100_000L ~recipient_string:test_l1_recipient
     ~cm_fee () in
   let result = Tzel.Ledger.apply_unshield ledger
-    ~recipient_string:test_l1_recipient upub
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
     ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
   Alcotest.(check bool) "fa2 unshield ok" true (Result.is_ok result);
   (* The withdrawal record carries the FA2 asset_id so the L1 outbox routes
@@ -2073,260 +2371,256 @@ let test_ledger_check_nullifiers_empty () =
   Alcotest.(check bool) "empty list ok" true (Result.is_ok result)
 
 (* ══════════════════════════════════════════════════════════════════════
-   Prover boundary
+   Rust-parity rejections (core::apply_{deposit,shield,transfer,unshield})
    ══════════════════════════════════════════════════════════════════════ *)
 
-let test_prover_parse_proof_bundle () =
-  let json = {|{"proof_bytes":"deadbeef","output_preimage":["0xaabbccdd00000000000000000000000000000000000000000000000000000000","0x1122334400000000000000000000000000000000000000000000000000000000"]}|} in
-  let bundle = Tzel.Prover.parse_proof_bundle json in
-  Alcotest.(check string) "proof bytes" "deadbeef" bundle.proof_bytes;
-  Alcotest.(check int) "preimage len" 2 (List.length bundle.output_preimage)
+let parity_shield ?(v_pub = 5000L) ?(fee = Tzel.Ledger.min_tx_fee) ?(producer_fee = 1L) () =
+  let auth_domain = Tzel.Hash.hash_tag "parity-domain" in
+  let ledger = Tzel.Ledger.create ~auth_domain in
+  let recipient = derive_test_address (Tzel.Keys.derive (Tzel.Felt.of_u64 31)) 0 in
+  let producer = derive_test_address (Tzel.Keys.derive (Tzel.Felt.of_u64 700)) 0 in
+  let (pub, mch, prod_mch) =
+    build_test_shield ~auth_domain ~recipient ~producer ~v_pub ~fee ~producer_fee
+  in
+  credit_deposit_ok ledger ~pubkey_hash:pub.pubkey_hash ~amount:1_000_000L ();
+  (ledger, pub, mch, prod_mch)
 
-let test_prover_extract_program_hash () =
-  let preimage = [Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 10;
-                  Tzel.Felt.of_u64 42; Tzel.Felt.of_u64 100] in
-  let ph = Tzel.Prover.extract_program_hash preimage in
-  Alcotest.(check bool) "has program hash" true (Option.is_some ph);
-  Alcotest.(check bool) "correct ph" true
-    (Tzel.Felt.equal (Option.get ph) (Tzel.Felt.of_u64 42))
+let assert_shield_rejected name substr (ledger, pub, mch, prod_mch) =
+  let r = Tzel.Ledger.apply_shield ledger ~pub ~memo_ct_hash:mch ~producer_memo_ct_hash:prod_mch in
+  check_error_contains name substr r;
+  Alcotest.(check int) (name ^ ": tree unchanged") 0 (Tzel.Ledger.tree_size ledger);
+  Alcotest.(check bool) (name ^ ": pool intact") true
+    (Tzel.Ledger.deposit_balance ledger ~pubkey_hash:pub.pubkey_hash () = Some 1_000_000L)
 
-let test_prover_extract_program_hash_short () =
-  let preimage = [Tzel.Felt.of_u64 1] in
-  let ph = Tzel.Prover.extract_program_hash preimage in
-  Alcotest.(check bool) "too short -> None" true (Option.is_none ph)
+let test_parity_shield_rejections () =
+  assert_shield_rejected "fee one below floor" "fee below minimum"
+    (parity_shield ~fee:(Int64.pred Tzel.Ledger.min_tx_fee) ());
+  assert_shield_rejected "negative fee" "fee below minimum" (parity_shield ~fee:(-1L) ());
+  assert_shield_rejected "zero v" "non-zero v" (parity_shield ~v_pub:0L ());
+  assert_shield_rejected "negative v" "out of range" (parity_shield ~v_pub:(-5L) ());
+  assert_shield_rejected "zero producer_fee" "producer fee must be greater than zero"
+    (parity_shield ~producer_fee:0L ());
+  let (l, pub, m, pm) = parity_shield () in
+  assert_shield_rejected "zero client_cm" "non-zero client_cm"
+    (l, { pub with cm_new = Tzel.Felt.zero }, m, pm);
+  let (l, pub, m, pm) = parity_shield () in
+  assert_shield_rejected "zero producer_cm" "non-zero producer_cm"
+    (l, { pub with cm_producer = Tzel.Felt.zero }, m, pm);
+  (* Fee exactly at the floor is accepted. *)
+  let (l, pub, m, pm) = parity_shield () in
+  Alcotest.(check bool) "fee at floor ok" true
+    (Result.is_ok (Tzel.Ledger.apply_shield l ~pub ~memo_ct_hash:m ~producer_memo_ct_hash:pm))
 
-let test_prover_extract_public_outputs () =
-  let preimage = [Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 3;
-                  Tzel.Felt.of_u64 42; Tzel.Felt.of_u64 100;
-                  Tzel.Felt.of_u64 200] in
-  let outputs = Tzel.Prover.extract_public_outputs preimage in
-  Alcotest.(check int) "2 outputs" 2 (List.length outputs);
-  Alcotest.(check bool) "first output" true
-    (Tzel.Felt.equal (List.nth outputs 0) (Tzel.Felt.of_u64 100))
+let nfs n = List.init n (fun i -> Tzel.Hash.hash_tag (Printf.sprintf "parity-nf-%d" i))
 
-let test_prover_extract_public_outputs_empty () =
-  let outputs = Tzel.Prover.extract_public_outputs [] in
-  Alcotest.(check int) "empty -> empty" 0 (List.length outputs)
+let parity_transfer ledger ~nullifiers ~fee =
+  let root = Tzel.Ledger.current_root ledger in
+  let auth_domain = ledger.Tzel.Ledger.auth_domain in
+  let mch = Tzel.Felt.zero in
+  let tpub = make_transfer_pub ~auth_domain ~root ~nullifiers ~fee
+      ~cm_1:(Tzel.Hash.hash_tag "p-cm1") ~cm_2:(Tzel.Hash.hash_tag "p-cm2")
+      ~cm_4:(Tzel.Hash.hash_tag "p-cm4") () in
+  Tzel.Ledger.apply_transfer ledger tpub ~memo_ct_hash_change_2:mch
+    ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch
 
-let test_prover_verify_program_hash () =
-  let config : Tzel.Prover.circuit_config = {
-    shield_program_hash = Tzel.Felt.of_u64 10;
-    transfer_program_hash = Tzel.Felt.of_u64 20;
-    unshield_program_hash = Tzel.Felt.of_u64 30;
-    auth_domain = Tzel.Felt.of_u64 1;
-    prover_binary = ""; verifier_binary = "";
-  } in
-  let preimage = [Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 10] in
-  let r = Tzel.Prover.verify_program_hash config Tzel.Prover.Shield preimage in
-  Alcotest.(check bool) "shield ok" true (Result.is_ok r);
-  let preimage_t = [Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 20] in
-  let r2 = Tzel.Prover.verify_program_hash config Tzel.Prover.Transfer preimage_t in
-  Alcotest.(check bool) "transfer ok" true (Result.is_ok r2);
-  let preimage_u = [Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 30] in
-  let r3 = Tzel.Prover.verify_program_hash config Tzel.Prover.Unshield preimage_u in
-  Alcotest.(check bool) "unshield ok" true (Result.is_ok r3)
+let test_parity_transfer_rejections () =
+  let fresh () = Tzel.Ledger.create ~auth_domain:(Tzel.Hash.hash_tag "parity-domain") in
+  let min_fee = Tzel.Ledger.min_tx_fee in
+  let reject name substr ~nullifiers ~fee =
+    let l = fresh () in
+    check_error_contains name substr (parity_transfer l ~nullifiers ~fee);
+    Alcotest.(check int) (name ^ ": tree unchanged") 0 (Tzel.Ledger.tree_size l);
+    Alcotest.(check int) (name ^ ": no nullifiers") 0 (Hashtbl.length l.nullifier_set)
+  in
+  reject "fee one below floor" "fee below minimum" ~nullifiers:(nfs 1) ~fee:(Int64.pred min_fee);
+  reject "0 nullifiers" "bad nullifier count" ~nullifiers:[] ~fee:min_fee;
+  reject "6 nullifiers" "bad nullifier count" ~nullifiers:(nfs 6) ~fee:min_fee;
+  Alcotest.(check bool) "5 nullifiers ok" true
+    (Result.is_ok (parity_transfer (fresh ()) ~nullifiers:(nfs 5) ~fee:min_fee))
 
-let test_prover_verify_program_hash_mismatch () =
-  let config : Tzel.Prover.circuit_config = {
-    shield_program_hash = Tzel.Felt.of_u64 10;
-    transfer_program_hash = Tzel.Felt.of_u64 20;
-    unshield_program_hash = Tzel.Felt.of_u64 30;
-    auth_domain = Tzel.Felt.of_u64 1;
-    prover_binary = ""; verifier_binary = "";
-  } in
-  let preimage = [Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 99] in
-  let r = Tzel.Prover.verify_program_hash config Tzel.Prover.Shield preimage in
-  Alcotest.(check bool) "mismatch" true (Result.is_error r)
+let parity_unshield ledger ?(nullifiers = nfs 1) ?(fee = Tzel.Ledger.min_tx_fee)
+    ?(v_pub = 1000L) ?(cm_fee = Tzel.Hash.hash_tag "p-fee") () =
+  let root = Tzel.Ledger.current_root ledger in
+  let auth_domain = ledger.Tzel.Ledger.auth_domain in
+  let mch = Tzel.Felt.zero in
+  let upub = make_unshield_pub ~auth_domain ~root ~nullifiers ~v_pub ~fee
+      ~recipient_string:test_l1_recipient ~cm_fee () in
+  Tzel.Ledger.apply_unshield ledger ~recipient_string:test_l1_recipient
+    ~memo_ct_hash_change_2:mch upub ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch
 
-let test_prover_verify_program_hash_short_error () =
-  let config : Tzel.Prover.circuit_config = {
-    shield_program_hash = Tzel.Felt.of_u64 10;
-    transfer_program_hash = Tzel.Felt.of_u64 20;
-    unshield_program_hash = Tzel.Felt.of_u64 30;
-    auth_domain = Tzel.Felt.of_u64 1;
-    prover_binary = ""; verifier_binary = "";
-  } in
-  let r = Tzel.Prover.verify_program_hash config Tzel.Prover.Shield [Tzel.Felt.of_u64 1] in
-  Alcotest.(check bool) "short preimage rejected" true (Result.is_error r)
+let test_parity_unshield_rejections () =
+  let fresh () = Tzel.Ledger.create ~auth_domain:(Tzel.Hash.hash_tag "parity-domain") in
+  let reject name substr f =
+    let l = fresh () in
+    check_error_contains name substr (f l);
+    Alcotest.(check int) (name ^ ": tree unchanged") 0 (Tzel.Ledger.tree_size l);
+    Alcotest.(check withdrawal_list) (name ^ ": no withdrawal") [] (Tzel.Ledger.withdrawals l)
+  in
+  reject "fee one below floor" "fee below minimum"
+    (fun l -> parity_unshield l ~fee:(Int64.pred Tzel.Ledger.min_tx_fee) ());
+  reject "0 nullifiers" "bad nullifier count" (fun l -> parity_unshield l ~nullifiers:[] ());
+  reject "6 nullifiers" "bad nullifier count" (fun l -> parity_unshield l ~nullifiers:(nfs 6) ());
+  reject "zero cm_fee" "producer fee note must have non-zero commitment"
+    (fun l -> parity_unshield l ~cm_fee:Tzel.Felt.zero ());
+  reject "zero v_pub" "non-zero v_pub" (fun l -> parity_unshield l ~v_pub:0L ());
+  reject "negative v_pub" "out of range" (fun l -> parity_unshield l ~v_pub:(-1L) ());
+  Alcotest.(check bool) "5 nullifiers ok" true
+    (Result.is_ok (parity_unshield (fresh ()) ~nullifiers:(nfs 5) ()))
 
-let test_prover_verify_auth_domain () =
-  let config : Tzel.Prover.circuit_config = {
-    shield_program_hash = Tzel.Felt.zero;
-    transfer_program_hash = Tzel.Felt.zero;
-    unshield_program_hash = Tzel.Felt.zero;
-    auth_domain = Tzel.Felt.of_u64 42;
-    prover_binary = ""; verifier_binary = "";
-  } in
-  let outputs = [Tzel.Felt.of_u64 42; Tzel.Felt.of_u64 1] in
-  Alcotest.(check bool) "auth domain ok" true
-    (Result.is_ok (Tzel.Prover.verify_auth_domain config outputs));
-  let bad_outputs = [Tzel.Felt.of_u64 99] in
-  Alcotest.(check bool) "auth domain mismatch" true
-    (Result.is_error (Tzel.Prover.verify_auth_domain config bad_outputs));
-  Alcotest.(check bool) "empty outputs" true
-    (Result.is_error (Tzel.Prover.verify_auth_domain config []))
+let test_parity_deposit_overflow () =
+  let ledger = Tzel.Ledger.create ~auth_domain:Tzel.Felt.zero in
+  let pubkey_hash = Tzel.Hash.hash_tag "parity-pool" in
+  credit_deposit_ok ledger ~pubkey_hash ~amount:Int64.max_int ();
+  check_error_contains "overflowing top-up" "deposit balance overflow"
+    (Tzel.Ledger.credit_deposit ledger ~pubkey_hash ~amount:1L ());
+  Alcotest.(check bool) "balance unchanged" true
+    (Tzel.Ledger.deposit_balance ledger ~pubkey_hash () = Some Int64.max_int);
+  (* A u64 >= 2^63 shows up as a negative int64: outside the domain. *)
+  let other = Tzel.Hash.hash_tag "parity-pool-2" in
+  check_error_contains "negative amount" "out of range"
+    (Tzel.Ledger.credit_deposit ledger ~pubkey_hash:other ~amount:(-1L) ());
+  Alcotest.(check bool) "no pool created" true
+    (Option.is_none (Tzel.Ledger.deposit_balance ledger ~pubkey_hash:other ()))
 
-let test_prover_witness_json () =
-  let note : Tzel.Prover.shield_note_witness = {
-    snw_d_j = Tzel.Felt.of_u64 1;
-    snw_rseed = Tzel.Felt.of_u64 2;
-    snw_auth_root = Tzel.Felt.of_u64 3;
-    snw_auth_pub_seed = Tzel.Felt.of_u64 4;
-    snw_nk_tag = Tzel.Felt.of_u64 5;
-  } in
-  let sw : Tzel.Prover.shield_witness = {
-    sw_auth_domain = Tzel.Felt.of_u64 1;
-    sw_v = 1000L; sw_fee = 100L; sw_producer_fee = 1L;
-    sw_recipient = note; sw_producer = note;
-    sw_memo_ct_hash = Tzel.Felt.of_u64 9;
-    sw_producer_memo_ct_hash = Tzel.Felt.of_u64 10;
-  } in
-  let json = Tzel.Prover.shield_witness_to_json sw in
-  (match json with
-   | `Assoc fields ->
-     Alcotest.(check int) "9 fields" 9 (List.length fields)
-   | _ -> Alcotest.fail "expected Assoc")
+(* Rust snapshots the root once per transaction, not per leaf. *)
+let test_root_recorded_once_per_tx () =
+  let auth_domain = Tzel.Hash.hash_tag "parity-domain" in
+  let ledger = Tzel.Ledger.create ~auth_domain in
+  let before = Queue.length ledger.root_history in
+  let (l2, pub, m, pm) = parity_shield () in
+  ignore l2;
+  credit_deposit_ok ledger ~pubkey_hash:pub.pubkey_hash ~amount:1_000_000L ();
+  (match Tzel.Ledger.apply_shield ledger ~pub ~memo_ct_hash:m ~producer_memo_ct_hash:pm with
+   | Ok () -> () | Error e -> Alcotest.fail e);
+  Alcotest.(check int) "shield (2 leaves) records 1 root" (before + 1)
+    (Queue.length ledger.root_history);
+  (* The intermediate root after only the first shield leaf is no anchor. *)
+  let partial = Tzel.Merkle.create_with_leaves ~depth:Tzel.Ledger.tree_depth in
+  ignore (Tzel.Merkle.append_with_leaves partial pub.cm_new);
+  Alcotest.(check bool) "intermediate root not valid" false
+    (Tzel.Ledger.is_valid_root ledger (Tzel.Merkle.root_with_leaves partial));
+  Alcotest.(check bool) "final root valid" true
+    (Tzel.Ledger.is_valid_root ledger (Tzel.Ledger.current_root ledger));
+  (match parity_transfer ledger ~nullifiers:(nfs 1) ~fee:Tzel.Ledger.min_tx_fee with
+   | Ok () -> () | Error e -> Alcotest.fail e);
+  Alcotest.(check int) "transfer (4 leaves) records 1 root" (before + 2)
+    (Queue.length ledger.root_history)
 
-let test_prover_spend_witness_json () =
-  let spw : Tzel.Prover.spend_witness = {
-    spw_d_j = Tzel.Felt.of_u64 1; spw_v = 100L;
-    spw_rseed = Tzel.Felt.of_u64 2; spw_nk_spend = Tzel.Felt.of_u64 3;
-    spw_auth_root = Tzel.Felt.of_u64 4; spw_pos = 0;
-    spw_commitment_path = [|Tzel.Felt.of_u64 5|];
-    spw_key_idx = 0; spw_auth_path = [|Tzel.Felt.of_u64 6|];
-    spw_wots_sig = [|Tzel.Felt.of_u64 7|];
-  } in
-  let json = Tzel.Prover.spend_witness_to_json spw in
-  (match json with `Assoc f -> Alcotest.(check int) "10 fields" 10 (List.length f) | _ -> Alcotest.fail "")
+(* ══════════════════════════════════════════════════════════════════════
+   Untrusted decoding (Rust canonical_wire parity)
+   ══════════════════════════════════════════════════════════════════════ *)
 
-let test_prover_output_witness_json () =
-  let ow : Tzel.Prover.output_witness = {
-    ow_d_j = Tzel.Felt.of_u64 1; ow_v = 100L;
-    ow_rseed = Tzel.Felt.of_u64 2; ow_auth_root = Tzel.Felt.of_u64 3;
-    ow_nk_tag = Tzel.Felt.of_u64 4; ow_memo_ct_hash = Tzel.Felt.of_u64 5;
-  } in
-  let json = Tzel.Prover.output_witness_to_json ow in
-  (match json with `Assoc f -> Alcotest.(check int) "6 fields" 6 (List.length f) | _ -> Alcotest.fail "")
+let sample_enc ?(tag = 5) () : Tzel.Encoding.encrypted_note = {
+  ct_d = Bytes.make Tzel.Encoding.kem_ct_size '\x01'; tag;
+  ct_v = Bytes.make Tzel.Encoding.kem_ct_size '\x02'; nonce = Bytes.make 12 '\x03';
+  encrypted_data = Bytes.make 1080 '\x04';
+  outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\x05';
+}
 
-let test_prover_transfer_witness_json () =
-  let ow = { Tzel.Prover.ow_d_j = Tzel.Felt.of_u64 1; ow_v = 100L;
-    ow_rseed = Tzel.Felt.of_u64 2; ow_auth_root = Tzel.Felt.of_u64 3;
-    ow_nk_tag = Tzel.Felt.of_u64 4; ow_memo_ct_hash = Tzel.Felt.of_u64 5 } in
-  let tw : Tzel.Prover.transfer_witness = {
-    tw_auth_domain = Tzel.Felt.of_u64 1;
-    tw_inputs = [];
-    tw_outputs = (ow, ow);
-  } in
-  let json = Tzel.Prover.transfer_witness_to_json tw in
-  (match json with `Assoc f -> Alcotest.(check bool) "has type" true (List.mem_assoc "type" f)
-   | _ -> Alcotest.fail "")
+let is_err = function Ok _ -> false | Error _ -> true
 
-let test_prover_unshield_witness_json () =
-  let uw : Tzel.Prover.unshield_witness = {
-    uw_auth_domain = Tzel.Felt.of_u64 1;
-    uw_inputs = [];
-    uw_v_pub = 5000L;
-    uw_recipient_string = "bob";
-    uw_change = None;
-  } in
-  let json = Tzel.Prover.unshield_witness_to_json uw in
-  (match json with
-   | `Assoc f ->
-     Alcotest.(check bool) "change is null" true
-       (List.assoc "change" f = `Null)
-   | _ -> Alcotest.fail "");
-  let ow = { Tzel.Prover.ow_d_j = Tzel.Felt.of_u64 1; ow_v = 100L;
-    ow_rseed = Tzel.Felt.of_u64 2; ow_auth_root = Tzel.Felt.of_u64 3;
-    ow_nk_tag = Tzel.Felt.of_u64 4; ow_memo_ct_hash = Tzel.Felt.of_u64 5 } in
-  let uw2 = { uw with uw_change = Some ow } in
-  let json2 = Tzel.Prover.unshield_witness_to_json uw2 in
-  (match json2 with
-   | `Assoc f ->
-     Alcotest.(check bool) "change is assoc" true
-       (match List.assoc "change" f with `Assoc _ -> true | _ -> false)
-   | _ -> Alcotest.fail "")
+let test_decoders_reject_bad_lengths () =
+  let enc_wire = Tzel.Encoding.encode_encrypted_note (sample_enc ()) in
+  let extend b = Bytes.cat b (Bytes.make 1 '\x00') in
+  let shorten b = Bytes.sub b 0 (Bytes.length b - 1) in
+  Alcotest.(check bool) "enc ok" false (is_err (Tzel.Encoding.decode_encrypted_note enc_wire));
+  Alcotest.(check bool) "enc trailing byte" true
+    (is_err (Tzel.Encoding.decode_encrypted_note (extend enc_wire)));
+  Alcotest.(check bool) "enc short" true
+    (is_err (Tzel.Encoding.decode_encrypted_note (shorten enc_wire)));
+  Alcotest.(check bool) "enc empty" true
+    (is_err (Tzel.Encoding.decode_encrypted_note Bytes.empty));
+  let pn = { Tzel.Encoding.pn_cm = Tzel.Hash.hash_tag "cm"; pn_enc = sample_enc () } in
+  let pn_wire = Tzel.Encoding.encode_published_note pn in
+  Alcotest.(check bool) "pn trailing byte" true
+    (is_err (Tzel.Encoding.decode_published_note (extend pn_wire)));
+  Alcotest.(check bool) "pn short" true
+    (is_err (Tzel.Encoding.decode_published_note (shorten pn_wire)));
+  let nm = { Tzel.Encoding.nm_index = 3L; nm_cm = Tzel.Hash.hash_tag "cm"; nm_enc = sample_enc () } in
+  let nm_wire = Tzel.Encoding.encode_note_memo nm in
+  Alcotest.(check bool) "nm trailing byte" true
+    (is_err (Tzel.Encoding.decode_note_memo (extend nm_wire)));
+  Alcotest.(check bool) "nm short" true
+    (is_err (Tzel.Encoding.decode_note_memo (shorten nm_wire)));
+  let pa = Bytes.make Tzel.Encoding.payment_address_size '\x07' in
+  Alcotest.(check bool) "pa ok" false (is_err (Tzel.Encoding.decode_payment_address pa));
+  Alcotest.(check bool) "pa trailing byte" true
+    (is_err (Tzel.Encoding.decode_payment_address (extend pa)));
+  Alcotest.(check bool) "pa short" true
+    (is_err (Tzel.Encoding.decode_payment_address (shorten pa)))
 
-let test_prover_felt_json () =
-  let f = Tzel.Felt.of_u64 42 in
-  let json = Tzel.Prover.felt_to_json f in
-  (match json with `String _ -> () | _ -> Alcotest.fail "expected String")
+let test_decoders_reject_wide_tag () =
+  (* Tag 1023 is the largest valid DETECT_K=10 tag; 1024 must be refused
+     on decode (Rust EncryptedNote::validate) and on encode. *)
+  let ok_wire = Tzel.Encoding.encode_encrypted_note (sample_enc ~tag:1023 ()) in
+  Alcotest.(check bool) "tag 1023 ok" false (is_err (Tzel.Encoding.decode_encrypted_note ok_wire));
+  let bad = Bytes.copy ok_wire in
+  Tzel.Encoding.put_u16_le bad Tzel.Encoding.off_tag 1024;
+  Alcotest.(check bool) "tag 1024 rejected" true (is_err (Tzel.Encoding.decode_encrypted_note bad));
+  Tzel.Encoding.put_u16_le bad Tzel.Encoding.off_tag 0xFFFF;
+  Alcotest.(check bool) "tag 0xffff rejected" true (is_err (Tzel.Encoding.decode_encrypted_note bad));
+  let pn_bad = Bytes.cat (Tzel.Hash.hash_tag "cm") bad in
+  Alcotest.(check bool) "pn with wide tag rejected" true
+    (is_err (Tzel.Encoding.decode_published_note pn_bad));
+  Alcotest.(check bool) "validate rejects tag 1024" true
+    (is_err (Tzel.Encoding.validate_encrypted_note (sample_enc ~tag:1024 ())));
+  Alcotest.(check bool) "validate rejects short nonce" true
+    (is_err (Tzel.Encoding.validate_encrypted_note
+               { (sample_enc ()) with nonce = Bytes.make 11 '\x00' }));
+  Alcotest.check_raises "encode refuses tag 1024"
+    (Invalid_argument
+       "Encoding.encode_encrypted_note: bad detection tag: got 1024, expected low 10 bits only")
+    (fun () -> ignore (Tzel.Encoding.encode_encrypted_note (sample_enc ~tag:1024 ())))
 
-let test_prover_felt_array_json () =
-  let arr = [|Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 2|] in
-  let json = Tzel.Prover.felt_array_to_json arr in
-  (match json with `List l -> Alcotest.(check int) "2 elements" 2 (List.length l)
-   | _ -> Alcotest.fail "expected List")
+let test_felt_checked_decoding () =
+  let top = Bytes.make 32 '\x00' in
+  Bytes.set_uint8 top 31 0x08;  (* exactly 2^251 *)
+  Alcotest.(check bool) "2^251 not canonical" false (Tzel.Felt.is_canonical top);
+  Alcotest.(check bool) "hash output canonical" true
+    (Tzel.Felt.is_canonical (Tzel.Hash.hash_tag "x"));
+  (* Rust's wire/JSON rule only checks the length ... *)
+  Alcotest.(check bool) "checked accepts 2^251 (Rust rule)" false
+    (is_err (Tzel.Felt.of_bytes_checked top));
+  (* ... the canonical variant also enforces < 2^251. *)
+  Alcotest.(check bool) "canonical rejects 2^251" true (is_err (Tzel.Felt.of_bytes_canonical top));
+  Alcotest.(check bool) "canonical rejects 0xff..ff" true
+    (is_err (Tzel.Felt.of_bytes_canonical (Bytes.make 32 '\xFF')));
+  Alcotest.(check bool) "canonical accepts 2^251 - 1" false
+    (is_err (Tzel.Felt.of_hex_canonical
+               "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff07"));
+  Alcotest.(check bool) "canonical hex rejects 2^251" true
+    (is_err (Tzel.Felt.of_hex_canonical (Tzel.Felt.to_hex top)));
+  Alcotest.(check bool) "31 bytes rejected" true (is_err (Tzel.Felt.of_bytes_checked (Bytes.make 31 '\x00')));
+  Alcotest.(check bool) "33 bytes rejected" true (is_err (Tzel.Felt.of_bytes_checked (Bytes.make 33 '\x00')));
+  Alcotest.(check bool) "bad hex rejected" true (is_err (Tzel.Felt.of_hex_checked (String.make 64 'z')));
+  Alcotest.(check bool) "odd hex rejected" true (is_err (Tzel.Felt.of_hex_checked (String.make 63 '0')));
+  Alcotest.(check bool) "short hex rejected" true (is_err (Tzel.Felt.of_hex_checked "00"))
 
-let test_prover_verify_proof_rejects_failed_verifier () =
-  let config : Tzel.Prover.circuit_config = {
-    shield_program_hash = Tzel.Felt.of_u64 10;
-    transfer_program_hash = Tzel.Felt.of_u64 20;
-    unshield_program_hash = Tzel.Felt.of_u64 30;
-    auth_domain = Tzel.Felt.of_u64 42;
-    prover_binary = "/bin/false"; verifier_binary = "/bin/false";
-  } in
-  let bundle : Tzel.Prover.proof_bundle = {
-    proof_bytes = "deadbeef";
-    output_preimage = [Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 10];
-  } in
-  Alcotest.(check bool) "failing verifier rejected" true
-    (Result.is_error (Tzel.Prover.verify_proof config Tzel.Prover.Shield bundle))
-
-let test_prover_verify_proof_shield_returns_public_outputs () =
-  let config : Tzel.Prover.circuit_config = {
-    shield_program_hash = Tzel.Felt.of_u64 10;
-    transfer_program_hash = Tzel.Felt.of_u64 20;
-    unshield_program_hash = Tzel.Felt.of_u64 30;
-    auth_domain = Tzel.Felt.of_u64 42;
-    prover_binary = "/bin/false"; verifier_binary = "/bin/true";
-  } in
-  let outputs = [Tzel.Felt.of_u64 99; Tzel.Felt.of_u64 100] in
-  let bundle : Tzel.Prover.proof_bundle = {
-    proof_bytes = "deadbeef";
-    output_preimage =
-      [Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 2; Tzel.Felt.of_u64 10] @ outputs;
-  } in
-  match Tzel.Prover.verify_proof config Tzel.Prover.Shield bundle with
-  | Ok public_outputs ->
-    Alcotest.(check int) "shield output count" 2 (List.length public_outputs);
-    Alcotest.(check bool) "shield first output" true
-      (Tzel.Felt.equal (List.hd public_outputs) (List.hd outputs))
-  | Error e -> Alcotest.failf "shield verify should succeed: %s" e
-
-let test_prover_verify_proof_transfer_checks_auth_domain () =
-  let config : Tzel.Prover.circuit_config = {
-    shield_program_hash = Tzel.Felt.of_u64 10;
-    transfer_program_hash = Tzel.Felt.of_u64 20;
-    unshield_program_hash = Tzel.Felt.of_u64 30;
-    auth_domain = Tzel.Felt.of_u64 42;
-    prover_binary = "/bin/false"; verifier_binary = "/bin/true";
-  } in
-  let ok_bundle : Tzel.Prover.proof_bundle = {
-    proof_bytes = "deadbeef";
-    output_preimage =
-      [Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 2; Tzel.Felt.of_u64 20;
-       Tzel.Felt.of_u64 42; Tzel.Felt.of_u64 7];
-  } in
-  let bad_bundle : Tzel.Prover.proof_bundle =
-    { ok_bundle with
-      output_preimage =
-        [Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 2; Tzel.Felt.of_u64 20;
-         Tzel.Felt.of_u64 99] } in
-  Alcotest.(check bool) "transfer auth ok" true
-    (Result.is_ok (Tzel.Prover.verify_proof config Tzel.Prover.Transfer ok_bundle));
-  Alcotest.(check bool) "transfer auth mismatch rejected" true
-    (Result.is_error (Tzel.Prover.verify_proof config Tzel.Prover.Transfer bad_bundle))
-
-let test_prover_prove_returns_error_on_command_failure () =
-  let config : Tzel.Prover.circuit_config = {
-    shield_program_hash = Tzel.Felt.zero;
-    transfer_program_hash = Tzel.Felt.zero;
-    unshield_program_hash = Tzel.Felt.zero;
-    auth_domain = Tzel.Felt.zero;
-    prover_binary = "/bin/false"; verifier_binary = "/bin/false";
-  } in
-  Alcotest.(check bool) "prover failure propagated" true
-    (Result.is_error (Tzel.Prover.prove config ~witness_json:(`Assoc []) ~recursive:false))
+let test_kem_decaps_rejects_bad_lengths () =
+  let (ek, dk) = Tzel.Kem.keygen_det (Bytes.make 88 '\x09') in
+  let (_, ct) = Tzel.Kem.encaps_derand ek (Bytes.make 32 '\x01') in
+  Alcotest.(check bool) "short ct" true
+    (is_err (Tzel.Kem.decaps dk (Bytes.sub ct 0 (Bytes.length ct - 1))));
+  Alcotest.(check bool) "long ct" true
+    (is_err (Tzel.Kem.decaps dk (Bytes.cat ct (Bytes.make 1 '\x00'))));
+  Alcotest.(check bool) "short dk" true (is_err (Tzel.Kem.decaps (Bytes.sub dk 0 10) ct));
+  (* Scanning callers skip malformed notes instead of raising. *)
+  let keys = Tzel.Keys.derive (Tzel.Felt.of_u64 300) in
+  let addr = derive_test_address keys 0 in
+  let enc = Tzel.Detection.encrypt_note ~ek_v:addr.ek_v ~ek_d:addr.ek_d
+      ~v:1L ~rseed:(Tzel.Felt.of_u64 1) ~memo:(Tzel.Detection.no_memo ()) in
+  Alcotest.(check bool) "check_tag skips short ct_d" false
+    (Tzel.Detection.check_tag ~dk_d:addr.dk_d ~ct_d:(Bytes.sub enc.ct_d 0 100)
+       ~expected_tag:enc.tag);
+  Alcotest.(check bool) "decrypt_note skips short ct_v" true
+    (Option.is_none (Tzel.Detection.decrypt_note ~dk_v:addr.dk_v
+                       { enc with ct_v = Bytes.sub enc.ct_v 0 100 }));
+  Alcotest.(check bool) "decrypt_note skips short nonce" true
+    (Option.is_none (Tzel.Detection.decrypt_note ~dk_v:addr.dk_v
+                       { enc with nonce = Bytes.make 11 '\x00' }));
+  Alcotest.(check bool) "decrypt_note skips short data" true
+    (Option.is_none (Tzel.Detection.decrypt_note ~dk_v:addr.dk_v
+                       { enc with encrypted_data = Bytes.make 10 '\x00' }))
 
 (* ══════════════════════════════════════════════════════════════════════
    Multi-transaction integration
@@ -2360,16 +2654,16 @@ let test_multi_shield_transfer_unshield () =
       ()
     in
     let amount = Int64.add v_pub (Int64.add fee producer_fee) in
-    Tzel.Ledger.credit_deposit ledger ~pubkey_hash ~amount ();
+    credit_deposit_ok ledger ~pubkey_hash ~amount ();
     (pub, mch_r, mch_p)
   in
   let (pub1, mch1, prod_mch1) =
-    prep_shield ~v_pub:3000L ~fee:100L ~producer_fee:1L ~rseed_offset:1
+    prep_shield ~v_pub:3000L ~fee:100_000L ~producer_fee:1L ~rseed_offset:1
   in
   ignore (Tzel.Ledger.apply_shield ledger ~pub:pub1
             ~memo_ct_hash:mch1 ~producer_memo_ct_hash:prod_mch1);
   let (pub2, mch2, prod_mch2) =
-    prep_shield ~v_pub:2000L ~fee:100L ~producer_fee:1L ~rseed_offset:2
+    prep_shield ~v_pub:2000L ~fee:100_000L ~producer_fee:1L ~rseed_offset:2
   in
   ignore (Tzel.Ledger.apply_shield ledger ~pub:pub2
             ~memo_ct_hash:mch2 ~producer_memo_ct_hash:prod_mch2);
@@ -2382,16 +2676,17 @@ let test_multi_shield_transfer_unshield () =
   let tpub : Tzel.Transaction.transfer_public = {
     cm_4 = Tzel.Felt.zero; memo_ct_hash_4 = Tzel.Felt.zero;
     auth_domain; root; nullifiers = [nf1; nf2];
-    fee = 100L;
+    fee = 100_000L;
     cm_1 = Tzel.Hash.hash_tag "out1";
     cm_2 = Tzel.Hash.hash_tag "out2";
     cm_3 = Tzel.Hash.hash_tag "out3-fee";
     memo_ct_hash_1 = mch; memo_ct_hash_2 = mch; memo_ct_hash_3 = mch;
   } in
   let r = Tzel.Ledger.apply_transfer ledger tpub
+    ~memo_ct_hash_change_2:mch
     ~memo_ct_hash_1:mch ~memo_ct_hash_2:mch ~memo_ct_hash_3:mch in
   Alcotest.(check bool) "transfer ok" true (Result.is_ok r);
-  Alcotest.(check int) "tree after transfer (4 + 3)" 7
+  Alcotest.(check int) "tree after transfer (4 + 4)" 8
     (Tzel.Ledger.tree_size ledger);
   (* Unshield *)
   let new_root = Tzel.Ledger.current_root ledger in
@@ -2399,14 +2694,14 @@ let test_multi_shield_transfer_unshield () =
   let upub : Tzel.Transaction.unshield_public = {
     asset_pub = Tzel.Felt.zero; cm_change_2 = Tzel.Felt.zero; memo_ct_hash_change_2 = Tzel.Felt.zero;
     auth_domain; root = new_root; nullifiers = [nf3];
-    v_pub = 1500L; fee = 1L;
+    v_pub = 1500L; fee = 100_000L;
     recipient_id = Tzel.Hash.account_id test_l1_recipient;
     cm_change = Tzel.Felt.zero; memo_ct_hash_change = Tzel.Felt.zero;
     cm_fee = Tzel.Hash.hash_tag "fee-cm";
     memo_ct_hash_fee = mch;
   } in
   let r2 = Tzel.Ledger.apply_unshield ledger
-    ~recipient_string:test_l1_recipient upub
+    ~recipient_string:test_l1_recipient ~memo_ct_hash_change_2:mch upub
     ~memo_ct_hash_change:mch ~memo_ct_hash_fee:mch in
   Alcotest.(check bool) "unshield ok" true (Result.is_ok r2);
   Alcotest.(check withdrawal_list) "withdrawal queued" [(test_l1_recipient, 1500L)]
@@ -2448,7 +2743,6 @@ let () =
       Alcotest.test_case "nk_spend" `Quick test_hash_nk_spend;
       Alcotest.test_case "nk_tag" `Quick test_hash_nk_tag;
       Alcotest.test_case "owner" `Quick test_hash_owner;
-      Alcotest.test_case "wots" `Quick test_hash_wots;
       Alcotest.test_case "sighash" `Quick test_hash_sighash;
       Alcotest.test_case "memo" `Quick test_hash_memo;
       Alcotest.test_case "derive_rcm" `Quick test_derive_rcm;
@@ -2459,16 +2753,17 @@ let () =
       Alcotest.test_case "hash_commit u64::MAX fixture" `Quick test_hash_commit_u64_max_cross_impl_fixture;
       Alcotest.test_case "account_id" `Quick test_account_id;
     ];
-    "wots", [
-      Alcotest.test_case "sign/verify" `Quick test_wots_sign_verify;
-      Alcotest.test_case "sign/verify high indices" `Quick test_wots_sign_verify_high_indices;
-      Alcotest.test_case "wrong message" `Quick test_wots_wrong_message;
-      Alcotest.test_case "fold determinism" `Quick test_wots_fold_deterministic;
-      Alcotest.test_case "different seeds" `Quick test_wots_different_seeds;
-      Alcotest.test_case "wrong key" `Quick test_wots_wrong_key;
-      Alcotest.test_case "keygen deterministic" `Quick test_wots_keygen_deterministic;
-      Alcotest.test_case "decompose roundtrip" `Quick test_wots_decompose_roundtrip;
-      Alcotest.test_case "auth leaf binding" `Quick test_wots_signature_binds_to_auth_leaf;
+    "lms", [
+      Alcotest.test_case "parameters" `Quick test_lms_parameters;
+      Alcotest.test_case "coef msb first" `Quick test_lms_coef_is_msb_first;
+      Alcotest.test_case "checksum digits" `Quick test_lms_checksum_digits;
+      Alcotest.test_case "pub seed shape" `Quick test_lms_pub_seed_shape;
+      Alcotest.test_case "chain step layout" `Quick test_lms_chain_step_layout;
+      Alcotest.test_case "sign/verify and binding" `Quick test_lms_sign_verify_roundtrip_and_binding;
+      Alcotest.test_case "malformed inputs" `Quick test_lms_rejects_malformed_inputs;
+      Alcotest.test_case "target sum" `Quick test_lms_target_sum;
+      Alcotest.test_case "deterministic signing" `Quick test_lms_deterministic_signing;
+      Alcotest.test_case "auth leaf binding" `Quick test_lms_signature_binds_to_auth_leaf;
     ];
     "merkle", [
       Alcotest.test_case "zero root" `Quick test_merkle_zero_root;
@@ -2489,17 +2784,16 @@ let () =
       Alcotest.test_case "derive_diversifier" `Quick test_key_derive_diversifier;
       Alcotest.test_case "derive_ask" `Quick test_key_derive_ask;
       Alcotest.test_case "derive nk_spend/tag" `Quick test_key_derive_nk_spend_tag;
-      Alcotest.test_case "derive_wots_seed" `Quick test_key_derive_wots_seed;
-      Alcotest.test_case "auth seed helpers agree" `Quick test_key_auth_seed_helpers_agree;
+      Alcotest.test_case "auth pub seeds differ" `Quick test_key_auth_pub_seeds_differ;
       Alcotest.test_case "auth leaf small merkle" `Quick test_key_auth_leaf_small_merkle;
-      Alcotest.test_case "xmss subtree root small depth" `Quick test_key_xmss_subtree_root_small_depth;
-      Alcotest.test_case "xmss subtree root height zero" `Quick test_key_xmss_subtree_root_height_zero_is_leaf;
-      Alcotest.test_case "xmss root/path inner small depth" `Quick test_key_xmss_root_and_path_inner_small_depth;
-      Alcotest.test_case "xmss root/path offset subtree" `Quick test_key_xmss_root_and_path_inner_nonzero_start;
-      Alcotest.test_case "xmss root/path outside subtree" `Quick test_key_xmss_root_and_path_inner_outside_subtree_returns_none;
-      Alcotest.test_case "xmss subtree root offset subtree" `Quick test_key_xmss_subtree_root_nonzero_start;
-      Alcotest.test_case "xmss node hash domain separation" `Quick test_key_xmss_node_hash_domain_separation;
-      Alcotest.test_case "wots pk matches auth leaf" `Quick test_key_wots_pk_matches_auth_leaf_hash;
+      Alcotest.test_case "lms subtree root small depth" `Quick test_key_lms_subtree_root_small_depth;
+      Alcotest.test_case "lms subtree root height zero" `Quick test_key_lms_subtree_root_height_zero_is_leaf;
+      Alcotest.test_case "lms root/path inner small depth" `Quick test_key_lms_root_and_path_inner_small_depth;
+      Alcotest.test_case "lms root/path offset subtree" `Quick test_key_lms_root_and_path_inner_nonzero_start;
+      Alcotest.test_case "lms root/path outside subtree" `Quick test_key_lms_root_and_path_inner_outside_subtree_returns_none;
+      Alcotest.test_case "lms subtree root offset subtree" `Quick test_key_lms_subtree_root_nonzero_start;
+      Alcotest.test_case "lms node hash domain separation" `Quick test_key_lms_node_hash_domain_separation;
+      Alcotest.test_case "lms root from leaf numbering" `Quick test_key_lms_root_from_leaf_matches_small_subtree;
       Alcotest.test_case "owner tag binding" `Quick test_owner_tag_binding;
       Alcotest.test_case "owner tag binds root and pub_seed" `Quick test_owner_tag_binds_root_and_pub_seed;
       Alcotest.test_case "to_payment_address" `Quick test_key_to_payment_address;
@@ -2540,11 +2834,13 @@ let () =
       Alcotest.test_case "text_memo padding" `Quick test_text_memo_padding;
       Alcotest.test_case "encrypt/decrypt memo" `Quick test_encrypt_memo_decrypt_memo;
       Alcotest.test_case "decrypt wrong key" `Quick test_decrypt_wrong_key;
-      Alcotest.test_case "mlkem seed derivation" `Quick test_mlkem_seed_derivation;
-      Alcotest.test_case "mlkem keygen det" `Quick test_mlkem_keygen_deterministic;
-      Alcotest.test_case "mlkem encaps/decaps" `Quick test_mlkem_encaps_decaps;
-      Alcotest.test_case "mlkem encaps derand" `Quick test_mlkem_encaps_derand;
-      Alcotest.test_case "mlkem derive keypairs" `Quick test_mlkem_derive_keypairs;
+      Alcotest.test_case "kem seed derivation" `Quick test_kem_seed_derivation;
+      Alcotest.test_case "kem keygen det" `Quick test_kem_keygen_deterministic;
+      Alcotest.test_case "kem encaps/decaps" `Quick test_kem_encaps_decaps;
+      Alcotest.test_case "kem encaps derand" `Quick test_kem_encaps_derand;
+      Alcotest.test_case "kem implicit rejection" `Quick test_kem_implicit_rejection;
+      Alcotest.test_case "kem official KAT" `Quick test_kem_official_kat;
+      Alcotest.test_case "kem derive keypairs" `Quick test_kem_derive_keypairs;
       Alcotest.test_case "full note encrypt/decrypt" `Quick test_full_note_encrypt_decrypt;
       Alcotest.test_case "detection check" `Quick test_detection_check;
     ];
@@ -2571,6 +2867,8 @@ let () =
       Alcotest.test_case "transfer" `Quick test_ledger_transfer;
       Alcotest.test_case "transfer wrong domain" `Quick test_ledger_transfer_wrong_domain;
       Alcotest.test_case "transfer unknown root" `Quick test_ledger_transfer_unknown_root;
+      Alcotest.test_case "unshield change cm without encrypted note" `Quick
+        test_ledger_unshield_change_cm_without_note;
       Alcotest.test_case "nullifier double spend" `Quick test_ledger_nullifier_double_spend;
       Alcotest.test_case "duplicate nf in tx" `Quick test_ledger_duplicate_nullifier_in_tx;
       Alcotest.test_case "transfer memo mismatch" `Quick test_ledger_transfer_memo_mismatch;
@@ -2580,37 +2878,30 @@ let () =
       Alcotest.test_case "unshield wrong recipient" `Quick test_ledger_unshield_wrong_recipient;
       Alcotest.test_case "unshield wrong domain" `Quick test_ledger_unshield_wrong_domain;
       Alcotest.test_case "unshield change memo mismatch" `Quick test_ledger_unshield_change_memo_mismatch;
+      Alcotest.test_case "unshield change_2 memo mismatch" `Quick test_ledger_unshield_change_2_memo_mismatch;
+      Alcotest.test_case "unshield zero change rejects nonzero memo hash" `Quick test_ledger_unshield_zero_change_rejects_nonzero_memo_hash;
+      Alcotest.test_case "unshield accepts KT1 recipient" `Quick test_ledger_unshield_accepts_kt1_recipient;
       Alcotest.test_case "unshield fee memo mismatch" `Quick test_ledger_unshield_fee_memo_mismatch;
       Alcotest.test_case "fa2 derive_asset_id golden" `Quick test_asset_registry_derive_asset_id_golden;
       Alcotest.test_case "fa2 registry compose+lookup" `Quick test_asset_registry_compose_and_lookup;
       Alcotest.test_case "fa2 shield dual pool" `Quick test_fa2_shield_dual_pool;
       Alcotest.test_case "fa2 shield requires tez pool" `Quick test_fa2_shield_requires_tez_pool;
+      Alcotest.test_case "fa2 shield debit overflow rejected" `Quick test_fa2_shield_debit_overflow_rejected;
       Alcotest.test_case "fa2 unshield records asset" `Quick test_fa2_unshield_records_asset;
       Alcotest.test_case "root history" `Quick test_ledger_root_history;
       Alcotest.test_case "root history prunes oldest" `Quick test_ledger_root_history_prunes_oldest;
       Alcotest.test_case "empty nullifiers" `Quick test_ledger_check_nullifiers_empty;
     ];
-    "prover", [
-      Alcotest.test_case "parse proof bundle" `Quick test_prover_parse_proof_bundle;
-      Alcotest.test_case "extract program hash" `Quick test_prover_extract_program_hash;
-      Alcotest.test_case "extract ph short" `Quick test_prover_extract_program_hash_short;
-      Alcotest.test_case "extract public outputs" `Quick test_prover_extract_public_outputs;
-      Alcotest.test_case "extract outputs empty" `Quick test_prover_extract_public_outputs_empty;
-      Alcotest.test_case "verify program hash" `Quick test_prover_verify_program_hash;
-      Alcotest.test_case "verify ph mismatch" `Quick test_prover_verify_program_hash_mismatch;
-      Alcotest.test_case "verify ph short" `Quick test_prover_verify_program_hash_short_error;
-      Alcotest.test_case "verify auth domain" `Quick test_prover_verify_auth_domain;
-      Alcotest.test_case "felt json" `Quick test_prover_felt_json;
-      Alcotest.test_case "felt array json" `Quick test_prover_felt_array_json;
-      Alcotest.test_case "shield witness json" `Quick test_prover_witness_json;
-      Alcotest.test_case "spend witness json" `Quick test_prover_spend_witness_json;
-      Alcotest.test_case "output witness json" `Quick test_prover_output_witness_json;
-      Alcotest.test_case "transfer witness json" `Quick test_prover_transfer_witness_json;
-      Alcotest.test_case "unshield witness json" `Quick test_prover_unshield_witness_json;
-      Alcotest.test_case "verify proof fails verifier" `Quick test_prover_verify_proof_rejects_failed_verifier;
-      Alcotest.test_case "verify proof shield outputs" `Quick test_prover_verify_proof_shield_returns_public_outputs;
-      Alcotest.test_case "verify proof transfer auth" `Quick test_prover_verify_proof_transfer_checks_auth_domain;
-      Alcotest.test_case "prove failure propagated" `Quick test_prover_prove_returns_error_on_command_failure;
+    "rust-parity", [
+      Alcotest.test_case "shield rejections" `Quick test_parity_shield_rejections;
+      Alcotest.test_case "transfer rejections" `Quick test_parity_transfer_rejections;
+      Alcotest.test_case "unshield rejections" `Quick test_parity_unshield_rejections;
+      Alcotest.test_case "deposit overflow" `Quick test_parity_deposit_overflow;
+      Alcotest.test_case "root recorded once per tx" `Quick test_root_recorded_once_per_tx;
+      Alcotest.test_case "decoders reject bad lengths" `Quick test_decoders_reject_bad_lengths;
+      Alcotest.test_case "decoders reject wide tag" `Quick test_decoders_reject_wide_tag;
+      Alcotest.test_case "felt checked decoding" `Quick test_felt_checked_decoding;
+      Alcotest.test_case "kem decaps bad lengths" `Quick test_kem_decaps_rejects_bad_lengths;
     ];
     "integration", [
       Alcotest.test_case "multi shield/transfer/unshield" `Quick test_multi_shield_transfer_unshield;

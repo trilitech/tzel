@@ -3,7 +3,7 @@
 This directory contains the independent OCaml implementation of the protocol.
 
 - `protocol/` contains the pure protocol modules.
-- `services/` contains the higher-level ledger/prover service modules.
+- `services/` contains the reference ledger state machine.
 
 - Canonical protocol spec: `../specs/spec.md`
 - Shared cross-implementation vectors: `../specs/ocaml_vectors/`
@@ -18,5 +18,4 @@ opam exec -- dune runtest
 
 Notes:
 
-- The vendored `mlkem-native` tree is intentionally trimmed to the sources, build rules, and the checked-in `test/build/libmlkem768.a` archive used by the FFI.
-- If you need to rebuild that archive locally, run `make -C vendor/mlkem-native test/build/libmlkem768.a`.
+- The KEM (FrodoKEM-976-SHAKE, `protocol/frodokem.ml`) and its SHAKE dependency (`protocol/keccak.ml`) are implemented in pure OCaml, independently of the Rust side's RustCrypto `frodo-kem`, so the cross-implementation vectors genuinely compare two implementations. Both are checked against the official FrodoKEM KAT vectors. Operations take on the order of 100 ms each, which is fine for a reference implementation.

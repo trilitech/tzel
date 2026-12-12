@@ -39,9 +39,9 @@ data is public and durable, so encrypted note payloads may be archived long
 before anyone knows whether the cryptography protecting them will survive
 future attacks. \TzEL{} adapts the note/commitment/nullifier architecture of
 shielded payments to that threat by making the shielded path post-quantum end
-to end: incoming notes are delivered with ML-KEM, spends are authorized with
-one-time hash-based signatures inside an XMSS-style tree, and validity is
-proved with recursive STARKs. The protocol also separates spend authority from
+to end: incoming notes are delivered with FrodoKEM, spends are authorized with
+one-time hash-based signatures in an LMS tree (RFC 8554), and validity is
+proved with zero-knowledge, hash-based STARKs from the leanVM zkVM. The protocol also separates spend authority from
 proof generation, allowing wallets to authorize exact transaction effects
 locally while outsourcing proof generation to an untrusted prover. Shielded
 transactions can move value from bridge deposits into notes, transfer value
@@ -148,8 +148,8 @@ A \emph{shielded transaction} is any transaction that creates or destroys notes.
 Transaction & Consumes & Creates \\
 \midrule
 Shield & some balance from a bridge-deposit pool keyed by a wallet-derived pubkey hash & a user note and a DAL-producer fee note \\
-Transfer & 1--7 shielded input notes & a recipient note, up to two change notes (one per asset under the multiasset 2-accumulator design), and a DAL-producer fee note (always tez) \\
-Unshield & 1--7 shielded input notes & a public credit (to the unshielded asset), up to two change notes (asset-routed), and a DAL-producer fee note (always tez) \\
+Transfer & 1--5 shielded input notes & a recipient note, up to two change notes (one per asset under the multiasset 2-accumulator design), and a DAL-producer fee note (always tez) \\
+Unshield & 1--5 shielded input notes & a public credit (to the unshielded asset), up to two change notes (asset-routed), and a DAL-producer fee note (always tez) \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -175,12 +175,12 @@ producer fee price different resources and are therefore modeled separately.
 \toprule
 Role & Instantiation & Purpose \\
 \midrule
-Commitments and nullifiers & BLAKE2s-derived field hashes & bind notes and prevent double spends \\
-Incoming-note delivery & ML-KEM-768 + ChaCha20-Poly1305 & encrypt note payloads and memos \\
-Detection & ML-KEM-768 clue + short tag & watch-only candidate filtering \\
+Commitments and nullifiers & personalized BLAKE2s, truncated to 251 bits & bind notes and prevent double spends \\
+Incoming-note delivery & FrodoKEM-976 + ChaCha20-Poly1305 & encrypt note payloads and memos \\
+Detection & FrodoKEM-976 clue + short tag & watch-only candidate filtering \\
 Outgoing recovery & BLAKE2s-derived key + ChaCha20-Poly1305 & sender-side accounting for created outputs \\
-Spend authorization & hash-based one-time signatures in an XMSS-style tree & authorize each spent note once \\
-Zero knowledge & Cairo AIR + recursive STARKs & prove validity without exposing witness data \\
+Spend authorization & LMS / LM-OTS hash-based one-time signatures (RFC 8554 over BLAKE2s) & authorize each spent note once \\
+Zero knowledge & leanVM (RISC-V zkVM, hash-based STARKs, VEIL zero knowledge) & prove validity without exposing witness data \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -191,34 +191,68 @@ and one-time-signature chains are all built from BLAKE2s
 \cite{blake2-rfc,blake2}. That leaves one place where hashing alone is not
 enough. A sender must take a public payment address and, without interaction,
 produce note ciphertext that only the recipient can open. That is a public-key
-delivery problem, so \TzEL{} uses ML-KEM for the incoming-note path
-\cite{nist-fips203,kyber}.
+delivery problem, so \TzEL{} uses FrodoKEM for the incoming-note path
+\cite{frodokem,frodo-ccs16}.
 
 This is why the system is not purely hash-based. If there were a practical,
 standardized hash-based KEM with the right ergonomics for per-address note
-delivery and watch-only detection, the protocol could have used it. In the
-current ecosystem, the pragmatic post-quantum choice for that role is ML-KEM.
+delivery and watch-only detection, the protocol could have used it. In its
+absence, \TzEL{} picks the most conservative lattice option: FrodoKEM-976 rests
+on plain (unstructured) learning with errors, so it does not depend on the
+additional ring or module structure that ML-KEM exploits for compactness. The
+price is size: FrodoKEM ciphertexts and public keys are roughly fourteen times
+larger than ML-KEM-768's. Because note ciphertexts are durable public data
+exposed to harvest-now-decrypt-later attacks, \TzEL{} accepts that cost.
 Everywhere else, the design stays with hashes.
 
-That still leaves a design choice. One could adopt ML-KEM for note encryption
+That still leaves a design choice. One could adopt a post-quantum KEM for note encryption
 and stop there, while keeping spend authorization or proof verification on
 classical assumptions. \TzEL{} takes the stronger route: the shielded path as a
 whole is meant to survive without elliptic-curve or pairing-based cryptography.
 
 \subsection{Proof architecture}
 
-The private transaction logic is first expressed as Cairo AIR. That first proof
-establishes the arithmetic and Merkle constraints for shield, transfer, or
-unshield. A second proving layer then re-proves that Cairo execution using
-Stwo, yielding the recursive proof object that is posted to the rollup
-\cite{cairo,stark,circle-starks,stwo}.
+The private transaction logic is one Rust program, the \TzEL{} \emph{guest},
+compiled for RISC-V (\texttt{rv64im}) and proved with leanVM, a hash-based
+STARK zkVM \cite{leanvm,stark}. \TzEL{} uses Trilitech's fork of leanVM; the
+guest lives in that fork (\texttt{programs/tzel/guest}) and the \TzEL{}
+repository pins the fork by git revision. leanVM proves \texttt{rv64im} plus
+one extra instruction, the BLAKE2s compression function, so the guest's many
+BLAKE2s evaluations are cheap to prove. Proofs are made in leanVM's
+zero-knowledge mode, which is built with the VEIL compiler \cite{veil}. A
+zero-knowledge proof reveals the program, its output and the shape of the run
+(table heights and rate); the guest is therefore written so that the
+instructions of a successful run do not depend on private witness values.
+There is a single proof per transaction, with no recursive layer.
 
-This two-layer structure serves two purposes. First, it keeps the proving stack
-entirely in STARK territory. Second, it yields a proof that is small and
-verifier-friendly enough for rollup use while still carrying zero-knowledge
-blinding. On the current reference stack, recursive proofs are around 300 KB;
-single-level proving exists as a development aid, not as the intended privacy
-profile.
+The guest reads an operation tag and the witness from leanVM's private advice
+input, checks the shield, transfer or unshield constraints described below,
+and commits an output preimage of 256-bit words,
+\[
+[1,\; 3 + k,\; program\_hash,\; k,\; out_0, \ldots, out_{k-1}],
+\]
+where \(out_0, \ldots, out_{k-1}\) are the public outputs. The leading two
+words keep the layout of the single-task bootloader output of the earlier
+Cairo implementation, so the rollup parses outputs unchanged.
+\(program\_hash\) is one of three fixed constants, one per operation; despite
+the name, it is a tag chosen by the guest, not a hash of code. The proof's
+public output is the BLAKE2s-256 digest of the committed words.
+
+A verifier holds the guest ELF (compiled into the verifier) and the three
+program-hash constants. Given a proof and an output preimage, it checks the
+preimage framing and that \(k\) matches the operation, recomputes the BLAKE2s
+digest, rejects proofs that are not zero-knowledge, and verifies the proof
+against the ELF with that digest as the expected output. The rollup then
+checks that \(program\_hash\) is the one for the operation being applied
+(§"Rollup Verification and DAL").
+
+Proofs on the current stack are about 450~KiB (zstd-compressed). Measured for
+the Tezos~X integration design, one verification costs about \(1.49 \times
+10^9\) WASM instructions, about 92~ms under wasmtime, and \(3.98 \times 10^9\)
+ticks in the WASM PVM's reference interpreter for an honest proof
+(\(4.33 \times 10^9\) for the worst case found), so a kernel run with a
+\(3 \times 10^{10}\)-tick budget verifies two or three proofs. A non-zero-knowledge
+proving mode exists as a development aid only; verifiers reject its proofs.
 
 \section{Keys, Addresses, and Capabilities}
 
@@ -243,7 +277,7 @@ Detection, incoming view, full view, and spend form a nested receiver-side
 chain. Outgoing view is orthogonal: it tracks outputs created by the sender but
 does not detect arbitrary incoming notes, compute nullifiers, or authorize
 spends. The detection capability is related to fuzzy message detection, but
-\TzEL{} uses an ML-KEM-based clue and short tag rather than directly adopting
+\TzEL{} uses a FrodoKEM-based clue and short tag rather than directly adopting
 the FMD constructions \cite{fmd}.
 
 That separation is reflected in the wallet derivation tree. From a master
@@ -271,7 +305,7 @@ The incoming and nullifier branches alone do not reconstruct that public address
 metadata.
 
 The outgoing branch is sender-scoped. It is not part of payment addresses and
-does not require an additional ML-KEM public key on chain. Instead, when a wallet
+does not require an additional KEM public key on chain. Instead, when a wallet
 creates an output, it encrypts a compact recovery record under a symmetric key
 derived from \(outgoing\_seed\) and the output commitment \(\cm\). This lets the
 sender later recognize and account for notes it created while preserving the
@@ -287,8 +321,8 @@ For address index \(j\), the wallet derives:
         learning the nullifier secret;
   \item \((auth\_root_j, pub\_seed_j)\), the public root and seed of that
         address's one-time authorization tree;
-  \item \((ek^v_j, dk^v_j)\), the ML-KEM viewing keypair;
-  \item \((ek^d_j, dk^d_j)\), the ML-KEM detection keypair.
+  \item \((ek^v_j, dk^v_j)\), the FrodoKEM viewing keypair;
+  \item \((ek^d_j, dk^d_j)\), the FrodoKEM detection keypair.
 \end{itemize}
 
 The payment address is therefore
@@ -361,11 +395,11 @@ notes at different positions must still spend distinctly.
 
 If proof generation is delegated, the wallet needs a way to authorize the exact
 public effects of a transaction without handing the prover a reusable spending
-key. \TzEL{} solves that with an XMSS-style authorization tree of one-time
+key. \TzEL{} solves that with an LMS authorization tree of one-time
 hash-signature keys. Each spent input consumes one unused leaf. The wallet
 signs the transaction locally; the prover only proves, inside the STARK, that
 the signature is valid under the address's authorization root
-\cite{rfc8391,xmss,wotsplus}.
+\cite{rfc8554,lms-katz,sp800208}.
 
 This mechanism is still useful when proving is done locally. It keeps spend
 authorization inside the proof and avoids publishing public keys or signatures
@@ -373,20 +407,34 @@ on chain.
 
 \subsection{Authorization tree and in-circuit verification}
 
-Each address owns a depth-16 authorization tree, giving \(2^{16}\) one-time
-authorization leaves. The per-leaf signature is WOTS-like, with the current
-parameterization using base \(w = 4\), 133 chains, and chain length \(w - 1\).
+Each address owns a height-15 LMS tree, giving \(2^{15}\) one-time
+authorization keys. The scheme is LMS / LM-OTS exactly as specified in RFC 8554
+(byte layouts, domain separators, checksum, and the Appendix~A key derivation),
+with SHA-256 replaced by BLAKE2s-256; the reference implementation is checked
+against the RFC's SHA-256 test vectors before being instantiated with BLAKE2s.
+LM-OTS uses \(w = 2\) bits per digit: 133 chains of length 3. Following an
+established standard rather than a custom construction keeps the analysis
+\cite{lms-katz} applicable, with only the hash function swapped.
+
+One restriction is added on top of RFC 8554: \TzEL{} verifiers accept a
+signature only if the verifier's total chain work \(\sum_i (3 - a_i)\) equals a
+fixed target (180). The signer grinds the signature randomizer \(C\) until this
+holds (about one attempt in 23). Accepted signatures remain valid RFC 8554
+signatures, so unforgeability is unaffected, and in-circuit verification then
+costs the same for every message, so the proof's shape reveals nothing about
+the private digits.
 
 For each spent input, the wallet signs a transaction-specific sighash with the
 corresponding one-time secret. Inside the STARK, the circuit
 
 \begin{enumerate}
   \item recomputes the sighash from the public outputs;
-  \item decomposes it into base-4 WOTS digits;
-  \item hashes the signature chains forward to recover the corresponding public
-        key endpoints;
-  \item compresses those endpoints through the XMSS-style L-tree;
-  \item proves membership of the recovered leaf under \(auth\_root_j\).
+  \item hashes it with the signature randomizer into the message digest and
+        derives the 133 base-4 digits, checking the target sum;
+  \item hashes the signature chains forward to recover the chain ends, and
+        hashes those into the one-time public key;
+  \item hashes the LMS leaf and proves its membership under \(auth\_root_j\)
+        along the 15-level authentication path.
 \end{enumerate}
 
 No authorization leaf, one-time public key, or one-time signature appears in the
@@ -477,12 +525,14 @@ material) can later shield-and-spend.
 The public outputs of shield are
 
 \[
-[auth\_domain,\, pubkey\_hash,\, v_{pub},\, fee,\, producer\_fee,\, \cm_{user},\, \cm_{producer},\,
- mh_{user},\, mh_{producer}].
+\begin{aligned}
+&[auth\_domain,\, pubkey\_hash,\, v_{pub},\, fee,\, producer\_fee,\\
+&\phantom{[}\cm_{user},\, \cm_{producer},\, mh_{user},\, mh_{producer},\, asset_{new}].
+\end{aligned}
 \]
 
 The circuit proves the user commitment, the producer-fee commitment, the
-condition \(producer\_fee > 0\), and \emph{verifies an in-circuit WOTS+
+condition \(producer\_fee > 0\), and \emph{verifies an in-circuit LMS
 signature} from the recipient's auth tree (the same scheme used by
 transfer and unshield). The signed message is the shield sighash:
 \begin{multline*}
@@ -496,13 +546,14 @@ identifies the asset). The circuit lets \(asset_{new}\) be any
 registered asset (the kernel re-checks it against the bridge
 registry); \(asset_{producer}\) is permanently pinned to
 \(ASSET\_TEZ\) in-circuit (§"Multiasset" fee rationale).
-The kernel reads
-\(balance = \mathrm{pool}[(asset_{new}, pubkey\_hash)]\) and rejects
-unless that pool can cover \(v_{pub} + fee\). For tez shields the
-same pool also covers \(producer\_fee\); for non-tez shields, the
-producer-fee output note is permanently tez, so the kernel debits
-\(producer\_fee\) from a SEPARATE
-\((ASSET\_TEZ, pubkey\_hash)\) pool — an FA2 shield requires the
+The burned fee and the producer fee are both tez (§"Multiasset" fee
+model), so the kernel's pool debits depend on the asset. For a tez
+shield it debits \(v_{pub} + fee + producer\_fee\) from
+\(\mathrm{pool}[(ASSET\_TEZ, pubkey\_hash)]\). For a non-tez shield it
+debits \(v_{pub}\) from \(\mathrm{pool}[(asset_{new}, pubkey\_hash)]\)
+and \(fee + producer\_fee\) from a SEPARATE
+\((ASSET\_TEZ, pubkey\_hash)\) pool, and rejects the shield unless
+each pool covers its debit. An FA2 shield therefore requires the
 wallet to have both an FA2 pool AND a tez pool at the same
 pubkey\_hash (this prevents minting producer-fee tez out of
 nothing). Pool overfunding is fine — the surplus stays available
@@ -512,7 +563,7 @@ wallet-side retry, not a stranded slot.
 
 \paragraph{Untrusted-prover safety.} The witness exposes the recipient's
 address fields, value, randomness, and the encrypted-note bytes. None of these
-grants spend authority because (a) the in-circuit WOTS+ signature binds the
+grants spend authority because (a) the in-circuit LMS signature binds the
 entire request payload, and (b) the prover does not have the wallet's
 auth-tree signing material. Delegated proving requires the wallet to
 sign each request — the same operational model as transfer / unshield.
@@ -557,18 +608,20 @@ deposit on chain cannot construct a valid shield without the auth tree.
 
 \subsection{Transfer}
 
-Transfer consumes \(N\) shielded notes, where \(1 \leq N \leq 7\), and creates
-three new shielded notes: recipient, change, and DAL-producer fee. Its public
-outputs are
+Transfer consumes \(N\) shielded notes, where \(1 \leq N \leq 5\) (the guest's
+\(MAX\_INPUTS\)), and creates four new shielded notes: a recipient note
+(slot 1), a change note in the recipient note's asset (slot 2), a second
+change note for the other asset of the pair, or a zero-value placeholder
+(slot 3), and the DAL-producer fee note (slot 4). Its public outputs are
 
 \[
 [auth\_domain, root, \nf_0, \ldots, \nf_{N-1}, fee,
- \cm_1, \cm_2, \cm_3, mh_1, mh_2, mh_3].
+ \cm_1, \cm_2, \cm_3, \cm_4, mh_1, mh_2, mh_3, mh_4].
 \]
 
 For each input, the circuit proves commitment reconstruction, Merkle membership,
 nullifier computation, and one-time authorization under the corresponding
-authorization root. For the outputs, it proves all three commitments and
+authorization root. For the outputs, it proves all four commitments and
 enforces value conservation per asset. With the multiasset commitment scheme
 (see §"Multiasset" below), every input and every output carries a hidden
 \(asset\) tag, and the circuit verifies the witness-supplied primary non-tez
@@ -580,48 +633,55 @@ in \(\{ASSET\_TEZ, A\}\), then runs two accumulators:
 \sum_{i : asset_i = A} v_i &= \sum_{j : asset_j = A} v_j,
 \end{align*}
 
-with \(v_4 > 0\) and \(asset_4 = ASSET\_TEZ\) for the producer-fee note
-(slot 4 in the Phase~C 4-output transfer; slot 3 is the second
-change-note placeholder).
+with \(v_4 > 0\) and \(asset_4 = ASSET\_TEZ\) for the producer-fee note.
 Pure-tez transfers degenerate to the single-asset equation; the witness's
 declared \(A\) is unused and may be any felt.
 
 The rollup state transition checks the public nullifier list before applying the
-transfer. After validating and stripping the bootloader's Cairo array length
-prefix, the verified public-output vector must have exactly the length implied by
-\(N\), the published nullifiers must be pairwise distinct, and none of them may
-already appear in the global nullifier set.
+transfer. After validating and stripping the output preimage's framing words
+and length word (§"Proof architecture"), the verified public-output vector must
+have exactly the length implied by \(N\), the published nullifiers must be
+pairwise distinct, and none of them may already appear in the global nullifier
+set. (The guest also rejects duplicate nullifiers within a transaction.)
 
 \subsection{Unshield}
 
-Unshield consumes \(N\) shielded notes, releases public value to a recipient,
-and creates a producer-fee note plus an optional shielded change note. Its
-public outputs are
+Unshield consumes \(N\) shielded notes, \(1 \leq N \leq 5\), releases public
+value \(v_{pub} > 0\) of asset \(asset_{pub}\) to a recipient, and creates a
+producer-fee note plus up to two optional shielded change notes. Its public
+outputs are
 
 \[
-[auth\_domain, root, \nf_0, \ldots, \nf_{N-1}, v_{pub}, fee,
- recipient\_id, \cm_{change}, mh_{change}, \cm_{fee}, mh_{fee}].
+\begin{aligned}
+&[auth\_domain, root, \nf_0, \ldots, \nf_{N-1}, v_{pub}, asset_{pub}, fee,
+ recipient\_id, \\
+&\phantom{[}\cm_{c1}, mh_{c1}, \cm_{c2}, mh_{c2}, \cm_{fee}, mh_{fee}].
+\end{aligned}
 \]
 
 The circuit proves the same input validity and authorization conditions as
 transfer, then enforces the multiasset balance with a public exit and a
-tez-denominated public fee. With the change asset \(a_{change} \in
-\{ASSET\_TEZ, A\}\) declared by the witness, the producer fee asset pinned
-to tez, and the public exit asset \(asset_{pub} = ASSET\_TEZ\) in v1 (the
-only deployed bridge):
+tez-denominated public fee. The change assets \(a_{c1}, a_{c2}\) and the exit
+asset \(asset_{pub}\) must lie in \(\{ASSET\_TEZ, A\}\), and the producer-fee
+asset is pinned to tez. Writing \(v_{c1}, v_{c2}\) for the change values (zero
+for an unused slot):
 
 \begin{align*}
-\sum_{i : asset_i = ASSET\_TEZ} v_i &= [a_{change} = ASSET\_TEZ] \cdot v_{change} + v_{fee} + v_{pub} + fee, \\
-\sum_{i : asset_i = A} v_i &= [a_{change} = A] \cdot v_{change}.
+\sum_{i : asset_i = ASSET\_TEZ} v_i &= \sum_{k \in \{c1, c2\} : a_k = ASSET\_TEZ} v_k + v_{fee} \\
+&\quad + [asset_{pub} = ASSET\_TEZ] \cdot v_{pub} + fee, \\
+\sum_{i : asset_i = A} v_i &= \sum_{k \in \{c1, c2\} : a_k = A} v_k + [asset_{pub} = A] \cdot v_{pub}.
 \end{align*}
 
-If there is no change note, the change commitment, change note-data hash, and all
-corresponding witness values are constrained to zero. That removes a source of
+The kernel accepts \(asset_{pub}\) only if it is a registered asset and
+dispatches the withdrawal through that asset's bridge.
+
+For each unused change slot, the change commitment, change note-data hash, and
+all corresponding witness values are constrained to zero. That removes a source of
 prover malleability: the prover cannot hide nonzero private change behind a
 zero public commitment.
 
 The rollup applies the same public nullifier checks as transfer: after validating
-and stripping the bootloader's Cairo array length prefix, the verified
+and stripping the output preimage's framing words and length word, the verified
 public-output vector length must match \(N\), the published nullifiers must be
 pairwise distinct, and every published nullifier must be fresh with respect to
 the global nullifier set.
@@ -668,15 +728,17 @@ via a 2-accumulator value-balance scheme described next.
 
 The protocol specification expresses value conservation per asset:
 for every \(\alpha\), \(sum_{in}(\alpha) = sum_{out}(\alpha) + (fee\)
-if \(\alpha = tez\)). The Coq development under \texttt{coq/Spec/}
-defines the corresponding \(\Phi\) predicates for shield, transfer,
-and unshield (each binding the per-asset balance and the
-producer-fee tez pin) — these are intentionally aspirational specs
-at the present stage of the project; the Cairo \(\to\) Coq
-refinement theorem connecting the executable Relation to \(\Phi\)
-is future work, as documented in \texttt{coq/STATUS.md}.
-Cairo cannot iterate over felts, so the circuit
-implements this via a stronger constraint: the witness supplies one
+if \(\alpha = tez\)). The Lean 4 development under \texttt{lean/}
+states the corresponding safety predicates for shield, transfer, and
+unshield (\texttt{lean/Tzel/Spec/}, each binding the per-asset balance
+and the producer-fee tez pin) and proves that whenever the leanVM guest
+circuit accepts, they hold (\texttt{lean/Tzel/Impl/}); in particular the
+two-accumulator check below implies conservation for every asset. See
+\texttt{lean/README.md}.
+The circuit does not group values by an unbounded set of asset ids
+(that would make the work, and hence the public shape of the
+zero-knowledge proof, depend on which assets the private notes
+carry). It implements conservation via a stronger constraint: the witness supplies one
 primary non-tez asset \(A\) per transaction, and every input/output
 asset is required to lie in \(\{ASSET\_TEZ, A\}\). Two accumulators
 suffice — \(tez\_in / tez\_out\) and \(A\_in / A\_out\) — and the
@@ -715,7 +777,7 @@ The shield circuit no longer hard-pins \(asset_{new} = ASSET\_TEZ\);
 the kernel checks \(asset_{new} \in \text{registered}\) at apply time.
 Likewise the unshield circuit no longer hard-pins \(asset_{pub}\);
 the kernel validates registry membership and dispatches the L1 burn
-to the matching ticketer. The Cairo circuit retains the
+to the matching ticketer. The circuit retains the
 2-accumulator per-asset balance constraint, and the producer-fee
 pins (\(asset_{4} = ASSET\_TEZ\) in transfer, \(asset_{fee} =
 ASSET\_TEZ\) in unshield, \(asset_{producer} = ASSET\_TEZ\) in
@@ -724,7 +786,7 @@ shield) all remain.
 \subsection{Per-asset traffic analysis}
 
 The asset tag is hidden in commitments and in encrypted memos, but
-the transfer's input/output count (\(N\) inputs, three outputs) is
+the transfer's input/output count (\(N\) inputs, four outputs) is
 public, as is the producer-fee output's identification (the memo
 decrypts under the publisher's well-known key). Statistical
 correlation across multiple transactions of the same wallet can
@@ -748,11 +810,11 @@ Each output note carries
   \item an outgoing recovery ciphertext \(ct_o\).
 \end{itemize}
 
-For recipient address \((ek^d_j, ek^v_j)\), the sender creates two ML-KEM
+For recipient address \((ek^d_j, ek^v_j)\), the sender creates two FrodoKEM
 encapsulations. The viewing path is the strong one: encapsulate to \(ek^v_j\),
 derive a symmetric key from the shared secret, and encrypt
 \((v \parallel rseed \parallel memo)\) with ChaCha20-Poly1305
-\cite{nist-fips203,kyber,chacha-rfc}. The detection path is weaker on purpose.
+\cite{frodokem,chacha-rfc}. The detection path is weaker on purpose.
 It gives a watch-only service just enough material to flag candidate incoming
 notes, while leaving note contents encrypted and spend authority untouched.
 
@@ -822,7 +884,8 @@ The STARK proves private consistency. The rollup still has to enforce public
 state-transition rules that are not handled inside the proof. These include:
 
 \begin{itemize}
-  \item proof verification for the intended executable;
+  \item proof verification against the pinned guest program, with the
+        program hash expected for the operation type;
   \item \(auth\_domain\) matching the configured deployment domain for
         spending transactions;
   \item the input root being a recognized historical root;
@@ -836,8 +899,9 @@ state-transition rules that are not handled inside the proof. These include:
         proof outputs;
   \item correct binding of shield to the deposit-pool balance being drained
         (the kernel pins the proof's \(pubkey\_hash\) to the request and
-        verifies the pool's balance is at least
-        \(v_{pub} + fee + producer\_fee\));
+        verifies that the tez pool covers \(v_{pub} + fee + producer\_fee\)
+        for a tez shield, or that the asset pool covers \(v_{pub}\) and the
+        tez pool covers \(fee + producer\_fee\) for a non-tez shield);
   \item correct binding of unshield to the intended canonical L1 recipient
         string;
   \item enough remaining commitment-tree capacity for every output note before
@@ -847,20 +911,25 @@ state-transition rules that are not handled inside the proof. These include:
 
 These checks must be implemented and should be treated as part of the protocol.
 Without historical-root validation, a prover could spend against a fabricated local
-tree. Without executable binding, a verifier could accept the wrong Cairo task.
-Without note-data binding, a relayer could swap ciphertext fields after the
-proof was produced.
+tree. Without program binding, a verifier could accept a proof of some other
+program, or a proof of the \TzEL{} guest for a different operation (for
+example a transfer's outputs presented as a shield). Without note-data binding,
+a relayer could swap ciphertext fields after the proof was produced.
 
-Verifier parameters are not supplied by the transaction. The rollup infers the
-expected circuit from the operation type, checks the corresponding configured
-executable hash, and derives the verifier inputs from the proof output
-preimage.
+Verifier parameters are not supplied by the transaction. The verifier carries
+the guest ELF compiled in, so a change to the guest requires a new verifier
+(for the rollup, a kernel upgrade). The rollup infers the expected operation
+from the transaction type, checks the output preimage's \(program\_hash\)
+against the configured program hash for that operation, and derives the
+expected proof output (the BLAKE2s digest) from the output preimage. The
+configured program hashes must equal the constants compiled into the verifier;
+the kernel rejects any other verifier configuration.
 
 The large proof and note payloads are why the Tezos DAL is structurally part of
 the design. The DAL is a companion data-availability network for rollups: it
 lets rollups publish large blobs without forcing them into L1 block bandwidth.
-That matters here because recursive proofs are roughly 300 KB and each encrypted
-output note is roughly 3 KB. The intended path is therefore to publish the
+That matters here because proofs are about 450~KiB and each encrypted output
+note is 32,895 bytes (about 32.9~KB). The intended path is therefore to publish the
 heavy payload through DAL, inject only a small pointer into the rollup inbox,
 and let the kernel resolve that pointer before applying the state transition
 \cite{tezos-smart-rollups,tezos-dal}.
@@ -877,9 +946,10 @@ attack against archived shielded data.
 \subsection{What the design gives you}
 
 \begin{itemize}
-  \item \textbf{Balance conservation.} Values are range-checked and the value
-        equations for shield, transfer, and unshield are enforced inside the
-        circuit.
+  \item \textbf{Balance conservation.} Values are 64-bit integers in the
+        guest's witness (sums are taken in 128 bits, so they cannot wrap),
+        and the value equations for shield, transfer, and unshield are
+        enforced inside the circuit.
   \item \textbf{Double-spend resistance.} Nullifiers are unique per
         note-position pair. The circuit binds each public nullifier to the
         corresponding private input witness, and the rollup enforces that the
@@ -905,7 +975,9 @@ attack against archived shielded data.
 \begin{itemize}
   \item Transaction type, ordering, and timing are public.
   \item The number of published nullifiers reveals the number of spent inputs.
-  \item Observers can tell whether an unshield carries a change note.
+  \item Observers can tell how many change notes (zero, one or two) an
+        unshield carries, since an unused change slot publishes a zero
+        commitment.
   \item A delegated prover sees per-address witness material such as
         \(nk\_spend_j\) and \(auth\_root_j\). Combined with public commitments,
         positions, and the global nullifier set, that is enough to infer
@@ -939,7 +1011,7 @@ protocol guarantee.
         further authorizations. Wallets should therefore allocate one leaf per
         spend and persist that state durably.
   \item \textbf{Shield is signed by the auth tree and aggregates per
-        pool.} The shield circuit verifies an in-circuit WOTS+ signature
+        pool.} The shield circuit verifies an in-circuit LMS signature
         from the recipient's auth tree, binding every prover-rewritable
         field --- value, fees, recipient and producer commitments,
         ciphertext memo hashes --- under the same scheme used for
@@ -947,7 +1019,7 @@ protocol guarantee.
         \(auth\_domain\) is in \(pubkey\_hash\); prover-side redirection
         fails because the prover does not have the wallet's signing
         material. The cost is that shielding is no longer stateless on
-        the wallet side: each shield consumes one WOTS+ key from the
+        the wallet side: each shield consumes one LM-OTS key from the
         recipient's auth tree. Top-ups and partial drains are first-class
         — multiple L1 tickets to the same pool aggregate, and one pool
         can be drained by multiple shields.
@@ -955,36 +1027,38 @@ protocol guarantee.
 
 \section{Size and Data Path}
 
-Each encrypted output note is roughly 3487 bytes on chain:
+Each encrypted output note is roughly 32,895 bytes on chain:
 
 \begin{itemize}
   \item 32 bytes for the commitment;
-  \item 1088 bytes for the detection ciphertext;
+  \item 15,792 bytes for the FrodoKEM-976 detection ciphertext;
   \item 2 bytes for the detection tag;
-  \item 1088 bytes for the viewing ciphertext;
+  \item 15,792 bytes for the FrodoKEM-976 viewing ciphertext;
   \item 12 bytes for the AEAD nonce;
   \item 1080 bytes for the encrypted \((v, rseed, memo)\) payload;
   \item 185 bytes for the outgoing recovery ciphertext.
 \end{itemize}
 
-Typical transaction sizes are therefore dominated by the recursive proof rather
-than by authorization artifacts:
+The proof (about 450~KiB, i.e.\ about 456~KB; the reference fixture's
+compressed proofs are 455,420 to 457,340 bytes) is the largest component, and
+the two KEM ciphertexts per note account for about a fifth of a transfer. The
+totals below are proof plus note data, using the fixture's proof sizes:
 
 \begin{center}
 \begin{tabular}{>{\raggedright\arraybackslash}p{0.20\linewidth} >{\raggedright\arraybackslash}p{0.22\linewidth} >{\raggedright\arraybackslash}p{0.36\linewidth}}
 \toprule
 Transaction & Output note data & Approximate total \\
 \midrule
-Shield & 2 notes & about 302 KB \\
-Transfer & up to 4 notes (recipient + up to two change notes + producer fee) & about 305 KB plus 32 bytes per input nullifier \\
-Unshield & 1--3 notes (public credit + up to two change notes; producer fee is published separately) & about 299--302 KB plus 32 bytes per input nullifier \\
+Shield & 2 notes & about 523 KB \\
+Transfer & 4 notes (recipient + two change slots + producer fee) & about 587 KB plus 32 bytes per input nullifier \\
+Unshield & 1--3 notes (producer fee + up to two change notes) & about 490--555 KB plus 32 bytes per input nullifier \\
 \bottomrule
 \end{tabular}
 \end{center}
 
 Those numbers are why DAL is not an optional add-on for this design. A rollup
-that wants shielded transactions with recursive proofs needs a high-bandwidth
-data path, not only a small inbox.
+that wants shielded transactions with STARK proofs of this size needs a
+high-bandwidth data path, not only a small inbox.
 
 \section{Conclusion}
 
@@ -992,9 +1066,10 @@ data path, not only a small inbox.
 nullifiers, and Merkle-root-anchored spends, but retools the privacy layer for
 a post-quantum setting and a rollup execution model. Hash-based constructions
 cover commitments, nullifiers, and one-time spend authorization wherever they
-can. ML-KEM is used where the protocol genuinely needs public-key delivery of
-incoming notes and watch-only detection. Recursive STARKs replace pairing-based
-proof systems while keeping spend authorization inside the proof itself.
+can. FrodoKEM is used where the protocol genuinely needs public-key delivery of
+incoming notes and watch-only detection. Hash-based, zero-knowledge STARK proofs
+of a RISC-V guest program, made with leanVM, replace pairing-based proof systems
+while keeping spend authorization inside the proof itself.
 
 The result is a shielded transaction protocol for Tezos smart rollups that aims
 to protect the data most exposed to harvest-now-decrypt-later pressure: durable
@@ -1034,56 +1109,51 @@ integrity.
 \newblock IACR Cryptology ePrint Archive, Report 2018/046.
 \newblock \url{https://eprint.iacr.org/2018/046}.
 
-\bibitem{circle-starks}
-Ulrich Hab\"ock, David Levit, and Shahar Papini.
-\newblock Circle STARKs.
-\newblock IACR Cryptology ePrint Archive, Report 2024/278.
-\newblock \url{https://eprint.iacr.org/2024/278}.
+\bibitem{leanvm}
+leanVM: a minimal hash-based zkVM. Trilitech fork used by \TzEL{}.
+\newblock \url{https://github.com/trilitech/leanVM}
+(upstream: \url{https://github.com/leanEthereum/leanVM}).
 
-\bibitem{stwo}
-StarkWare.
-\newblock Stwo: a next-generation Circle STARK prover and verifier.
-\newblock \url{https://github.com/starkware-libs/stwo}.
+\bibitem{veil}
+Rahul Dalal, Tamir Hemo, Eugene Rabinovich, and Ron D. Rothblum.
+\newblock VEIL: Lightweight Zero-Knowledge for Hash-Based Multilinear Proof
+Systems.
+\newblock Cryptology ePrint Archive, Paper 2026/683.
+\newblock \url{https://eprint.iacr.org/2026/683}.
 
-\bibitem{cairo}
-Lior Goldberg, Shahar Papini, and Michael Riabzev.
-\newblock Cairo -- a Turing-complete STARK-friendly CPU architecture.
-\newblock IACR Cryptology ePrint Archive, Report 2021/1063.
-\newblock \url{https://eprint.iacr.org/2021/1063}.
+\bibitem{frodokem}
+Erdem Alkim, Joppe W. Bos, L\'eo Ducas, Patrick Longa, Ilya Mironov,
+Michael Naehrig, Valeria Nikolaenko, Chris Peikert, Ananth Raghunathan,
+and Douglas Stebila.
+\newblock FrodoKEM: Learning With Errors Key Encapsulation.
+\newblock Preliminary standardization proposal submitted to ISO, 2023.
+\newblock \url{https://frodokem.org/}.
 
-\bibitem{nist-fips203}
-National Institute of Standards and Technology.
-\newblock FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard.
-\newblock 2024.
-\newblock \url{https://nvlpubs.nist.gov/nistpubs/fips/nist.fips.203.pdf}.
+\bibitem{frodo-ccs16}
+Joppe Bos, Craig Costello, L\'eo Ducas, Ilya Mironov, Michael Naehrig,
+Valeria Nikolaenko, Ananth Raghunathan, and Douglas Stebila.
+\newblock Frodo: Take off the Ring! Practical, Quantum-Secure Key Exchange
+from LWE.
+\newblock In \emph{ACM CCS}, 2016.
 
-\bibitem{kyber}
-Joppe W. Bos, L\'eo Ducas, Eike Kiltz, Tancr\`ede Lepoint,
-Vadim Lyubashevsky, John M. Schanck, Peter Schwabe, Gregor Seiler,
-and Damien Stehl\'e.
-\newblock CRYSTALS--Kyber: a CCA-secure module-lattice-based KEM.
-\newblock IACR Cryptology ePrint Archive, Report 2017/634.
-\newblock \url{https://eprint.iacr.org/2017/634}.
+\bibitem{rfc8554}
+David McGrew, Michael Curcio, and Scott Fluhrer.
+\newblock RFC 8554: Leighton-Micali Hash-Based Signatures.
+\newblock Internet Research Task Force, 2019.
+\newblock \url{https://datatracker.ietf.org/doc/html/rfc8554}.
 
-\bibitem{rfc8391}
-Andreas H\"ulsing, Denis Butin, Stefan-Lukas Gazdag, Joost Rijneveld,
-and Aziz Mohaisen.
-\newblock RFC 8391: XMSS: eXtended Merkle Signature Scheme.
-\newblock Internet Engineering Task Force, 2018.
-\newblock \url{https://datatracker.ietf.org/doc/html/rfc8391}.
+\bibitem{sp800208}
+David A. Cooper, Daniel C. Apon, Quynh H. Dang, Michael S. Davidson, Morris J.
+Dworkin, and Carl A. Miller.
+\newblock Recommendation for Stateful Hash-Based Signature Schemes.
+\newblock NIST Special Publication 800-208, 2020.
+\newblock \url{https://doi.org/10.6028/NIST.SP.800-208}.
 
-\bibitem{xmss}
-Johannes Buchmann, Erik Dahmen, and Andreas H\"ulsing.
-\newblock XMSS -- A Practical Forward Secure Signature Scheme Based on Minimal
-Security Assumptions.
-\newblock PQCrypto, 2011.
-\newblock \url{https://eprint.iacr.org/2011/484}.
-
-\bibitem{wotsplus}
-Andreas H\"ulsing.
-\newblock WOTS+ -- Shorter Signatures for Hash-Based Signature Schemes.
-\newblock IACR Cryptology ePrint Archive, Report 2017/965.
-\newblock \url{https://eprint.iacr.org/2017/965}.
+\bibitem{lms-katz}
+Jonathan Katz.
+\newblock Analysis of a Proposed Hash-Based Signature Standard.
+\newblock In \emph{Security Standardisation Research (SSR)}, 2016.
+\newblock \url{https://eprint.iacr.org/2016/1100}.
 
 \bibitem{blake2-rfc}
 Markku-Juhani O. Saarinen and Jean-Philippe Aumasson.

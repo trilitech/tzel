@@ -4,34 +4,29 @@
     {
       "index": 0,
       "d_j": "eb54f3674652bf43c7f448f2397ce964dcd7211f6584b32f3f64d0ee80237d01",
-      "auth_root": "b22f1681fae3a1bed3409674daad9b7e5682c1395e8be71a60208ef760d54302",
-      "auth_pub_seed": "4213bce51e5fa1d840d9b91bf189034f49c182450071439bf7cdd76df04a3303",
+      "auth_root": "ca2d782d48f594f93cb3b1758c62d2b9702f6f5a522740ba4a07b5e33969bf2a",
+      "auth_pub_seed": "0bf06df5dfe603556ed869832a13192400000000000000000000000000000000",
       "nk_tag": "77e55d52819dfe375a348af2bfa1b4fa35ad44e7354ea5063c65648d77d4b103",
       "bds": {
         "next_index": 0,
         "auth_path": [
-          "fca45024e2c62ab7742cffc9e0b1f1e5bc157a2a500036c1ea3e19b70be43a06",
-          "9be9e391871162a798ded325d123f5312998fb366272621371f7a94347382c01",
-          "9a842f1c5dda5b3247671bee7a58a5312592cdd4839fee5e7f829833b9b45005",
-          "f0120b6c029e4505474eb1a3a5b300c0035694bac6719b2b3b47c20fc12ddc07",
-          "d679db8fef5340b574063d6c28d69d74d1dca57b881c4dfbcd2f58d98fb5c905",
-          "ade8beb29c4294e273c0ff2407cb539f813d830013f66624b25ced58fd341103",
-          "abc06703e7ce536203f7e9b29d6cd5d6b05a4f3bbf995208ea38e0ea2b24d700",
-          "1b2d0859ba85a12304602fe48c11a98e56c1b1bceceea5b1dd3a18fa521a6401",
-          "a36f51b54e8fc5ff09502cefc9a9dfab6b5c953f33d66389f38bb776b65c6f03",
-          "88eca9693814128fe7d0c94df594dce561f1c94ded0f305659268a322c8ce401",
-          "855ac5cf79049f1432379a8c0bd5eaf8cc35740ec20f273c52d2d5bca6337103",
-          "9b0b77726b2972b85de26dc45caeb9ebcf998885895f3d1d756dfa98bd939705",
-          "7061b280dafc35f70d37198ec9f45b9566bf40e62a0949d8e1a2e3c200924e04",
-          "db2e729c82221f76c4e0ef95265988038e95d7b54450190a835dd7909e84b507",
-          "21c5383f14e03c021b19e1a8ca077b4182e82db19171a4ca3b9661df02345d03",
-          "c65c72a2dd80128fb44da208e75042319e7c79a7ded30fe3b4cb3593fb623207"
+          "a1e6a763bef8afdd0a4291b1b50dbd43c2a611ade0bd10b7907de25c2203d722",
+          "6a3ed112d45b63d0f93a4ddfdea561d180a2982c24c26364ce4a73c799d218ef",
+          "8dce3b350942fe2e8d68c3bc9a2c69deb823b285aaa3b5c78b74cfa0c5404362",
+          "80321d8c01268cb23b2c52be22370dba8b02d7db7697623fa862cca5acbcd805",
+          "433af1a8d321f1fc37effb0e4ededbaadbcf2218c171a8caa0e910cdff28e68f",
+          "02a1360d2fde3bc82e25d33ee2b7141a999df7a9d35743c809d6453282c27173",
+          "f426d801d9e121d5a6e8af26d4ec9b7c061e1e98cbb5429f8883aa9c57540aca",
+          "068877b8410451c313203d9ca6824d99f8e31b2e3d0ff1f72aad81bf3e3f3574",
+          "4edad31f9f28cffbfe86a5aa279bc4adc5f7c1ba63c9c672097e6397844eac65",
+          "93d06de369f2b3b8c9fa97b763a33ccf7d844c8280752a9f24301da7ca2d79d4",
+          "299c2116a512fec66a2278576a145f9684483174e8cf7febe97bd0763d9ba7ff",
+          "b8d2592ed2ad6d7f35704562cb1a9445290912e3816b11949ed8ed45f97cd3e2",
+          "e6cb6c62982b8605bd71f928bb4864a541fb20d8f132c85ffc10e69ed0fd4bfd",
+          "5ceeaabef50215f406a5a984de4f89461a5072136d855eaac1e30e169dab0929",
+          "78fe2b81dcb07277103d1a6b6b38dc82e118895f291fc9f267dd36e442f16759"
         ],
         "keep": [
-          {
-            "present": false,
-            "value": "0000000000000000000000000000000000000000000000000000000000000000"
-          },
           {
             "present": false,
             "value": "0000000000000000000000000000000000000000000000000000000000000000"
@@ -102,7 +97,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "cb2e3c48224dda72fe9311217199712684b7cbece9d35251a6e73856a7320906"
+              "value": "a69946c24b5df1eb5d1dbb7e2816955fd104a3f32c4a1c99f8ec286a2b955727"
             },
             "node_start_idx": 3,
             "node_height": 0,
@@ -116,7 +111,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "a602cca584711a6b59f2d41b45092b38561bed8c81e3e478ab45d98da4578001"
+              "value": "5f1dd1408174c3c75287c72ca31ec817d0a4027066e1398dd194a4e073dcf088"
             },
             "node_start_idx": 6,
             "node_height": 1,
@@ -130,7 +125,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "acfd3700cc3d57a44d5776dfdbf41fc9a53977e3691c69ed65a3d71013f06906"
+              "value": "a50cb4da1f3618313c0cf620b7e7511c77d3e3f0db64b86accd4fc0ae86a6a43"
             },
             "node_start_idx": 12,
             "node_height": 2,
@@ -144,7 +139,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "f7d7aa12085d7d1bc990ce707648d5375bfa5af374d2bd056fd0075923de7e07"
+              "value": "e2b52c5a8bc573d4a07cc9afdaefd952dad4366ad2694f71751ed85f502cd3ee"
             },
             "node_start_idx": 24,
             "node_height": 3,
@@ -158,7 +153,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "96dd80a24580dc032fbf4a19a8a308523d9f502c91c0394516523f01b3d68d01"
+              "value": "53b50ff91ddbe8a151ff7b9e8f35ac00498aef8de54573f1beca944b92a2e44a"
             },
             "node_start_idx": 48,
             "node_height": 4,
@@ -172,7 +167,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "d268cda45e835663889e0853c1c255f45e7f38578e26de7bd9bc6f66b2644100"
+              "value": "d06c8256f24eaff63f9720acc5a33f29d95a160450e00563fdcaa8131a053b72"
             },
             "node_start_idx": 96,
             "node_height": 5,
@@ -186,7 +181,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "10e94f2a7ab34bce3a8e3457a7a43eb0fbc74584776582e1467bed066e447d02"
+              "value": "a9ca29231d3e0fff59ba7c0311b8419624d4050a0f9738db21d0150fbc2ed5de"
             },
             "node_start_idx": 192,
             "node_height": 6,
@@ -200,7 +195,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "fb37a6d745535d607e2a5c519c5a1310c63126d4d829e1c1a71a260b99132202"
+              "value": "fc30672f00d65dd352a22c7eefd7dfeedc840050a5d988574551b9bd1afe8e85"
             },
             "node_start_idx": 384,
             "node_height": 7,
@@ -214,7 +209,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "4c6a599159dc366e55664e5952ce9ebd25aea2bc37955d9a4061996f70c24207"
+              "value": "c5bdb76e2bfb57c7cd162844da8718d68eaecc9275ca5d46ed36bf09dde5a9f6"
             },
             "node_start_idx": 768,
             "node_height": 8,
@@ -228,7 +223,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "b3f4f48cb07427708c1692549ac0bd1f99ab4d082741796044027e33859c2e06"
+              "value": "7549efe01dc3d54a2bbd844f92765d8bc6ace9d21cd49357eaf3bb52c75cb60c"
             },
             "node_start_idx": 1536,
             "node_height": 9,
@@ -242,7 +237,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "a5dff1fbca65bde2ffbd0ad180204b127e0ec1c7436594e77592ed37d6e57805"
+              "value": "1177761a0ca1d8b2245443d57b70809b01518b07b389c5d03fc269f5e34fa207"
             },
             "node_start_idx": 3072,
             "node_height": 10,
@@ -256,7 +251,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "bc09a284bdd9d23d00e008310748b75b9345452bca6184a40d07f60fed6a3500"
+              "value": "64708e19521f7f1d08c15b968de5ec147a02aa1e73bb470a65ee7a0c6712d27d"
             },
             "node_start_idx": 6144,
             "node_height": 11,
@@ -270,24 +265,10 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "77aeb18b4b7bbc2a1a2737ca6f126e2a8215637e4bcb448c45ab97754c00ce07"
+              "value": "0f09529817f63dbf827a27a33242669a5f889edf691d14c7120d0b26d7095dc0"
             },
             "node_start_idx": 12288,
             "node_height": 12,
-            "stack": []
-          },
-          {
-            "target_height": 13,
-            "start_idx": 0,
-            "next_idx": 24576,
-            "initialized": false,
-            "finished": true,
-            "node": {
-              "present": true,
-              "value": "0b0097a3dc3cd3a48ab1a107072e51a0c3698058514da353fff1677cc1e0da07"
-            },
-            "node_start_idx": 24576,
-            "node_height": 13,
             "stack": []
           }
         ],
@@ -345,12 +326,8 @@
             "next": 0
           },
           {
-            "nodes": [],
-            "next": 0
-          },
-          {
             "nodes": [
-              "123df8ab27781cfd8da0bc5fc40fbc5a5a9dc7eefd42d381076b7cf136d45f07"
+              "ff2b60167f86bc220fb5bf7f2993d550f598fdd7792e28476431cdd3bcc4b53b"
             ],
             "next": 0
           },
@@ -364,34 +341,29 @@
     {
       "index": 1,
       "d_j": "f602fc064a053081d8cc797e5d65f0725cbed2e649b2357d718b5dcdebf2f201",
-      "auth_root": "1eb4529ab9bc8006c33769416330e129a9d44d9f5eabc7cd1d06e84674db0306",
-      "auth_pub_seed": "580ec03b10dced5c917494d3c2526f90941b37a3028c8ab50b1d344e3eb27500",
+      "auth_root": "3e5ea95cd85cd9443b304ce383a15bfdbaf3db07664e043e72ffa1479993e1e1",
+      "auth_pub_seed": "cdbcb07aee03e4c9520fae67015061a700000000000000000000000000000000",
       "nk_tag": "4f9587b4aa820ca6aa408bf1846aeff2a772c9a05e3b87f4bde17be4b22ccd04",
       "bds": {
         "next_index": 0,
         "auth_path": [
-          "457472e6c6eca97cc5fd605a2326f93b8e0d33ef635d61a3c523eabe8d973505",
-          "70932b7332abf422f77b44e8789508d86f6becaf6bd342b7eda2fd6c77e4e401",
-          "a5c4241616f75efb8d3d0883817117d374ac83fb6d799e7b9b78b70d877db806",
-          "5a469eeaa2eb9c9e04ef8ac8769d0bc2324f76c1858c893ba8737dd3e8ef1202",
-          "e5b87cca451b2494d0c2ee964b12a0b337ec8c66e9f51f0bee91e5069dfe2e04",
-          "9e174ce631b3bc9af74beb8a542eede91b3d8db09abf8b645d7bbe4860fac000",
-          "11f8fc3421d38730099d20a50bfb5cdce074a53bd27e98889f430ff122d6c805",
-          "4a794bffd939f5f2c189c7f1f472b0594993e0bd0dda64b03ac12e281efd0c06",
-          "6ff9284577b1fcb796d6d2f03e46dbbb7074ce00257e6205b6ae44991538ea01",
-          "bc21428db5d97ce528b0c2cf253b4e05847afdb355986ad09619bb7b0a6e3204",
-          "8125ffe8ab85c3e0b691c2e6a7994ef6166fef25b5e692ba00deaff9d3879803",
-          "0e50d5be56667acd7850b4440ada072d9070843d338ed033df5888c3bd329803",
-          "e9f5eef7484d151a750caffbb71dfd28569da3e8854e2dbc6ff52ba11131e207",
-          "32655b07ffd5d170cd2dd32a908a9b0d2cefee214f991ba4d01e305c35ae6207",
-          "1b4ff1a1d2c880850001eb1bc4918053bc80303dc686910af2e10f5d90005403",
-          "2a4e3a4ca3cd35305c63f2a8490a4f35512c835098ea2a27953d79b994898104"
+          "30243803da8278f28145f0b010a759a2f416c3681b294c5a38879f2e345e1d13",
+          "ccde87327841ac48d14ebcc8cb63bd86e4675a7b708ab1833d90f469cefc5a1d",
+          "8730338069da50db0fbdc1e096658de764297ce38285c378387ae94053fd79aa",
+          "5cc62e78f71dfab3f51005ceb9a2539442edc4a1f91d103dd773f2ee0e19906f",
+          "a3c0a429f2f178dd63d7d0b92d71b12271ae29e291202d559034b16480e32356",
+          "7d1d242beb93c87579eb7bad006a9b099ec344a03e3423019ebd2f72f581fac6",
+          "e77060c3ce021ef33d36c983d1d359bbe156f2349014fe69aa2cbb3384fa7470",
+          "e9062aca3ed61039c207b728b539f661cef79723240cd5eef1f0f340c1721332",
+          "1d87cbda6a1a4ff0b27cc56e9bae395168fe872107bd46367cdc5843667173c3",
+          "54154d2a203fc0e23a86e15df0e908d544147093c5b96f2021e1520e8cebcc94",
+          "aed126d79bc64b2bc92a83f6d17184703b4ba2027acdcde1a7a7c4c922fc6155",
+          "a330043b6dc4bcc44d07665e1145394845bd9d9bf1ad2285605ef85917d9057e",
+          "46f523afe1d9843f0d3087ca48aa6bbe9bbfb9b220b870b50b4db34da5017910",
+          "9233e3462f9e4e44677c99ad217e2718a6a23ffd29711953c90fe6485de36be4",
+          "a3e3a8ef2cd1fd0e1138a5a579eca06441d23a8aacaf784d24051a2d4643d6bc"
         ],
         "keep": [
-          {
-            "present": false,
-            "value": "0000000000000000000000000000000000000000000000000000000000000000"
-          },
           {
             "present": false,
             "value": "0000000000000000000000000000000000000000000000000000000000000000"
@@ -462,7 +434,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "af188ba55ee155937cadefc2edcd8a445ae9ad6165555aaf0014906c1951f504"
+              "value": "145111bad2969734ac65623f2a9a8bdf5c39d98977f6cd93336a384105b66f6e"
             },
             "node_start_idx": 3,
             "node_height": 0,
@@ -476,7 +448,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "d8e54c8eca397bf5f6d35d61867c737d880dfecbe9e371201580ad1c046f1c04"
+              "value": "1219cfe31e63e0129bb1314b0e4c77544bfdaf5fac779b5566b5eb5ede46fc3b"
             },
             "node_start_idx": 6,
             "node_height": 1,
@@ -490,7 +462,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "8aea454514afa44502552d03b9992f179da0229fff89cb179a489a05e96c3f00"
+              "value": "01a4d363736ecd920ac00d75bf2c4ba346681fcf3a1ea7cb5c71eed4f7b035d9"
             },
             "node_start_idx": 12,
             "node_height": 2,
@@ -504,7 +476,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "2bc7e5bf805fa492439aa5cc520e10e4ded05a44246cba9175bd443b00ecd701"
+              "value": "cf2155a2a7e130200582da4c3e28bc7dbfcdb2208d9596fbde1d96e09ddf5c70"
             },
             "node_start_idx": 24,
             "node_height": 3,
@@ -518,7 +490,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "334d884cb60e4a01be4728762835cf38272f1faa2b9316fd31efe06175c6ee07"
+              "value": "dc2aa6a6db344f7eba7d21fb65912fcda12c473060b8d1cb15e0967b48f47da2"
             },
             "node_start_idx": 48,
             "node_height": 4,
@@ -532,7 +504,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "3d81375edd07ab1ebc17de4ef40e33d4fa2af82a50cb4c13beca5c5ae175b604"
+              "value": "7b4d31cf10ac49f8e041871901b0cca65384cecdd8ca88c322b9004005460334"
             },
             "node_start_idx": 96,
             "node_height": 5,
@@ -546,7 +518,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "afebd66afafe358072f8fcbc99feb8bd1588d73e13bdeddc08464e5f876da905"
+              "value": "3960b56fc7db85be456ac28a47fdc4e964661fb762e0a8d3da706a36778c7733"
             },
             "node_start_idx": 192,
             "node_height": 6,
@@ -560,7 +532,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "3b06a381769b44ce43321b7b09a9cbc1d2ae142bf27d9f1ab6102a6dd8834405"
+              "value": "79a99cfcb0cdd931b11bbb0870dd7f0d593238bc028a5a03339e0de4ba7e8036"
             },
             "node_start_idx": 384,
             "node_height": 7,
@@ -574,7 +546,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "32f7be2df2bad823819870af0ffc29580ef063f54794580c63474a2f3e900200"
+              "value": "2b492363086e66597325231baeaa98621b1c3f3129da1e2add178aa657519750"
             },
             "node_start_idx": 768,
             "node_height": 8,
@@ -588,7 +560,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "16b0b44087e5edb2f5b696ea3f8d41bb83edb28b3bc78f966f6413f6890d0304"
+              "value": "21d4ccd1279edd6011ce0c3f18b597368d141bea923c737f8a538a95cc57b59e"
             },
             "node_start_idx": 1536,
             "node_height": 9,
@@ -602,7 +574,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "7c8ac265d22d54dca884f91e7bea8bd4d245fde5a9fb42b0c43b4f92cfb90e03"
+              "value": "93e23a86abf3709dbe8e76fedb78e67c9e78d9828546764f86b8939f51e6933e"
             },
             "node_start_idx": 3072,
             "node_height": 10,
@@ -616,7 +588,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "9b755c6745e468c63e0f6acb7186cfe17b4ca02a5733cd08b0f4ad0e8902f505"
+              "value": "e2a6bda510081f125bd36574d41999b065c1e2f1899547c21bbc3b7f39568eb0"
             },
             "node_start_idx": 6144,
             "node_height": 11,
@@ -630,24 +602,10 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "3fb4d2d9409eac62caa557e6899a5d1dc5653e4688b26cfff26d834b37ad3e03"
+              "value": "256fb3206b2c62f64d1ba79b6f49c3bb5ef0cf8dfb91864fb13d4cf1300d0654"
             },
             "node_start_idx": 12288,
             "node_height": 12,
-            "stack": []
-          },
-          {
-            "target_height": 13,
-            "start_idx": 0,
-            "next_idx": 24576,
-            "initialized": false,
-            "finished": true,
-            "node": {
-              "present": true,
-              "value": "b2a5ab55d7fa348eb37ae308c69ffe900a9f730b8a6d02cb92b8f569cf305001"
-            },
-            "node_start_idx": 24576,
-            "node_height": 13,
             "stack": []
           }
         ],
@@ -705,12 +663,8 @@
             "next": 0
           },
           {
-            "nodes": [],
-            "next": 0
-          },
-          {
             "nodes": [
-              "55d9bb3f6c8998fe2ecef765d7c6a693fd154b3e3d4c4d6e80dd19fbceb69602"
+              "179f5fb6c3a12ead49537f4e3b55fe0b033694f8f6f6f00300f1fbb19b4035ae"
             ],
             "next": 0
           },
@@ -724,34 +678,29 @@
     {
       "index": 2,
       "d_j": "ee70404cf3d066273113395c2480e8850b9392d8427a25d3df8c103675012000",
-      "auth_root": "cf6f0041fe36f57eaf498d95ed7b55db7323a376e9b620bfaacb1648e2eedf04",
-      "auth_pub_seed": "c8206e9a2a93b820e50606cabd32f2cdfbaf8c14c20b082856c575e89f553a05",
+      "auth_root": "01b9ef27b44ea44baf6394cf71bcb5effc227cf5d6d48f307e74ad1b5bcbcfa2",
+      "auth_pub_seed": "fbe5ff1bda889135258927436069c32100000000000000000000000000000000",
       "nk_tag": "e506351d34c9afa509620009b92b40891dd476af4312d7339d758008ca7f1402",
       "bds": {
         "next_index": 0,
         "auth_path": [
-          "f5cacaaa48e6f729ce16f7e6a791b6621dfc7b45737d894569b1410f6eb11906",
-          "2ea722494591b181243248b93dc7ab97b0e4488ad3f1c971c7902683992cb602",
-          "4554677cb17968dbe10329ab51f1c6a06766d17134753e69bd8b313dac56ee01",
-          "d165eb8ab692fdfeb2f4b5dfcdf4ac773248bfaf974ecf1203fad3d554605006",
-          "15843fdd42cf281b352549718998d20e82ba25f1b373feb31debddf6f389a407",
-          "c984bbc44ce470e32a5201617e8b0839b50a3419f04f7ee2265d066ac0f7f700",
-          "e27afbab6245308858bc3ebf52594ce8f2696e9e2c4d5b4532d863a64edf1400",
-          "4ec3a9c5d88b06268a7b274d43f3616870e97c4e4eb367cc7b7488f761681b07",
-          "0537d24b2db29b402c6e54f0752446273d7bd9c3415e713a43a423bdd38c6004",
-          "d9564e712e251dfbac57729581fa5247c58742a923b29ff1af6a9987c39cbe07",
-          "522e41bb580a34183025d13fbdc898c123c0bf6a2ccda324c6aa2afc4a5dce07",
-          "fa990078e32901d2fc07cca86546087f23ed81e595cf07de5f255fa976414400",
-          "67212c717b812fff22a7ab4b9b3ddfb8f2f9f237688f11e48690d35454b69305",
-          "c8823d7c48e3eac33203b77f34c727c17710e80fb322b6ed2bc9b3b10055e100",
-          "52833e82328339932393926476d1e6c802eddffcaca0f53ac06bd68d06e9dd03",
-          "d09501d8d65406922d60d6520b573f714c7226c94defc52f718dedb36f71da03"
+          "2fa7ba3202d95138ef39d072ffee217a3176f316e94f663018b39589c713ae09",
+          "7e7255a5793eea6199f46d26ba73abfedd1b7425212272a7a5a9d9631064572d",
+          "29d52f546f20e4733849e3e20b0d83ae333c08af8981e6972bdba1d78a5711e0",
+          "44870b43e3a80ad78c0d1340060fa2edc7edd15536710f3c1246362526ad1df3",
+          "7de671fc5596d4362ba6ef32491b9640b27a437a6d194b032f1e4715fabae07d",
+          "6748f70e3ffae6b6d541ad2bf4fb806dd3608ec77292d831e074012b5e0a5923",
+          "138ed5142af83c055539a42202c8f9b0a4ec82357861cd65f2e0ac40f50653a1",
+          "4c71be516da7ca23ff98b488a100f97b282934b01d84cd5a3f3e9e4eb72502d4",
+          "cdf6bd547c8e309d4e072ca4309663044ebb233c70bbb2f5ca25f907fe4cc16a",
+          "a2a26a104435379abdcccf3b56783678ecf46ca0799aa46b86cdf1702db1eb92",
+          "4ac0d16ed4b9acce7977db22c044577485dc21791dc22eb9b20db259e6d624df",
+          "3a9c13abd2189cc957017df527e67a96f825ff5802f5d267e1a5a2087f833c54",
+          "c8a116588a581fe026c91f12581622889637ed63b43bc957abd218c99037605b",
+          "936ebf256769d2102387c1bcca594f99ff3b0c2628ca5b6c17bf4b7ea3062a82",
+          "47419bdfef7c870bc505ddfe01a0a7d863543c8ccd1a1bc246fe620f9df7e216"
         ],
         "keep": [
-          {
-            "present": false,
-            "value": "0000000000000000000000000000000000000000000000000000000000000000"
-          },
           {
             "present": false,
             "value": "0000000000000000000000000000000000000000000000000000000000000000"
@@ -822,7 +771,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "522aa5cc2ee0235e49fd05fbfc0aa5668d4c65c7d9b2a476698d88524ac5f701"
+              "value": "19f70d1eb6439bc8756637c83ee6019196d3fa11aa5f685a4d766fee78222162"
             },
             "node_start_idx": 3,
             "node_height": 0,
@@ -836,7 +785,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "c679301254a226a5233df6cbc507c2bc16314c22333679178c83d263e9606705"
+              "value": "c30f305388ca8532cdbc74859ed625efb3a2c76c2cf98e68f290a7b88e8e1b3c"
             },
             "node_start_idx": 6,
             "node_height": 1,
@@ -850,7 +799,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "15f1882e435d7a80f09c3887436df2ff8bcf033ea91f219da89c271f08676600"
+              "value": "baa57cffbba02f03a0af5606b0cf1091744328ac2e83ebe97c9edced14d27dca"
             },
             "node_start_idx": 12,
             "node_height": 2,
@@ -864,7 +813,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "46785533314c0b8eaf29ee6deaef17216c02cbc455abeae5811c03195fa2d203"
+              "value": "a10ec0ba6369e1a74f687ed4f363488e721ed1a0fce17661970f55e883557d7a"
             },
             "node_start_idx": 24,
             "node_height": 3,
@@ -878,7 +827,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "434defc806377eeb89bb603ec27915a27f428b4e8b2574f0f35a0146debc8a02"
+              "value": "b0cdb72192801077ef46c6b8faaca8858d65850b641a2fbb3857800e1e560097"
             },
             "node_start_idx": 48,
             "node_height": 4,
@@ -892,7 +841,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "bcf9dce976a5e7d1024a5f445f82f3c27e9ebdfc47f3ed4ae22de0eb307d7305"
+              "value": "20b33215b6f57b6987458e1456a038eb743b6a2a3ae81f59059a72946cffff98"
             },
             "node_start_idx": 96,
             "node_height": 5,
@@ -906,7 +855,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "4a2f50f880535a2b3b1f03ef1771ac336e441f252c4691a3238cb9d154031102"
+              "value": "65dcd6f961318e1098aa9284aae83dd66fbadd6b0b15637dadc02827e4fe33fc"
             },
             "node_start_idx": 192,
             "node_height": 6,
@@ -920,7 +869,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "a2b23753694a03f297d34104bae4cd6455b6e21e153576af335c2ea1d4b08203"
+              "value": "42cc5d6ddb36cb89a907da80224776f9fda957ace85682b0c5ad60f2b785a484"
             },
             "node_start_idx": 384,
             "node_height": 7,
@@ -934,7 +883,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "24ab0eb490a82c792373ac6b65a1314e37d873e1eb227312b298aaae8fbba502"
+              "value": "4b5db2a73865c20f5a0111cee528dc4662ed1c15757a371b538cf508074281c8"
             },
             "node_start_idx": 768,
             "node_height": 8,
@@ -948,7 +897,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "11142b84fdae5900fb919cee620136013687d705d71a3fcfee8342b1012ad906"
+              "value": "9b5892ac94a403e2504c854eb6fded4c4bd17ab695dcf850d91bc0e69de425f0"
             },
             "node_start_idx": 1536,
             "node_height": 9,
@@ -962,7 +911,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "f0ab26b025045c78458264b78dcda7bf5ffd76d3efaae8099b27262babb6b605"
+              "value": "e8f9acbd65afe4c4145dfc8ad40c8138d83fe1974ba4d717ca782d2b257f2651"
             },
             "node_start_idx": 3072,
             "node_height": 10,
@@ -976,7 +925,7 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "923b2af6b82b19a5aee66b97ce337098e3d8e171c918f9778a1a2a91afe7ea03"
+              "value": "778cd11ede1c004e75145063813562a401ffedfac71013d427448a3eaf57f009"
             },
             "node_start_idx": 6144,
             "node_height": 11,
@@ -990,24 +939,10 @@
             "finished": true,
             "node": {
               "present": true,
-              "value": "14c3fb81909a82762360e9be5fcfdad482404e3163e9d72d86f203ac645b2800"
+              "value": "7988d895fed64e02e35399f0d7e785053fa4b1f67db847fef41bfaa918d59052"
             },
             "node_start_idx": 12288,
             "node_height": 12,
-            "stack": []
-          },
-          {
-            "target_height": 13,
-            "start_idx": 0,
-            "next_idx": 24576,
-            "initialized": false,
-            "finished": true,
-            "node": {
-              "present": true,
-              "value": "266e5f666d812dfcf4d8c64ae65928a0a2ab8d3ebef640dc004054a096d68200"
-            },
-            "node_start_idx": 24576,
-            "node_height": 13,
             "stack": []
           }
         ],
@@ -1065,12 +1000,8 @@
             "next": 0
           },
           {
-            "nodes": [],
-            "next": 0
-          },
-          {
             "nodes": [
-              "9d8c11c4d18b267219f95d4bde6e4de85c2e24c2c81ce49b75780b0e23060900"
+              "587cb1d58be9d5ddce0ba02e13b57fe76ac07798a2c1730c1050adf72b864020"
             ],
             "next": 0
           },
@@ -1085,9 +1016,12 @@
   "addr_counter": 3,
   "notes": [],
   "scanned": 0,
-  "wots_key_indices": {
-    "0": 0,
+  "ots_key_indices": {
     "1": 0,
-    "2": 0
-  }
+    "2": 0,
+    "0": 0
+  },
+  "pending_spends": [],
+  "pending_deposits": [],
+  "deposit_nonce": 0
 }

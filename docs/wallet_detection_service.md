@@ -5,7 +5,7 @@ and a small HTTP detection service in `tzel-detect`.
 
 The intended separation is:
 
-- the spending wallet keeps `master_sk`, XMSS state, and spend authority
+- the spending wallet keeps `master_sk`, LMS auth-tree state, and spend authority
 - exported watch material feeds a separate watch wallet file
 - `tzel-detect` owns only that watch wallet file and exposes sanitized status
 
@@ -103,10 +103,10 @@ TzEL binaries:
 
 ```bash
 ./scripts/install_tzel_binaries.sh --build-only
-sudo ./scripts/install_tzel_binaries.sh --skip-build --prefix /usr/local --executables-dir /opt/tzel/cairo/target/dev
+sudo ./scripts/install_tzel_binaries.sh --skip-build --prefix /usr/local
 ```
 
-On the public Ushuaianet ops host, the optional systemd unit is:
+On the public Shadownet ops host, the optional systemd unit is:
 
 - `ops/shadownet/systemd/tzel-detect.service`
 

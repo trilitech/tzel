@@ -1,3 +1,11 @@
+//! Kernel bridge / verified-proof flow tests.
+//!
+//! Tests that configure the bridge or verifier sign those config messages
+//! with the well-known dev admin key. Kernels built without
+//! `debug_assertions` deliberately refuse that key (see
+//! `USES_DEV_ADMIN_FALLBACK` in src/lib.rs), so those tests are ignored
+//! under `cargo test --release`. CI runs this suite in debug.
+
 use std::collections::{HashMap, VecDeque};
 
 #[cfg(feature = "proof-verifier")]
@@ -29,7 +37,7 @@ use tzel_core::kernel_wire::{
 use tzel_core::kernel_wire::{
     KernelShieldReq, KernelStarkProof, KernelTransferReq, KernelUnshieldReq,
 };
-use tzel_core::{default_auth_domain, deposit_recipient_string, hash, ProgramHashes, ASSET_TEZ, F, ZERO};
+use tzel_core::{default_auth_domain, deposit_recipient_string, hash, ProgramHashes, ASSET_TEZ, F};
 
 /// Test-only deterministic pubkey_hash derived from a label. The real
 /// pubkey_hash is `H(0x04, auth_domain, auth_root, auth_pub_seed,
@@ -180,11 +188,7 @@ fn signed_verifier_message(config: KernelVerifierConfig) -> KernelInboxMessage {
 }
 
 fn sample_program_hashes() -> ProgramHashes {
-    ProgramHashes {
-        shield: hash(b"tzel-test-shield"),
-        transfer: hash(b"tzel-test-transfer"),
-        unshield: hash(b"tzel-test-unshield"),
-    }
+    ProgramHashes::leanvm()
 }
 
 fn default_verifier_config() -> KernelVerifierConfig {
@@ -195,6 +199,10 @@ fn default_verifier_config() -> KernelVerifierConfig {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn bridge_configuration_can_be_delivered_via_dal_pointer() {
     let mut host = TestHost::default();
     let payload = encode_kernel_inbox_message(&signed_bridge_message(KernelBridgeConfig {
@@ -229,6 +237,10 @@ fn bridge_configuration_can_be_delivered_via_dal_pointer() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn bridge_deposit_requires_configuration_and_recovers_after_external_configuration() {
     let mut host = TestHost::default();
     // Synthetic pubkey_hash stand-in. The real pubkey_hash is derived
@@ -288,6 +300,10 @@ fn bridge_deposit_requires_configuration_and_recovers_after_external_configurati
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn bridge_deposit_rejects_non_pubkey_hash_receiver() {
     let mut host = TestHost::default();
     host.push_input(
@@ -318,6 +334,10 @@ fn bridge_deposit_rejects_non_pubkey_hash_receiver() {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn bridge_deposit_rejects_non_canonical_pubkey_hash_receiver() {
     let mut host = TestHost::default();
     let deposit_key = deposit_recipient_string(&pubkey_hash_from_label("alice"));
@@ -361,6 +381,10 @@ fn bridge_deposit_rejects_non_canonical_pubkey_hash_receiver() {
 // refactor needed to emit a real cm_4 / cm_change_2.
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_bridge_roundtrip_uses_checked_in_real_proofs() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -475,6 +499,10 @@ fn verified_bridge_roundtrip_uses_checked_in_real_proofs() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_unshield_survives_restart_and_persists_withdrawal_record() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -504,6 +532,10 @@ fn verified_unshield_survives_restart_and_persists_withdrawal_record() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_bridge_can_be_configured_via_dal_pointers() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -534,23 +566,51 @@ fn verified_bridge_can_be_configured_via_dal_pointers() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_bridge_rejects_transfer_when_program_hashes_do_not_match_fixture() {
     let fixture = verified_bridge_fixture();
     let mut bad_hashes = fixture.program_hashes.clone();
     bad_hashes.transfer[0] ^= 0x01;
 
+    // 1. A ConfigureVerifier message with non-canonical program hashes is rejected
+    // up front without freezing the one-shot verifier slot.
+    let mut bad_config_host = TestHost::default();
+    bad_config_host.push_input(
+        0,
+        0,
+        encode_external_kernel_message(signed_verifier_message(KernelVerifierConfig {
+            auth_domain: fixture.auth_domain,
+            verified_program_hashes: bad_hashes,
+        })),
+    );
+    run_with_host(&mut bad_config_host);
+    match read_last_result(&bad_config_host).unwrap() {
+        KernelResult::Error { message } => {
+            assert!(
+                message.contains("verified_program_hashes do not match canonical leanVM program hashes"),
+                "unexpected verifier config error: {message}"
+            );
+        }
+        other => panic!("unexpected rollup result: {:?}", other),
+    }
+
+    // 2. When configured with canonical program hashes, a transfer proof whose
+    // output_preimage carries a mismatched program hash is rejected without mutating state.
     let mut host = TestHost::default();
-    configure_verified_bridge_with_hashes(&mut host, fixture, bad_hashes);
+    configure_verified_bridge(&mut host, fixture);
     apply_fixture_deposit(&mut host, fixture, 2);
     apply_fixture_shield(&mut host, fixture, 3);
 
     let before_transfer = read_ledger(&host).unwrap();
+    let mut bad_transfer = kernel_transfer_req_from_fixture(&fixture.transfer);
+    bad_transfer.proof.output_preimage[2][0] ^= 0x01;
     host.push_input(
         4,
         0,
-        encode_external_kernel_message(KernelInboxMessage::Transfer(
-            kernel_transfer_req_from_fixture(&fixture.transfer),
-        )),
+        encode_external_kernel_message(KernelInboxMessage::Transfer(bad_transfer)),
     );
     run_with_host(&mut host);
 
@@ -572,6 +632,10 @@ fn verified_bridge_rejects_transfer_when_program_hashes_do_not_match_fixture() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_shield_rejects_tampered_client_note_without_mutating_pool() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -611,6 +675,10 @@ fn verified_shield_rejects_tampered_client_note_without_mutating_pool() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_transfer_rejects_tampered_output_note_without_mutating_state() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -643,6 +711,10 @@ fn verified_transfer_rejects_tampered_output_note_without_mutating_state() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_transfer_consumes_one_note_and_creates_change_and_recipient_notes() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -692,6 +764,10 @@ fn verified_transfer_consumes_one_note_and_creates_change_and_recipient_notes() 
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_unshield_rejects_tampered_recipient_without_mutating_state() {
     let fixture = verified_bridge_fixture();
     let mut host = TestHost::default();
@@ -725,6 +801,10 @@ fn verified_unshield_rejects_tampered_recipient_without_mutating_state() {
 
 #[cfg(feature = "proof-verifier")]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build: signs config with the dev admin key, which release kernels reject"
+)]
 fn verified_shield_rejects_replay_after_pool_topup() {
     // Replay attack: an attacker observes a valid shield proof, waits
     // for the pool to be topped up by anyone (mirror deposits are
@@ -1128,4 +1208,96 @@ fn sample_l1_source() -> PublicKeyHash {
 
 fn sample_rollup_address() -> SmartRollupAddress {
     SmartRollupAddress::from_b58check("sr1UNDWPUYVeomgG15wn5jSw689EJ4RNnVQa").unwrap()
+}
+
+/// A batch with a real aggregated root, delivered through the DAL: the
+/// fixture's transfer twice (a 2-to-1 then 4-to-1 tree, padded to two
+/// leaves). The root verifies; the first member applies, the second spends
+/// the same nullifier and fails on its own. A batch whose member differs
+/// from what the root proves applies nothing.
+#[cfg(feature = "aggregation")]
+#[test]
+#[ignore = "proves an aggregation tree: run with \
+    CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo test --release --features aggregation -- --ignored"]
+fn verified_batch_applies_members_independently() {
+    use tzel_core::kernel_wire::{KernelBatchReq, KernelBatchShape};
+
+    let fixture = verified_bridge_fixture();
+    let mut host = TestHost::default();
+    configure_verified_bridge(&mut host, fixture);
+    apply_fixture_deposit(&mut host, fixture, 2);
+    apply_fixture_shield(&mut host, fixture, 3);
+    assert!(matches!(read_last_result(&host).unwrap(), KernelResult::Shield(_)));
+
+    let transfer = kernel_transfer_req_from_fixture(&fixture.transfer);
+    let proof = transfer.proof.clone();
+    let shape = KernelBatchShape {
+        leaf_stub: tzel_verifier::aggregate::leaf_stub_of_proof_bytes(&proof.proof_bytes).unwrap(),
+        arity_0: 2,
+        arity: 4,
+        tree_rate_log: 2,
+    };
+    let leaf = (proof.proof_bytes.as_slice(), proof.output_preimage.as_slice());
+    let (root, padding) = tzel_verifier::aggregate::aggregate(&shape, &[leaf, leaf]).unwrap();
+    assert_eq!(padding, 0);
+    let mut member = transfer.clone();
+    member.proof.proof_bytes.clear();
+    let batch = |members: Vec<KernelTransferReq>| {
+        encode_kernel_inbox_message(&KernelInboxMessage::Batch(KernelBatchReq {
+            shape: shape.clone(),
+            padding,
+            root: root.clone(),
+            members: members.into_iter().map(KernelInboxMessage::Transfer).collect(),
+        }))
+        .unwrap()
+    };
+    let deliver = |host: &mut TestHost, payload: &[u8], level: i32| {
+        let pointer = KernelDalPayloadPointer {
+            kind: KernelDalPayloadKind::Batch,
+            chunks: vec![install_test_dal_payload(host, 200 + level, 0, 4096, payload.len(), payload)],
+            payload_len: payload.len() as u64,
+            payload_hash: hash(payload),
+        };
+        host.push_input(level, 0, encode_external_kernel_message(KernelInboxMessage::DalPointer(pointer)));
+        run_with_host(host);
+    };
+
+    // A member altered after proving: the root proves other outputs.
+    let mut altered = member.clone();
+    altered.proof.output_preimage[5][0] ^= 1;
+    deliver(&mut host, &batch(vec![member.clone(), altered]), 4);
+    match read_last_result(&host).unwrap() {
+        KernelResult::Error { message } => {
+            assert!(message.contains("batch root verification FAILED"), "{message}")
+        }
+        other => panic!("altered batch must fail whole, got {other:?}"),
+    }
+    assert_eq!(read_ledger(&host).unwrap().tree.leaves.len(), 2);
+
+    deliver(&mut host, &batch(vec![member.clone(), member]), 5);
+    match read_last_result(&host).unwrap() {
+        KernelResult::Batch(results) => {
+            assert_eq!(results.len(), 2);
+            match &results[0] {
+                KernelResult::Transfer(resp) => {
+                    assert_eq!((resp.index_1, resp.index_4), (2, 5))
+                }
+                other => panic!("first member must apply, got {other:?}"),
+            }
+            match &results[1] {
+                KernelResult::Error { message } => {
+                    assert!(message.contains("already spent"), "{message}")
+                }
+                other => panic!("second member double-spends, got {other:?}"),
+            }
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    let ledger = read_ledger(&host).unwrap();
+    assert_eq!(ledger.tree.leaves.len(), 6);
+    assert!(ledger.nullifiers.contains(&fixture.transfer.nullifiers[0]));
+
+    // The ledger goes on: the fixture's unshield spends the transfer's output.
+    apply_fixture_unshield(&mut host, fixture, 6);
+    assert!(matches!(read_last_result(&host).unwrap(), KernelResult::Unshield(_)));
 }

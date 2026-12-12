@@ -6,6 +6,9 @@ edition = "2021"
 [features]
 default = ["proof-verifier"]
 proof-verifier = ["dep:tzel-verifier"]
+# Batches of transactions under one aggregated proof (specs/aggregation.md).
+# Off by default: a batch root does not yet fit one PVM kernel run.
+aggregation = ["proof-verifier"]
 
 # `tzel_insecure_sandbox` is a build-time --cfg (set ONLY by the sandbox/CI
 # kernel build, never by prod) that enables the kernel-test-skip-verify
@@ -31,7 +34,6 @@ tzel-verifier = { path = "../../verifier", optional = true }
 getrandom = { version = "0.2.17", features = ["custom"] }
 
 [dev-dependencies]
-ml-kem = "=0.3.2"
 proptest = "1"
 # Integration tests exercise the FA2 registry override path to test
 # per-asset deposit / shield / unshield routing against synthetic

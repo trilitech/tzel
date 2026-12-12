@@ -1,8 +1,7 @@
 use crate::{
-    EncryptedNote, NoteMemo, PaymentAddress, ENCRYPTED_NOTE_BYTES, F, ML_KEM768_CIPHERTEXT_BYTES,
+    EncryptedNote, NoteMemo, PaymentAddress, ENCRYPTED_NOTE_BYTES, F, KEM_CIPHERTEXT_BYTES,
     NOTE_AEAD_NONCE_BYTES, OUTGOING_RECOVERY_CT_BYTES,
 };
-use ml_kem::KeyExport;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 use tezos_data_encoding::enc::BinWriter;
@@ -19,9 +18,14 @@ use tezos_data_encoding::nom::NomReader;
 /// will compute a different cm than this fixture for the same
 /// inputs; bumping the version makes the wire change explicit
 /// rather than silent.
-pub const CANONICAL_WIRE_VERSION: u16 = 4;
+///
+/// v5: the memo/detection KEM is FrodoKEM-976-SHAKE instead of
+/// ML-KEM-768. Payment-address encapsulation keys grow from 1184 to
+/// 15632 bytes and note ciphertexts from 1088 to 15792 bytes, and the
+/// per-address keygen seeds use the "frodo-*" derivation tags.
+pub const CANONICAL_WIRE_VERSION: u16 = 5;
 pub const FELT252_BYTES: usize = 32;
-pub const ML_KEM768_ENCAPSULATION_KEY_BYTES: usize = 1184;
+pub use crate::KEM_ENCAPSULATION_KEY_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
 pub(crate) struct WireFelt {
@@ -47,18 +51,18 @@ pub(crate) struct WirePaymentAddress {
     pub(crate) auth_root: WireFelt,
     pub(crate) auth_pub_seed: WireFelt,
     pub(crate) nk_tag: WireFelt,
-    #[encoding(sized = "ML_KEM768_ENCAPSULATION_KEY_BYTES", bytes)]
+    #[encoding(sized = "KEM_ENCAPSULATION_KEY_BYTES", bytes)]
     pub(crate) ek_v: Vec<u8>,
-    #[encoding(sized = "ML_KEM768_ENCAPSULATION_KEY_BYTES", bytes)]
+    #[encoding(sized = "KEM_ENCAPSULATION_KEY_BYTES", bytes)]
     pub(crate) ek_d: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
 pub(crate) struct WireEncryptedNote {
-    #[encoding(sized = "ML_KEM768_CIPHERTEXT_BYTES", bytes)]
+    #[encoding(sized = "KEM_CIPHERTEXT_BYTES", bytes)]
     pub(crate) ct_d: Vec<u8>,
     pub(crate) tag: WireU16Le,
-    #[encoding(sized = "ML_KEM768_CIPHERTEXT_BYTES", bytes)]
+    #[encoding(sized = "KEM_CIPHERTEXT_BYTES", bytes)]
     pub(crate) ct_v: Vec<u8>,
     #[encoding(sized = "NOTE_AEAD_NONCE_BYTES", bytes)]
     pub(crate) nonce: Vec<u8>,
@@ -142,12 +146,27 @@ pub(crate) fn wire_to_u16(w: WireU16Le) -> Result<u16, String> {
     Ok(u16::from_le_bytes(out))
 }
 
+/// Describe a decode failure by byte offsets and error kind. The error's
+/// `Debug` form lists every remaining input byte, so on an attacker's
+/// 12 MiB DAL payload it built a ~126 MB string before being truncated.
+pub(crate) fn describe_decode_error(
+    input: &[u8],
+    err: nom::Err<tezos_data_encoding::nom::NomError<'_>>,
+) -> String {
+    match err {
+        nom::Err::Incomplete(_) => "tezos_data_encoding read failed: input ends early".into(),
+        nom::Err::Error(e) | nom::Err::Failure(e) => format!(
+            "tezos_data_encoding read failed: {}",
+            tezos_data_encoding::nom::error::convert_error(input, e)
+        ),
+    }
+}
+
 pub(crate) fn decode_tze<T>(bytes: &[u8]) -> Result<T, String>
 where
     for<'a> T: NomReader<'a>,
 {
-    let (rest, decoded) =
-        T::nom_read(bytes).map_err(|e| format!("tezos_data_encoding read failed: {:?}", e))?;
+    let (rest, decoded) = T::nom_read(bytes).map_err(|e| describe_decode_error(bytes, e))?;
     if !rest.is_empty() {
         return Err(format!(
             "tezos_data_encoding decode left {} trailing bytes",
@@ -415,13 +434,28 @@ pub fn generate_canonical_wire_v1_json() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A decode error stays small however large the input.
+    #[test]
+    fn a_decode_error_does_not_copy_the_input() {
+        for len in [16usize, 4096, 1 << 20] {
+            let garbage = vec![0xFFu8; len];
+            let err = crate::kernel_wire::decode_kernel_inbox_message(&garbage).unwrap_err();
+            assert!(
+                err.len() < 1024,
+                "{} bytes of error for {} of input",
+                err.len(),
+                len
+            );
+        }
+    }
+
     use super::*;
 
     #[test]
-    fn test_ml_kem_768_public_key_size_constant() {
-        let seed = [0u8; 64];
+    fn test_kem_public_key_size_constant() {
+        let seed = [0u8; crate::KEM_KEYGEN_SEED_BYTES];
         let (ek, _) = crate::kem_keygen_from_seed(&seed);
-        assert_eq!(ek.to_bytes().len(), ML_KEM768_ENCAPSULATION_KEY_BYTES);
+        assert_eq!(ek.to_bytes().len(), KEM_ENCAPSULATION_KEY_BYTES);
     }
 
     #[test]

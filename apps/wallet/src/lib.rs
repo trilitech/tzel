@@ -1,5 +1,4 @@
 use clap::{Parser, Subcommand};
-use ml_kem::KeyExport;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,7 +22,7 @@ use tzel_verifier::ProofBundle as VerifyProofBundle;
 // Wallet file
 // ═══════════════════════════════════════════════════════════════════════
 
-const XMSS_BDS_K: usize = 2;
+const AUTH_BDS_K: usize = 2;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct FeltSlot {
@@ -58,7 +57,7 @@ impl FeltSlot {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct XmssNode {
+struct AuthTreeNode {
     start_idx: u32,
     height: u8,
     #[serde(with = "hex_f")]
@@ -98,7 +97,7 @@ struct TreeHashState {
     node: FeltSlot,
     node_start_idx: u32,
     node_height: u8,
-    stack: Vec<XmssNode>,
+    stack: Vec<AuthTreeNode>,
 }
 
 impl TreeHashState {
@@ -125,7 +124,7 @@ impl TreeHashState {
         self.stack.clear();
     }
 
-    fn seed_completed(&mut self, node: &XmssNode) {
+    fn seed_completed(&mut self, node: &AuthTreeNode) {
         self.initialized = false;
         self.finished = true;
         self.node = FeltSlot::some(node.value);
@@ -171,7 +170,7 @@ impl TreeHashState {
             return;
         }
 
-        let mut node = XmssNode {
+        let mut node = AuthTreeNode {
             start_idx: self.next_idx,
             height: 0,
             value: auth_leaf_hash_with_pub_seed(ask_j, pub_seed, self.next_idx),
@@ -185,10 +184,10 @@ impl TreeHashState {
             let left = self.stack.pop().expect("stack element must exist");
             let level = u32::from(node.height);
             let node_idx = left.start_idx >> (level + 1);
-            node = XmssNode {
+            node = AuthTreeNode {
                 start_idx: left.start_idx,
                 height: node.height + 1,
-                value: xmss_tree_node_hash(pub_seed, level, node_idx, &left.value, &node.value),
+                value: auth_tree_node_hash(pub_seed, level, node_idx, &left.value, &node.value),
             };
         }
 
@@ -205,7 +204,7 @@ impl TreeHashState {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct XmssBdsState {
+struct AuthBdsState {
     next_index: u32,
     #[serde(with = "hex_f_vec")]
     auth_path: Vec<F>,
@@ -215,47 +214,47 @@ struct XmssBdsState {
 }
 
 #[cfg(test)]
-static FULL_XMSS_REBUILD_TEST_GUARD: std::sync::OnceLock<std::sync::Mutex<()>> =
+static FULL_AUTH_REBUILD_TEST_GUARD: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 #[cfg(test)]
-static ALLOW_FULL_XMSS_REBUILD_IN_TESTS: std::sync::atomic::AtomicBool =
+static ALLOW_FULL_AUTH_REBUILD_IN_TESTS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
-fn full_xmss_test_trap_enabled() -> bool {
-    !ALLOW_FULL_XMSS_REBUILD_IN_TESTS.load(std::sync::atomic::Ordering::SeqCst)
+fn full_auth_test_trap_enabled() -> bool {
+    !ALLOW_FULL_AUTH_REBUILD_IN_TESTS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(not(test))]
-fn full_xmss_test_trap_enabled() -> bool {
+fn full_auth_test_trap_enabled() -> bool {
     false
 }
 
-fn assert_full_xmss_bds_rebuild_allowed(op: &str, depth: usize) {
+fn assert_full_auth_bds_rebuild_allowed(op: &str, depth: usize) {
     let env_trap = std::env::var_os("TZEL_TRAP_FULL_XMSS_REBUILDS").is_some()
         && std::env::var_os("TZEL_ALLOW_FULL_XMSS_REBUILD").is_none();
-    let test_trap = full_xmss_test_trap_enabled();
+    let test_trap = full_auth_test_trap_enabled();
     if depth == AUTH_DEPTH && (env_trap || test_trap) {
         panic!(
-            "unexpected full depth-{} XMSS/BDS rebuild via {} — default tests must use fixed fixtures or small-depth helpers",
+            "unexpected full depth-{} LMS/BDS rebuild via {} — default tests must use fixed fixtures or small-depth helpers",
             AUTH_DEPTH, op
         );
     }
 }
 
-impl XmssBdsState {
+impl AuthBdsState {
     fn new_with_params(
         ask_j: &F,
         pub_seed: &F,
         depth: usize,
         k: usize,
     ) -> Result<(Self, F), String> {
-        assert_full_xmss_bds_rebuild_allowed("XmssBdsState::new_with_params", depth);
+        assert_full_auth_bds_rebuild_allowed("AuthBdsState::new_with_params", depth);
         if depth == 0 {
-            return Err("XMSS depth must be positive".to_string());
+            return Err("LMS depth must be positive".to_string());
         }
         if k >= depth {
-            return Err(format!("invalid XMSS BDS k={} for depth {}", k, depth));
+            return Err(format!("invalid LMS BDS k={} for depth {}", k, depth));
         }
 
         let auth_tree_size = 1usize << depth;
@@ -263,10 +262,10 @@ impl XmssBdsState {
         let keep = vec![FeltSlot::none(); depth];
         let mut treehash: Vec<TreeHashState> = (0..(depth - k)).map(TreeHashState::new).collect();
         let mut retain = vec![RetainLevel::default(); depth];
-        let mut stack: Vec<XmssNode> = Vec::new();
+        let mut stack: Vec<AuthTreeNode> = Vec::new();
 
         for idx in 0..(auth_tree_size as u32) {
-            let mut node = XmssNode {
+            let mut node = AuthTreeNode {
                 start_idx: idx,
                 height: 0,
                 value: auth_leaf_hash_with_pub_seed(ask_j, pub_seed, idx),
@@ -292,10 +291,10 @@ impl XmssBdsState {
                 let left = stack.pop().expect("stack element must exist");
                 let level = u32::from(node.height);
                 let parent_node_idx = left.start_idx >> (level + 1);
-                node = XmssNode {
+                node = AuthTreeNode {
                     start_idx: left.start_idx,
                     height: node.height + 1,
-                    value: xmss_tree_node_hash(
+                    value: auth_tree_node_hash(
                         pub_seed,
                         level,
                         parent_node_idx,
@@ -309,7 +308,7 @@ impl XmssBdsState {
 
         let root = stack
             .pop()
-            .ok_or_else(|| "XMSS tree initialization produced no root".to_string())?;
+            .ok_or_else(|| "LMS tree initialization produced no root".to_string())?;
         Ok((
             Self {
                 next_index: 0,
@@ -323,7 +322,7 @@ impl XmssBdsState {
     }
 
     fn from_index(ask_j: &F, pub_seed: &F, next_index: u32) -> Result<(Self, F), String> {
-        Self::from_index_with_params(ask_j, pub_seed, next_index, AUTH_DEPTH, XMSS_BDS_K)
+        Self::from_index_with_params(ask_j, pub_seed, next_index, AUTH_DEPTH, AUTH_BDS_K)
     }
 
     fn from_index_with_params(
@@ -333,10 +332,10 @@ impl XmssBdsState {
         depth: usize,
         k: usize,
     ) -> Result<(Self, F), String> {
-        assert_full_xmss_bds_rebuild_allowed("XmssBdsState::from_index_with_params", depth);
+        assert_full_auth_bds_rebuild_allowed("AuthBdsState::from_index_with_params", depth);
         let auth_tree_size = 1usize << depth;
         if next_index as usize > auth_tree_size {
-            return Err(format!("invalid XMSS index {}", next_index));
+            return Err(format!("invalid LMS index {}", next_index));
         }
         let (mut state, root) = Self::new_with_params(ask_j, pub_seed, depth, k)?;
         for _ in 0..next_index {
@@ -355,7 +354,7 @@ impl XmssBdsState {
         let auth_tree_size = 1usize << depth;
         let index = self.next_index;
         if index as usize >= auth_tree_size {
-            return Err("XMSS keys exhausted".to_string());
+            return Err("LMS keys exhausted".to_string());
         }
         if index as usize == auth_tree_size - 1 {
             self.next_index += 1;
@@ -376,7 +375,7 @@ impl XmssBdsState {
                 .take()
                 .ok_or_else(|| format!("missing BDS keep node at level {}", tau - 1))?;
             let parent_start = index + 1 - (1u32 << tau);
-            self.auth_path[tau] = xmss_tree_node_hash(
+            self.auth_path[tau] = auth_tree_node_hash(
                 pub_seed,
                 (tau - 1) as u32,
                 parent_start >> tau,
@@ -407,7 +406,7 @@ impl XmssBdsState {
         }
 
         self.next_index += 1;
-        for _ in 0..(treehash_levels / 2) {
+        for _ in 0..treehash_levels.div_ceil(2) {
             let mut best_idx = None;
             let mut best_height = u8::MAX;
             let mut best_start = u32::MAX;
@@ -445,7 +444,7 @@ struct WalletAddressState {
     auth_pub_seed: F,
     #[serde(with = "hex_f")]
     nk_tag: F,
-    bds: XmssBdsState,
+    bds: AuthBdsState,
 }
 
 impl WalletAddressState {
@@ -471,7 +470,7 @@ struct WalletFile {
     notes: Vec<Note>,
     scanned: usize,
     #[serde(default)]
-    wots_key_indices: std::collections::HashMap<u32, u32>,
+    ots_key_indices: std::collections::HashMap<u32, u32>,
     #[serde(default)]
     pending_spends: Vec<PendingSpend>,
     #[serde(default)]
@@ -484,12 +483,12 @@ struct WalletFile {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WalletXmssFloor {
+struct WalletAuthFloor {
     #[serde(with = "hex_f")]
     wallet_fingerprint: F,
     addr_counter: u32,
     #[serde(default)]
-    wots_key_indices: std::collections::HashMap<u32, u32>,
+    ots_key_indices: std::collections::HashMap<u32, u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -507,7 +506,7 @@ struct PendingSpend {
 /// to the same `deposit:<hex(pubkey_hash)>` recipient just add to that
 /// balance (top-up). Shield decrements the balance by `v + fee +
 /// producer_fee`; the user picks `v, fee, producer_fee` at shield time and
-/// signs the request with one of the recipient's auth-tree WOTS+ keys.
+/// signs the request with one of the recipient's auth-tree LM-OTS keys.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PendingDeposit {
     /// L2 asset_id this deposit was made under. Defaults to ASSET_TEZ
@@ -544,7 +543,11 @@ struct PendingDeposit {
     /// "drained by us" from "never credited yet". Cleared by sync /
     /// pruning once the recipient note has been observed in the rollup
     /// tree.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "hex_f_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "hex_f_option"
+    )]
     shielded_cm: Option<F>,
 }
 
@@ -695,6 +698,33 @@ pub struct WatchWalletStatus {
     outgoing_notes: Vec<OutgoingNoteRecord>,
 }
 
+/// Per-scan trial decryption state: see `WalletFile::note_scanner`.
+struct NoteScanner<'a> {
+    wallet: &'a WalletFile,
+    acc: Account,
+    keys: Vec<(&'a WalletAddressState, Dk, Dk)>,
+}
+
+impl NoteScanner<'_> {
+    fn try_recover(&self, nm: &NoteMemo) -> Option<Note> {
+        for (addr, dk_v, dk_d) in &self.keys {
+            if !detect(&nm.enc, dk_d) {
+                continue;
+            }
+            let Some((v, rseed, _memo)) = decrypt_memo(&nm.enc, dk_v) else {
+                continue;
+            };
+            if let Some(note) = self
+                .wallet
+                .recover_note_for_address(&self.acc, addr, v, rseed, nm.cm, nm.index)
+            {
+                return Some(note);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct WatchSyncSummary {
     found: usize,
@@ -709,12 +739,12 @@ impl WalletFile {
     fn derive_address_state(
         &self,
         j: u32,
-        next_wots_index: u32,
+        next_ots_index: u32,
     ) -> Result<WalletAddressState, String> {
         #[cfg(test)]
         panic!(
-            "unexpected XMSS address derivation for j={} next_wots_index={} — default tests must use fixed prederived wallet/address fixtures",
-            j, next_wots_index
+            "unexpected LMS address derivation for j={} next_ots_index={} — default tests must use fixed prederived wallet/address fixtures",
+            j, next_ots_index
         );
 
         #[cfg(not(test))]
@@ -726,7 +756,7 @@ impl WalletFile {
         #[cfg(not(test))]
         let auth_pub_seed = derive_auth_pub_seed(&ask_j);
         #[cfg(not(test))]
-        let (bds, auth_root) = XmssBdsState::from_index(&ask_j, &auth_pub_seed, next_wots_index)?;
+        let (bds, auth_root) = AuthBdsState::from_index(&ask_j, &auth_pub_seed, next_ots_index)?;
         #[cfg(not(test))]
         let nk_spend = derive_nk_spend(&acc.nk, &d_j);
         #[cfg(not(test))]
@@ -746,21 +776,32 @@ impl WalletFile {
     fn materialize_addresses(&mut self) -> Result<(), String> {
         let existing = self.addresses.len() as u32;
         for j in existing..self.addr_counter {
-            let next_wots_index = *self.wots_key_indices.get(&j).unwrap_or(&0);
+            let next_ots_index = *self.ots_key_indices.get(&j).unwrap_or(&0);
             self.addresses
-                .push(self.derive_address_state(j, next_wots_index)?);
+                .push(self.derive_address_state(j, next_ots_index)?);
         }
         for addr in &self.addresses {
-            self.wots_key_indices
-                .insert(addr.index, addr.bds.next_index);
+            // Signing reads `bds.next_index`; a recorded index that disagrees
+            // means the file was edited or partially restored, and the floor
+            // check may have passed on the wrong one. Refuse rather than
+            // risk reusing a one-time key.
+            if let Some(&recorded) = self.ots_key_indices.get(&addr.index) {
+                if recorded != addr.bds.next_index {
+                    return Err(format!(
+                        "wallet is inconsistent: address {} LMS state is at key {} but ots_key_indices records {}",
+                        addr.index, addr.bds.next_index, recorded
+                    ));
+                }
+            }
+            self.ots_key_indices.insert(addr.index, addr.bds.next_index);
         }
         Ok(())
     }
 
     #[cfg(test)]
-    fn next_wots_key(&mut self, addr_index: u32) -> u32 {
+    fn next_ots_key(&mut self, addr_index: u32) -> u32 {
         self.reserve_next_auth(addr_index)
-            .expect("XMSS keys should be available for test wallet")
+            .expect("LMS keys should be available for test wallet")
             .0
     }
 
@@ -816,27 +857,32 @@ impl WalletFile {
     }
 
     /// Recover a note from the notes feed using the current per-address KEM keys.
+    #[cfg(test)]
     fn try_recover_note(&self, nm: &NoteMemo) -> Option<Note> {
-        let acc = self.account();
-
-        for addr in &self.addresses {
-            let (_, dk_v_j, _, dk_d_j) = self.kem_keys(addr.index);
-            if !detect(&nm.enc, &dk_d_j) {
-                continue;
-            }
-            let Some((v, rseed, _memo)) = decrypt_memo(&nm.enc, &dk_v_j) else {
-                continue;
-            };
-            if let Some(note) = self.recover_note_for_address(&acc, addr, v, rseed, nm.cm, nm.index)
-            {
-                return Some(note);
-            }
-        }
-
-        None
+        self.note_scanner().try_recover(nm)
     }
 
-    /// Generate the next address and initialize its sequential XMSS auth state.
+    /// Derive the account and every address's decapsulation keys once, for a
+    /// whole scan. Deriving them per memo cost two FrodoKEM keygens per
+    /// (memo, address) on top of the decapsulation itself.
+    fn note_scanner(&self) -> NoteScanner<'_> {
+        let acc = self.account();
+        let keys = self
+            .addresses
+            .iter()
+            .map(|addr| {
+                let (_, dk_v, _, dk_d) = derive_kem_keys(&acc.incoming_seed, addr.index);
+                (addr, dk_v, dk_d)
+            })
+            .collect();
+        NoteScanner {
+            wallet: self,
+            acc,
+            keys,
+        }
+    }
+
+    /// Generate the next address and initialize its sequential LMS auth state.
     fn next_address(&mut self) -> Result<(WalletAddressState, PaymentAddress), String> {
         let j = self.addr_counter;
         let state = if let Some(existing) = self.addresses.get(j as usize) {
@@ -864,7 +910,7 @@ impl WalletFile {
         let key_idx = bds.next_index;
         if (key_idx as usize) >= AUTH_TREE_SIZE {
             return Err(format!(
-                "XMSS keys exhausted for address {} — generate a new address",
+                "LMS keys exhausted for address {} — generate a new address",
                 addr_index
             ));
         }
@@ -872,12 +918,20 @@ impl WalletFile {
         let auth_root = addr.auth_root;
         let auth_pub_seed = addr.auth_pub_seed;
         bds.advance(&ask_j, &auth_pub_seed)?;
-        self.wots_key_indices.insert(addr_index, bds.next_index);
+        self.ots_key_indices.insert(addr_index, bds.next_index);
         Ok((key_idx, auth_root, auth_pub_seed, path))
     }
 
     fn balance(&self) -> u128 {
         self.notes.iter().map(|n| n.v as u128).sum()
+    }
+
+    fn tez_balance(&self) -> u128 {
+        self.balance_by_asset()
+            .into_iter()
+            .find(|(asset, _)| *asset == ASSET_TEZ)
+            .map(|(_, v)| v)
+            .unwrap_or(0)
     }
 
     fn pending_nullifier_set(&self) -> std::collections::HashSet<F> {
@@ -896,6 +950,14 @@ impl WalletFile {
             .sum()
     }
 
+    fn tez_available_balance(&self) -> u128 {
+        self.available_balance_by_asset()
+            .into_iter()
+            .find(|(asset, _)| *asset == ASSET_TEZ)
+            .map(|(_, v)| v)
+            .unwrap_or(0)
+    }
+
     fn pending_outgoing_balance(&self) -> u128 {
         let pending = self.pending_nullifier_set();
         self.notes
@@ -903,6 +965,11 @@ impl WalletFile {
             .filter(|note| pending.contains(&note_nullifier(note)))
             .map(|note| note.v as u128)
             .sum()
+    }
+
+    fn tez_pending_outgoing_balance(&self) -> u128 {
+        self.tez_balance()
+            .saturating_sub(self.tez_available_balance())
     }
 
     /// Per-asset breakdown of `balance()`. Keys are asset_ids
@@ -959,30 +1026,31 @@ impl WalletFile {
         });
     }
 
-    fn wallet_xmss_floor(&self) -> WalletXmssFloor {
-        let mut wots_key_indices = self.wots_key_indices.clone();
+    fn wallet_auth_floor(&self) -> WalletAuthFloor {
+        let mut ots_key_indices = self.ots_key_indices.clone();
         for addr in &self.addresses {
             let next_index = addr.bds.next_index;
-            wots_key_indices
+            ots_key_indices
                 .entry(addr.index)
                 .and_modify(|current| *current = (*current).max(next_index))
                 .or_insert(next_index);
         }
-        WalletXmssFloor {
+        WalletAuthFloor {
             wallet_fingerprint: hash(&self.master_sk),
             addr_counter: self.addr_counter,
-            wots_key_indices,
+            ots_key_indices,
         }
     }
 
     /// Select notes of `asset_id` to cover at least `amount`. Returns
     /// indices into self.notes. Largest-first packing. Only notes
     /// whose nullifier is not in a pending spend are considered.
-    fn select_notes_of_asset(
-        &self,
-        asset_id: &F,
-        amount: u64,
-    ) -> Result<Vec<usize>, String> {
+    fn select_notes_of_asset(&self, asset_id: &F, amount: u64) -> Result<Vec<usize>, String> {
+        let label = if asset_id == &ASSET_TEZ {
+            "tez".to_string()
+        } else {
+            hex::encode(asset_id)
+        };
         let pending = self.pending_nullifier_set();
         let mut indexed: Vec<(usize, u64)> = self
             .notes
@@ -1000,6 +1068,14 @@ impl WalletFile {
             selected.push(i);
             sum += v as u128;
             if sum >= amount as u128 {
+                if selected.len() > 5 {
+                    return Err(format!(
+                        "selected {} {} notes to cover {} but the circuit caps inputs at 5 — consolidate notes first",
+                        selected.len(),
+                        label,
+                        amount,
+                    ));
+                }
                 return Ok(selected);
             }
         }
@@ -1015,11 +1091,6 @@ impl WalletFile {
             .filter(|n| &n.asset_id == asset_id && pending.contains(&note_nullifier(n)))
             .map(|n| n.v as u128)
             .sum();
-        let label = if asset_id == &ASSET_TEZ {
-            "tez".to_string()
-        } else {
-            hex::encode(asset_id)
-        };
         Err(format!(
             "insufficient {} funds: have {} available ({} pending) need {}",
             label, available, pending_amt, amount
@@ -1318,22 +1389,45 @@ fn note_nullifier(note: &Note) -> F {
 }
 
 #[derive(Debug)]
+/// Exclusive OS advisory lock (`flock`) on `<wallet>.lock`, held for as long
+/// as this value lives. The kernel drops it when the process exits however it
+/// exits, so there is no stale lock to recover, and no check-then-unlink
+/// window in which two processes could both take it (and then sign with the
+/// same one-time key index). The file itself is never removed: unlinking a
+/// locked file lets a waiter lock the orphaned inode while a newcomer locks a
+/// fresh one.
 struct WalletLock {
-    path: PathBuf,
+    _file: std::fs::File,
 }
 
-impl Drop for WalletLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+/// The wallet's path with symlinks resolved, so the lock file and the LMS
+/// floor sidecar are the same files however the wallet is named (a symlink or
+/// `..` in the path would otherwise give a second lock, letting two processes
+/// sign with the same one-time key index, and a second, empty floor). The
+/// wallet may not exist yet (`init`), so resolve its directory then. Hard
+/// links and bind mounts are not detected.
+fn wallet_sidecar_base(path: &str) -> String {
+    let p = Path::new(path);
+    let resolved = std::fs::canonicalize(p).ok().or_else(|| {
+        let name = p.file_name()?;
+        let parent = match p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        Some(std::fs::canonicalize(parent).ok()?.join(name))
+    });
+    match resolved {
+        Some(resolved) => resolved.to_string_lossy().into_owned(),
+        None => path.to_string(),
     }
 }
 
 fn wallet_lock_path(path: &str) -> PathBuf {
-    PathBuf::from(format!("{}.lock", path))
+    PathBuf::from(format!("{}.lock", wallet_sidecar_base(path)))
 }
 
-fn wallet_xmss_floor_path(path: &str) -> PathBuf {
-    PathBuf::from(format!("{}.xmss-floor", path))
+fn wallet_auth_floor_path(path: &str) -> PathBuf {
+    PathBuf::from(format!("{}.xmss-floor", wallet_sidecar_base(path)))
 }
 
 /// Cooperative-yield sentinel for `cmd_rollup_sync`. The daemon (or any other
@@ -1345,8 +1439,7 @@ fn wallet_yield_path(path: &str) -> PathBuf {
 }
 
 /// True iff the cooperative-yield sentinel at `path` was written by a
-/// daemon process that no longer exists. Mirrors the existing
-/// `is_stale_wallet_lock` discipline: a daemon that crashed after
+/// daemon process that no longer exists. A daemon that crashed after
 /// `touch <wallet>.yield` but before `rm` would otherwise leave a
 /// permanent sentinel — every subsequent sync would yield at its
 /// first checkpoint and never make progress.
@@ -1361,7 +1454,7 @@ fn wallet_yield_path(path: &str) -> PathBuf {
 /// live ones.
 ///
 /// On non-unix targets we cannot probe `/proc`, so we always say
-/// "live" — same conservative posture as `is_stale_wallet_lock`.
+/// "live".
 #[cfg(unix)]
 fn is_stale_yield_sentinel(path: &Path) -> bool {
     let content = match std::fs::read_to_string(path) {
@@ -1380,53 +1473,32 @@ fn is_stale_yield_sentinel(_path: &Path) -> bool {
     false
 }
 
-#[cfg(unix)]
-fn is_stale_wallet_lock(path: &Path) -> Result<bool, String> {
-    let pid_text = std::fs::read_to_string(path).map_err(|e| format!("read lock file: {}", e))?;
-    let pid = pid_text
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| "lock file contains invalid pid".to_string())?;
-    Ok(!PathBuf::from(format!("/proc/{}", pid)).exists())
-}
-
-#[cfg(not(unix))]
-fn is_stale_wallet_lock(_path: &Path) -> Result<bool, String> {
-    Ok(false)
-}
-
 fn acquire_wallet_lock(path: &str) -> Result<WalletLock, String> {
-    fn try_acquire(lock_path: &Path, allow_stale_recovery: bool) -> Result<WalletLock, String> {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut file) => {
-                writeln!(file, "{}", std::process::id())
-                    .map_err(|e| format!("write lock file: {}", e))?;
-                file.sync_all()
-                    .map_err(|e| format!("fsync lock file: {}", e))?;
-                Ok(WalletLock {
-                    path: lock_path.to_path_buf(),
-                })
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if allow_stale_recovery && is_stale_wallet_lock(lock_path).unwrap_or(false) {
-                    std::fs::remove_file(lock_path)
-                        .map_err(|e| format!("remove stale lock: {}", e))?;
-                    return try_acquire(lock_path, false);
-                }
-                Err(format!(
-                    "wallet is locked by another process: {}",
-                    lock_path.display()
-                ))
-            }
-            Err(e) => Err(format!("create lock file: {}", e)),
+    let lock_path = wallet_lock_path(path);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open lock file: {}", e))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(format!(
+                "wallet is locked by another process: {}",
+                lock_path.display()
+            ));
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(format!("lock wallet {}: {}", lock_path.display(), e));
         }
     }
-
-    try_acquire(&wallet_lock_path(path), true)
+    // The holder's PID, for diagnostics only: the lock is the flock, not the contents.
+    file.set_len(0)
+        .and_then(|()| writeln!(file, "{}", std::process::id()))
+        .map_err(|e| format!("write lock file: {}", e))?;
+    Ok(WalletLock { _file: file })
 }
 
 fn load_wallet(path: &str) -> Result<WalletFile, String> {
@@ -1434,8 +1506,9 @@ fn load_wallet(path: &str) -> Result<WalletFile, String> {
     let data = std::fs::read_to_string(path).map_err(|e| format!("read wallet: {}", e))?;
     let mut wallet: WalletFile =
         serde_json::from_str(&data).map_err(|e| format!("parse wallet: {}", e))?;
-    enforce_wallet_xmss_floor(path, &wallet)?;
+    let floor = enforce_wallet_auth_floor(path, &wallet)?;
     wallet.materialize_addresses()?;
+    refuse_signed_wallet_without_floor(path, &wallet, floor)?;
     Ok(wallet)
 }
 
@@ -1463,8 +1536,12 @@ fn save_private_json<T: Serialize>(path: &str, value: &T, label: &str) -> Result
 fn save_wallet(path: &str, w: &WalletFile) -> Result<(), String> {
     let data = serde_json::to_string_pretty(w).map_err(|e| format!("serialize: {}", e))?;
     // Durable write: fsync temp file, rename atomically, then fsync the parent
-    // directory so one-time WOTS state survives crashes before submit returns.
-    let wallet_path = std::path::Path::new(path);
+    // directory so one-time LM-OTS state survives crashes before submit returns.
+    // Write to the resolved path: renaming onto a symlink would replace the
+    // link with a regular file, splitting one wallet (and its lock and floor)
+    // into two, the stale one free to reuse one-time keys.
+    let resolved = wallet_sidecar_base(path);
+    let wallet_path = std::path::Path::new(&resolved);
     let (tmp, mut file) = create_private_temp_file(wallet_path, "wallet")?;
     file.write_all(data.as_bytes())
         .map_err(|e| format!("write tmp: {}", e))?;
@@ -1473,7 +1550,7 @@ fn save_wallet(path: &str, w: &WalletFile) -> Result<(), String> {
     std::fs::rename(&tmp, wallet_path).map_err(|e| format!("rename: {}", e))?;
     set_wallet_permissions(wallet_path)?;
     sync_parent_dir(wallet_path)?;
-    save_wallet_xmss_floor(path, &w.wallet_xmss_floor())
+    save_wallet_auth_floor(path, &w.wallet_auth_floor())
 }
 
 fn load_watch_wallet(path: &str) -> Result<WatchWalletFile, String> {
@@ -1484,11 +1561,11 @@ fn save_watch_wallet(path: &str, watch: &WatchWalletFile) -> Result<(), String> 
     save_private_json(path, watch, "watch wallet")
 }
 
-fn save_wallet_xmss_floor(path: &str, floor: &WalletXmssFloor) -> Result<(), String> {
+fn save_wallet_auth_floor(path: &str, floor: &WalletAuthFloor) -> Result<(), String> {
     let data =
         serde_json::to_string_pretty(floor).map_err(|e| format!("serialize floor: {}", e))?;
-    let floor_path = wallet_xmss_floor_path(path);
-    let (tmp, mut file) = create_private_temp_file(&floor_path, "wallet xmss floor")?;
+    let floor_path = wallet_auth_floor_path(path);
+    let (tmp, mut file) = create_private_temp_file(&floor_path, "wallet auth floor")?;
     file.write_all(data.as_bytes())
         .map_err(|e| format!("write floor tmp: {}", e))?;
     file.sync_all()
@@ -1499,28 +1576,34 @@ fn save_wallet_xmss_floor(path: &str, floor: &WalletXmssFloor) -> Result<(), Str
     sync_parent_dir(&floor_path)
 }
 
-fn current_wallet_wots_floor(wallet: &WalletFile, addr_index: u32) -> u32 {
+/// The next LM-OTS key index the wallet would sign with for `addr_index`: the
+/// materialized address's BDS state when there is one (that is what
+/// `reserve_next_auth` uses), else the index the address will be derived at.
+fn current_wallet_ots_floor(wallet: &WalletFile, addr_index: u32) -> u32 {
     wallet
-        .wots_key_indices
-        .get(&addr_index)
-        .copied()
-        .or_else(|| {
-            wallet
-                .addresses
-                .iter()
-                .find(|addr| addr.index == addr_index)
-                .map(|addr| addr.bds.next_index)
-        })
+        .addresses
+        .iter()
+        .find(|addr| addr.index == addr_index)
+        .map(|addr| addr.bds.next_index)
+        .or_else(|| wallet.ots_key_indices.get(&addr_index).copied())
         .unwrap_or(0)
+}
+
+/// The directory holding `path`. A bare file name such as `alice.wallet` has
+/// the empty path as its parent, which cannot be opened, so that case (and
+/// a root with no parent) maps to the current directory.
+fn parent_dir_or_cwd(path: &std::path::Path) -> &std::path::Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    }
 }
 
 fn create_private_temp_file(
     output_path: &std::path::Path,
     label: &str,
 ) -> Result<(PathBuf, std::fs::File), String> {
-    let parent = output_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
+    let parent = parent_dir_or_cwd(output_path);
     let base_name = output_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1545,50 +1628,103 @@ fn create_private_temp_file(
     Err(format!("create {} tmp: too many collisions", label))
 }
 
-fn enforce_wallet_xmss_floor(path: &str, wallet: &WalletFile) -> Result<(), String> {
-    let floor_path = wallet_xmss_floor_path(path);
-    let Ok(data) = std::fs::read_to_string(&floor_path) else {
-        // Missing floor sidecar: best-effort silent pass to keep
-        // legitimate backup-restore UX working (a user restoring a
-        // wallet from cold storage genuinely has no floor file).
-        // BUT: surface a stderr warning so an operator restoring a
-        // hot wallet realizes the rollback alarm is now disabled
-        // until a fresh signing op rewrites the sidecar. Without
-        // this hint, the silent-pass would otherwise mask a stale-
-        // backup restore performed against a hot-wallet host.
+/// Set to `1` to load a wallet that has signed before but has no LMS floor
+/// sidecar, after checking that the wallet file is the latest copy.
+const ACCEPT_MISSING_LMS_FLOOR_ENV: &str = "TZEL_WALLET_ACCEPT_MISSING_LMS_FLOOR";
+
+/// True when some address of `wallet` has already used a one-time key.
+fn wallet_has_signed(wallet: &WalletFile) -> bool {
+    wallet.addresses.iter().any(|addr| addr.bds.next_index > 0)
+        || wallet.ots_key_indices.values().any(|next| *next > 0)
+}
+
+/// Every save writes the floor sidecar, so a wallet that has signed but has
+/// no sidecar was copied or restored without it, most often from a backup.
+/// If that copy is stale, signing from it reuses LM-OTS one-time keys, and
+/// two signatures under one such key let anyone forge a spend authorization.
+/// Refuse unless the user confirms the copy is current.
+fn refuse_signed_wallet_without_floor(
+    path: &str,
+    wallet: &WalletFile,
+    floor: FloorStatus,
+) -> Result<(), String> {
+    if floor == FloorStatus::Checked {
+        return Ok(());
+    }
+    let floor_path = wallet_auth_floor_path(path);
+    if !wallet_has_signed(wallet) {
+        // Nothing to roll back in this copy, but it may be an early backup of
+        // a wallet that has signed since: nothing local can tell.
         if wallet.addr_counter > 0 {
             eprintln!(
-                "tzel-wallet: warning — no XMSS floor sidecar at `{}`. The \
-                 stale-backup rollback alarm is disabled for this load. If \
-                 you did not just restore from a fresh seed, regenerate the \
-                 floor by running any state-mutating command (e.g. \
-                 `tzel-wallet receive`).",
+                "tzel-wallet: warning — no LMS floor sidecar for this wallet at `{}`. If this \
+                 file is a backup of a wallet that has signed since, signing from it reuses \
+                 one-time keys; use the latest copy instead.",
                 floor_path.display(),
             );
         }
         return Ok(());
-    };
-    let floor: WalletXmssFloor =
-        serde_json::from_str(&data).map_err(|e| format!("parse xmss floor: {}", e))?;
-    if floor.wallet_fingerprint != hash(&wallet.master_sk) {
+    }
+    if std::env::var(ACCEPT_MISSING_LMS_FLOOR_ENV).as_deref() == Ok("1") {
+        eprintln!(
+            "tzel-wallet: warning — no LMS floor sidecar for this wallet at `{}`; continuing \
+             because {}=1. The next save writes a new floor.",
+            floor_path.display(),
+            ACCEPT_MISSING_LMS_FLOOR_ENV,
+        );
         return Ok(());
+    }
+    Err(format!(
+        "this wallet has signed before but has no LMS floor sidecar of its own at `{}`, so the \
+         wallet may be a stale backup. Signing from a stale copy reuses one-time keys and lets \
+         anyone forge a spend. If this wallet file is certainly the latest copy, rerun with \
+         {}=1 once; the next save writes a new floor.",
+        floor_path.display(),
+        ACCEPT_MISSING_LMS_FLOOR_ENV,
+    ))
+}
+
+/// Whether the wallet was checked against its own floor sidecar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloorStatus {
+    Checked,
+    /// No sidecar, or one written for a different wallet.
+    Missing,
+}
+
+fn enforce_wallet_auth_floor(path: &str, wallet: &WalletFile) -> Result<FloorStatus, String> {
+    let floor_path = wallet_auth_floor_path(path);
+    let data = match std::fs::read_to_string(&floor_path) {
+        Ok(data) => data,
+        // A wallet that never signed has nothing to roll back; one that has
+        // is refused by `refuse_signed_wallet_without_floor` once its
+        // addresses are materialized.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(FloorStatus::Missing),
+        // Unreadable is not missing: a sidecar we cannot check must not
+        // turn the rollback check off.
+        Err(err) => return Err(format!("read auth floor {}: {}", floor_path.display(), err)),
+    };
+    let floor: WalletAuthFloor =
+        serde_json::from_str(&data).map_err(|e| format!("parse auth floor: {}", e))?;
+    if floor.wallet_fingerprint != hash(&wallet.master_sk) {
+        return Ok(FloorStatus::Missing);
     }
     if wallet.addr_counter < floor.addr_counter {
         return Err(format!(
-            "wallet appears to be restored from a stale backup: addr_counter {} is behind durable XMSS floor {}",
+            "wallet appears to be restored from a stale backup: addr_counter {} is behind durable LMS floor {}",
             wallet.addr_counter, floor.addr_counter
         ));
     }
-    for (addr_index, required_next) in &floor.wots_key_indices {
-        let current_next = current_wallet_wots_floor(wallet, *addr_index);
+    for (addr_index, required_next) in &floor.ots_key_indices {
+        let current_next = current_wallet_ots_floor(wallet, *addr_index);
         if current_next < *required_next {
             return Err(format!(
-                "wallet appears to be restored from a stale backup: address {} next_wots_index {} is behind durable XMSS floor {}",
+                "wallet appears to be restored from a stale backup: address {} next_ots_index {} is behind durable LMS floor {}",
                 addr_index, current_next, required_next
             ));
         }
     }
-    Ok(())
+    Ok(FloorStatus::Checked)
 }
 
 #[cfg(unix)]
@@ -1647,8 +1783,8 @@ fn warn_if_wallet_permissions_are_too_open(_path: &str) {}
 
 #[cfg(unix)]
 fn sync_parent_dir(path: &std::path::Path) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let dir = std::fs::File::open(parent).map_err(|e| format!("open parent dir: {}", e))?;
+    let dir = std::fs::File::open(parent_dir_or_cwd(path))
+        .map_err(|e| format!("open parent dir: {}", e))?;
     dir.sync_all()
         .map_err(|e| format!("fsync parent dir: {}", e))
 }
@@ -1701,12 +1837,23 @@ fn post_json_with_bearer<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     // friendlyError-mapped technical-details panel. Without this, an
     // operator 502 looked like "HTTP error: http status: 502" with no
     // way to know what actually failed (kernel decode? auth? upstream?).
+    // Generous global limit: the operator publishes small payloads before
+    // answering, one block per DAL chunk. Without one, a stalled operator
+    // hung the wallet (holding its lock) forever. The POST is not retried.
     let resp = req
         .config()
         .http_status_as_error(false)
+        .timeout_connect(Some(HTTP_GET_CONNECT_TIMEOUT))
+        .timeout_global(Some(OPERATOR_POST_TIMEOUT))
         .build()
         .send_json(serde_json::to_value(body).unwrap())
-        .map_err(|e| format!("HTTP error: {}", e))?;
+        .map_err(|e| {
+            if post_outcome_unknown(&e) {
+                format!("{}{}", POST_OUTCOME_UNKNOWN, e)
+            } else {
+                format!("HTTP error: {}", e)
+            }
+        })?;
     let status = resp.status();
     if status != 200 {
         let body = resp.into_body().read_to_string().unwrap_or_default();
@@ -1729,10 +1876,98 @@ fn post_json_with_bearer<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
 /// allocation.
 const HTTP_JSON_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Attempts for an idempotent GET before giving up, and the pause before
+/// each retry. Only transport failures (refused or dropped connections;
+/// not timeouts, which would multiply a long wait) and gateway statuses
+/// (502/503/504) are retried: they are what a
+/// rollup node or operator behind a proxy returns while it restarts. Any
+/// other status is a real answer and is returned at once.
+const HTTP_GET_ATTEMPTS: usize = 3;
+const HTTP_GET_RETRY_DELAYS_MS: [u64; HTTP_GET_ATTEMPTS - 1] = [250, 1000];
+const HTTP_GET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const OPERATOR_POST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// Prefix of a POST error after which the request may have been acted on:
+/// the operator may still publish the transaction.
+const POST_OUTCOME_UNKNOWN: &str = "no answer from the operator (outcome unknown): ";
+
+/// Whether a POST failed after the request could have reached the server:
+/// a timeout past connecting, or a connection dropped mid-exchange.
+fn post_outcome_unknown(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Timeout(kind) => {
+            !matches!(kind, ureq::Timeout::Resolve | ureq::Timeout::Connect)
+        }
+        // A refused or unreachable connection never carried the request.
+        ureq::Error::Io(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::AddrNotAvailable
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::HostUnreachable
+        ),
+        _ => false,
+    }
+}
+/// Generous: `get_json` also fetches feed pages of up to `HTTP_JSON_MAX_BYTES`.
+const HTTP_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn http_get_is_transient(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::StatusCode(code) => matches!(code, 502 | 503 | 504),
+        ureq::Error::Io(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::HostNotFound
+        | ureq::Error::Protocol(_) => true,
+        _ => false,
+    }
+}
+
+fn http_get_error(err: &ureq::Error, attempts: usize) -> String {
+    if http_get_is_transient(err) {
+        format!(
+            "HTTP error: {err} (node unreachable or restarting; tried {attempts} times, \
+             try again later)"
+        )
+    } else {
+        format!("HTTP error: {err}")
+    }
+}
+
+/// GET with retries on transient failures. A sync issues many reads in a
+/// row, and before this one dropped connection failed the whole operation.
+fn http_get_retrying(
+    url: &str,
+    bearer_token: Option<&str>,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let mut attempt = 0;
+    loop {
+        let mut req = ureq::get(url);
+        if let Some(token) = bearer_token {
+            req = req.header("Authorization", &format!("Bearer {}", token));
+        }
+        // ureq's default agent has no timeouts: a host that drops packets
+        // would hold each attempt for the OS connect timeout (minutes).
+        // A timeout is not retried.
+        let req = req
+            .config()
+            .timeout_connect(Some(HTTP_GET_CONNECT_TIMEOUT))
+            .timeout_global(Some(HTTP_GET_TIMEOUT))
+            .build();
+        match req.call() {
+            Err(e) if attempt + 1 < HTTP_GET_ATTEMPTS && http_get_is_transient(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    HTTP_GET_RETRY_DELAYS_MS[attempt],
+                ));
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 fn get_json<Resp: for<'de> Deserialize<'de>>(url: &str) -> Result<Resp, String> {
-    let resp = ureq::get(url)
-        .call()
-        .map_err(|e| format!("HTTP error: {}", e))?;
+    let resp = http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
     let mut body = resp.into_body();
     body.with_config()
         .limit(HTTP_JSON_MAX_BYTES)
@@ -1744,11 +1979,8 @@ fn get_json_with_bearer<Resp: for<'de> Deserialize<'de>>(
     url: &str,
     bearer_token: Option<&str>,
 ) -> Result<Resp, String> {
-    let mut req = ureq::get(url);
-    if let Some(token) = bearer_token {
-        req = req.header("Authorization", &format!("Bearer {}", token));
-    }
-    let resp = req.call().map_err(|e| format!("HTTP error: {}", e))?;
+    let resp =
+        http_get_retrying(url, bearer_token).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
     let mut body = resp.into_body();
     body.with_config()
         .limit(HTTP_JSON_MAX_BYTES)
@@ -1757,23 +1989,21 @@ fn get_json_with_bearer<Resp: for<'de> Deserialize<'de>>(
 }
 
 fn get_text(url: &str) -> Result<String, String> {
-    let resp = ureq::get(url)
-        .call()
-        .map_err(|e| format!("HTTP error: {}", e))?;
+    let resp = http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
     resp.into_body()
         .read_to_string()
         .map_err(|e| format!("read response: {e}"))
 }
 
 fn get_text_allow_404(url: &str) -> Result<Option<String>, String> {
-    match ureq::get(url).call() {
+    match http_get_retrying(url, None) {
         Ok(resp) => resp
             .into_body()
             .read_to_string()
             .map(Some)
             .map_err(|e| format!("read response: {e}")),
         Err(ureq::Error::StatusCode(404)) => Ok(None),
-        Err(e) => Err(format!("HTTP error: {}", e)),
+        Err(e) => Err(http_get_error(&e, HTTP_GET_ATTEMPTS)),
     }
 }
 
@@ -2040,13 +2270,18 @@ fn resolve_rollup_unshield_recipient(
 }
 
 fn effective_octez_protocol(profile: &WalletNetworkProfile) -> Option<&str> {
-    profile.octez_protocol.as_deref().or_else(|| {
-        if profile.network == "shadownet" {
-            Some(default_shadownet_octez_protocol())
-        } else {
+    match profile.octez_protocol.as_deref().map(str::trim) {
+        Some(value)
+            if value.is_empty()
+                || value.eq_ignore_ascii_case("auto")
+                || value.eq_ignore_ascii_case("none") =>
+        {
             None
         }
-    })
+        Some(value) => Some(value),
+        None if profile.network == "shadownet" => Some(default_shadownet_octez_protocol()),
+        None => None,
+    }
 }
 
 #[derive(Clone)]
@@ -2328,7 +2563,11 @@ impl<'a> RollupRpc<'a> {
         // uses `SyncFetcher` instead so the client survives across batches
         // (see B3 in PR #25's review thread).
         let concurrency = sync_concurrency()?;
-        let base_url = self.profile.rollup_node_url.trim_end_matches('/').to_string();
+        let base_url = self
+            .profile
+            .rollup_node_url
+            .trim_end_matches('/')
+            .to_string();
         let block_ref_owned = block_ref.to_string();
         let indices: Vec<u64> = (cursor..count).map(|i| i as u64).collect();
         let payloads = run_async_isolated(async move {
@@ -2415,8 +2654,7 @@ impl<'a> RollupRpc<'a> {
         block_ref: &str,
         pending: &[PendingDeposit],
     ) -> Result<std::collections::HashMap<(F, F), u64>, String> {
-        let mut map: std::collections::HashMap<(F, F), u64> =
-            std::collections::HashMap::new();
+        let mut map: std::collections::HashMap<(F, F), u64> = std::collections::HashMap::new();
         let mut seen: std::collections::HashSet<(F, F)> = std::collections::HashSet::new();
         for p in pending {
             let key = (p.asset_id, p.pubkey_hash);
@@ -2492,8 +2730,7 @@ impl<'a> RollupRpc<'a> {
     /// wallet has never inspected.
     fn ensure_rollup_address_matches(&self) -> Result<(), String> {
         let url = self.smart_rollup_address_url();
-        let raw = get_text(&url)
-            .map_err(|e| format!("rollup RPC {} failed: {}", url, e))?;
+        let raw = get_text(&url).map_err(|e| format!("rollup RPC {} failed: {}", url, e))?;
         let served = serde_json::from_str::<String>(&raw)
             .unwrap_or_else(|_| raw.trim().trim_matches('"').to_string());
         if served != self.profile.rollup_address {
@@ -2728,7 +2965,12 @@ fn write_temp_rollup_message_file(bytes: &[u8]) -> Result<std::path::PathBuf, St
             .map_err(|e| format!("system clock error: {}", e))?
             .as_nanos()
     ));
-    std::fs::write(&path, bytes).map_err(|e| format!("write rollup message file: {}", e))?;
+    // Create it fresh: in a shared temp dir, an existing file or symlink at
+    // this name is someone else's, not ours to write through.
+    let mut file =
+        create_private_file(&path).map_err(|e| format!("create rollup message file: {}", e))?;
+    std::io::Write::write_all(&mut file, bytes)
+        .map_err(|e| format!("write rollup message file: {}", e))?;
     Ok(path)
 }
 
@@ -2741,6 +2983,9 @@ fn kernel_message_kind(message: &KernelInboxMessage) -> RollupSubmissionKind {
         KernelInboxMessage::ConfigureBridge(_) => RollupSubmissionKind::ConfigureBridge,
         KernelInboxMessage::DalPointer(_) => {
             unreachable!("wallet should not submit raw DAL pointer messages")
+        }
+        KernelInboxMessage::Batch(_) => {
+            unreachable!("wallet should not submit batches; the operator forms them")
         }
     }
 }
@@ -2769,7 +3014,8 @@ fn build_receipt(submission: &RollupSubmission) -> RollupSubmissionReceipt {
         // the slot is attested — see RollupSubmissionReceipt docs.
         pending_dal: matches!(
             submission.status,
-            RollupSubmissionStatus::PendingDal
+            RollupSubmissionStatus::PendingBatch
+                | RollupSubmissionStatus::PendingDal
                 | RollupSubmissionStatus::CommitmentIncluded
                 | RollupSubmissionStatus::Attested
         ),
@@ -2788,7 +3034,7 @@ fn submit_kernel_message_via_operator(
     payload: Vec<u8>,
 ) -> Result<RollupSubmissionReceipt, String> {
     let base = operator_url.trim_end_matches('/');
-    let resp: SubmitRollupMessageResp = post_json_with_bearer(
+    let resp: SubmitRollupMessageResp = match post_json_with_bearer(
         &format!("{}/v1/rollup/submissions", base),
         &SubmitRollupMessageReq {
             kind,
@@ -2796,7 +3042,27 @@ fn submit_kernel_message_via_operator(
             payload,
         },
         operator_bearer_token,
-    )?;
+    ) {
+        Ok(resp) => resp,
+        // The operator may still publish it. Reporting a failure would let
+        // the user retry with other notes after the next sync and pay
+        // twice; reporting it pending keeps its inputs reserved until their
+        // nullifiers show up on the rollup.
+        Err(err) if err.starts_with(POST_OUTCOME_UNKNOWN) => {
+            eprintln!("warning: {err}; treating the transaction as pending");
+            return Ok(RollupSubmissionReceipt {
+                output: err,
+                operation_hash: None,
+                submission_id: None,
+                pending_dal: true,
+                transport: None,
+                final_status: None,
+                slot_index: None,
+                published_level: None,
+            });
+        }
+        Err(err) => return Err(err),
+    };
     let mut submission = resp.submission;
 
     // Synchronous POST returns SubmittedToL1 for the DirectInbox path
@@ -2811,29 +3077,18 @@ fn submit_kernel_message_via_operator(
     // labelled `dal_chunks_attested`. We now poll until the operator
     // reports a terminal status, so the surrounding `operator_done`
     // event reflects what actually happened on-chain.
-    if matches!(submission.status, RollupSubmissionStatus::CommitmentIncluded) {
-        // Tell the daemon (and the UI) we crossed into the
-        // "DAL chunks published, waiting for committee" phase. The
-        // pointer fields are the breadcrumbs an operator/dev needs to
-        // correlate the submission with an L1 block + DAL slot.
-        // Use the underlying emitter directly: the `phase_event!`
-        // macro is defined further down in the file and Rust's
-        // top-down macro resolution would not see it from here.
-        emit_phase_event("commitment_included", serde_json::json!({
-            "submission_id": submission.id.clone(),
-            "transport": format_transport(submission.transport),
-            "slot_index": submission.slot_index,
-            "published_level": submission.published_level,
-            "operation_hash": submission.operation_hash.clone(),
-            "dal_chunks": submission.dal_chunks.len() as u32,
-        }));
-
-        match wait_for_operator_terminal(
-            base,
-            operator_bearer_token,
-            &submission.id,
-        ) {
-            Ok(final_submission) => submission = final_submission,
+    // An aggregating operator answers `pending_dal` (queued for a batch, or
+    // about to be published alone); poll from there too, so a later
+    // `failed` is seen and the phase events follow what happened.
+    if matches!(
+        submission.status,
+        RollupSubmissionStatus::PendingDal | RollupSubmissionStatus::CommitmentIncluded
+    ) {
+        if submission.status == RollupSubmissionStatus::CommitmentIncluded {
+            emit_commitment_included(&submission);
+        }
+        match wait_for_operator_terminal(base, operator_bearer_token, &mut submission) {
+            Ok(()) => {}
             Err(err) => {
                 // Polling timeout / transient HTTP error: the
                 // submission is still progressing operator-side, but
@@ -2847,6 +3102,15 @@ fn submit_kernel_message_via_operator(
                 );
             }
         }
+    }
+    // The operator gave up on it: nothing will apply, so the caller must
+    // not hold its input notes as pending spends.
+    if submission.status == RollupSubmissionStatus::Failed {
+        return Err(format!(
+            "operator marked submission {} as failed: {}",
+            submission.id,
+            submission.detail.as_deref().unwrap_or("<no detail>")
+        ));
     }
 
     Ok(build_receipt(&submission))
@@ -2868,36 +3132,64 @@ fn format_transport(t: RollupSubmissionTransport) -> &'static str {
 /// `Attested -> SubmittedToL1` atomically inside one reconciler tick
 /// and the wallet may never see it. We still keep the emission so the
 /// schema is forward-compatible if the operator ever splits the two.
+/// Tell the daemon (and the UI) we crossed into the "DAL chunks
+/// published, waiting for committee" phase. The pointer fields are the
+/// breadcrumbs an operator/dev needs to correlate the submission with an
+/// L1 block + DAL slot.
+fn emit_commitment_included(submission: &RollupSubmission) {
+    emit_phase_event(
+        "commitment_included",
+        serde_json::json!({
+            "submission_id": submission.id.clone(),
+            "transport": format_transport(submission.transport),
+            "slot_index": submission.slot_index,
+            "published_level": submission.published_level,
+            "operation_hash": submission.operation_hash.clone(),
+            "dal_chunks": submission.dal_chunks.len() as u32,
+        }),
+    );
+}
+
+/// Poll until the operator reports a terminal status, `SubmittedToL1` or
+/// `Failed` (both `Ok`), keeping `latest` at the last status seen. `Err`
+/// means polling stopped (timeout or HTTP error) with the outcome unknown;
+/// `latest` then holds the last status the operator reported.
 fn wait_for_operator_terminal(
     base: &str,
     bearer_token: Option<&str>,
-    submission_id: &str,
-) -> Result<RollupSubmission, String> {
+    latest: &mut RollupSubmission,
+) -> Result<(), String> {
+    let submission_id = latest.id.clone();
+    let submission_id = submission_id.as_str();
     let started = std::time::Instant::now();
+    let mut emitted_included = latest.status == RollupSubmissionStatus::CommitmentIncluded;
     let mut emitted_attested = false;
     loop {
         std::thread::sleep(OPERATOR_POLL_INTERVAL);
         let resp = load_operator_submission(base, bearer_token, submission_id)?;
         let submission = resp.submission;
+        *latest = submission.clone();
+        if !emitted_included
+            && matches!(
+                submission.status,
+                RollupSubmissionStatus::CommitmentIncluded | RollupSubmissionStatus::Attested
+            )
+        {
+            emitted_included = true;
+            emit_commitment_included(&submission);
+        }
         match submission.status {
-            RollupSubmissionStatus::SubmittedToL1 => return Ok(submission),
-            RollupSubmissionStatus::Failed => {
-                return Err(format!(
-                    "operator marked submission {} as failed: {}",
-                    submission_id,
-                    submission
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| "<no detail>".into())
-                ));
-            }
+            RollupSubmissionStatus::SubmittedToL1 | RollupSubmissionStatus::Failed => return Ok(()),
             RollupSubmissionStatus::Attested if !emitted_attested => {
                 emitted_attested = true;
-                emit_phase_event("dal_attested", serde_json::json!({
-                    "submission_id": submission.id.clone(),
-                    "slot_index": submission.slot_index,
-                    "published_level": submission.published_level,
-                }));
+                emit_phase_event(
+                    "dal_attested",
+                    serde_json::json!({
+                        "submission_id": submission.id.clone(),
+                        "slot_index": submission.slot_index,
+                        "published_level": submission.published_level,
+                    }),
+                );
             }
             _ => {}
         }
@@ -2929,6 +3221,7 @@ fn format_rollup_submission(submission: &RollupSubmission) -> String {
     };
     let status = match submission.status {
         RollupSubmissionStatus::SubmittedToL1 => "submitted_to_l1",
+        RollupSubmissionStatus::PendingBatch => "pending_batch",
         RollupSubmissionStatus::PendingDal => "pending_dal",
         RollupSubmissionStatus::CommitmentIncluded => "commitment_included",
         RollupSubmissionStatus::Attested => "attested",
@@ -3047,9 +3340,9 @@ fn sync_concurrency() -> Result<usize, String> {
     if trimmed.is_empty() {
         return Ok(SYNC_CONCURRENCY_DEFAULT);
     }
-    let parsed: usize = trimmed.parse().map_err(|_| {
-        format!("{SYNC_CONCURRENCY_ENV} must be a positive integer (got {raw:?})")
-    })?;
+    let parsed: usize = trimmed
+        .parse()
+        .map_err(|_| format!("{SYNC_CONCURRENCY_ENV} must be a positive integer (got {raw:?})"))?;
     if parsed == 0 {
         return Err(format!("{SYNC_CONCURRENCY_ENV} must be >= 1 (got 0)"));
     }
@@ -3067,6 +3360,7 @@ fn sync_concurrency() -> Result<usize, String> {
 fn build_concurrent_http_client(concurrency: usize) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .pool_max_idle_per_host(concurrency.saturating_mul(2))
+        .connect_timeout(HTTP_GET_CONNECT_TIMEOUT)
         // The rollup node has occasionally been observed to take >5 s on a
         // single durable read under load; 30 s matches the ureq default
         // and keeps the failure mode "loud error" rather than "silent retry
@@ -3088,20 +3382,48 @@ fn fmt_reqwest_err(e: &reqwest::Error) -> String {
     }
 }
 
+/// Send a GET, retrying transient failures like `http_get_retrying`:
+/// refused or dropped connections and gateway statuses, not timeouts.
+async fn send_get_retrying(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<reqwest::Response, String> {
+    let mut attempt = 0;
+    loop {
+        match client.get(url).send().await {
+            Ok(resp) if matches!(resp.status().as_u16(), 502 | 503 | 504) => {
+                if attempt + 1 >= HTTP_GET_ATTEMPTS {
+                    return Ok(resp);
+                }
+            }
+            Ok(resp) => return Ok(resp),
+            Err(e) if !e.is_timeout() && (e.is_connect() || e.is_request()) => {
+                if attempt + 1 >= HTTP_GET_ATTEMPTS {
+                    return Err(format!(
+                        "{} (node unreachable or restarting; tried {} times, try again later)",
+                        fmt_reqwest_err(&e),
+                        HTTP_GET_ATTEMPTS
+                    ));
+                }
+            }
+            Err(e) => return Err(fmt_reqwest_err(&e)),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(
+            HTTP_GET_RETRY_DELAYS_MS[attempt],
+        ))
+        .await;
+        attempt += 1;
+    }
+}
+
 /// Fetch a single durable-state value as raw text via reqwest.
 async fn fetch_text_async(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| fmt_reqwest_err(&e))?;
+    let resp = send_get_retrying(client, url).await?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("HTTP error: status code {}", status.as_u16()));
     }
-    resp.text()
-        .await
-        .map_err(|e| format!("read response: {e}"))
+    resp.text().await.map_err(|e| format!("read response: {e}"))
 }
 
 /// 404-tolerant variant. Mirrors `get_text_allow_404`.
@@ -3109,11 +3431,7 @@ async fn fetch_text_allow_404_async(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<Option<String>, String> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| fmt_reqwest_err(&e))?;
+    let resp = send_get_retrying(client, url).await?;
     let status = resp.status();
     if status.as_u16() == 404 {
         return Ok(None);
@@ -3199,20 +3517,22 @@ enum SyncFetchCmd {
     Shutdown,
 }
 
-/// Test-only counter incremented once per `SyncFetcher::new` call.
-/// Used by `sync_fetcher_amortises_client_across_batches` to assert
-/// the production amortisation contract: a regression that rebuilds
-/// the fetcher per batch would bump this counter once per call,
-/// surfacing the per-batch TLS / runtime / worker-thread storm
-/// described in PR-#25 review B3.
 #[cfg(test)]
-static SYNC_FETCHER_NEW_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// Test-only counter incremented once per `SyncFetcher::new` call.
+    /// Used by `sync_fetcher_amortises_client_across_batches` to assert
+    /// the production amortisation contract: a regression that rebuilds
+    /// the fetcher per batch would bump this counter once per call,
+    /// surfacing the per-batch TLS / runtime / worker-thread storm
+    /// described in PR-#25 review B3. Per thread, so tests running in
+    /// parallel (any `cmd_rollup_sync` builds a fetcher) don't change it.
+    static SYNC_FETCHER_NEW_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl SyncFetcher {
     fn new(concurrency: usize) -> Result<Self, String> {
         #[cfg(test)]
-        SYNC_FETCHER_NEW_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SYNC_FETCHER_NEW_COUNT.with(|count| count.set(count.get() + 1));
 
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SyncFetchCmd>();
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -3385,9 +3705,8 @@ async fn fetch_one_published_note(
     let len_bytes = parse_rollup_rpc_bytes(&len_raw)
         .map_err(|e| format!("decode durable value at {len_key}: {e}"))?;
     let total_len_u64 = RollupRpc::parse_u64(&len_key, &len_bytes)?;
-    let total_len = usize::try_from(total_len_u64).map_err(|_| {
-        format!("chunked durable note {index} length does not fit in usize")
-    })?;
+    let total_len = usize::try_from(total_len_u64)
+        .map_err(|_| format!("chunked durable note {index} length does not fit in usize"))?;
     if total_len > MAX_PUBLISHED_NOTE_BYTES {
         return Err(format!(
             "chunked durable note {index} length {total_len} exceeds max supported size {MAX_PUBLISHED_NOTE_BYTES}"
@@ -3440,17 +3759,16 @@ async fn fetch_published_notes_concurrent(
     // (`fetch_one_published_note`) and tuple the offset alongside via a
     // small wrapper that returns one consistent future shape.
     type FetchFuture = std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = (usize, Result<Option<Vec<u8>>, String>)> + Send,
-        >,
+        Box<dyn std::future::Future<Output = (usize, Result<Option<Vec<u8>>, String>)> + Send>,
     >;
-    let make_future = |off: usize, client: reqwest::Client, base: String, block: String| -> FetchFuture {
-        let i = indices[off];
-        Box::pin(async move {
-            let r = fetch_one_published_note(client, base, block, i).await;
-            (off, r)
-        })
-    };
+    let make_future =
+        |off: usize, client: reqwest::Client, base: String, block: String| -> FetchFuture {
+            let i = indices[off];
+            Box::pin(async move {
+                let r = fetch_one_published_note(client, base, block, i).await;
+                (off, r)
+            })
+        };
 
     let mut in_flight: FuturesUnordered<FetchFuture> = FuturesUnordered::new();
 
@@ -3561,14 +3879,8 @@ fn build_output_note_inner(
 ) -> Result<PreparedOutputNote, String> {
     let rseed = random_felt();
     let rcm = derive_rcm(&rseed);
-    let ek_v = ml_kem::ml_kem_768::EncapsulationKey::new(
-        address.ek_v.as_slice().try_into().map_err(|_| "bad ek_v")?,
-    )
-    .map_err(|_| "invalid ek_v")?;
-    let ek_d = ml_kem::ml_kem_768::EncapsulationKey::new(
-        address.ek_d.as_slice().try_into().map_err(|_| "bad ek_d")?,
-    )
-    .map_err(|_| "invalid ek_d")?;
+    let ek_v = Ek::from_bytes(&address.ek_v).map_err(|e| format!("invalid ek_v: {e}"))?;
+    let ek_d = Ek::from_bytes(&address.ek_d).map_err(|e| format!("invalid ek_d: {e}"))?;
     let otag = owner_tag(&address.auth_root, &address.auth_pub_seed, &address.nk_tag);
     let cm = commit(&address.d_j, value, asset_id, &rcm, &otag);
     let mut enc = encrypt_note(value, &rseed, memo, &ek_v, &ek_d);
@@ -3590,7 +3902,13 @@ fn build_output_note_with_outgoing(
     // Backwards-compatible v1 wrapper: tez asset. Multi-asset callers
     // (shield, eventually transfer/unshield) use
     // `build_output_note_with_outgoing_asset`.
-    build_output_note_inner(address, value, &ASSET_TEZ, memo, Some((outgoing_seed, role)))
+    build_output_note_inner(
+        address,
+        value,
+        &ASSET_TEZ,
+        memo,
+        Some((outgoing_seed, role)),
+    )
 }
 
 fn build_output_note_with_outgoing_asset(
@@ -3721,8 +4039,8 @@ struct Cli {
     #[arg(long, default_value = "reprove")]
     reprove_bin: String,
 
-    /// Path to directory containing compiled .executable.json files
-    #[arg(long, default_value = "cairo/target/dev")]
+    /// Deprecated no-op (retained for CLI backwards compatibility; leanVM embeds its guest ELF).
+    #[arg(long, default_value = ".", hide = true)]
     executables_dir: String,
 
     #[command(subcommand)]
@@ -3818,13 +4136,7 @@ impl ProveConfig {
             );
             Ok(Proof::TrustMeBro)
         } else if let Some(url) = &self.proving_service_url {
-            generate_proof_via_service(
-                url,
-                &self.reprove_bin,
-                &self.executables_dir,
-                circuit,
-                args,
-            )
+            generate_proof_via_service(url, &self.reprove_bin, &self.executables_dir, circuit, args)
         } else {
             generate_proof(&self.reprove_bin, &self.executables_dir, circuit, args)
         }
@@ -3913,8 +4225,8 @@ struct UserCli {
     #[arg(long, default_value = "reprove")]
     reprove_bin: String,
 
-    /// Path to directory containing compiled .executable.json files.
-    #[arg(long, default_value = "cairo/target/dev")]
+    /// Deprecated no-op (retained for CLI backwards compatibility; leanVM embeds its guest ELF).
+    #[arg(long, default_value = ".", hide = true)]
     executables_dir: String,
 
     /// Emit user-facing output as structured JSON on stdout instead of
@@ -3975,10 +4287,7 @@ fn phase_event_now_ts() -> String {
     let hh = sod / 3600;
     let mm = (sod / 60) % 60;
     let ss = sod % 60;
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        y, mo, d, hh, mm, ss
-    )
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, hh, mm, ss)
 }
 
 /// Howard Hinnant's date algorithm — civil_from_days. Returns
@@ -4048,8 +4357,8 @@ fn emit_operator_done_event(receipt: &RollupSubmissionReceipt) {
     // Only DAL submissions go through the attestation pipeline; direct
     // inbox transports never enter it, so reporting `attested: false`
     // for them is semantically correct (no attestation was needed).
-    let attested = reached_terminal
-        && matches!(receipt.transport, Some(RollupSubmissionTransport::Dal));
+    let attested =
+        reached_terminal && matches!(receipt.transport, Some(RollupSubmissionTransport::Dal));
     phase_event!("operator_done", {
         "submission_id": receipt.submission_id.clone().unwrap_or_default(),
         "l1_op_hash": receipt.operation_hash.clone(),
@@ -4234,6 +4543,11 @@ enum UserCmd {
     Balance,
     /// Check whether the wallet profile, operator, and rollup node are usable.
     Check,
+    /// Confirm the wallet's network profile points at the rollup the live
+    /// rollup node actually serves. A one-shot cross-check (no wallet-state
+    /// reads) the daemon/entrypoint can run at startup to surface a
+    /// profile/rollup mismatch up front instead of only mid-deposit.
+    CheckNetwork,
     /// Deposit tez on L1 into a fresh self-owned pool. The wallet
     /// allocates a new auth-tree address, derives a deterministic blind,
     /// computes `pubkey_hash = H(0x04, auth_domain, auth_root,
@@ -4280,7 +4594,7 @@ enum UserCmd {
     /// `pending_deposits` and the local `deposit_nonce` counter is
     /// bumped past the highest recovered value so a subsequent
     /// `deposit` doesn't collide with an existing pool. The address
-    /// derivation requires a full XMSS rebuild per address index, so
+    /// derivation requires a full LMS rebuild per address index, so
     /// this command is slow (~tens of seconds per address).
     RecoverDeposits {
         /// Inclusive upper bound on `address_index` to scan. Default
@@ -4295,7 +4609,7 @@ enum UserCmd {
         max_deposit_nonce: u64,
     },
     /// Drain a deposit pool into a shielded note owned by the pool's own
-    /// auth tree. The shield circuit verifies an in-circuit WOTS+ signature
+    /// auth tree. The shield circuit verifies an in-circuit LM-OTS signature
     /// under the recipient's auth tree, so only the wallet that owns the
     /// pool's `(auth_root, auth_pub_seed, blind)` can shield against it.
     Shield {
@@ -4600,6 +4914,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         | UserCmd::Balance
         | UserCmd::Addresses
         | UserCmd::Check
+        | UserCmd::CheckNetwork
         | UserCmd::Status { .. }
         | UserCmd::ExportDetect { .. }
         | UserCmd::ExportView { .. }
@@ -4636,6 +4951,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         UserCmd::Sync { .. } => "sync",
         UserCmd::Balance => "balance",
         UserCmd::Check => "check",
+        UserCmd::CheckNetwork => "check-network",
         UserCmd::Deposit { .. } => "deposit",
         UserCmd::RecoverDeposits { .. } => "recover-deposits",
         UserCmd::Shield { .. } => "shield",
@@ -4675,6 +4991,10 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             let profile = load_required_network_profile(&cli.wallet)?;
             cmd_wallet_check(&cli.wallet, &profile)
         }
+        UserCmd::CheckNetwork => {
+            let profile = load_required_network_profile(&cli.wallet)?;
+            cmd_check_network(&profile)
+        }
         UserCmd::Deposit {
             amount,
             prepare_only,
@@ -4692,12 +5012,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             max_deposit_nonce,
         } => {
             let profile = load_required_network_profile(&cli.wallet)?;
-            cmd_recover_deposits(
-                &cli.wallet,
-                &profile,
-                max_address_index,
-                max_deposit_nonce,
-            )
+            cmd_recover_deposits(&cli.wallet, &profile, max_address_index, max_deposit_nonce)
         }
         UserCmd::Shield {
             pubkey_hash,
@@ -4853,8 +5168,7 @@ fn run_user_profile(wallet_path: &str, cmd: UserProfileCmd) -> Result<(), String
                 burn_cap,
             );
             save_network_profile(&path, &profile)?;
-            let profile_value =
-                serde_json::to_value(&profile).unwrap_or(serde_json::Value::Null);
+            let profile_value = serde_json::to_value(&profile).unwrap_or(serde_json::Value::Null);
             user_out!(
                 json: {
                     "saved" => true,
@@ -4937,8 +5251,7 @@ fn parse_pubkey_hash_hex(value: &str) -> Result<F, String> {
     if value.chars().any(|c| !matches!(c, '0'..='9' | 'a'..='f')) {
         return Err("pubkey_hash must be lowercase hex (0-9, a-f) only".into());
     }
-    let bytes =
-        hex::decode(value).map_err(|e| format!("invalid pubkey_hash hex: {}", e))?;
+    let bytes = hex::decode(value).map_err(|e| format!("invalid pubkey_hash hex: {}", e))?;
     let mut out = ZERO;
     out.copy_from_slice(&bytes);
     Ok(out)
@@ -4969,15 +5282,96 @@ fn parse_asset_id_hex(value: &str) -> Result<F, String> {
         ));
     }
     let padded = format!("{:0>64}", body);
-    if padded.chars().any(|c| !matches!(c, '0'..='9' | 'a'..='f' | 'A'..='F')) {
+    if padded
+        .chars()
+        .any(|c| !matches!(c, '0'..='9' | 'a'..='f' | 'A'..='F'))
+    {
         return Err("asset_id must be hex (0-9, a-f) only".into());
     }
-    let bytes =
-        hex::decode(&padded).map_err(|e| format!("invalid asset_id hex: {}", e))?;
+    let bytes = hex::decode(&padded).map_err(|e| format!("invalid asset_id hex: {}", e))?;
     let mut out = ZERO;
     out.copy_from_slice(&bytes);
     Ok(out)
 }
+
+const WITNESS_TEMP_PREFIX: &str = "tzel-witness-";
+
+/// Witness files left unlocked this long are taken to be stale. The window
+/// covers the moment between a file's creation and its creator locking it.
+const STALE_WITNESS_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A private (0600) temp file for the prover's arguments, which hold the
+/// whole witness: spending keys, one-time signatures and note openings. It is
+/// removed when dropped, but proving is long and a killed wallet leaves it
+/// behind, so it goes in `$XDG_RUNTIME_DIR` when that works (per user, 0700,
+/// memory backed, cleared at logout) rather than on disk. The file stays
+/// locked while it is in use, and unlocked witness files older than a minute
+/// are removed first: a lock, unlike a pid, is seen across pid namespaces.
+fn witness_temp_file() -> Result<tempfile::NamedTempFile, String> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir());
+    let create = |dir: &Path| {
+        remove_stale_witness_files(dir);
+        tempfile::Builder::new()
+            .prefix(WITNESS_TEMP_PREFIX)
+            .tempfile_in(dir)
+    };
+    let file = match runtime_dir.as_deref().map(create) {
+        Some(Ok(file)) => file,
+        // Not ours to write (e.g. after `su` without a login shell): fall
+        // back to the shared temp directory.
+        _ => create(&std::env::temp_dir()).map_err(|e| format!("tempfile: {}", e))?,
+    };
+    file.as_file()
+        .try_lock()
+        .map_err(|e| format!("lock witness file: {}", e))?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn remove_stale_witness_files(dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    // Our uid, without a libc dependency: /proc/self belongs to us.
+    let Ok(uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_witness = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(WITNESS_TEMP_PREFIX));
+        if !is_witness {
+            continue;
+        }
+        let path = entry.path();
+        // Not followed: only our own regular files, left alone for a while.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age >= STALE_WITNESS_AGE);
+        if !meta.is_file() || meta.uid() != uid || !old {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        // A live wallet holds the lock for as long as the file is in use.
+        if file.try_lock().is_ok() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_stale_witness_files(_dir: &Path) {}
 
 /// Call the reprover to generate a ZK proof.
 /// `circuit` is "run_shield", "run_transfer", or "run_unshield".
@@ -4989,7 +5383,7 @@ fn generate_proof(
     args: &[String],
 ) -> Result<Proof, String> {
     let executable = format!("{}/{}.executable.json", executables_dir, circuit);
-    let args_file = tempfile::NamedTempFile::new().map_err(|e| format!("tempfile: {}", e))?;
+    let args_file = witness_temp_file()?;
     let args_json = serde_json::to_string(&args).map_err(|e| format!("json: {}", e))?;
     std::fs::write(args_file.path(), &args_json).map_err(|e| format!("write: {}", e))?;
 
@@ -5254,8 +5648,7 @@ fn generate_proof_via_service(
 /// result, or unknown circuit).
 fn resolve_program_hash_via_service(service_url: &str, circuit: &str) -> Result<String, String> {
     let url = format!("{}/v1/programs", service_url.trim_end_matches('/'));
-    let resp = http_get_json(&url)
-        .map_err(|e| format!("GET {} failed: {}", url, e))?;
+    let resp = http_get_json(&url).map_err(|e| format!("GET {} failed: {}", url, e))?;
     let programs = resp
         .get("programs")
         .and_then(|v| v.as_array())
@@ -5266,9 +5659,7 @@ fn resolve_program_hash_via_service(service_url: &str, circuit: &str) -> Result<
             let hash = prog
                 .get("program_hash")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    format!("GET {}: program {} missing program_hash", url, circuit)
-                })?;
+                .ok_or_else(|| format!("GET {}: program {} missing program_hash", url, circuit))?;
             return Ok(hash.to_string());
         }
     }
@@ -5381,7 +5772,7 @@ fn cmd_keygen(path: &str, at_tree_size: Option<u64>) -> Result<(), String> {
         addr_counter: 0,
         notes: vec![],
         scanned,
-        wots_key_indices: std::collections::HashMap::new(),
+        ots_key_indices: std::collections::HashMap::new(),
         pending_spends: vec![],
         pending_deposits: vec![],
         deposit_nonce: 0,
@@ -5448,18 +5839,19 @@ struct AddressBreakdown {
 /// directly without going through `user_out!` / stdout capture.
 fn compute_address_breakdown(w: &WalletFile) -> AddressBreakdown {
     let pending = w.pending_nullifier_set();
-    let mut totals_balance: std::collections::HashMap<u32, u64> =
-        std::collections::HashMap::new();
+    let mut totals_balance: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
     let mut totals_available: std::collections::HashMap<u32, u64> =
         std::collections::HashMap::new();
     let mut counts: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     for note in &w.notes {
-        let bal = totals_balance.entry(note.addr_index).or_default();
-        *bal = bal.saturating_add(note.v);
         *counts.entry(note.addr_index).or_default() += 1;
-        if !pending.contains(&note_nullifier(note)) {
-            let avail = totals_available.entry(note.addr_index).or_default();
-            *avail = avail.saturating_add(note.v);
+        if note.asset_id == ASSET_TEZ {
+            let bal = totals_balance.entry(note.addr_index).or_default();
+            *bal = bal.saturating_add(note.v);
+            if !pending.contains(&note_nullifier(note)) {
+                let avail = totals_available.entry(note.addr_index).or_default();
+                *avail = avail.saturating_add(note.v);
+            }
         }
     }
 
@@ -5505,8 +5897,7 @@ fn compute_address_breakdown(w: &WalletFile) -> AddressBreakdown {
 fn cmd_addresses(path: &str) -> Result<(), String> {
     let w = load_wallet(path)?;
     let report = compute_address_breakdown(&w);
-    let addresses_json =
-        serde_json::to_value(&report.addresses).unwrap_or(serde_json::Value::Null);
+    let addresses_json = serde_json::to_value(&report.addresses).unwrap_or(serde_json::Value::Null);
     user_out!(
         json: {
             "addresses" => addresses_json,
@@ -5543,8 +5934,7 @@ fn write_json_stdout_or_file<T: Serialize>(value: &T, out: Option<&str>) -> Resu
     } else if json_mode() {
         // When --json is set and no --out is given, surface the exported
         // material inline under `content`.
-        let value =
-            serde_json::to_value(value).map_err(|e| format!("serialize json: {}", e))?;
+        let value = serde_json::to_value(value).map_err(|e| format!("serialize json: {}", e))?;
         user_json_put("wrote", serde_json::Value::Bool(false));
         user_json_put("content", value);
     } else {
@@ -5893,7 +6283,7 @@ fn apply_scan_feed(
     let mut known_notes: std::collections::HashSet<(usize, F)> =
         w.notes.iter().map(|n| (n.index, n.cm)).collect();
 
-    // ML-KEM-768 trial-decrypt is ~125 µs per attempt × |addresses| per memo,
+    // FrodoKEM-976 trial-decrypt is ~5-6 ms per attempt × |addresses| per memo,
     // and the loop is embarrassingly parallel: `try_recover_note` only reads
     // `&self`, the `master_sk` and address list don't change inside this
     // call, and recovered `Note` values are independent. We hand the
@@ -5901,10 +6291,11 @@ fn apply_scan_feed(
     // sequentially below to preserve the deterministic
     // `println!`-then-push order the existing test suite relies on.
     use rayon::prelude::*;
+    let scanner = w.note_scanner();
     let recovered: Vec<Option<Note>> = feed
         .notes
         .par_iter()
-        .map(|nm| w.try_recover_note(nm))
+        .map(|nm| scanner.try_recover(nm))
         .collect();
 
     for note in recovered.into_iter().flatten() {
@@ -5934,8 +6325,7 @@ fn apply_scan_feed(
     // Building before nullifier pruning matters because a shielded cm
     // that has since been spent would otherwise drop out of `w.notes`
     // and leave the `PendingDeposit` pinned forever.
-    let mut known_cms: std::collections::HashSet<F> =
-        w.notes.iter().map(|n| n.cm).collect();
+    let mut known_cms: std::collections::HashSet<F> = w.notes.iter().map(|n| n.cm).collect();
     known_cms.extend(feed.notes.iter().map(|nm| nm.cm));
 
     let nf_set: std::collections::HashSet<F> = nullifiers.into_iter().collect();
@@ -5954,8 +6344,11 @@ fn apply_scan_feed(
     // metadata it needs.
     let before_pools = w.pending_deposits.len();
     w.pending_deposits.retain(|p| {
-        let drained_on_chain =
-            pool_balances.get(&(p.asset_id, p.pubkey_hash)).copied().unwrap_or(0) == 0;
+        let drained_on_chain = pool_balances
+            .get(&(p.asset_id, p.pubkey_hash))
+            .copied()
+            .unwrap_or(0)
+            == 0;
         let cm_observed = p
             .shielded_cm
             .as_ref()
@@ -5999,7 +6392,7 @@ fn apply_scan_feed_recover_batch(
     // audit — see the cumulative-known-cm rationale in `apply_scan_feed`.
     seen_cms.extend(feed.notes.iter().map(|nm| nm.cm));
 
-    // ML-KEM-768 trial-decrypt is ~125 µs per attempt × |addresses| per
+    // FrodoKEM-976 trial-decrypt is ~5-6 ms per attempt × |addresses| per
     // memo. `try_recover_note` only reads `&self` on the wallet; the
     // master_sk and address list don't change inside this call; recovered
     // notes are independent. Hand the per-memo recovery off to rayon's
@@ -6012,10 +6405,11 @@ fn apply_scan_feed_recover_batch(
     // parallel-decrypt site — and `cmd_scan` is dead code in the
     // cooperative-yield era. The "M=auto decrypt" banner emitted by
     // `cmd_rollup_sync` was a lie until this `par_iter` landed.
+    let scanner = w.note_scanner();
     let recovered: Vec<Option<Note>> = feed
         .notes
         .par_iter()
-        .map(|nm| w.try_recover_note(nm))
+        .map(|nm| scanner.try_recover(nm))
         .collect();
 
     let mut known_notes: std::collections::HashSet<(usize, F)> =
@@ -6047,8 +6441,7 @@ fn apply_scan_feed_finalize(
     nullifiers: impl IntoIterator<Item = F>,
     pool_balances: &std::collections::HashMap<(F, F), u64>,
 ) -> ScanSummary {
-    let mut known_cms: std::collections::HashSet<F> =
-        w.notes.iter().map(|n| n.cm).collect();
+    let mut known_cms: std::collections::HashSet<F> = w.notes.iter().map(|n| n.cm).collect();
     known_cms.extend(seen_cms.iter().copied());
 
     let nf_set: std::collections::HashSet<F> = nullifiers.into_iter().collect();
@@ -6061,8 +6454,11 @@ fn apply_scan_feed_finalize(
 
     let before_pools = w.pending_deposits.len();
     w.pending_deposits.retain(|p| {
-        let drained_on_chain =
-            pool_balances.get(&(p.asset_id, p.pubkey_hash)).copied().unwrap_or(0) == 0;
+        let drained_on_chain = pool_balances
+            .get(&(p.asset_id, p.pubkey_hash))
+            .copied()
+            .unwrap_or(0)
+            == 0;
         let cm_observed = p
             .shielded_cm
             .as_ref()
@@ -6092,14 +6488,14 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::OnceLock;
 
-    fn allow_full_xmss_rebuild<T>(f: impl FnOnce() -> T) -> T {
-        let guard = FULL_XMSS_REBUILD_TEST_GUARD
+    fn allow_full_auth_rebuild<T>(f: impl FnOnce() -> T) -> T {
+        let guard = FULL_AUTH_REBUILD_TEST_GUARD
             .get_or_init(|| std::sync::Mutex::new(()))
             .lock()
-            .expect("full XMSS rebuild guard should lock");
-        ALLOW_FULL_XMSS_REBUILD_IN_TESTS.store(true, std::sync::atomic::Ordering::SeqCst);
+            .expect("full LMS rebuild guard should lock");
+        ALLOW_FULL_AUTH_REBUILD_IN_TESTS.store(true, std::sync::atomic::Ordering::SeqCst);
         let result = f();
-        ALLOW_FULL_XMSS_REBUILD_IN_TESTS.store(false, std::sync::atomic::Ordering::SeqCst);
+        ALLOW_FULL_AUTH_REBUILD_IN_TESTS.store(false, std::sync::atomic::Ordering::SeqCst);
         drop(guard);
         result
     }
@@ -6229,13 +6625,13 @@ mod tests {
         }
     }
 
-    fn rebuild_address_state(master_sk: &F, j: u32, next_wots_index: u32) -> WalletAddressState {
+    fn rebuild_address_state(master_sk: &F, j: u32, next_ots_index: u32) -> WalletAddressState {
         let acc = derive_account(master_sk);
         let d_j = derive_address(&acc.incoming_seed, j);
         let ask_j = derive_ask(&acc.ask_base, j);
         let auth_pub_seed = derive_auth_pub_seed(&ask_j);
-        let (bds, auth_root) = XmssBdsState::from_index(&ask_j, &auth_pub_seed, next_wots_index)
-            .expect("fixture XMSS rebuild should succeed");
+        let (bds, auth_root) = AuthBdsState::from_index(&ask_j, &auth_pub_seed, next_ots_index)
+            .expect("fixture LMS rebuild should succeed");
         let nk_spend = derive_nk_spend(&acc.nk, &d_j);
         let nk_tag = derive_nk_tag(&nk_spend);
 
@@ -6255,17 +6651,45 @@ mod tests {
             .join("base_wallet_bds.json")
     }
 
+    /// Rebuilds the checked-in wallet fixture (three addresses, full LMS
+    /// auth trees) and compares it with the file. Set
+    /// `TZEL_WRITE_WALLET_FIXTURE=1` to rewrite the file instead.
     #[test]
-    #[ignore = "the single full-tree depth-16 XMSS/BDS rebuild used to validate the checked-in wallet fixture"]
+    #[ignore = "full-tree LMS/BDS rebuilds used to validate or regenerate the checked-in wallet fixture"]
     fn test_base_wallet_bds_fixture_matches_rebuild() {
         let path = base_wallet_fixture_path();
+        let master_sk = {
+            let mut sk = ZERO;
+            sk[0] = 0x42;
+            sk
+        };
+        let addresses: Vec<WalletAddressState> = allow_full_auth_rebuild(|| {
+            (0..3)
+                .map(|j| rebuild_address_state(&master_sk, j, 0))
+                .collect()
+        });
+        let rebuilt = WalletFile {
+            master_sk,
+            addresses,
+            addr_counter: 3,
+            notes: vec![],
+            scanned: 0,
+            ots_key_indices: (0..3).map(|j| (j, 0)).collect(),
+            pending_spends: vec![],
+            pending_deposits: vec![],
+            deposit_nonce: 0,
+        };
+        if std::env::var_os("TZEL_WRITE_WALLET_FIXTURE").is_some() {
+            let mut json = serde_json::to_string_pretty(&rebuilt).expect("fixture encode");
+            json.push('\n');
+            std::fs::write(&path, json).expect("fixture write");
+            return;
+        }
         let fixture: WalletFile =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("fixture read"))
                 .expect("fixture parse");
-        let rebuilt = allow_full_xmss_rebuild(|| rebuild_address_state(&fixture.master_sk, 0, 0));
-        assert_eq!(fixture.addresses[0].index, 0);
         assert_eq!(
-            serde_json::to_value(&fixture.addresses[0]).unwrap(),
+            serde_json::to_value(&fixture).unwrap(),
             serde_json::to_value(&rebuilt).unwrap()
         );
     }
@@ -6313,7 +6737,7 @@ mod tests {
         let half = 1u32 << (height - 1);
         let left = small_subtree_root(ask_j, pub_seed, start_idx, height - 1);
         let right = small_subtree_root(ask_j, pub_seed, start_idx + half, height - 1);
-        xmss_tree_node_hash(pub_seed, height - 1, start_idx >> height, &left, &right)
+        auth_tree_node_hash(pub_seed, height - 1, start_idx >> height, &left, &right)
     }
 
     pub(super) fn test_wallet(addr_counter: u32) -> WalletFile {
@@ -6325,7 +6749,7 @@ mod tests {
             addr_counter,
             notes: vec![],
             scanned: 0,
-            wots_key_indices: std::collections::HashMap::new(),
+            ots_key_indices: std::collections::HashMap::new(),
             pending_spends: vec![],
             pending_deposits: vec![],
             deposit_nonce: 0,
@@ -6424,13 +6848,45 @@ mod tests {
         w.addresses[j as usize].payment_address(&ek_v, &ek_d)
     }
 
+    #[test]
+    fn select_notes_rejects_when_more_than_five_inputs_needed() {
+        let mut w = test_wallet(0);
+        w.notes = (0..6)
+            .map(|i| Note {
+                nk_spend: ZERO,
+                nk_tag: ZERO,
+                auth_root: ZERO,
+                d_j: ZERO,
+                v: 10,
+                rseed: ZERO,
+                cm: u64_to_felt(i as u64 + 1),
+                index: i,
+                addr_index: 0,
+                asset_id: ASSET_TEZ,
+            })
+            .collect();
+
+        let five = w.select_notes(50).expect("5 notes of 10 should cover 50");
+        assert_eq!(five.len(), 5);
+
+        let err = w
+            .select_notes(51)
+            .expect_err("covering 51 with six notes of 10 requires 6 inputs and must fail");
+        assert!(
+            err.contains("caps inputs at 5"),
+            "expected 'caps inputs at 5' in error, got: {err}"
+        );
+    }
+
     proptest! {
         #[test]
         fn prop_select_notes_returns_valid_covering_set(
             values in prop::collection::vec(1u64..10_000, 1..12)
         ) {
-            let total = values.iter().copied().sum::<u64>();
-            let amount = 1 + (total / 2);
+            let mut sorted = values.clone();
+            sorted.sort_unstable_by(|a, b| b.cmp(a));
+            let top5_total: u64 = sorted.iter().take(5).copied().sum();
+            let amount = 1 + (top5_total / 2);
             let mut w = test_wallet(0);
             w.notes = values.iter().enumerate().map(|(i, v)| Note {
                 nk_spend: ZERO,
@@ -6446,6 +6902,7 @@ mod tests {
             }).collect();
 
             let selected = w.select_notes(amount).expect("selection should succeed");
+            prop_assert!(selected.len() <= 5);
             let mut seen = std::collections::HashSet::new();
             let mut selected_sum: u128 = 0;
             for i in selected {
@@ -6603,9 +7060,16 @@ mod tests {
     fn test_select_notes_of_asset_returns_error_for_unknown_asset() {
         let mut w = test_wallet(0);
         w.notes.push(Note {
-            nk_spend: ZERO, nk_tag: ZERO, auth_root: ZERO, d_j: ZERO,
-            v: 1_000_000, rseed: ZERO, cm: u64_to_felt(0xFFFF),
-            index: 0, addr_index: 0, asset_id: ASSET_TEZ,
+            nk_spend: ZERO,
+            nk_tag: ZERO,
+            auth_root: ZERO,
+            d_j: ZERO,
+            v: 1_000_000,
+            rseed: ZERO,
+            cm: u64_to_felt(0xFFFF),
+            index: 0,
+            addr_index: 0,
+            asset_id: ASSET_TEZ,
         });
         let unknown_asset = hash(b"never-deposited");
         let err = w
@@ -6626,9 +7090,16 @@ mod tests {
         let mut w = test_wallet(0);
         let primary = hash(b"single-fa2");
         w.notes.push(Note {
-            nk_spend: ZERO, nk_tag: ZERO, auth_root: ZERO, d_j: ZERO,
-            v: 42, rseed: ZERO, cm: u64_to_felt(0xAAAA),
-            index: 0, addr_index: 0, asset_id: primary,
+            nk_spend: ZERO,
+            nk_tag: ZERO,
+            auth_root: ZERO,
+            d_j: ZERO,
+            v: 42,
+            rseed: ZERO,
+            cm: u64_to_felt(0xAAAA),
+            index: 0,
+            addr_index: 0,
+            asset_id: primary,
         });
         assert_eq!(w.balance(), 42);
         let breakdown = w.balance_by_asset();
@@ -6644,19 +7115,40 @@ mod tests {
         let mut w = test_wallet(0);
         let primary = hash(b"fa2-asset");
         w.notes.push(Note {
-            nk_spend: ZERO, nk_tag: ZERO, auth_root: ZERO, d_j: ZERO,
-            v: 100, rseed: ZERO, cm: u64_to_felt(1),
-            index: 0, addr_index: 0, asset_id: ASSET_TEZ,
+            nk_spend: ZERO,
+            nk_tag: ZERO,
+            auth_root: ZERO,
+            d_j: ZERO,
+            v: 100,
+            rseed: ZERO,
+            cm: u64_to_felt(1),
+            index: 0,
+            addr_index: 0,
+            asset_id: ASSET_TEZ,
         });
         w.notes.push(Note {
-            nk_spend: ZERO, nk_tag: ZERO, auth_root: ZERO, d_j: ZERO,
-            v: 200, rseed: ZERO, cm: u64_to_felt(2),
-            index: 1, addr_index: 0, asset_id: ASSET_TEZ,
+            nk_spend: ZERO,
+            nk_tag: ZERO,
+            auth_root: ZERO,
+            d_j: ZERO,
+            v: 200,
+            rseed: ZERO,
+            cm: u64_to_felt(2),
+            index: 1,
+            addr_index: 0,
+            asset_id: ASSET_TEZ,
         });
         w.notes.push(Note {
-            nk_spend: ZERO, nk_tag: ZERO, auth_root: ZERO, d_j: ZERO,
-            v: 500, rseed: ZERO, cm: u64_to_felt(3),
-            index: 2, addr_index: 0, asset_id: primary,
+            nk_spend: ZERO,
+            nk_tag: ZERO,
+            auth_root: ZERO,
+            d_j: ZERO,
+            v: 500,
+            rseed: ZERO,
+            cm: u64_to_felt(3),
+            index: 2,
+            addr_index: 0,
+            asset_id: primary,
         });
         let breakdown = w.balance_by_asset();
         assert_eq!(breakdown.len(), 2);
@@ -6667,15 +7159,15 @@ mod tests {
     }
 
     #[test]
-    fn test_xmss_bds_advances_fixture_state_without_rebuild() {
+    fn test_auth_bds_advances_fixture_state_without_rebuild() {
         let mut w = test_wallet(1);
         let initial_root = w.addresses[0].auth_root;
         let initial_path = w.addresses[0].bds.current_path().to_vec();
         assert_eq!(initial_path.len(), AUTH_DEPTH);
 
-        let first_idx = w.next_wots_key(0);
+        let first_idx = w.next_ots_key(0);
         assert_eq!(first_idx, 0);
-        assert_eq!(w.wots_key_indices.get(&0), Some(&1));
+        assert_eq!(w.ots_key_indices.get(&0), Some(&1));
         assert_eq!(w.addresses[0].auth_root, initial_root);
         let after_first = &w.addresses[0].bds;
         assert_eq!(after_first.next_index, 1);
@@ -6683,9 +7175,9 @@ mod tests {
         assert_ne!(after_first.current_path(), initial_path.as_slice());
 
         let path_after_first = after_first.current_path().to_vec();
-        let second_idx = w.next_wots_key(0);
+        let second_idx = w.next_ots_key(0);
         assert_eq!(second_idx, 1);
-        assert_eq!(w.wots_key_indices.get(&0), Some(&2));
+        assert_eq!(w.ots_key_indices.get(&0), Some(&2));
         assert_eq!(w.addresses[0].auth_root, initial_root);
         let after_second = &w.addresses[0].bds;
         assert_eq!(after_second.next_index, 2);
@@ -7555,7 +8047,7 @@ mod tests {
     }
 
     #[test]
-    fn test_save_wallet_writes_xmss_floor_sidecar() {
+    fn test_save_wallet_writes_auth_floor_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -7563,15 +8055,15 @@ mod tests {
 
         save_wallet(wallet_path_str, &w).expect("wallet should save");
 
-        let floor_path = wallet_xmss_floor_path(wallet_path_str);
-        let floor: WalletXmssFloor =
+        let floor_path = wallet_auth_floor_path(wallet_path_str);
+        let floor: WalletAuthFloor =
             serde_json::from_str(&std::fs::read_to_string(&floor_path).expect("read floor"))
                 .expect("parse floor");
 
         assert_eq!(floor.wallet_fingerprint, hash(&w.master_sk));
         assert_eq!(floor.addr_counter, w.addr_counter);
         assert_eq!(
-            floor.wots_key_indices.get(&0),
+            floor.ots_key_indices.get(&0),
             Some(&w.addresses[0].bds.next_index)
         );
     }
@@ -7634,7 +8126,7 @@ mod tests {
     }
 
     #[test]
-    fn test_load_wallet_rejects_stale_backup_against_xmss_floor() {
+    fn test_load_wallet_rejects_stale_backup_against_auth_floor() {
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -7656,6 +8148,190 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.contains("stale backup"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_load_wallet_rejects_stale_bds_state_behind_recorded_key_index() {
+        // A partially restored wallet whose ots_key_indices was carried forward
+        // (so it matches the floor) while the address's BDS state is stale: the
+        // signer would reuse the stale key, so the load must fail.
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+
+        let original = test_wallet(1);
+        save_wallet(wallet_path_str, &original).expect("save original wallet");
+        let stale_json = std::fs::read_to_string(&wallet_path).unwrap();
+
+        let mut advanced = load_wallet(wallet_path_str).expect("reload wallet");
+        let _ = advanced.reserve_next_auth(0).expect("advance auth state");
+        let advanced_next = advanced.addresses[0].bds.next_index;
+        save_wallet(wallet_path_str, &advanced).expect("save advanced wallet");
+
+        let mut tampered: serde_json::Value = serde_json::from_str(&stale_json).unwrap();
+        tampered["ots_key_indices"] = serde_json::json!({ "0": advanced_next });
+        std::fs::write(&wallet_path, serde_json::to_string(&tampered).unwrap()).unwrap();
+
+        let err = match load_wallet(wallet_path_str) {
+            Ok(_) => panic!("stale BDS state must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("stale backup"), "unexpected error: {}", err);
+
+        // Without the floor sidecar, the mismatch itself is still refused.
+        std::fs::remove_file(wallet_auth_floor_path(wallet_path_str)).unwrap();
+        let err = match load_wallet(wallet_path_str) {
+            Ok(_) => panic!("inconsistent key index must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("wallet is inconsistent"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_load_wallet_refuses_a_signed_wallet_without_its_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+
+        // A wallet that never signed has nothing to roll back.
+        save_wallet(wallet_path_str, &test_wallet(1)).expect("save wallet");
+        std::fs::remove_file(wallet_auth_floor_path(wallet_path_str)).unwrap();
+        let mut wallet = load_wallet(wallet_path_str).expect("unsigned wallet loads");
+
+        let _ = wallet.reserve_next_auth(0).expect("advance auth state");
+        save_wallet(wallet_path_str, &wallet).expect("save signed wallet");
+        std::fs::remove_file(wallet_auth_floor_path(wallet_path_str)).unwrap();
+        let err = match load_wallet(wallet_path_str) {
+            Ok(_) => panic!("a signed wallet without its floor must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains(ACCEPT_MISSING_LMS_FLOOR_ENV),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_load_wallet_ignores_another_wallets_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+        let other_path = dir.path().join("other.json");
+        let other_path_str = other_path.to_str().unwrap();
+
+        let mut wallet = test_wallet(1);
+        let _ = wallet.reserve_next_auth(0).expect("advance auth state");
+        save_wallet(wallet_path_str, &wallet).expect("save wallet");
+
+        // Another wallet's floor in this wallet's place checks nothing.
+        let mut other = test_wallet(1);
+        other.master_sk = [0x77; 32];
+        save_wallet(other_path_str, &other).expect("save other wallet");
+        std::fs::rename(
+            wallet_auth_floor_path(other_path_str),
+            wallet_auth_floor_path(wallet_path_str),
+        )
+        .unwrap();
+        let err = match load_wallet(wallet_path_str) {
+            Ok(_) => panic!("a floor of another wallet must not count"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains(ACCEPT_MISSING_LMS_FLOOR_ENV),
+            "unexpected error: {}",
+            err
+        );
+
+        // An unreadable floor is an error, not a missing one.
+        std::fs::remove_file(wallet_auth_floor_path(wallet_path_str)).unwrap();
+        std::fs::create_dir(wallet_auth_floor_path(wallet_path_str)).unwrap();
+        let err = match load_wallet(wallet_path_str) {
+            Ok(_) => panic!("an unreadable floor must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.contains("read auth floor"), "unexpected error: {}", err);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wallet_sidecars_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let link_path = dir.path().join("link.json");
+        save_wallet(wallet_path.to_str().unwrap(), &test_wallet(1)).expect("save wallet");
+        std::os::unix::fs::symlink(&wallet_path, &link_path).unwrap();
+
+        assert_eq!(
+            wallet_auth_floor_path(link_path.to_str().unwrap()),
+            wallet_auth_floor_path(wallet_path.to_str().unwrap())
+        );
+        {
+            let _guard = acquire_wallet_lock(wallet_path.to_str().unwrap()).expect("lock");
+            let err = acquire_wallet_lock(link_path.to_str().unwrap()).unwrap_err();
+            assert!(
+                err.contains("wallet is locked by another process"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        // Saving through the link writes the wallet it points to and keeps
+        // the link: replacing it would split one wallet into two.
+        let mut wallet = load_wallet(link_path.to_str().unwrap()).expect("load via link");
+        let _ = wallet.reserve_next_auth(0).expect("advance auth state");
+        save_wallet(link_path.to_str().unwrap(), &wallet).expect("save via link");
+        assert!(std::fs::symlink_metadata(&link_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let through_real = load_wallet(wallet_path.to_str().unwrap()).expect("load real");
+        assert_eq!(
+            through_real.addresses[0].bds.next_index,
+            wallet.addresses[0].bds.next_index
+        );
+        assert!(!dir.path().join("link.json.xmss-floor").exists());
+
+        // Before the wallet exists, its directory is resolved instead.
+        let fresh = dir.path().join("sub").join("..").join("fresh.json");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert_eq!(
+            wallet_lock_path(fresh.to_str().unwrap()),
+            std::fs::canonicalize(dir.path())
+                .unwrap()
+                .join("fresh.json.lock")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stale_witness_files_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - 2 * STALE_WITNESS_AGE;
+        let make = |name: &str, age: std::time::SystemTime| {
+            let path = dir.path().join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(age).unwrap();
+            (path, file)
+        };
+        let (dead, _) = make(&format!("{}dead", WITNESS_TEMP_PREFIX), old);
+        let (live, live_file) = make(&format!("{}live", WITNESS_TEMP_PREFIX), old);
+        live_file.try_lock().unwrap();
+        let (fresh, _) = make(
+            &format!("{}fresh", WITNESS_TEMP_PREFIX),
+            std::time::SystemTime::now(),
+        );
+        let (other, _) = make("unrelated", old);
+        remove_stale_witness_files(dir.path());
+        assert!(!dead.exists());
+        assert!(live.exists(), "a locked witness file is in use");
+        assert!(fresh.exists(), "a new file may not be locked yet");
+        assert!(other.exists());
+        drop(live_file);
     }
 
     #[test]
@@ -7694,32 +8370,69 @@ mod tests {
     }
 
     #[test]
-    fn test_wallet_lock_recovers_stale_lock() {
+    fn test_wallet_lock_ignores_leftover_lock_file() {
+        // A lock file left by a crashed process (old PID-file format or not)
+        // holds no flock, so it never blocks the next holder.
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
-        let lock_path = wallet_lock_path(wallet_path.to_str().unwrap());
+        let wallet_path_str = wallet_path.to_str().unwrap();
+        let lock_path = wallet_lock_path(wallet_path_str);
 
-        std::fs::write(&lock_path, "999999\n").expect("write stale lock");
-        let guard = acquire_wallet_lock(wallet_path.to_str().unwrap())
-            .expect("stale lock should be recovered");
-        assert!(lock_path.exists(), "live lock file should exist while held");
-        drop(guard);
-        assert!(
-            !lock_path.exists(),
-            "lock file should be removed when guard drops"
-        );
+        for leftover in ["999999\n", "not-a-pid\n", ""] {
+            std::fs::write(&lock_path, leftover).expect("write leftover lock");
+            let guard =
+                acquire_wallet_lock(wallet_path_str).expect("leftover lock file must not block");
+            assert_eq!(
+                std::fs::read_to_string(&lock_path).unwrap(),
+                format!("{}\n", std::process::id())
+            );
+            drop(guard);
+        }
     }
 
     #[test]
-    fn test_wallet_lock_invalid_pid_is_not_recovered() {
+    fn test_wallet_lock_is_released_on_drop_and_reacquirable() {
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
-        let lock_path = wallet_lock_path(wallet_path.to_str().unwrap());
+        let wallet_path_str = wallet_path.to_str().unwrap();
 
-        std::fs::write(&lock_path, "not-a-pid\n").expect("write invalid lock");
-        let err = acquire_wallet_lock(wallet_path.to_str().unwrap()).unwrap_err();
-        assert!(err.contains("wallet is locked by another process"));
-        assert!(lock_path.exists(), "invalid lock should remain in place");
+        let guard = acquire_wallet_lock(wallet_path_str).expect("first lock");
+        drop(guard);
+        let _guard = acquire_wallet_lock(wallet_path_str).expect("lock must be free after drop");
+        assert!(acquire_wallet_lock(wallet_path_str).is_err());
+    }
+
+    #[test]
+    fn test_wallet_lock_admits_one_holder_under_contention() {
+        // Many threads race for the lock, each through its own open file
+        // description: exactly one may hold it at any time.
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap().to_string();
+        let holders = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_holders = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let path = wallet_path_str.clone();
+                let holders = holders.clone();
+                let max_holders = max_holders.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        if let Ok(guard) = acquire_wallet_lock(&path) {
+                            let now = holders.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            max_holders.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                            std::thread::yield_now();
+                            holders.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            drop(guard);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(max_holders.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -7756,7 +8469,7 @@ mod tests {
             addr_counter: 0,
             notes: vec![],
             scanned: 0,
-            wots_key_indices: std::collections::HashMap::new(),
+            ots_key_indices: std::collections::HashMap::new(),
             pending_spends: vec![],
             pending_deposits: vec![],
             deposit_nonce: 0,
@@ -7774,7 +8487,7 @@ mod tests {
     }
 
     #[test]
-    fn test_materialize_addresses_populates_wots_index_map_from_fixture_state() {
+    fn test_materialize_addresses_populates_ots_index_map_from_fixture_state() {
         let base = base_test_wallet();
         let mut wallet = WalletFile {
             master_sk: base.master_sk,
@@ -7782,7 +8495,7 @@ mod tests {
             addr_counter: 2,
             notes: vec![],
             scanned: 0,
-            wots_key_indices: std::collections::HashMap::new(),
+            ots_key_indices: std::collections::HashMap::new(),
             pending_spends: vec![],
             pending_deposits: vec![],
             deposit_nonce: 0,
@@ -7791,32 +8504,32 @@ mod tests {
         wallet
             .materialize_addresses()
             .expect("fixture materialization should stay on cached state");
-        assert_eq!(wallet.wots_key_indices.get(&0), Some(&0));
-        assert_eq!(wallet.wots_key_indices.get(&1), Some(&0));
+        assert_eq!(wallet.ots_key_indices.get(&0), Some(&0));
+        assert_eq!(wallet.ots_key_indices.get(&1), Some(&0));
     }
 
     #[test]
-    fn test_materialize_addresses_refreshes_wots_index_after_fixture_state_advance() {
+    fn test_materialize_addresses_refreshes_ots_index_after_fixture_state_advance() {
         let mut wallet = test_wallet(1);
-        assert_eq!(wallet.next_wots_key(0), 0);
-        wallet.wots_key_indices.clear();
+        assert_eq!(wallet.next_ots_key(0), 0);
+        wallet.ots_key_indices.clear();
 
         wallet
             .materialize_addresses()
-            .expect("fixture materialization should refresh cached WOTS index");
+            .expect("fixture materialization should refresh cached LM-OTS index");
 
-        assert_eq!(wallet.wots_key_indices.get(&0), Some(&1));
+        assert_eq!(wallet.ots_key_indices.get(&0), Some(&1));
     }
 
-    fn recompute_xmss_root_from_path(leaf: F, key_idx: u32, pub_seed: &F, siblings: &[F]) -> F {
+    fn recompute_auth_root_from_path(leaf: F, key_idx: u32, pub_seed: &F, siblings: &[F]) -> F {
         let mut current = leaf;
         let mut idx = key_idx;
         for (level, sibling) in siblings.iter().enumerate() {
             let node_idx = idx >> 1;
             current = if idx & 1 == 0 {
-                xmss_tree_node_hash(pub_seed, level as u32, node_idx, &current, sibling)
+                auth_tree_node_hash(pub_seed, level as u32, node_idx, &current, sibling)
             } else {
-                xmss_tree_node_hash(pub_seed, level as u32, node_idx, sibling, &current)
+                auth_tree_node_hash(pub_seed, level as u32, node_idx, sibling, &current)
             };
             idx >>= 1;
         }
@@ -7839,7 +8552,7 @@ mod tests {
             path.push(nodes[idx ^ 1]);
             let mut next = Vec::with_capacity(nodes.len() / 2);
             for (node_idx, pair) in nodes.chunks_exact(2).enumerate() {
-                next.push(xmss_tree_node_hash(
+                next.push(auth_tree_node_hash(
                     pub_seed,
                     level as u32,
                     node_idx as u32,
@@ -7855,7 +8568,7 @@ mod tests {
     }
 
     #[test]
-    fn test_xmss_bds_from_index_matches_reference_path_small_depth() {
+    fn test_auth_bds_from_index_matches_reference_path_small_depth() {
         let acc = derive_account(&felt_tag(b"wallet-bds-ref"));
         let ask_j = derive_ask(&acc.ask_base, 0);
         let pub_seed = derive_auth_pub_seed(&ask_j);
@@ -7864,15 +8577,15 @@ mod tests {
 
         for next_index in [0u32, 1, 2, 5, 17, 31] {
             let (state, root) =
-                XmssBdsState::from_index_with_params(&ask_j, &pub_seed, next_index, depth, k)
+                AuthBdsState::from_index_with_params(&ask_j, &pub_seed, next_index, depth, k)
                     .expect("small-depth BDS state should build");
             let (reference_root, reference_path) =
                 small_reference_root_and_path(&ask_j, &pub_seed, depth, next_index);
             let leaf = auth_leaf_hash_with_pub_seed(&ask_j, &pub_seed, next_index);
             let rebuilt_from_bds =
-                recompute_xmss_root_from_path(leaf, next_index, &pub_seed, state.current_path());
+                recompute_auth_root_from_path(leaf, next_index, &pub_seed, state.current_path());
             let rebuilt_from_reference =
-                recompute_xmss_root_from_path(leaf, next_index, &pub_seed, &reference_path);
+                recompute_auth_root_from_path(leaf, next_index, &pub_seed, &reference_path);
 
             assert_eq!(root, reference_root);
             assert_eq!(
@@ -7895,13 +8608,13 @@ mod tests {
     }
 
     #[test]
-    fn test_xmss_bds_advance_matches_reference_sequence_small_depth() {
+    fn test_auth_bds_advance_matches_reference_sequence_small_depth() {
         let acc = derive_account(&felt_tag(b"wallet-bds-advance"));
         let ask_j = derive_ask(&acc.ask_base, 0);
         let pub_seed = derive_auth_pub_seed(&ask_j);
         let depth = 6usize;
         let k = 2usize;
-        let (mut state, _) = XmssBdsState::from_index_with_params(&ask_j, &pub_seed, 0, depth, k)
+        let (mut state, _) = AuthBdsState::from_index_with_params(&ask_j, &pub_seed, 0, depth, k)
             .expect("small-depth BDS state should build");
 
         for key_idx in 0u32..12 {
@@ -7909,9 +8622,9 @@ mod tests {
                 small_reference_root_and_path(&ask_j, &pub_seed, depth, key_idx);
             let leaf = auth_leaf_hash_with_pub_seed(&ask_j, &pub_seed, key_idx);
             let rebuilt_from_bds =
-                recompute_xmss_root_from_path(leaf, key_idx, &pub_seed, state.current_path());
+                recompute_auth_root_from_path(leaf, key_idx, &pub_seed, state.current_path());
             let rebuilt_from_reference =
-                recompute_xmss_root_from_path(leaf, key_idx, &pub_seed, &reference_path);
+                recompute_auth_root_from_path(leaf, key_idx, &pub_seed, &reference_path);
             let expected_root = small_subtree_root(&ask_j, &pub_seed, 0, depth as u32);
             assert_eq!(
                 rebuilt_from_reference, expected_root,
@@ -7936,6 +8649,63 @@ mod tests {
     }
 
     #[test]
+    fn test_auth_bds_exhausts_small_trees_with_odd_and_even_treehash_levels() {
+        // BDS with depth - k odd (as for the production depth 15, k 2) used
+        // to starve the top treehash instance and fail at key 2^(depth-1) - 1.
+        let acc = derive_account(&felt_tag(b"wallet-bds-exhaust"));
+        let ask_j = derive_ask(&acc.ask_base, 0);
+        let pub_seed = derive_auth_pub_seed(&ask_j);
+        for (depth, k) in [(5usize, 2usize), (6, 2), (7, 2), (7, 3)] {
+            let (mut state, _) =
+                AuthBdsState::from_index_with_params(&ask_j, &pub_seed, 0, depth, k)
+                    .expect("small-depth BDS state should build");
+            for key_idx in 0u32..(1u32 << depth) {
+                let (_, reference_path) =
+                    small_reference_root_and_path(&ask_j, &pub_seed, depth, key_idx);
+                assert_eq!(
+                    state.current_path(),
+                    reference_path.as_slice(),
+                    "BDS path differs at key {} (depth {}, k {})",
+                    key_idx,
+                    depth,
+                    k
+                );
+                state.advance(&ask_j, &pub_seed).unwrap_or_else(|e| {
+                    panic!(
+                        "advance at key {} (depth {}, k {}): {}",
+                        key_idx, depth, k, e
+                    )
+                });
+            }
+            assert_eq!(state.next_index, 1u32 << depth);
+        }
+    }
+
+    #[test]
+    #[ignore = "walks all 2^15 production keys; run with --release"]
+    fn test_auth_bds_exhausts_production_tree() {
+        let acc = derive_account(&felt_tag(b"wallet-bds-exhaust-prod"));
+        let ask_j = derive_ask(&acc.ask_base, 0);
+        let pub_seed = derive_auth_pub_seed(&ask_j);
+        let (mut state, root) = allow_full_auth_rebuild(|| {
+            AuthBdsState::from_index_with_params(&ask_j, &pub_seed, 0, AUTH_DEPTH, AUTH_BDS_K)
+        })
+        .expect("production BDS state should build");
+        for key_idx in 0u32..(1u32 << AUTH_DEPTH) {
+            let leaf = auth_leaf_hash_with_pub_seed(&ask_j, &pub_seed, key_idx);
+            assert_eq!(
+                recompute_auth_root_from_path(leaf, key_idx, &pub_seed, state.current_path()),
+                root,
+                "BDS path must verify for key {}",
+                key_idx
+            );
+            state
+                .advance(&ask_j, &pub_seed)
+                .unwrap_or_else(|e| panic!("advance at key {}: {}", key_idx, e));
+        }
+    }
+
+    #[test]
     fn test_reserve_next_auth_returns_path_bound_to_auth_root() {
         let mut w = test_wallet(1);
         let acc = w.account();
@@ -7945,13 +8715,13 @@ mod tests {
         let (key_idx, auth_root, auth_pub_seed, path) = w
             .reserve_next_auth(0)
             .expect("fixture address should reserve auth path");
-        let (sig, _pk, _digits) = wots_sign(&ask_j, key_idx, &msg_hash);
-        let recovered_pk = recover_wots_pk(&msg_hash, &auth_pub_seed, key_idx, &sig);
-        let leaf = wots_pk_to_leaf(&auth_pub_seed, key_idx, &recovered_pk);
-        let recomputed = recompute_xmss_root_from_path(leaf, key_idx, &auth_pub_seed, &path);
+        let sig = auth_sign(&ask_j, key_idx, &msg_hash);
+        let leaf = auth_recover_leaf(&auth_pub_seed, key_idx, &msg_hash, &sig)
+            .expect("fresh signature must recover a leaf");
+        let recomputed = recompute_auth_root_from_path(leaf, key_idx, &auth_pub_seed, &path);
 
         assert_eq!(recomputed, auth_root);
-        assert_eq!(w.wots_key_indices.get(&0), Some(&1));
+        assert_eq!(w.ots_key_indices.get(&0), Some(&1));
     }
 
     #[test]
@@ -7966,7 +8736,7 @@ mod tests {
     #[test]
     fn test_reserve_next_auth_rejects_exhausted_tree() {
         let mut w = test_wallet(1);
-        w.addresses[0].bds = XmssBdsState {
+        w.addresses[0].bds = AuthBdsState {
             next_index: AUTH_TREE_SIZE as u32,
             auth_path: vec![],
             keep: vec![],
@@ -7976,16 +8746,16 @@ mod tests {
 
         let err = w
             .reserve_next_auth(0)
-            .expect_err("exhausted XMSS tree should error");
-        assert!(err.contains("XMSS keys exhausted for address 0"));
+            .expect_err("exhausted LMS tree should error");
+        assert!(err.contains("LMS keys exhausted for address 0"));
     }
 
     #[test]
-    fn test_next_wots_key_is_monotonic() {
+    fn test_next_ots_key_is_monotonic() {
         let mut w = test_wallet(1);
-        assert_eq!(w.next_wots_key(0), 0);
-        assert_eq!(w.next_wots_key(0), 1);
-        assert_eq!(w.next_wots_key(0), 2);
+        assert_eq!(w.next_ots_key(0), 0);
+        assert_eq!(w.next_ots_key(0), 1);
+        assert_eq!(w.next_ots_key(0), 2);
     }
 
     #[test]
@@ -8094,8 +8864,8 @@ mod tests {
 
         let new_rseed = felt_tag(b"wallet-scan-new");
         let new_nm = note_memo_for_wallet_address(&w, 0, 25, new_rseed, Some(b"fresh"));
-        let (alien_ek_v, _) = kem_keygen_from_seed(&[0x55; 64]);
-        let (alien_ek_d, _) = kem_keygen_from_seed(&[0x77; 64]);
+        let (alien_ek_v, _) = kem_keygen_from_seed(&[0x55; KEM_KEYGEN_SEED_BYTES]);
+        let (alien_ek_d, _) = kem_keygen_from_seed(&[0x77; KEM_KEYGEN_SEED_BYTES]);
         let alien_nm = NoteMemo {
             index: 0,
             cm: felt_tag(b"wallet-scan-alien-cm"),
@@ -8216,8 +8986,8 @@ mod tests {
                 100_000,
                 &felt_tag(b"prune-alien-rseed"),
                 None,
-                &kem_keygen_from_seed(&[0xAA; 64]).0,
-                &kem_keygen_from_seed(&[0xBB; 64]).0,
+                &kem_keygen_from_seed(&[0xAA; KEM_KEYGEN_SEED_BYTES]).0,
+                &kem_keygen_from_seed(&[0xBB; KEM_KEYGEN_SEED_BYTES]).0,
             ),
         };
         let summary = apply_scan_feed(
@@ -8388,11 +9158,8 @@ mod tests {
 
         // Use an unreachable ledger URL — the function must fail at
         // the asset-check BEFORE any HTTP call.
-        let err = fetch_pool_balances_http(
-            "http://invalid.example.tzel-test:0",
-            &pending,
-        )
-        .unwrap_err();
+        let err =
+            fetch_pool_balances_http("http://invalid.example.tzel-test:0", &pending).unwrap_err();
         assert!(
             err.contains("tez-only") && err.contains("rollup-sync"),
             "expected the asset-mismatch error pointing at rollup-sync; got: {}",
@@ -8417,11 +9184,8 @@ mod tests {
             shielded_cm: None,
         }];
 
-        let err = fetch_pool_balances_http(
-            "http://invalid.example.tzel-test:0",
-            &pending,
-        )
-        .unwrap_err();
+        let err =
+            fetch_pool_balances_http("http://invalid.example.tzel-test:0", &pending).unwrap_err();
         // Must surface an HTTP failure, NOT the asset-check error.
         assert!(
             !err.contains("tez-only"),
@@ -8459,8 +9223,8 @@ mod tests {
                 100,
                 &felt_tag(b"keep-alien-rseed"),
                 None,
-                &kem_keygen_from_seed(&[0xAA; 64]).0,
-                &kem_keygen_from_seed(&[0xBB; 64]).0,
+                &kem_keygen_from_seed(&[0xAA; KEM_KEYGEN_SEED_BYTES]).0,
+                &kem_keygen_from_seed(&[0xBB; KEM_KEYGEN_SEED_BYTES]).0,
             ),
         };
         let summary = apply_scan_feed(
@@ -8519,8 +9283,8 @@ mod tests {
                 100_000,
                 &felt_tag(b"multi-stage-rseed1"),
                 None,
-                &kem_keygen_from_seed(&[0xAA; 64]).0,
-                &kem_keygen_from_seed(&[0xBB; 64]).0,
+                &kem_keygen_from_seed(&[0xAA; KEM_KEYGEN_SEED_BYTES]).0,
+                &kem_keygen_from_seed(&[0xBB; KEM_KEYGEN_SEED_BYTES]).0,
             ),
         };
         let summary = apply_scan_feed(
@@ -8559,8 +9323,8 @@ mod tests {
                 80_000,
                 &felt_tag(b"multi-stage-rseed2"),
                 None,
-                &kem_keygen_from_seed(&[0xCC; 64]).0,
-                &kem_keygen_from_seed(&[0xDD; 64]).0,
+                &kem_keygen_from_seed(&[0xCC; KEM_KEYGEN_SEED_BYTES]).0,
+                &kem_keygen_from_seed(&[0xDD; KEM_KEYGEN_SEED_BYTES]).0,
             ),
         };
         let summary = apply_scan_feed(
@@ -8675,24 +9439,24 @@ mod tests {
     }
 
     #[test]
-    fn test_next_wots_key_exhausts_at_last_leaf() {
+    fn test_next_ots_key_exhausts_at_last_leaf() {
         let mut w = test_wallet(1);
         let last_idx = (AUTH_TREE_SIZE - 1) as u32;
-        w.addresses[0].bds = XmssBdsState {
+        w.addresses[0].bds = AuthBdsState {
             next_index: last_idx,
             auth_path: vec![ZERO; AUTH_DEPTH],
             keep: vec![FeltSlot::none(); AUTH_DEPTH],
-            treehash: (0..(AUTH_DEPTH - XMSS_BDS_K))
+            treehash: (0..(AUTH_DEPTH - AUTH_BDS_K))
                 .map(TreeHashState::new)
                 .collect(),
             retain: vec![RetainLevel::default(); AUTH_DEPTH],
         };
-        w.wots_key_indices.insert(0, last_idx);
-        assert_eq!(w.next_wots_key(0), last_idx);
+        w.ots_key_indices.insert(0, last_idx);
+        assert_eq!(w.next_ots_key(0), last_idx);
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = w.next_wots_key(0);
+            let _ = w.next_ots_key(0);
         }));
-        assert!(panic.is_err(), "WOTS key exhaustion must panic");
+        assert!(panic.is_err(), "LM-OTS key exhaustion must panic");
     }
 
     #[test]
@@ -8953,7 +9717,7 @@ mod tests {
     }
 
     #[test]
-    fn test_transfer_persists_wots_state_before_proving() {
+    fn test_transfer_persists_ots_state_before_proving() {
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -8963,7 +9727,7 @@ mod tests {
         w.addresses = test_wallet(2).addresses;
         save_wallet(wallet_path_str, &w).expect("wallet should save");
         let mut loaded = load_wallet(wallet_path_str).expect("wallet should reload");
-        let _key_idx = loaded.next_wots_key(0);
+        let _key_idx = loaded.next_ots_key(0);
         let args = vec![felt_u64_to_hex(0)];
 
         let pc = ProveConfig {
@@ -8987,15 +9751,15 @@ mod tests {
             "change address reservation must persist"
         );
         assert_eq!(
-            loaded.wots_key_indices.get(&0),
+            loaded.ots_key_indices.get(&0),
             Some(&1),
-            "consumed WOTS leaf must persist across proving failure"
+            "consumed LM-OTS leaf must persist across proving failure"
         );
         assert_eq!(loaded.notes[0].cm, cm);
     }
 
     #[test]
-    fn test_unshield_persists_wots_state_before_proving() {
+    fn test_unshield_persists_ots_state_before_proving() {
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -9005,7 +9769,7 @@ mod tests {
         w.addresses = test_wallet(2).addresses;
         save_wallet(wallet_path_str, &w).expect("wallet should save");
         let mut loaded = load_wallet(wallet_path_str).expect("wallet should reload");
-        let _key_idx = loaded.next_wots_key(0);
+        let _key_idx = loaded.next_ots_key(0);
         let args = vec![felt_u64_to_hex(0)];
 
         let pc = ProveConfig {
@@ -9029,9 +9793,9 @@ mod tests {
             "change address reservation must persist"
         );
         assert_eq!(
-            loaded.wots_key_indices.get(&0),
+            loaded.ots_key_indices.get(&0),
             Some(&1),
-            "consumed WOTS leaf must persist across proving failure"
+            "consumed LM-OTS leaf must persist across proving failure"
         );
         assert_eq!(loaded.notes[0].cm, cm);
     }
@@ -9093,7 +9857,7 @@ fn cmd_balance(path: &str) -> Result<(), String> {
     println!("Private balance: {}", tez_total);
     if !w.pending_spends.is_empty() {
         println!("Private available: {}", tez_available);
-        println!("Pending outgoing: {}", w.pending_outgoing_balance());
+        println!("Pending outgoing: {}", w.tez_pending_outgoing_balance());
         println!("Pending operations: {}", w.pending_spends.len());
     }
 
@@ -9142,17 +9906,47 @@ fn cmd_balance(path: &str) -> Result<(), String> {
 fn cmd_user_balance(path: &str) -> Result<(), String> {
     let w = load_wallet(path)?;
     user_out!(
-        json: { "private_available" => w.available_balance() },
-        human: "Private available: {}", w.available_balance()
+        json: { "private_available" => w.tez_available_balance() },
+        human: "Private available: {}", w.tez_available_balance()
     );
     user_out!(
-        json: { "private_tracked_total" => w.balance() },
-        human: "Private tracked total: {}", w.balance()
+        json: { "private_tracked_total" => w.tez_balance() },
+        human: "Private tracked total: {}", w.tez_balance()
     );
     user_out!(
-        json: { "private_pending_outgoing" => w.pending_outgoing_balance() },
-        human: "Private pending outgoing: {}", w.pending_outgoing_balance()
+        json: { "private_pending_outgoing" => w.tez_pending_outgoing_balance() },
+        human: "Private pending outgoing: {}", w.tez_pending_outgoing_balance()
     );
+    let totals = w.balance_by_asset();
+    let available = w.available_balance_by_asset();
+    let avail_map: std::collections::HashMap<F, u128> = available.iter().cloned().collect();
+    if totals.iter().any(|(asset, _)| *asset != ASSET_TEZ) {
+        if json_mode() {
+            let by_asset: Vec<serde_json::Value> = totals
+                .iter()
+                .map(|(asset, total)| {
+                    let avail = avail_map.get(asset).copied().unwrap_or(0);
+                    serde_json::json!({
+                        "asset_id": hex::encode(asset),
+                        "total": total,
+                        "available": avail,
+                    })
+                })
+                .collect();
+            user_json_put("balances_by_asset", serde_json::Value::Array(by_asset));
+        } else {
+            println!("Per-asset balance:");
+            for (asset, total) in &totals {
+                let avail = avail_map.get(asset).copied().unwrap_or(0);
+                let label = if *asset == ASSET_TEZ {
+                    "tez".to_string()
+                } else {
+                    hex::encode(asset)
+                };
+                println!("  {}: {} (available: {})", label, total, avail);
+            }
+        }
+    }
     user_out!(
         json: { "tracked_notes" => w.notes.len() },
         human: "Tracked notes: {}", w.notes.len()
@@ -9177,12 +9971,13 @@ fn cmd_user_balance(path: &str) -> Result<(), String> {
 /// shield), and drained-pending-prune (no balance because we already
 /// shielded; sync clears these once the recipient note has been
 /// observed in the tree).
-fn print_deposit_pool_summary(
-    w: &WalletFile,
-    balances: &std::collections::HashMap<(F, F), u64>,
-) {
+fn print_deposit_pool_summary(w: &WalletFile, balances: &std::collections::HashMap<(F, F), u64>) {
     let funded_count = balances.len();
-    let total_funded: u64 = balances.values().sum();
+    let total_tez_funded: u64 = balances
+        .iter()
+        .filter(|((asset, _), _)| *asset == ASSET_TEZ)
+        .map(|(_, bal)| *bal)
+        .sum();
     let mut drained_pending_scan = 0usize;
     let mut awaiting_credit = 0usize;
     for p in &w.pending_deposits {
@@ -9198,13 +9993,28 @@ fn print_deposit_pool_summary(
     user_out!(
         json: {
             "deposit_pools_funded" => funded_count,
-            "deposit_pools_total_mutez" => total_funded,
+            "deposit_pools_total_mutez" => total_tez_funded,
             "deposit_pools_awaiting_credit" => awaiting_credit,
             "deposit_pools_drained_pending_prune" => drained_pending_scan,
         },
         human: "Deposit pools: {} funded, total balance {} mutez",
-        funded_count, total_funded
+        funded_count, total_tez_funded
     );
+    let mut fa2_funded: std::collections::BTreeMap<F, u64> = std::collections::BTreeMap::new();
+    for ((asset, _), bal) in balances {
+        if *asset != ASSET_TEZ {
+            *fa2_funded.entry(*asset).or_insert(0) += *bal;
+        }
+    }
+    if !fa2_funded.is_empty() && !json_mode() {
+        for (asset, total) in fa2_funded {
+            println!(
+                "Deposit pools (asset {}): {} units",
+                hex::encode(asset),
+                total
+            );
+        }
+    }
     if awaiting_credit > 0 && !json_mode() {
         println!(
             "Deposit pools awaiting on-chain credit: {}",
@@ -9217,6 +10027,25 @@ fn print_deposit_pool_summary(
             drained_pending_scan
         );
     }
+}
+
+/// Standalone preflight: confirm the wallet's network profile points at the
+/// rollup the live rollup node actually serves. Reuses the same
+/// `ensure_rollup_address_matches` cross-check the deposit/shield flows run,
+/// so the daemon/entrypoint can surface a profile/rollup mismatch at startup
+/// instead of only mid-deposit. No wallet-state reads — just the one RPC.
+fn cmd_check_network(profile: &WalletNetworkProfile) -> Result<(), String> {
+    let rollup = RollupRpc::new(profile);
+    rollup.ensure_rollup_address_matches()?;
+    user_out!(
+        json: {
+            "network" => &profile.network,
+            "rollup_address" => &profile.rollup_address,
+        },
+        human: "OK: wallet profile '{}' matches rollup node at {}",
+        profile.network, profile.rollup_address
+    );
+    Ok(())
 }
 
 fn cmd_wallet_check(path: &str, profile: &WalletNetworkProfile) -> Result<(), String> {
@@ -9236,8 +10065,7 @@ fn cmd_wallet_check(path: &str, profile: &WalletNetworkProfile) -> Result<(), St
     // two reads would mis-classify a still-funded pool as
     // "drained pending prune" in the printed banner. Same shape as the
     // `cmd_rollup_sync` finalize fix (f3a0755).
-    let balances =
-        rollup.load_pool_balances_at_block(&head_hash, &wallet.pending_deposits)?;
+    let balances = rollup.load_pool_balances_at_block(&head_hash, &wallet.pending_deposits)?;
 
     user_out!(json: { "wallet_file" => path }, human: "Wallet file: {}", path);
     user_out!(
@@ -9354,11 +10182,7 @@ fn clear_sync_checkpoint_hook() {
 fn fire_sync_checkpoint_hook(_path: &str, _scanned: usize) {
     #[cfg(test)]
     if let Some(cell) = SYNC_CHECKPOINT_HOOK.get() {
-        if let Some(hook) = cell
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+        if let Some(hook) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             hook(_path, _scanned);
         }
     }
@@ -9454,10 +10278,7 @@ fn cmd_rollup_sync(
         // would panic in debug / wrap in release. Saturating means the
         // batch caps at `tree_size`, i.e. one final batch covers the
         // whole remaining window — degenerate but safe.
-        let batch_end = w
-            .scanned
-            .saturating_add(checkpoint_every)
-            .min(tree_size);
+        let batch_end = w.scanned.saturating_add(checkpoint_every).min(tree_size);
         // Per-batch [cursor, batch_end) sub-window. PR #25's concurrent
         // fetch driver issues `concurrency` per-note requests in flight
         // against the rollup node and reassembles by index, replacing the
@@ -9559,17 +10380,24 @@ fn cmd_rollup_sync(
     // `pending_deposit` whose `shielded_cm` was never observed in this
     // run's `seen_cms`. (`load_pool_balances_at_head` re-resolves head;
     // the `_at_block` overload is the consistent variant.)
-    let pool_balances =
-        rollup.load_pool_balances_at_block(&head_hash, &w.pending_deposits)?;
+    let pool_balances = rollup.load_pool_balances_at_block(&head_hash, &w.pending_deposits)?;
     let mut summary = apply_scan_feed_finalize(&mut w, &seen_cms, nullifiers, &pool_balances);
     summary.found = total_found;
     save_wallet(path, &w)?;
 
-    let total_funded: u64 = summary.pool_balances.values().sum();
+    let total_funded: u64 = summary
+        .pool_balances
+        .iter()
+        .filter(|((asset, _), _)| *asset == ASSET_TEZ)
+        .map(|(_, bal)| *bal)
+        .sum();
     let mut pools_awaiting_credit = 0usize;
     let mut pools_drained_pending_scan = 0usize;
     for p in &w.pending_deposits {
-        if summary.pool_balances.contains_key(&(p.asset_id, p.pubkey_hash)) {
+        if summary
+            .pool_balances
+            .contains_key(&(p.asset_id, p.pubkey_hash))
+        {
             continue;
         }
         if p.shielded_cm.is_some() {
@@ -9584,7 +10412,7 @@ fn cmd_rollup_sync(
         summary.spent,
         summary.confirmed_pending,
         summary.pruned_drained_pools,
-        w.available_balance(),
+        w.tez_available_balance(),
         total_funded,
         pools_awaiting_credit,
         pools_drained_pending_scan,
@@ -9659,10 +10487,7 @@ fn select_pending_deposit_by_asset_and_pubkey_hash<'a>(
 /// via `deposit_recipient_string`; the rollup address is the kernel-receiver
 /// `sr1…` address. Temple / Beacon SDK accepts micheline JSON for
 /// `parameters.value`, so we emit that shape directly. (Upstream patch ③.)
-fn deposit_mint_michelson_params(
-    pubkey_hash: &F,
-    rollup_address: &str,
-) -> serde_json::Value {
+fn deposit_mint_michelson_params(pubkey_hash: &F, rollup_address: &str) -> serde_json::Value {
     let recipient = deposit_recipient_string(pubkey_hash);
     serde_json::json!({
         "prim": "Pair",
@@ -9744,14 +10569,12 @@ fn cmd_bridge_deposit(
     // and emit the ticketer's mint params for the signer to use.
     let is_tez = asset_id == ASSET_TEZ;
     if !is_tez && !prepare_only {
-        return Err(
-            "FA2 deposits require --prepare-only: the L1 signer must \
+        return Err("FA2 deposits require --prepare-only: the L1 signer must \
              call %update_operators on the FA2 contract and then sign \
              the FA2 ticketer's %mint(amount, receiver, rollup) \
              entrypoint. The wallet emits the Michelson params; the \
              signer drives the L1 ops."
-                .into(),
-        );
+            .into());
     }
     let rollup = RollupRpc::new(profile);
     let head_hash = rollup.head_hash()?;
@@ -9927,7 +10750,7 @@ fn cmd_bridge_deposit(
         println!("{}", submission.output);
     }
     println!(
-        "Run `tzel-wallet shield --pubkey-hash {} --amount <v> --to <addr>` once the \
+        "Run `tzel-wallet shield --pubkey-hash {}` once the \
          deposit settles on the rollup.",
         pubkey_hash_hex(&pubkey_hash)
     );
@@ -9942,7 +10765,7 @@ fn cmd_bridge_deposit(
 /// `(i, j)` grid up to user-supplied bounds and ask the kernel
 /// which pubkey_hashes have a non-zero balance.
 ///
-/// Each iteration of `i` requires a full XMSS auth-tree rebuild
+/// Each iteration of `i` requires a full LMS auth-tree rebuild
 /// (~tens of seconds on a modern CPU), so default bounds are
 /// deliberately small. Bumping them is cheap if the user knows they
 /// went deeper.
@@ -9951,7 +10774,7 @@ fn cmd_bridge_deposit(
 /// after a full drain (best-effort delete) and the wallet treats
 /// that as absent. That's fine — funds in a drained pool are
 /// already in the recipient note, recoverable through `sync` via
-/// the ML-KEM detection key. Only currently-funded pools matter
+/// the FrodoKEM detection key. Only currently-funded pools matter
 /// here.
 fn cmd_recover_deposits(
     path: &str,
@@ -9979,7 +10802,7 @@ fn cmd_recover_deposits(
     let needs_derivation = (wallet.addresses.len() as u32) < target_count;
     if needs_derivation {
         eprintln!(
-            "Materializing addresses {}..{} (full XMSS rebuild per address — slow)",
+            "Materializing addresses {}..{} (full LMS rebuild per address — slow)",
             wallet.addresses.len(),
             target_count,
         );
@@ -10018,12 +10841,8 @@ fn cmd_recover_deposits(
         );
         for j in 0..=max_deposit_nonce {
             let blind = derive_deposit_blind(&master_sk, i, j);
-            let pubkey_hash = deposit_pubkey_hash(
-                &auth_domain,
-                &addr.auth_root,
-                &addr.auth_pub_seed,
-                &blind,
-            );
+            let pubkey_hash =
+                deposit_pubkey_hash(&auth_domain, &addr.auth_root, &addr.auth_pub_seed, &blind);
             for asset_id in &scan_assets {
                 if known_pools.contains(&(*asset_id, pubkey_hash)) {
                     continue;
@@ -10166,7 +10985,10 @@ fn print_rollup_sync_hint(submission: &RollupSubmissionReceipt) {
     };
     // Upstream patch ①.
     if json_mode() {
-        user_json_put("pending_dal", serde_json::Value::Bool(submission.pending_dal));
+        user_json_put(
+            "pending_dal",
+            serde_json::Value::Bool(submission.pending_dal),
+        );
         user_json_put("sync_hint", serde_json::Value::String(hint.to_string()));
         eprintln!("{}", hint);
     } else {
@@ -10277,14 +11099,14 @@ fn cmd_transfer(
     let proof = if !pc.skip_proof {
         let auth_domain = cfg.auth_domain;
 
-        // Build witness for run_transfer with WOTS+ w=4 inside the STARK.
+        // Build witness for run_transfer with LM-OTS w=4 inside the STARK.
         // Phase B/C layout adds per-input asset tags and a 4th output
         // block (change_2 placeholder) + primary_non_tez_asset.
         let n = selected.len();
         let mut args: Vec<String> = vec![];
         let mut cm_paths: Vec<Vec<F>> = vec![];
         let mut auth_paths: Vec<Vec<F>> = vec![];
-        let mut wots_sigs: Vec<Vec<F>> = vec![];
+        let mut auth_sigs: Vec<Vec<F>> = vec![];
 
         // Compute sighash matching the Cairo circuit's computation
         let nfs_for_sh: Vec<F> = selected
@@ -10306,12 +11128,12 @@ fn cmd_transfer(
             &note_1.mh,
             &note_2.mh,
             &note_3.mh,
-            &note_4.mh
+            &note_4.mh,
         );
 
-        let mut wots_key_indices: Vec<u32> = vec![];
+        let mut ots_key_indices: Vec<u32> = vec![];
         let mut auth_pub_seeds: Vec<F> = vec![];
-        // Clone note data to avoid borrow conflict with next_wots_key
+        // Clone note data to avoid borrow conflict with next_ots_key
         let selected_notes: Vec<(usize, u32, F)> = selected
             .iter()
             .map(|&i| {
@@ -10337,9 +11159,9 @@ fn cmd_transfer(
             }
             auth_paths.push(path);
             auth_pub_seeds.push(auth_pub_seed);
-            let (sig, _pk, _digits) = wots_sign(&ask_j, key_idx, &sighash);
-            wots_sigs.push(sig);
-            wots_key_indices.push(key_idx);
+            let sig = auth_sign(&ask_j, key_idx, &sighash);
+            auth_sigs.push(sig);
+            ots_key_indices.push(key_idx);
         }
 
         // Phase C: per-input asset + 4 outputs × (8 fields + asset)
@@ -10350,11 +11172,11 @@ fn cmd_transfer(
             + 9 * n
             + n * DEPTH
             + n * AUTH_DEPTH
-            + n * WOTS_CHAINS
+            + n * AUTH_SIG_FELTS
             + n          // per-input asset tags
             + 9 * 4      // 4 output blocks (cm + d_j + v + rseed + auth_root +
                           //  auth_pub_seed + nk_tag + mh + asset)
-            + 1;         // primary_non_tez_asset
+            + 1; // primary_non_tez_asset
         args.push(felt_u64_to_hex(total_fields as u64));
         args.push(felt_u64_to_hex(n as u64));
         args.push(felt_to_hex(&auth_domain));
@@ -10369,7 +11191,7 @@ fn cmd_transfer(
             args.push(felt_to_hex(&note.nk_spend));
             args.push(felt_to_hex(&note.auth_root));
             args.push(felt_to_hex(&auth_pub_seeds[idx]));
-            args.push(felt_u64_to_hex(wots_key_indices[idx] as u64));
+            args.push(felt_u64_to_hex(ots_key_indices[idx] as u64));
             args.push(felt_to_hex(&note.d_j));
             args.push(felt_u64_to_hex(note.v));
             args.push(felt_to_hex(&note.rseed));
@@ -10386,7 +11208,7 @@ fn cmd_transfer(
                 args.push(felt_to_hex(sib));
             }
         }
-        for sig in &wots_sigs {
+        for sig in &auth_sigs {
             for s in sig {
                 args.push(felt_to_hex(s));
             }
@@ -10444,7 +11266,7 @@ fn cmd_transfer(
         // primary_non_tez_asset (unused in pure-tez transfers)
         args.push(felt_to_hex(&ASSET_TEZ));
 
-        // Persist consumed WOTS+ leaf reservations before handing witness material
+        // Persist consumed LM-OTS leaf reservations before handing witness material
         // to the prover. If proving fails, the keys stay burned instead of being
         // silently reused on retry.
         persist_wallet_and_make_proof(path, &w, pc, "run_transfer", &args)?
@@ -10452,7 +11274,7 @@ fn cmd_transfer(
         Proof::TrustMeBro
     };
 
-    // Save wallet BEFORE submitting — persists consumed WOTS+ key indices.
+    // Save wallet BEFORE submitting — persists consumed LM-OTS key indices.
     // If submission fails, the key is "burned" but never reused. Safe for one-time sigs.
     save_wallet(path, &w)?;
 
@@ -10476,14 +11298,7 @@ fn cmd_transfer(
 
     println!(
         "Transferred {} to recipient, fee={}, dal fee={}, change={} (idx={},{},{},{})",
-        amount,
-        fee,
-        dal_fee,
-        change,
-        resp.index_1,
-        resp.index_2,
-        resp.index_3,
-        resp.index_4,
+        amount, fee, dal_fee, change, resp.index_1, resp.index_2, resp.index_3, resp.index_4,
     );
     println!("Run 'scan' to pick up change note.");
     Ok(())
@@ -10499,6 +11314,9 @@ fn cmd_unshield(
     recipient: &str,
     pc: &ProveConfig,
 ) -> Result<(), String> {
+    if amount == 0 {
+        return Err("unshield requires non-zero amount (v_pub > 0)".into());
+    }
     let recipient = validate_l1_withdrawal_recipient(recipient)?;
     let cfg: ConfigResp = get_json(&format!("{}/config", ledger))?;
     let fee = resolve_requested_tx_fee(fee, cfg.required_tx_fee)?;
@@ -10593,7 +11411,7 @@ fn cmd_unshield(
         let mut args: Vec<String> = vec![];
         let mut cm_paths: Vec<Vec<F>> = vec![];
         let mut auth_paths: Vec<Vec<F>> = vec![];
-        let mut wots_sigs: Vec<Vec<F>> = vec![];
+        let mut auth_sigs: Vec<Vec<F>> = vec![];
         let mut auth_pub_seeds: Vec<F> = vec![];
 
         let has_change_val: u64 = if change > 0 { 1 } else { 0 };
@@ -10621,11 +11439,10 @@ fn cmd_unshield(
             &ZERO,
             &ZERO,
             &producer_note.cm,
-            &producer_note.mh
-        
+            &producer_note.mh,
         );
 
-        let mut wots_key_indices: Vec<u32> = vec![];
+        let mut ots_key_indices: Vec<u32> = vec![];
         let selected_notes: Vec<(usize, u32, F)> = selected
             .iter()
             .map(|&i| {
@@ -10651,17 +11468,16 @@ fn cmd_unshield(
             }
             auth_paths.push(path);
             auth_pub_seeds.push(auth_pub_seed);
-            let (sig, _pk, _digits) = wots_sign(&ask_j, key_idx, &sighash);
-            wots_sigs.push(sig);
-            wots_key_indices.push(key_idx);
+            let sig = auth_sign(&ask_j, key_idx, &sighash);
+            auth_sigs.push(sig);
+            ots_key_indices.push(key_idx);
         }
 
         // Phase B+C unshield layout:
         //   N input asset tags + change_1 block (8+1) + change_2 block
         //   (8+1) + fee block (7+1) + asset_pub + primary_non_tez_asset
         //   = N + 9 + 9 + 8 + 1 + 1 = N + 28 (was 15 pre-Phase-B).
-        let total =
-            6 + 9 * n + n * DEPTH + n * AUTH_DEPTH + n * WOTS_CHAINS + n + 28;
+        let total = 6 + 9 * n + n * DEPTH + n * AUTH_DEPTH + n * AUTH_SIG_FELTS + n + 28;
         args.push(felt_u64_to_hex(total as u64));
         args.push(felt_u64_to_hex(n as u64));
         args.push(felt_to_hex(&auth_domain));
@@ -10677,7 +11493,7 @@ fn cmd_unshield(
             args.push(felt_to_hex(&note.nk_spend));
             args.push(felt_to_hex(&note.auth_root));
             args.push(felt_to_hex(&auth_pub_seeds[idx]));
-            args.push(felt_u64_to_hex(wots_key_indices[idx] as u64));
+            args.push(felt_u64_to_hex(ots_key_indices[idx] as u64));
             args.push(felt_to_hex(&note.d_j));
             args.push(felt_u64_to_hex(note.v));
             args.push(felt_to_hex(&note.rseed));
@@ -10694,7 +11510,7 @@ fn cmd_unshield(
                 args.push(felt_to_hex(sib));
             }
         }
-        for sig in &wots_sigs {
+        for sig in &auth_sigs {
             for s in sig {
                 args.push(felt_to_hex(s));
             }
@@ -10740,7 +11556,7 @@ fn cmd_unshield(
         args.push(felt_to_hex(&ASSET_TEZ));
         args.push(felt_to_hex(&ASSET_TEZ));
 
-        // Persist consumed WOTS+ leaf reservations before handing witness material
+        // Persist consumed LM-OTS leaf reservations before handing witness material
         // to the prover. If proving fails, the keys stay burned instead of being
         // silently reused on retry.
         persist_wallet_and_make_proof(path, &w, pc, "run_unshield", &args)?
@@ -10748,7 +11564,7 @@ fn cmd_unshield(
         Proof::TrustMeBro
     };
 
-    // Save wallet BEFORE submitting — persists consumed WOTS+ key indices.
+    // Save wallet BEFORE submitting — persists consumed LM-OTS key indices.
     save_wallet(path, &w)?;
 
     let req = UnshieldReq {
@@ -10780,11 +11596,11 @@ fn cmd_unshield(
 }
 
 /// Drain a deposit pool into a freshly-minted shielded note owned by the
-/// pool's auth tree. The shield circuit verifies an in-circuit WOTS+
+/// pool's auth tree. The shield circuit verifies an in-circuit LM-OTS
 /// signature under that same auth tree, binding the request payload (v,
 /// fee, producer_fee, output commitments) so a delegated prover holding
 /// the witness still cannot redirect funds. Each shield consumes one
-/// WOTS+ key from the pool-owning address's auth tree (mirroring transfer
+/// LM-OTS key from the pool-owning address's auth tree (mirroring transfer
 /// / unshield).
 fn cmd_shield_rollup(
     path: &str,
@@ -10817,16 +11633,16 @@ fn cmd_shield_rollup(
     // (asset_id, pubkey_hash) — the user's --asset selects which
     // pool to drain.
     //
-    // Phase E.5 (bug #2): the producer-fee output note is permanently
-    // tez (DAL slot publisher liquidity argument), so when the user
-    // shields a non-tez asset the kernel debits `producer_fee` from a
-    // SEPARATE (ASSET_TEZ, pubkey_hash) pool. We mirror that split
-    // here: the asset pool funds (v + tx_fee); the user's tez pool
-    // (if shielding FA2) funds producer_fee. Without this client-side
-    // split, the wallet would either misreport "insufficient
-    // balance" (when the asset pool lacks the extra producer_fee
-    // worth of an unrelated unit) or build a request the kernel
-    // would reject for an empty/underfunded tez pool.
+    // Phase E.5 (bug #2): both the burned rollup `fee` and the
+    // producer-fee output note are denominated in tez (DAL slot publisher
+    // liquidity argument), so when the user shields a non-tez asset the
+    // kernel debits `v` from the (asset_id, pubkey_hash) pool and debits
+    // `fee + producer_fee` from the separate (ASSET_TEZ, pubkey_hash)
+    // pool. We mirror that split here: the asset pool funds `v`; the
+    // user's tez pool (if shielding FA2) funds `fee + producer_fee`.
+    // Without this client-side split, the wallet would either misreport
+    // "insufficient balance" or build a request the kernel would reject
+    // for an empty/underfunded tez pool.
     let is_tez_shield = asset_id == ASSET_TEZ;
     let pool_balance = rollup
         .try_read_deposit_balance(&head_hash, &asset_id, &pubkey_hash)?
@@ -10837,28 +11653,28 @@ fn cmd_shield_rollup(
                 pubkey_hash_hex(&pubkey_hash),
             )
         })?;
+    let tez_fees = fee
+        .checked_add(producer_fee)
+        .ok_or_else(|| "fee + producer_fee overflow".to_string())?;
     let asset_min_fees = if is_tez_shield {
         // Same pool covers tx_fee + producer_fee.
-        fee.checked_add(producer_fee)
-            .ok_or_else(|| "fee + producer_fee overflow".to_string())?
+        tez_fees
     } else {
-        fee
+        // FA2 pool only covers v; the tez pool covers tx_fee + producer_fee.
+        0
     };
     if pool_balance < asset_min_fees {
         return Err(format!(
-            "deposit pool {} balance {} < required asset-side fees {} ({})",
+            "deposit pool {} balance {} < required asset-side fees {} (tx_fee {} + producer_fee {})",
             pubkey_hash_hex(&pubkey_hash),
             pool_balance,
             asset_min_fees,
-            if is_tez_shield {
-                format!("tx_fee {} + producer_fee {}", fee, producer_fee)
-            } else {
-                format!("tx_fee {}", fee)
-            },
+            fee,
+            producer_fee,
         ));
     }
     // For FA2 shields, also verify the user's tez pool can cover
-    // producer_fee. This mirrors the kernel-side check in
+    // tx_fee + producer_fee. This mirrors the kernel-side check in
     // prepare_shield / prepare_durable_shield_commit so the wallet
     // catches the failure early instead of submitting a doomed
     // request.
@@ -10867,17 +11683,19 @@ fn cmd_shield_rollup(
             .try_read_deposit_balance(&head_hash, &ASSET_TEZ, &pubkey_hash)?
             .ok_or_else(|| {
                 format!(
-                    "FA2 shield requires a tez deposit pool at {} to fund producer_fee ({}); none found",
+                    "FA2 shield requires a tez deposit pool at {} to fund tx_fee + producer_fee ({}); none found",
                     pubkey_hash_hex(&pubkey_hash),
-                    producer_fee,
+                    tez_fees,
                 )
             })?;
-        if tez_pool_balance < producer_fee {
+        if tez_pool_balance < tez_fees {
             return Err(format!(
-                "FA2 shield: tez deposit pool {} balance {} < producer_fee {} (producer-fee notes are permanently tez)",
+                "FA2 shield: tez deposit pool {} balance {} < tx_fee {} + producer_fee {} = {} (rollup and producer fees are permanently tez)",
                 pubkey_hash_hex(&pubkey_hash),
                 tez_pool_balance,
+                fee,
                 producer_fee,
+                tez_fees,
             ));
         }
     }
@@ -10900,7 +11718,8 @@ fn cmd_shield_rollup(
     }
 
     let mut w = load_wallet(path)?;
-    let pending_match = select_pending_deposit_by_asset_and_pubkey_hash(&w, &asset_id, &pubkey_hash)?;
+    let pending_match =
+        select_pending_deposit_by_asset_and_pubkey_hash(&w, &asset_id, &pubkey_hash)?;
     let blind = pending_match.blind;
     let address_index = pending_match.address_index;
     let stored_auth_domain = pending_match.auth_domain;
@@ -10982,11 +11801,11 @@ fn cmd_shield_rollup(
             pubkey_hash_hex(&pubkey_hash),
         ));
     }
-    let (sig, _pk, _digits) = wots_sign(&ask_j, key_idx, &sighash);
+    let sig = auth_sign(&ask_j, key_idx, &sighash);
 
     let proof = {
         // Phase B: +2 fields for asset_new + asset_producer.
-        let total_fields: usize = 16 + WOTS_CHAINS + AUTH_DEPTH + 5 + 2;
+        let total_fields: usize = 16 + AUTH_SIG_FELTS + AUTH_DEPTH + 5 + 2;
         let mut args: Vec<String> = Vec::with_capacity(1 + total_fields);
         args.push(felt_u64_to_hex(total_fields as u64));
 
@@ -11008,7 +11827,7 @@ fn cmd_shield_rollup(
         args.push(felt_to_hex(&blind));
         args.push(felt_u64_to_hex(key_idx as u64));
 
-        // WOTS+ signature chains (WOTS_CHAINS).
+        // LM-OTS signature chains (AUTH_SIG_FELTS).
         for s in &sig {
             args.push(felt_to_hex(s));
         }
@@ -11031,7 +11850,9 @@ fn cmd_shield_rollup(
         args.push(felt_to_hex(&asset_id));
         args.push(felt_to_hex(&ASSET_TEZ));
 
-        let args_bytes = serde_json::to_string(&args).map(|s| s.len() as u64).unwrap_or(0);
+        let args_bytes = serde_json::to_string(&args)
+            .map(|s| s.len() as u64)
+            .unwrap_or(0);
         phase_event!("witness_built", { "args_count": args.len() as u64, "args_bytes": args_bytes });
         persist_wallet_and_make_proof(path, &w, pc, "run_shield", &args)?
     };
@@ -11135,11 +11956,11 @@ fn cmd_transfer_rollup(
     //     recipient amount AND tez notes covering fee + producer_fee.
     //     change_1 carries the FA2 refund, change_2 carries the tez
     //     refund (producer-fee tez stays pinned via the circuit).
-    //     The combined input count must still be <= MAX_INPUTS (7).
+    //     The combined input count must still be <= MAX_INPUTS (5).
     let is_tez = recipient_asset_id == ASSET_TEZ;
     let mut selected: Vec<usize>;
     let change_primary: u64; // FA2 (or tez) refund routed to change_1
-    let change_tez: u64;     // tez refund routed to change_2
+    let change_tez: u64; // tez refund routed to change_2
     let tez_fees = fee
         .checked_add(profile.dal_fee)
         .ok_or_else(|| "transfer total spend overflow".to_string())?;
@@ -11158,9 +11979,9 @@ fn cmd_transfer_rollup(
         // Tez notes for the fees.
         let tez_idx = w.select_notes_of_asset(&ASSET_TEZ, tez_fees)?;
         let tez_sum: u128 = tez_idx.iter().map(|&i| w.notes[i].v as u128).sum();
-        if fa2_idx.len() + tez_idx.len() > 7 {
+        if fa2_idx.len() + tez_idx.len() > 5 {
             return Err(format!(
-                "multi-asset transfer needs {} inputs ({} fa2 + {} tez) but the circuit caps inputs at 7 — consolidate notes first",
+                "multi-asset transfer needs {} inputs ({} fa2 + {} tez) but the circuit caps inputs at 5 — consolidate notes first",
                 fa2_idx.len() + tez_idx.len(),
                 fa2_idx.len(),
                 tez_idx.len(),
@@ -11227,7 +12048,7 @@ fn cmd_transfer_rollup(
         let mut args: Vec<String> = vec![];
         let mut cm_paths: Vec<Vec<F>> = vec![];
         let mut auth_paths: Vec<Vec<F>> = vec![];
-        let mut wots_sigs: Vec<Vec<F>> = vec![];
+        let mut auth_sigs: Vec<Vec<F>> = vec![];
 
         let nfs_for_sh = nullifiers.clone();
         let sighash = transfer_sighash(
@@ -11242,10 +12063,10 @@ fn cmd_transfer_rollup(
             &note_1.mh,
             &note_2.mh,
             &note_3.mh,
-            &note_4.mh
+            &note_4.mh,
         );
 
-        let mut wots_key_indices: Vec<u32> = vec![];
+        let mut ots_key_indices: Vec<u32> = vec![];
         let mut auth_pub_seeds: Vec<F> = vec![];
         let selected_notes: Vec<(usize, u32, F)> = selected
             .iter()
@@ -11271,19 +12092,13 @@ fn cmd_transfer_rollup(
             }
             auth_paths.push(path);
             auth_pub_seeds.push(auth_pub_seed);
-            let (sig, _pk, _digits) = wots_sign(&ask_j, key_idx, &sighash);
-            wots_sigs.push(sig);
-            wots_key_indices.push(key_idx);
+            let sig = auth_sign(&ask_j, key_idx, &sighash);
+            auth_sigs.push(sig);
+            ots_key_indices.push(key_idx);
         }
 
-        let total_fields = 4
-            + 9 * n
-            + n * DEPTH
-            + n * AUTH_DEPTH
-            + n * WOTS_CHAINS
-            + n
-            + 9 * 4
-            + 1;
+        let total_fields =
+            4 + 9 * n + n * DEPTH + n * AUTH_DEPTH + n * AUTH_SIG_FELTS + n + 9 * 4 + 1;
         args.push(felt_u64_to_hex(total_fields as u64));
         args.push(felt_u64_to_hex(n as u64));
         args.push(felt_to_hex(&auth_domain));
@@ -11296,7 +12111,7 @@ fn cmd_transfer_rollup(
             args.push(felt_to_hex(&note.nk_spend));
             args.push(felt_to_hex(&note.auth_root));
             args.push(felt_to_hex(&auth_pub_seeds[idx]));
-            args.push(felt_u64_to_hex(wots_key_indices[idx] as u64));
+            args.push(felt_u64_to_hex(ots_key_indices[idx] as u64));
             args.push(felt_to_hex(&note.d_j));
             args.push(felt_u64_to_hex(note.v));
             args.push(felt_to_hex(&note.rseed));
@@ -11313,7 +12128,7 @@ fn cmd_transfer_rollup(
                 args.push(felt_to_hex(sib));
             }
         }
-        for sig in &wots_sigs {
+        for sig in &auth_sigs {
             for s in sig {
                 args.push(felt_to_hex(s));
             }
@@ -11376,7 +12191,9 @@ fn cmd_transfer_rollup(
         // is the recipient's asset.
         args.push(felt_to_hex(&recipient_asset_id));
 
-        let args_bytes = serde_json::to_string(&args).map(|s| s.len() as u64).unwrap_or(0);
+        let args_bytes = serde_json::to_string(&args)
+            .map(|s| s.len() as u64)
+            .unwrap_or(0);
         phase_event!("witness_built", { "args_count": args.len() as u64, "args_bytes": args_bytes });
         persist_wallet_and_make_proof(path, &w, pc, "run_transfer", &args)?
     };
@@ -11467,6 +12284,9 @@ fn cmd_unshield_rollup(
         "deposit_id": serde_json::Value::Null,
         "recipient": recipient.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
     });
+    if amount == 0 {
+        return Err("unshield requires non-zero amount (v_pub > 0)".into());
+    }
     let rollup = RollupRpc::new(profile);
     let recipient = resolve_rollup_unshield_recipient(&rollup, recipient)?;
     let snapshot = rollup.load_state_snapshot_at_head()?;
@@ -11487,7 +12307,7 @@ fn cmd_unshield_rollup(
     // fees (the producer fee stays pinned to tez).
     let mut selected: Vec<usize>;
     let change_primary: u64; // exit-asset refund routed to change_1
-    let change_tez: u64;     // tez refund routed to change_2 (FA2 exits)
+    let change_tez: u64; // tez refund routed to change_2 (FA2 exits)
     if is_tez_exit {
         let total = amount
             .checked_add(tez_fees)
@@ -11501,9 +12321,9 @@ fn cmd_unshield_rollup(
         let fa2_sum: u128 = fa2_idx.iter().map(|&i| w.notes[i].v as u128).sum();
         let tez_idx = w.select_notes_of_asset(&ASSET_TEZ, tez_fees)?;
         let tez_sum: u128 = tez_idx.iter().map(|&i| w.notes[i].v as u128).sum();
-        if fa2_idx.len() + tez_idx.len() > 7 {
+        if fa2_idx.len() + tez_idx.len() > 5 {
             return Err(format!(
-                "multi-asset unshield needs {} inputs ({} fa2 + {} tez) but the circuit caps inputs at 7 — consolidate notes first",
+                "multi-asset unshield needs {} inputs ({} fa2 + {} tez) but the circuit caps inputs at 5 — consolidate notes first",
                 fa2_idx.len() + tez_idx.len(),
                 fa2_idx.len(),
                 tez_idx.len(),
@@ -11587,11 +12407,9 @@ fn cmd_unshield_rollup(
         let mut args: Vec<String> = vec![];
         let mut cm_paths: Vec<Vec<F>> = vec![];
         let mut auth_paths: Vec<Vec<F>> = vec![];
-        let mut wots_sigs: Vec<Vec<F>> = vec![];
+        let mut auth_sigs: Vec<Vec<F>> = vec![];
         let mut auth_pub_seeds: Vec<F> = vec![];
 
-        let has_change_val: u64 = if change_primary > 0 { 1 } else { 0 };
-        let has_change_2_val: u64 = if change_tez > 0 { 1 } else { 0 };
         let recipient_f = hash(recipient.as_bytes());
         let mh_change_f = change_data.as_ref().map(|cd| cd.mh).unwrap_or(ZERO);
         let mh_change_2_f = change_data_2.as_ref().map(|cd| cd.mh).unwrap_or(ZERO);
@@ -11611,7 +12429,7 @@ fn cmd_unshield_rollup(
             &producer_note.mh,
         );
 
-        let mut wots_key_indices: Vec<u32> = vec![];
+        let mut ots_key_indices: Vec<u32> = vec![];
         let selected_notes: Vec<(usize, u32, F)> = selected
             .iter()
             .map(|&i| {
@@ -11636,15 +12454,14 @@ fn cmd_unshield_rollup(
             }
             auth_paths.push(path);
             auth_pub_seeds.push(auth_pub_seed);
-            let (sig, _pk, _digits) = wots_sign(&ask_j, key_idx, &sighash);
-            wots_sigs.push(sig);
-            wots_key_indices.push(key_idx);
+            let sig = auth_sign(&ask_j, key_idx, &sighash);
+            auth_sigs.push(sig);
+            ots_key_indices.push(key_idx);
         }
 
         // Phase B+C: N input asset + change_1 block (9) + change_2 block
         // (9) + fee block (8) + asset_pub + primary_non_tez_asset = N+28.
-        let total =
-            6 + 9 * n + n * DEPTH + n * AUTH_DEPTH + n * WOTS_CHAINS + n + 28;
+        let total = 6 + 9 * n + n * DEPTH + n * AUTH_DEPTH + n * AUTH_SIG_FELTS + n + 28;
         args.push(felt_u64_to_hex(total as u64));
         args.push(felt_u64_to_hex(n as u64));
         args.push(felt_to_hex(&auth_domain));
@@ -11659,7 +12476,7 @@ fn cmd_unshield_rollup(
             args.push(felt_to_hex(&note.nk_spend));
             args.push(felt_to_hex(&note.auth_root));
             args.push(felt_to_hex(&auth_pub_seeds[idx]));
-            args.push(felt_u64_to_hex(wots_key_indices[idx] as u64));
+            args.push(felt_u64_to_hex(ots_key_indices[idx] as u64));
             args.push(felt_to_hex(&note.d_j));
             args.push(felt_u64_to_hex(note.v));
             args.push(felt_to_hex(&note.rseed));
@@ -11676,7 +12493,7 @@ fn cmd_unshield_rollup(
                 args.push(felt_to_hex(sib));
             }
         }
-        for sig in &wots_sigs {
+        for sig in &auth_sigs {
             for s in sig {
                 args.push(felt_to_hex(s));
             }
@@ -11687,9 +12504,11 @@ fn cmd_unshield_rollup(
             args.push(felt_to_hex(&w.notes[si].asset_id));
         }
 
-        // change_1: primary refund (same asset as exit_asset_id).
-        args.push(felt_u64_to_hex(has_change_val));
+        // change_1: primary refund (same asset as exit_asset_id when active;
+        // all 8 slot fields must be zero / ASSET_TEZ when disabled to satisfy
+        // UnshieldChangeSlot::commitment_or_zero in tzel-guest).
         if let Some(cd) = &change_data {
+            args.push(felt_u64_to_hex(1));
             args.push(felt_to_hex(&cd.d_j));
             args.push(felt_u64_to_hex(change_primary));
             args.push(felt_to_hex(&cd.rseed));
@@ -11697,16 +12516,18 @@ fn cmd_unshield_rollup(
             args.push(felt_to_hex(&cd.auth_pub_seed));
             args.push(felt_to_hex(&cd.nk_tag));
             args.push(felt_to_hex(&cd.mh));
+            args.push(felt_to_hex(&exit_asset_id));
         } else {
+            args.push(felt_u64_to_hex(0));
             for _ in 0..7 {
                 args.push("0x0".to_string());
             }
+            args.push(felt_to_hex(&ASSET_TEZ));
         }
-        args.push(felt_to_hex(&exit_asset_id));
 
         // change_2: tez refund (only non-zero for FA2 exits).
-        args.push(felt_u64_to_hex(has_change_2_val));
         if let Some(cd) = &change_data_2 {
+            args.push(felt_u64_to_hex(1));
             args.push(felt_to_hex(&cd.d_j));
             args.push(felt_u64_to_hex(change_tez));
             args.push(felt_to_hex(&cd.rseed));
@@ -11714,12 +12535,14 @@ fn cmd_unshield_rollup(
             args.push(felt_to_hex(&cd.auth_pub_seed));
             args.push(felt_to_hex(&cd.nk_tag));
             args.push(felt_to_hex(&cd.mh));
+            args.push(felt_to_hex(&ASSET_TEZ));
         } else {
+            args.push(felt_u64_to_hex(0));
             for _ in 0..7 {
                 args.push("0x0".to_string());
             }
+            args.push(felt_to_hex(&ASSET_TEZ));
         }
-        args.push(felt_to_hex(&ASSET_TEZ));
 
         args.push(felt_to_hex(&producer_address.d_j));
         args.push(felt_u64_to_hex(profile.dal_fee));
@@ -11737,7 +12560,9 @@ fn cmd_unshield_rollup(
         args.push(felt_to_hex(&exit_asset_id));
         args.push(felt_to_hex(&exit_asset_id));
 
-        let args_bytes = serde_json::to_string(&args).map(|s| s.len() as u64).unwrap_or(0);
+        let args_bytes = serde_json::to_string(&args)
+            .map(|s| s.len() as u64)
+            .unwrap_or(0);
         phase_event!("witness_built", { "args_count": args.len() as u64, "args_bytes": args_bytes });
         persist_wallet_and_make_proof(path, &w, pc, "run_unshield", &args)?
     };
@@ -12011,7 +12836,6 @@ fn finalize_successful_spend(
     }
     save_wallet(path, w)
 }
-
 
 #[cfg(test)]
 mod network_profile_tests {
@@ -12357,6 +13181,258 @@ mod network_profile_tests {
             octez_log.trim().is_empty(),
             "unexpected octez invocations: {octez_log}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_unshield_rollup_exact_fa2_exit_zeroes_disabled_change_1_asset() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+        let fa2_asset_id = derive_asset_id("KT1BuEZtb68c1Q4yjtckcNjGELqWt56Xyesc");
+        let fa2_note_value = 50_000u64;
+        let tez_note_value = MIN_TX_FEE + 1;
+        let mut wallet = super::tests::test_wallet(1);
+        let addr = wallet.addresses[0].clone();
+        let acc = wallet.account();
+        let nk_spend = derive_nk_spend(&acc.nk, &addr.d_j);
+        let nk_tag = derive_nk_tag(&nk_spend);
+        let otag = owner_tag(&addr.auth_root, &addr.auth_pub_seed, &nk_tag);
+
+        let rseed_fa2 = felt_tag(b"exact-fa2-unshield-note");
+        let cm_fa2 = commit(
+            &addr.d_j,
+            fa2_note_value,
+            &fa2_asset_id,
+            &derive_rcm(&rseed_fa2),
+            &otag,
+        );
+        wallet.notes.push(Note {
+            nk_spend,
+            nk_tag,
+            auth_root: addr.auth_root,
+            d_j: addr.d_j,
+            v: fa2_note_value,
+            rseed: rseed_fa2,
+            cm: cm_fa2,
+            index: 0,
+            addr_index: 0,
+            asset_id: fa2_asset_id,
+        });
+
+        let rseed_tez = felt_tag(b"exact-fa2-unshield-tez-fee");
+        let cm_tez = commit(
+            &addr.d_j,
+            tez_note_value,
+            &ASSET_TEZ,
+            &derive_rcm(&rseed_tez),
+            &otag,
+        );
+        wallet.notes.push(Note {
+            nk_spend,
+            nk_tag,
+            auth_root: addr.auth_root,
+            d_j: addr.d_j,
+            v: tez_note_value,
+            rseed: rseed_tez,
+            cm: cm_tez,
+            index: 1,
+            addr_index: 0,
+            asset_id: ASSET_TEZ,
+        });
+        save_wallet(wallet_path_str, &wallet).expect("save wallet");
+
+        let note_0 = super::tests::note_memo_for_wallet_address_with_asset(
+            &wallet,
+            0,
+            fa2_note_value,
+            rseed_fa2,
+            None,
+            &fa2_asset_id,
+        );
+        let note_1 =
+            super::tests::note_memo_for_wallet_address(&wallet, 0, tez_note_value, rseed_tez, None);
+        let encoded_0 = canonical_wire::encode_published_note(&cm_fa2, &note_0.enc).unwrap();
+        let encoded_1 = canonical_wire::encode_published_note(&cm_tez, &note_1.enc).unwrap();
+        let root = MerkleTree::from_leaves(vec![cm_fa2, cm_tez]).root();
+
+        let captured_args_path = dir.path().join("captured_args.json");
+        let reprove = dir.path().join("fake-reprove-fa2.sh");
+        std::fs::write(
+            &reprove,
+            format!(
+                "#!/bin/sh\nset -eu\nout=''\nargs_in=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = '--output' ]; then\n    out=\"$2\"\n    shift 2\n  elif [ \"$1\" = '--arguments-file' ]; then\n    args_in=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\ncp \"$args_in\" '{}'\nprintf '%s' '{{\"proof_bytes\":\"de\",\"output_preimage\":[]}}' > \"$out\"\n",
+                captured_args_path.display()
+            ),
+        )
+        .expect("write fake reprove");
+        std::fs::set_permissions(&reprove, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake reprove");
+
+        let cfg = tzel_services::kernel_wire::KernelVerifierConfig {
+            auth_domain: default_auth_domain(),
+            verified_program_hashes: ProgramHashes {
+                shield: hash(b"test-shield"),
+                transfer: hash(b"test-transfer"),
+                unshield: hash(b"test-unshield"),
+            },
+        };
+        let encoded_cfg = tzel_services::kernel_wire::encode_kernel_verifier_config(&cfg).unwrap();
+
+        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
+            (
+                "/global/block/head/hash".into(),
+                (200, "\"BLfa2head\"".into()),
+            ),
+            ("/global/block/BLfa2head/level".into(), (200, "10".into())),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
+                    DURABLE_AUTH_DOMAIN
+                ),
+                (200, format!("\"{}\"", hex::encode(default_auth_domain()))),
+            ),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
+                    DURABLE_TREE_SIZE
+                ),
+                (200, format!("\"{}\"", hex::encode(2u64.to_le_bytes()))),
+            ),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
+                    DURABLE_TREE_ROOT
+                ),
+                (200, format!("\"{}\"", hex::encode(root))),
+            ),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
+                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
+                ),
+                (200, encoded_0.len().to_string()),
+            ),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
+                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
+                ),
+                (200, format!("\"{}\"", hex::encode(&encoded_0))),
+            ),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
+                    indexed_durable_key(DURABLE_NOTE_PREFIX, 1)
+                ),
+                (200, encoded_1.len().to_string()),
+            ),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
+                    indexed_durable_key(DURABLE_NOTE_PREFIX, 1)
+                ),
+                (200, format!("\"{}\"", hex::encode(&encoded_1))),
+            ),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
+                    DURABLE_LAST_INPUT_LEVEL
+                ),
+                (200, "null".into()),
+            ),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
+                    DURABLE_PRIVATE_TX_FEE_LEVEL
+                ),
+                (200, "null".into()),
+            ),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
+                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
+                ),
+                (200, "null".into()),
+            ),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
+                    DURABLE_VERIFIER_CONFIG
+                ),
+                (200, encoded_cfg.len().to_string()),
+            ),
+            (
+                format!(
+                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
+                    DURABLE_VERIFIER_CONFIG
+                ),
+                (200, format!("\"{}\"", hex::encode(&encoded_cfg))),
+            ),
+        ]));
+        let operator_url = super::tests::spawn_mock_http_server(HashMap::from([(
+            "/v1/rollup/submissions".into(),
+            (
+                200,
+                serde_json::to_string(&SubmitRollupMessageResp {
+                    submission: RollupSubmission {
+                        id: "sub-fa2-unshield".into(),
+                        kind: RollupSubmissionKind::Unshield,
+                        rollup_address: "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP".into(),
+                        status: RollupSubmissionStatus::PendingDal,
+                        transport: RollupSubmissionTransport::Dal,
+                        operation_hash: Some("ooFa2Unshield".into()),
+                        dal_chunks: vec![],
+                        commitment: None,
+                        published_level: None,
+                        slot_index: None,
+                        payload_hash: None,
+                        payload_len: 123,
+                        detail: Some("queued".into()),
+                    },
+                })
+                .unwrap(),
+            ),
+        )]));
+        let mut profile = super::tests::rollup_profile_for_url(&base_url);
+        profile.operator_url = Some(operator_url);
+        profile.operator_bearer_token = Some("operator-secret".into());
+
+        let pc = ProveConfig {
+            skip_proof: false,
+            reprove_bin: reprove.to_str().unwrap().into(),
+            executables_dir: "cairo/target/dev".into(),
+            proving_service_url: None,
+        };
+        let recipient = "tz1LhXujSfRndomkcC64pCpkkjLWQwsmCUMk";
+
+        // Exact-amount FA2 unshield: amount == fa2_note_value, so change_primary == 0.
+        cmd_unshield_rollup(
+            wallet_path_str,
+            &profile,
+            fa2_note_value,
+            None,
+            Some(recipient),
+            fa2_asset_id,
+            &pc,
+        )
+        .expect("exact-amount FA2 unshield should succeed");
+
+        let captured_json =
+            std::fs::read_to_string(&captured_args_path).expect("read captured args");
+        let args: Vec<String> = serde_json::from_str(&captured_json).expect("parse captured args");
+        let n = 2usize;
+        let change_1_base = 7 + 9 * n + n * DEPTH + n * AUTH_DEPTH + n * AUTH_SIG_FELTS + n;
+        // has_change_val == 0
+        assert_eq!(args[change_1_base], felt_u64_to_hex(0));
+        // Disabled change_1 slot must emit ASSET_TEZ (zero) for its asset field so
+        // UnshieldChangeSlot::commitment_or_zero in tzel-guest accepts it.
+        assert_eq!(args[change_1_base + 8], felt_to_hex(&ASSET_TEZ));
+        // Meanwhile asset_pub and primary_non_tez_asset at the end of args remain fa2_asset_id.
+        assert_eq!(args[args.len() - 2], felt_to_hex(&fa2_asset_id));
+        assert_eq!(args[args.len() - 1], felt_to_hex(&fa2_asset_id));
     }
 
     #[test]
@@ -12895,7 +13971,6 @@ mod network_profile_tests {
         assert_eq!(rollup.current_required_tx_fee().unwrap(), MIN_TX_FEE);
     }
 
-
     #[test]
     fn cmd_wallet_check_fails_when_full_snapshot_is_incomplete() {
         let dir = tempfile::tempdir().unwrap();
@@ -13230,6 +14305,50 @@ mod network_profile_tests {
     }
 
     #[test]
+    fn cmd_check_network_ok_when_rollup_node_serves_the_profile_rollup() {
+        // The standalone `check-network` preflight only cross-checks the
+        // served rollup address against the profile — no wallet-state reads.
+        // When the node serves the rollup the profile pins, it succeeds so
+        // the daemon/entrypoint can gate startup on it.
+        let base_url = super::tests::spawn_mock_http_server(HashMap::from([(
+            "/global/smart_rollup_address".into(),
+            // Matches `rollup_profile_for_url`'s pinned `rollup_address`.
+            (200, "\"sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP\"".into()),
+        )]));
+
+        let profile = super::tests::rollup_profile_for_url(&base_url);
+        assert_eq!(
+            profile.rollup_address,
+            "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP"
+        );
+
+        cmd_check_network(&profile).expect("check-network must accept a matching rollup node");
+    }
+
+    #[test]
+    fn cmd_check_network_fails_when_rollup_node_serves_a_different_rollup() {
+        // Mirror of the deposit-path guard: a node serving a different
+        // rollup than the profile pins must be rejected with the same clear
+        // mismatch error, so a wrong `rollup_node_url` is caught at startup.
+        let other_address = "sr1Ghp7iJC91k5tukgzMQTfUbY2t8ssVaHJk";
+        let base_url = super::tests::spawn_mock_http_server(HashMap::from([(
+            "/global/smart_rollup_address".into(),
+            (200, format!("\"{}\"", other_address)),
+        )]));
+
+        let profile = super::tests::rollup_profile_for_url(&base_url);
+        assert_ne!(profile.rollup_address, other_address);
+
+        let err = cmd_check_network(&profile)
+            .expect_err("check-network must reject a wrong-rollup mock node");
+        assert!(
+            err.contains("rollup-node served address")
+                && err.contains("does not match wallet profile.rollup_address"),
+            "expected rollup-address mismatch error, got: {err}"
+        );
+    }
+
+    #[test]
     fn cmd_recover_deposits_finds_funded_pool_from_seed_alone() {
         // After wallet-file loss the user keeps the seed. The new
         // `tzel-wallet recover-deposits` command brute-forces the
@@ -13241,7 +14360,7 @@ mod network_profile_tests {
         // doesn't collide.
         //
         // Test wallet uses the prederived 3-address fixture so we
-        // don't pay the full XMSS rebuild cost.
+        // don't pay the full LMS rebuild cost.
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -13258,11 +14377,8 @@ mod network_profile_tests {
         let target_addr_index = 1u32;
         let target_deposit_nonce = 2u64;
         let target_addr = wallet.addresses[target_addr_index as usize].clone();
-        let target_blind = derive_deposit_blind(
-            &wallet.master_sk,
-            target_addr_index,
-            target_deposit_nonce,
-        );
+        let target_blind =
+            derive_deposit_blind(&wallet.master_sk, target_addr_index, target_deposit_nonce);
         let target_pubkey_hash = deposit_pubkey_hash(
             &auth_domain,
             &target_addr.auth_root,
@@ -13291,7 +14407,10 @@ mod network_profile_tests {
                 "/global/smart_rollup_address".into(),
                 (200, "\"sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP\"".into()),
             ),
-            ("/global/block/head/hash".into(), (200, "\"BLmockhead\"".into())),
+            (
+                "/global/block/head/hash".into(),
+                (200, "\"BLmockhead\"".into()),
+            ),
             (
                 format!(
                     "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
@@ -13306,7 +14425,10 @@ mod network_profile_tests {
             (funded_length_route, (200, "\"8\"".into())),
             (
                 funded_value_route,
-                (200, format!("\"{}\"", hex::encode(funded_balance.to_le_bytes()))),
+                (
+                    200,
+                    format!("\"{}\"", hex::encode(funded_balance.to_le_bytes())),
+                ),
             ),
         ]));
 
@@ -13383,7 +14505,10 @@ mod network_profile_tests {
                 "/global/smart_rollup_address".into(),
                 (200, "\"sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP\"".into()),
             ),
-            ("/global/block/head/hash".into(), (200, "\"BLmockhead\"".into())),
+            (
+                "/global/block/head/hash".into(),
+                (200, "\"BLmockhead\"".into()),
+            ),
             (
                 format!(
                     "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
@@ -13566,12 +14691,11 @@ mod network_profile_tests {
             slot_index: Some(27),
             published_level: Some(3_077_084),
         };
-        let attested =
-            matches!(dal_terminal.transport, Some(RollupSubmissionTransport::Dal))
-                && matches!(
-                    dal_terminal.final_status,
-                    Some(RollupSubmissionStatus::SubmittedToL1)
-                );
+        let attested = matches!(dal_terminal.transport, Some(RollupSubmissionTransport::Dal))
+            && matches!(
+                dal_terminal.final_status,
+                Some(RollupSubmissionStatus::SubmittedToL1)
+            );
         assert!(attested, "DAL+SubmittedToL1 must surface attested=true");
 
         // DirectInbox, terminal: attested=false (never went through DAL).
@@ -13585,12 +14709,11 @@ mod network_profile_tests {
             slot_index: None,
             published_level: None,
         };
-        let direct_attested =
-            matches!(direct.transport, Some(RollupSubmissionTransport::Dal))
-                && matches!(
-                    direct.final_status,
-                    Some(RollupSubmissionStatus::SubmittedToL1)
-                );
+        let direct_attested = matches!(direct.transport, Some(RollupSubmissionTransport::Dal))
+            && matches!(
+                direct.final_status,
+                Some(RollupSubmissionStatus::SubmittedToL1)
+            );
         assert!(
             !direct_attested,
             "direct-inbox transport must surface attested=false"
@@ -13630,10 +14753,7 @@ mod network_profile_tests {
     fn address_breakdown_aggregates_per_addr_index_excluding_pending() {
         let mut w = super::tests::test_wallet(3);
         let acc = w.account();
-        let push_note = |w: &mut WalletFile,
-                         acc: &Account,
-                         addr_index: u32,
-                         value: u64| {
+        let push_note = |w: &mut WalletFile, acc: &Account, addr_index: u32, value: u64| {
             let addr = w.addresses[addr_index as usize].clone();
             let nk_sp = derive_nk_spend(&acc.nk, &addr.d_j);
             let nk_tg = derive_nk_tag(&nk_sp);
@@ -13675,11 +14795,8 @@ mod network_profile_tests {
         assert_eq!(report.total_available, 150); // 100 + 50, the pending 200 excluded
         assert_eq!(report.addresses.len(), 3);
 
-        let by_index: std::collections::HashMap<u32, &AddressEntry> = report
-            .addresses
-            .iter()
-            .map(|e| (e.index, e))
-            .collect();
+        let by_index: std::collections::HashMap<u32, &AddressEntry> =
+            report.addresses.iter().map(|e| (e.index, e)).collect();
         let a0 = by_index[&0];
         assert_eq!(a0.balance, 300);
         assert_eq!(a0.available, 100);
@@ -13692,6 +14809,63 @@ mod network_profile_tests {
         assert_eq!(a2.balance, 0);
         assert_eq!(a2.available, 0);
         assert_eq!(a2.notes, 0);
+    }
+
+    #[test]
+    fn tez_balance_helpers_and_address_breakdown_exclude_fa2_units() {
+        let mut w = super::tests::test_wallet(2);
+        let acc = w.account();
+        let fa2_asset = derive_asset_id("KT1FA2IsolationTest");
+        let push_note =
+            |w: &mut WalletFile, acc: &Account, addr_index: u32, value: u64, asset_id: F| {
+                let addr = w.addresses[addr_index as usize].clone();
+                let nk_sp = derive_nk_spend(&acc.nk, &addr.d_j);
+                let nk_tg = derive_nk_tag(&nk_sp);
+                let otag = owner_tag(&addr.auth_root, &addr.auth_pub_seed, &nk_tg);
+                let rseed = random_felt();
+                let rcm = derive_rcm(&rseed);
+                let cm = commit(&addr.d_j, value, &asset_id, &rcm, &otag);
+                w.notes.push(Note {
+                    nk_spend: nk_sp,
+                    nk_tag: nk_tg,
+                    auth_root: addr.auth_root,
+                    d_j: addr.d_j,
+                    v: value,
+                    rseed,
+                    cm,
+                    index: w.notes.len(),
+                    addr_index,
+                    asset_id,
+                });
+            };
+
+        push_note(&mut w, &acc, 0, 1_000, ASSET_TEZ);
+        push_note(&mut w, &acc, 0, 2_000, ASSET_TEZ);
+        push_note(&mut w, &acc, 0, 500_000, fa2_asset);
+        push_note(&mut w, &acc, 1, 750_000, fa2_asset);
+
+        // Mark one tez note (2_000) and one FA2 note (500_000) as pending-spent.
+        let nf_tez = note_nullifier(&w.notes[1]);
+        let nf_fa2 = note_nullifier(&w.notes[2]);
+        w.pending_spends.push(PendingSpend {
+            nullifiers: vec![nf_tez, nf_fa2],
+            description: "mixed pending".into(),
+            operation_hash: None,
+        });
+
+        assert_eq!(w.tez_balance(), 3_000);
+        assert_eq!(w.tez_available_balance(), 1_000);
+        assert_eq!(w.tez_pending_outgoing_balance(), 2_000);
+
+        let report = compute_address_breakdown(&w);
+        assert_eq!(report.total, 3_000);
+        assert_eq!(report.total_available, 1_000);
+        assert_eq!(report.addresses[0].balance, 3_000);
+        assert_eq!(report.addresses[0].available, 1_000);
+        assert_eq!(report.addresses[0].notes, 3);
+        assert_eq!(report.addresses[1].balance, 0);
+        assert_eq!(report.addresses[1].available, 0);
+        assert_eq!(report.addresses[1].notes, 1);
     }
 
     #[test]
@@ -13725,8 +14899,7 @@ mod network_profile_tests {
         assert_eq!(args.len(), 2);
 
         // First arg: bytes(ASCII("deposit:" + hex(pubkey_hash))).
-        let recipient_ascii =
-            format!("deposit:{}", hex::encode(&pubkey_hash));
+        let recipient_ascii = format!("deposit:{}", hex::encode(&pubkey_hash));
         assert_eq!(
             args[0]["bytes"].as_str().expect("bytes is a string"),
             hex::encode(recipient_ascii.as_bytes()),
@@ -13855,7 +15028,7 @@ mod network_profile_tests {
     ///     touching the wallet, so the test needs durable-storage routes
     ///     for auth_domain;
     ///   - calls `next_address`, which on a single-address fixture
-    ///     triggers a fresh XMSS rebuild (~tens of seconds);
+    ///     triggers a fresh LMS rebuild (~tens of seconds);
     ///   - calls `ensure_rollup_address_matches`,
     ///     `ensure_verifier_configured`, `ensure_bridge_ticketer_matches`,
     ///     each requiring more mock routes;
@@ -13864,12 +15037,12 @@ mod network_profile_tests {
     ///
     /// The invariant being pinned is the same as the original — wallet
     /// persistence happens before the L1 broadcast — but reconstructing
-    /// it now requires both an XMSS-rebuild-tolerant test harness and a
+    /// it now requires both an LMS-rebuild-tolerant test harness and a
     /// full preflight-route mock. The first alone exceeds the budgeted
     /// per-test effort; ignore for now and revisit when test_wallet has
     /// a multi-address fixture variant that skips the rebuild.
     #[test]
-    #[ignore = "TODO: re-implement on pool model — requires XMSS-rebuild + full bridge preflight mock"]
+    #[ignore = "TODO: re-implement on pool model — requires LMS-rebuild + full bridge preflight mock"]
     fn bridge_deposit_persists_pubkey_hash_before_l1_submission() {}
 
     /// Pool-model port of the legacy
@@ -13887,7 +15060,7 @@ mod network_profile_tests {
     /// re-introduced two `head_hash()` calls would still typecheck.
     /// Recreating a black-box test that exercises this requires the
     /// full shield preflight mock (state snapshot + nullifiers feed +
-    /// notes feed + deposit balance + verifier config), the same XMSS
+    /// notes feed + deposit balance + verifier config), the same LMS
     /// rebuild as bridge_deposit, and a second wallet for the recipient
     /// payment-address fixture. Total mock surface is ~30 routes;
     /// budget exceeded — ignore for now.
@@ -13950,8 +15123,7 @@ mod network_profile_tests {
         let path = dir.path().join("wallet.json");
         let path_str = path.to_str().unwrap();
         cmd_keygen(path_str, None).expect("first init");
-        let err = cmd_keygen(path_str, Some(123))
-            .expect_err("second init must refuse");
+        let err = cmd_keygen(path_str, Some(123)).expect_err("second init must refuse");
         assert!(err.contains("already exists"), "got: {err}");
     }
 
@@ -14014,9 +15186,8 @@ mod network_profile_tests {
         for i in 0..tree_size {
             let key = indexed_durable_key(DURABLE_NOTE_PREFIX, i);
             let bytes = if let Some((value, rseed)) = recoverable_at.get(&i) {
-                let nm = super::tests::note_memo_for_wallet_address(
-                    wallet, 0, *value, *rseed, None,
-                );
+                let nm =
+                    super::tests::note_memo_for_wallet_address(wallet, 0, *value, *rseed, None);
                 canonical_wire::encode_published_note(&nm.cm, &nm.enc)
                     .expect("published note encodes")
             } else {
@@ -14032,8 +15203,7 @@ mod network_profile_tests {
                     felt_tag(format!("filler-rseed-{}", i).as_bytes()),
                     None,
                 );
-                canonical_wire::encode_published_note(&cm, &nm.enc)
-                    .expect("filler note encodes")
+                canonical_wire::encode_published_note(&cm, &nm.enc).expect("filler note encodes")
             };
             routes.insert(
                 format!(
@@ -14131,7 +15301,8 @@ mod network_profile_tests {
         let yield_path = wallet_yield_path(wallet_path_str);
         std::fs::write(&yield_path, b"yield").expect("write sentinel");
 
-        cmd_rollup_sync(wallet_path_str, &profile, DEFAULT_CHECKPOINT_EVERY).expect("sync should yield without error");
+        cmd_rollup_sync(wallet_path_str, &profile, DEFAULT_CHECKPOINT_EVERY)
+            .expect("sync should yield without error");
 
         let saved = load_wallet(wallet_path_str).expect("reload wallet");
         assert_eq!(
@@ -14190,8 +15361,7 @@ mod network_profile_tests {
         recoverable.insert(13, (303, felt_tag(b"resume-note-13")));
 
         // Mock #1 — full route set for the first run.
-        let routes_full =
-            sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
+        let routes_full = sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
         let url_full = super::tests::spawn_mock_http_server(routes_full);
         let profile_full = super::tests::rollup_profile_for_url(&url_full);
 
@@ -14206,8 +15376,7 @@ mod network_profile_tests {
             }
         });
 
-        cmd_rollup_sync(wallet_path_str, &profile_full, custom_k)
-            .expect("first sync should yield");
+        cmd_rollup_sync(wallet_path_str, &profile_full, custom_k).expect("first sync should yield");
 
         let mid = load_wallet(wallet_path_str).expect("reload mid wallet");
         assert_eq!(
@@ -14252,10 +15421,8 @@ mod network_profile_tests {
                 (503, "\"already scanned, must not be re-fetched\"".into()),
             );
         }
-        let url_restricted =
-            super::tests::spawn_mock_http_server(routes_restricted);
-        let profile_restricted =
-            super::tests::rollup_profile_for_url(&url_restricted);
+        let url_restricted = super::tests::spawn_mock_http_server(routes_restricted);
+        let profile_restricted = super::tests::rollup_profile_for_url(&url_restricted);
 
         // Resume: clear the sentinel and the hook; second run completes.
         clear_sync_checkpoint_hook();
@@ -14328,8 +15495,7 @@ mod network_profile_tests {
             (303, felt_tag(b"watch-loop-note-iter3")),
         );
 
-        let routes =
-            sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
+        let routes = sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
         let base_url = super::tests::spawn_mock_http_server(routes);
         let profile = super::tests::rollup_profile_for_url(&base_url);
 
@@ -14340,8 +15506,7 @@ mod network_profile_tests {
         std::fs::write(&yield_path, b"yield").expect("seed sentinel");
 
         // Iter 1: 0 → K, yield.
-        cmd_rollup_sync(wallet_path_str, &profile, custom_k)
-            .expect("iter 1 yields cleanly");
+        cmd_rollup_sync(wallet_path_str, &profile, custom_k).expect("iter 1 yields cleanly");
         let after_iter1 = load_wallet(wallet_path_str).expect("reload after iter 1");
         assert_eq!(
             after_iter1.scanned, custom_k,
@@ -14377,8 +15542,7 @@ mod network_profile_tests {
 
         // Iter 3: sentinel removed → scan finishes.
         std::fs::remove_file(&yield_path).expect("remove sentinel before iter 3");
-        cmd_rollup_sync(wallet_path_str, &profile, custom_k)
-            .expect("iter 3 finishes the scan");
+        cmd_rollup_sync(wallet_path_str, &profile, custom_k).expect("iter 3 finishes the scan");
         let final_state = load_wallet(wallet_path_str).expect("reload final");
         assert_eq!(
             final_state.scanned, tree_size as usize,
@@ -14440,7 +15604,8 @@ mod network_profile_tests {
             reads
         });
 
-        cmd_rollup_sync(&wallet_path_str, &profile, DEFAULT_CHECKPOINT_EVERY).expect("sync should finish");
+        cmd_rollup_sync(&wallet_path_str, &profile, DEFAULT_CHECKPOINT_EVERY)
+            .expect("sync should finish");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let reads = reader.join().expect("reader thread");
         assert!(
@@ -14564,8 +15729,7 @@ mod network_profile_tests {
         let block_hash = "BLhttperror";
 
         let recoverable = std::collections::HashMap::new();
-        let mut routes =
-            sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
+        let mut routes = sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
 
         // Override one route in the second batch [10..20) to 503.
         // The CLI fetches length-then-value; failing the value read
@@ -14674,11 +15838,9 @@ mod network_profile_tests {
     /// `touch <wallet>.yield` but before `rm` would otherwise leave
     /// a permanent sentinel. Every subsequent sync would see it,
     /// exit at the first checkpoint, make K commits of progress,
-    /// then exit again — wedged forever, identical to the
-    /// stale-WalletLock failure mode the existing
-    /// `is_stale_wallet_lock` recovery solves. Mirror the same
-    /// discipline: the daemon writes its PID into the sentinel; the
-    /// CLI checks `/proc/<pid>` and unlinks if dead.
+    /// then exit again — wedged forever. The daemon writes its PID
+    /// into the sentinel; the CLI checks `/proc/<pid>` and unlinks
+    /// if dead.
     ///
     /// This test pre-creates the sentinel containing a guaranteed-dead
     /// PID (1 = init, never the daemon; in a sandbox it's PID 1 of the
@@ -14715,8 +15877,7 @@ mod network_profile_tests {
         // container hosts where a hardcoded `999999` could be live).
         let yield_path = wallet_yield_path(wallet_path_str);
         let dead_pid = freshly_dead_pid();
-        std::fs::write(&yield_path, format!("{}\n", dead_pid))
-            .expect("write stale sentinel");
+        std::fs::write(&yield_path, format!("{}\n", dead_pid)).expect("write stale sentinel");
         assert!(yield_path.exists(), "sentinel must be present pre-sync");
 
         cmd_rollup_sync(wallet_path_str, &profile, custom_k)
@@ -14889,12 +16050,12 @@ mod network_profile_tests {
         let profile = super::tests::rollup_profile_for_url(&base_url);
         let rpc = RollupRpc::new(&profile);
         let pending = vec![PendingDeposit {
-            asset_id: ASSET_TEZ,
             pubkey_hash: pkh,
             blind: felt_tag(b"pool-pinned-blind"),
             address_index: 0,
             auth_domain: felt_tag(b"auth-domain-pinned"),
             amount: 0,
+            asset_id: ASSET_TEZ,
             operation_hash: None,
             shielded_cm: None,
         }];
@@ -14937,10 +16098,7 @@ mod network_profile_tests {
             (200, format!("\"{}\"", block_new)),
         );
 
-        for (block, dom) in [
-            (block_old, auth_domain_old),
-            (block_new, auth_domain_new),
-        ] {
+        for (block, dom) in [(block_old, auth_domain_old), (block_new, auth_domain_new)] {
             // block_level — both blocks at level 100; required_tx_fee
             // chain falls back to 0 because LAST_INPUT_LEVEL is null.
             routes.insert(
@@ -15070,12 +16228,12 @@ mod network_profile_tests {
         wallet.scanned = 0;
         let pkh = felt_tag(b"finalize-pin-pool-pkh");
         wallet.pending_deposits.push(PendingDeposit {
-            asset_id: ASSET_TEZ,
             pubkey_hash: pkh,
             blind: felt_tag(b"finalize-pin-blind"),
             address_index: 0,
             auth_domain: felt_tag(b"finalize-pin-auth"),
             amount: 1_000_000,
+            asset_id: ASSET_TEZ,
             operation_hash: None,
             shielded_cm: Some(observed_cm),
         });
@@ -15098,8 +16256,7 @@ mod network_profile_tests {
         let note_key = indexed_durable_key(DURABLE_NOTE_PREFIX, 0);
 
         let pkh_hex = hex::encode(pkh);
-        let pool_key =
-            format!(
+        let pool_key = format!(
             "{}{}/{}",
             DURABLE_DEPOSIT_BALANCE_PREFIX,
             hex::encode(ASSET_TEZ),
@@ -15293,19 +16450,18 @@ mod network_profile_tests {
         let mut wallet = super::tests::test_wallet(1);
         let pkh = felt_tag(b"finalize-pin-pool-pkh-fixture");
         wallet.pending_deposits.push(PendingDeposit {
-            asset_id: ASSET_TEZ,
             pubkey_hash: pkh,
             blind: felt_tag(b"finalize-pin-blind-fixture"),
             address_index: 0,
             auth_domain: felt_tag(b"finalize-pin-auth-fixture"),
             amount: 1_000_000,
+            asset_id: ASSET_TEZ,
             operation_hash: None,
             shielded_cm: Some(observed_cm),
         });
 
         let pkh_hex = hex::encode(pkh);
-        let pool_key =
-            format!(
+        let pool_key = format!(
             "{}{}/{}",
             DURABLE_DEPOSIT_BALANCE_PREFIX,
             hex::encode(ASSET_TEZ),
@@ -15415,8 +16571,7 @@ mod network_profile_tests {
         // present in seen_cms — exactly the path the e2e test
         // protects against.
         let seen_cms = vec![observed_cm];
-        let summary =
-            apply_scan_feed_finalize(&mut wallet, &seen_cms, vec![], &drained_pool);
+        let summary = apply_scan_feed_finalize(&mut wallet, &seen_cms, vec![], &drained_pool);
         assert_eq!(
             wallet.pending_deposits.len(),
             0,
@@ -15455,7 +16610,10 @@ mod network_profile_tests {
     /// another's read.
     fn sync_concurrency_env_guard() -> std::sync::MutexGuard<'static, ()> {
         static GUARD: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        GUARD.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap()
+        GUARD
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap()
     }
 
     /// 2.A test #1: scanning the same window with `TZEL_SYNC_CONCURRENCY=1`
@@ -15531,11 +16689,12 @@ mod network_profile_tests {
 
         // Sabotage the length probe for index 7. The concurrent path's
         // first request per index is the direct-key length probe; making
-        // that 503 is the cleanest "fetch failed mid-batch" signal.
+        // that 500 is the cleanest "fetch failed mid-batch" signal. (A
+        // gateway status such as 503 is retried first; 500 is final.)
         let bad_key = indexed_durable_key(DURABLE_NOTE_PREFIX, 7);
         routes.insert(
             format!("/global/block/head/durable/wasm_2_0_0/length?key={bad_key}"),
-            (503, "internal".into()),
+            (500, "internal".into()),
         );
 
         let (base_url, served) = super::tests::spawn_counted_mock_http_server(routes);
@@ -15549,8 +16708,8 @@ mod network_profile_tests {
         std::env::remove_var(SYNC_CONCURRENCY_ENV);
 
         assert!(
-            err.contains("503"),
-            "expected error to mention HTTP 503, got: {err}"
+            err.contains("500"),
+            "expected error to mention HTTP 500, got: {err}"
         );
         assert!(
             err.contains("rollup RPC"),
@@ -15564,7 +16723,7 @@ mod network_profile_tests {
         // fetches = ~100 requests. A correct abort serves dramatically
         // fewer (the pipeline-depth bound is ~concurrency-in-flight on
         // top of the indices 0..=7 the dispatcher had already enqueued
-        // by the time index 7's 503 came back).
+        // by the time index 7's 500 came back).
         std::thread::sleep(std::time::Duration::from_millis(50));
         let n = served.load(std::sync::atomic::Ordering::SeqCst);
         let total_indices = memos.len();
@@ -15607,8 +16766,7 @@ mod network_profile_tests {
         // counter twice. Counter is gated on `#[serial(...)]` so two
         // concurrent tests sharing this static do not stomp each
         // other.
-        let new_before =
-            SYNC_FETCHER_NEW_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let new_before = SYNC_FETCHER_NEW_COUNT.with(|count| count.get());
 
         let wallet = super::tests::test_wallet(1);
         let memos = build_recoverable_notes(&wallet, 10);
@@ -15651,8 +16809,7 @@ mod network_profile_tests {
         // would surface here as `delta == 2`, and `cmd_rollup_sync`
         // would lose the TLS+runtime+worker-thread amortisation across
         // batches (the storm described in PR #25 review B3).
-        let new_after =
-            SYNC_FETCHER_NEW_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let new_after = SYNC_FETCHER_NEW_COUNT.with(|count| count.get());
         assert_eq!(
             new_after - new_before,
             1,
@@ -15781,9 +16938,8 @@ mod network_profile_tests {
             .build()
             .expect("rayon single-thread pool");
         let mut seen_cms_seq: Vec<F> = Vec::new();
-        let found_seq = pool_seq.install(|| {
-            apply_scan_feed_recover_batch(&mut wallet_seq, &feed, &mut seen_cms_seq)
-        });
+        let found_seq = pool_seq
+            .install(|| apply_scan_feed_recover_batch(&mut wallet_seq, &feed, &mut seen_cms_seq));
 
         // Parallel branch: default global rayon pool.
         let mut seen_cms_par: Vec<F> = Vec::new();
@@ -15838,5 +16994,257 @@ mod network_profile_tests {
         // Cursor advance.
         assert_eq!(wallet_seq.scanned, total);
         assert_eq!(wallet_par.scanned, total);
+    }
+
+    #[test]
+    fn effective_octez_protocol_supports_default_explicit_and_auto_modes() {
+        let mut profile = crate::tests::rollup_profile_for_url("http://127.0.0.1:28944");
+        assert_eq!(effective_octez_protocol(&profile), Some("PtTALLiN"));
+
+        profile.octez_protocol =
+            Some("ProtoALphaALphaALphaALphaALphaALphaALphaALphaDdp3zK".to_string());
+        assert_eq!(
+            effective_octez_protocol(&profile),
+            Some("ProtoALphaALphaALphaALphaALphaALphaALphaALphaDdp3zK")
+        );
+
+        for auto_value in ["auto", "AUTO", "none", "NONE", "", "   "] {
+            profile.octez_protocol = Some(auto_value.to_string());
+            assert_eq!(effective_octez_protocol(&profile), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod http_and_path_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// What the server does with one connection: close it after reading the
+    /// request, as a restarting node or a proxy does, or answer with a status.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Drop,
+        Status(u16),
+    }
+
+    /// Serves one scripted reply per connection, then the last one forever.
+    /// Returns the base URL and the number of connections accepted.
+    fn scripted_server(script: Vec<Reply>, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                let reply = script[n.min(script.len() - 1)];
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                match reply {
+                    Reply::Drop => drop(stream),
+                    Reply::Status(code) => {
+                        let body = if code == 200 { body } else { "" };
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    /// An operator that answers each connection with the next status in
+    /// `statuses` (the last one repeats), as a `SubmitRollupMessageResp`.
+    fn scripted_operator(statuses: Vec<RollupSubmissionStatus>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 65536];
+                let _ = stream.read(&mut buf);
+                let status = statuses[n.min(statuses.len() - 1)];
+                let body = serde_json::to_string(&SubmitRollupMessageResp {
+                    submission: RollupSubmission {
+                        id: "sub-1".into(),
+                        kind: RollupSubmissionKind::Transfer,
+                        rollup_address: "sr1test".into(),
+                        status,
+                        transport: RollupSubmissionTransport::Dal,
+                        operation_hash: None,
+                        dal_chunks: vec![],
+                        commitment: None,
+                        published_level: None,
+                        slot_index: None,
+                        payload_hash: None,
+                        payload_len: 1,
+                        detail: Some("in batch sub-0".into()),
+                    },
+                })
+                .unwrap();
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn submit_to(url: &str) -> Result<RollupSubmissionReceipt, String> {
+        submit_kernel_message_via_operator(
+            url,
+            None,
+            "sr1test",
+            RollupSubmissionKind::Transfer,
+            vec![1],
+        )
+    }
+
+    /// An aggregating operator answers `pending_dal`; the wallet polls on
+    /// to the terminal status instead of returning at once.
+    #[test]
+    fn a_pending_dal_answer_is_polled_to_the_end() {
+        use RollupSubmissionStatus::*;
+        let url = scripted_operator(vec![PendingDal, Attested, SubmittedToL1]);
+        let receipt = submit_to(&url).unwrap();
+        assert_eq!(receipt.final_status, Some(SubmittedToL1));
+        assert!(!receipt.pending_dal);
+    }
+
+    /// A submission the operator gives up on is an error, so its inputs are
+    /// not held as pending spends.
+    #[test]
+    fn a_failed_submission_is_an_error() {
+        use RollupSubmissionStatus::*;
+        let url = scripted_operator(vec![PendingDal, Failed]);
+        let err = submit_to(&url).unwrap_err();
+        assert!(err.contains("failed"), "{err}");
+        let url = scripted_operator(vec![Failed]);
+        assert!(submit_to(&url).is_err());
+    }
+
+    /// An operator that drops the connection after reading the request may
+    /// still publish it: the submission is reported pending (its inputs stay
+    /// reserved), not failed.
+    #[test]
+    fn a_dropped_submission_is_pending_not_failed() {
+        let (url, _) = scripted_server(vec![Reply::Drop], "");
+        let receipt = submit_to(&url).unwrap();
+        assert!(receipt.pending_dal);
+        assert_eq!(receipt.final_status, None);
+        assert!(
+            receipt.output.contains("outcome unknown"),
+            "{}",
+            receipt.output
+        );
+
+        // Nothing listening: the request never left, so it is an error.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert!(submit_to(&format!("http://127.0.0.1:{port}")).is_err());
+
+        assert!(post_outcome_unknown(&ureq::Error::Timeout(
+            ureq::Timeout::Global
+        )));
+        assert!(!post_outcome_unknown(&ureq::Error::Timeout(
+            ureq::Timeout::Connect
+        )));
+        assert!(!post_outcome_unknown(&ureq::Error::StatusCode(502)));
+    }
+
+    #[test]
+    fn a_bare_file_name_lives_in_the_current_directory() {
+        use std::path::Path;
+        assert_eq!(parent_dir_or_cwd(Path::new("alice.wallet")), Path::new("."));
+        assert_eq!(parent_dir_or_cwd(Path::new("/")), Path::new("."));
+        assert_eq!(
+            parent_dir_or_cwd(Path::new("d/alice.wallet")),
+            Path::new("d")
+        );
+        #[cfg(unix)]
+        sync_parent_dir(Path::new("alice.wallet")).expect("cwd is openable");
+    }
+
+    #[test]
+    fn a_dropped_connection_is_retried() {
+        let (url, count) = scripted_server(vec![Reply::Drop, Reply::Status(200)], "\"07\"");
+        assert_eq!(get_text(&format!("{url}/v")).unwrap(), "\"07\"");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_gateway_error_is_retried_and_a_404_is_an_answer() {
+        let (url, count) = scripted_server(
+            vec![Reply::Status(502), Reply::Status(503), Reply::Status(404)],
+            "",
+        );
+        assert_eq!(get_text_allow_404(&format!("{url}/v")).unwrap(), None);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_server_error_is_not_retried() {
+        let (url, count) = scripted_server(vec![Reply::Status(500), Reply::Status(200)], "x");
+        let err = get_text(&format!("{url}/v")).unwrap_err();
+        assert!(!err.contains("unreachable"), "{err}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_unreachable_node_says_so_after_the_last_attempt() {
+        let (url, count) = scripted_server(vec![Reply::Drop], "");
+        let err = get_text(&format!("{url}/v")).unwrap_err();
+        assert!(err.contains("node unreachable"), "{err}");
+        assert_eq!(count.load(Ordering::SeqCst), HTTP_GET_ATTEMPTS);
+    }
+
+    #[test]
+    fn a_refused_connection_says_the_node_is_unreachable() {
+        // Bind then drop, so nothing listens on the port.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let err = get_text(&format!("http://127.0.0.1:{port}/v")).unwrap_err();
+        assert!(err.contains("node unreachable"), "{err}");
+    }
+
+    #[test]
+    fn the_concurrent_sync_path_retries_too() {
+        let (url, count) = scripted_server(
+            vec![Reply::Drop, Reply::Status(502), Reply::Status(200)],
+            "\"07\"",
+        );
+        let client = build_concurrent_http_client(1).unwrap();
+        let text =
+            run_async_isolated(async move { fetch_text_async(&client, &format!("{url}/v")).await })
+                .unwrap();
+        assert_eq!(text, "\"07\"");
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+
+        let (url, _) = scripted_server(vec![Reply::Drop], "");
+        let client = build_concurrent_http_client(1).unwrap();
+        let err =
+            run_async_isolated(async move { fetch_text_async(&client, &format!("{url}/v")).await })
+                .unwrap_err();
+        assert!(err.contains("node unreachable"), "{err}");
     }
 }

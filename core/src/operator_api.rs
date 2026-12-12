@@ -9,6 +9,9 @@ pub enum RollupSubmissionKind {
     Shield,
     Transfer,
     Unshield,
+    /// Shields, transfers and unshields under one aggregated proof. The
+    /// operator forms batches; clients never submit one.
+    Batch,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,6 +24,8 @@ pub enum RollupSubmissionTransport {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RollupSubmissionStatus {
+    /// Waiting for other transactions to aggregate with.
+    PendingBatch,
     PendingDal,
     CommitmentIncluded,
     Attested,

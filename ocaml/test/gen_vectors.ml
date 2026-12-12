@@ -5,13 +5,13 @@
 
    DESIGN NOTE on determinism:
    Everything here uses fixed inputs with no randomness. For operations that
-   are normally randomized (ML-KEM encaps, AEAD), we use deterministic
+   are normally randomized (KEM encaps, AEAD), we use deterministic
    variants (encaps_derand, fixed key). This lets both implementations
    produce byte-identical outputs for cross-validation.
 
    Things we CANNOT cross-check with static vectors:
    - STARK proofs (different runs produce different proofs; verify-only)
-   - Randomized ML-KEM encaps (by design; only the derand variant is testable)
+   - Randomized KEM encaps (by design; only the derand variant is testable)
    The proofs are checked via verify_proof, not vector comparison.
 *)
 
@@ -38,7 +38,7 @@ let gen_blake2s () =
     ("test", "nkspSP__");
     ("test", "nktgSP__");
     ("test", "ownrSP__");
-    ("test", "wotsSP__");
+    ("test", "lmsCSP__");
     ("test", "sighSP__");
     ("test", "memoSP__");
     (* Multi-block input: crosses the 64-byte block boundary *)
@@ -90,38 +90,37 @@ let gen_addresses () =
     ]
   ) [0; 1; 2])
 
-(* ── ML-KEM seed derivation ── *)
+(* ── KEM seed derivation ── *)
 
-let gen_mlkem_seeds () =
+let gen_kem_seeds () =
   let keys = Tzel.Keys.derive master_sk in
   `List (List.concat_map (fun j -> [
     `Assoc [
       "kind", jstr "view";
       "root", jhex keys.view_root;
       "j", jint j;
-      "seed", jhex (Tzel.Mlkem.derive_view_seed keys.view_root j);
+      "seed", jhex (Tzel.Kem.derive_view_seed keys.view_root j);
     ];
     `Assoc [
       "kind", jstr "detect";
       "root", jhex keys.detect_root;
       "j", jint j;
-      "seed", jhex (Tzel.Mlkem.derive_detect_seed keys.detect_root j);
+      "seed", jhex (Tzel.Kem.derive_detect_seed keys.detect_root j);
     ];
   ]) [0; 1])
 
-(* ── ML-KEM deterministic keygen ──
-   keygen_det is FIPS 203 deterministic: given the same 64-byte seed,
-   both implementations MUST produce byte-identical encapsulation keys.
-   The decapsulation key is reconstructed from the same seed, so we do not
-   serialize a second implementation-specific secret-key encoding here. *)
+(* ── KEM deterministic keygen ──
+   FrodoKEM-976-SHAKE key generation is deterministic in its 88-byte
+   randomness: both implementations MUST produce byte-identical
+   encapsulation keys from the same seed. *)
 
-let gen_mlkem_keygen () =
+let gen_kem_keygen () =
   let keys = Tzel.Keys.derive master_sk in
   `List (List.map (fun j ->
-    let view_seed = Tzel.Mlkem.derive_view_seed keys.view_root j in
-    let (ek_v, _dk_v) = Tzel.Mlkem.keygen_det view_seed in
-    let detect_seed = Tzel.Mlkem.derive_detect_seed keys.detect_root j in
-    let (ek_d, _dk_d) = Tzel.Mlkem.keygen_det detect_seed in
+    let view_seed = Tzel.Kem.derive_view_seed keys.view_root j in
+    let (ek_v, _dk_v) = Tzel.Kem.keygen_det view_seed in
+    let detect_seed = Tzel.Kem.derive_detect_seed keys.detect_root j in
+    let (ek_d, _dk_d) = Tzel.Kem.keygen_det detect_seed in
     `Assoc [
       "j", jint j;
       "view_seed", jhex view_seed;
@@ -131,24 +130,24 @@ let gen_mlkem_keygen () =
     ]
   ) [0; 1])
 
-(* ── ML-KEM deterministic encaps ──
-   encaps_derand(ek, coins) is deterministic: same ek + same 32-byte coins
-   must produce identical (ss, ct). This tests the KEM itself, not just
+(* ── KEM deterministic encaps ──
+   encaps_derand(ek, coins) is deterministic: same ek + same 32-byte
+   ephemeral (expanded to mu || salt) must produce identical (ss, ct). This tests the KEM itself, not just
    seed derivation. *)
 
-let gen_mlkem_encaps_derand () =
+let gen_kem_encaps_derand () =
   let keys = Tzel.Keys.derive master_sk in
-  let view_seed = Tzel.Mlkem.derive_view_seed keys.view_root 0 in
-  let (ek, dk) = Tzel.Mlkem.keygen_det view_seed in
+  let view_seed = Tzel.Kem.derive_view_seed keys.view_root 0 in
+  let (ek, dk) = Tzel.Kem.keygen_det view_seed in
   let coins_list = [
     Bytes.make 32 '\x00';
     Bytes.make 32 '\xFF';
     Tzel.Blake2s.hash_string "encaps-coins";
   ] in
   `List (List.mapi (fun i coins ->
-    let (ss, ct) = Tzel.Mlkem.encaps_derand ek coins in
+    let (ss, ct) = Tzel.Kem.encaps_derand ek coins in
     (* Also verify decaps produces the same ss *)
-    let ss_dec = Tzel.Mlkem.decaps dk ct in
+    let ss_dec = Result.get_ok (Tzel.Kem.decaps dk ct) in
     assert (Bytes.equal ss ss_dec);
     `Assoc [
       "ek", jhex ek;
@@ -205,9 +204,9 @@ let gen_detection_tags () =
 
 let gen_memo_ct_hash () =
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.init 1088 (fun i -> Char.chr (i mod 256));
+    ct_d = Bytes.init Tzel.Encoding.kem_ct_size (fun i -> Char.chr (i mod 256));
     tag = 42;
-    ct_v = Bytes.init 1088 (fun i -> Char.chr ((i + 100) mod 256));
+    ct_v = Bytes.init Tzel.Encoding.kem_ct_size (fun i -> Char.chr ((i + 100) mod 256));
     nonce = Bytes.make 12 '\x44';
     encrypted_data = Bytes.init 1080 (fun i -> Char.chr ((i + 200) mod 256));
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\xDD';
@@ -231,14 +230,14 @@ let gen_memo_ct_hash () =
 
 let gen_cross_impl_encrypt () =
   let keys = Tzel.Keys.derive master_sk in
-  let view_seed = Tzel.Mlkem.derive_view_seed keys.view_root 0 in
-  let detect_seed = Tzel.Mlkem.derive_detect_seed keys.detect_root 0 in
-  let (ek_v, _dk_v) = Tzel.Mlkem.keygen_det view_seed in
-  let (ek_d, _dk_d) = Tzel.Mlkem.keygen_det detect_seed in
+  let view_seed = Tzel.Kem.derive_view_seed keys.view_root 0 in
+  let detect_seed = Tzel.Kem.derive_detect_seed keys.detect_root 0 in
+  let (ek_v, _dk_v) = Tzel.Kem.keygen_det view_seed in
+  let (ek_d, _dk_d) = Tzel.Kem.keygen_det detect_seed in
   let coins_v = Tzel.Blake2s.hash_string "view-encaps-coins" in
   let coins_d = Tzel.Blake2s.hash_string "detect-encaps-coins" in
-  let (ss_v, ct_v) = Tzel.Mlkem.encaps_derand ek_v coins_v in
-  let (ss_d, ct_d) = Tzel.Mlkem.encaps_derand ek_d coins_d in
+  let (ss_v, ct_v) = Tzel.Kem.encaps_derand ek_v coins_v in
+  let (ss_d, ct_d) = Tzel.Kem.encaps_derand ek_d coins_d in
   let v = 42000L in
   let rseed = Tzel.Felt.of_u64 777 in
   let memo = Tzel.Detection.text_memo "cross-impl test" in
@@ -269,28 +268,37 @@ let gen_cross_impl_encrypt () =
     "memo_ct_hash", jhex mch;
   ]
 
-(* ── WOTS+ ── *)
+(* ── LMS / LM-OTS ── *)
 
-let gen_wots () =
-  let asks = [Tzel.Felt.of_u64 42; Tzel.Felt.of_u64 100; Tzel.Felt.of_u64 999] in
-  `List (List.map (fun ask_j ->
-    let key_idx = 0 in
-    let seed = Tzel.Keys.derive_auth_key_seed ask_j key_idx in
-    let pub_seed = Tzel.Keys.derive_auth_pub_seed ask_j in
-    let pk = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx in
-    let leaf = Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx pk in
-    let sighash = Tzel.Hash.hash_tag "test-sighash" in
-    let sig_vals = Tzel.Wots.sign ~seed ~pub_seed ~key_idx sighash in
+let gen_lms () =
+  let sighash = Tzel.Hash.hash_tag "test-sighash" in
+  let left = Tzel.Hash.hash_tag "lms-left" in
+  let right = Tzel.Hash.hash_tag "lms-right" in
+  `List (List.map (fun (ask_value, key_idx) ->
+    let ask_j = Tzel.Felt.of_u64 ask_value in
+    let auth_pub_seed = Tzel.Lms.derive_auth_pub_seed ask_j in
+    let ots_pk_hash = Tzel.Lms.auth_ots_public_key_hash ask_j key_idx in
+    let signature = Tzel.Lms.auth_sign ask_j key_idx sighash in
+    let level = 3 in
+    let parent_idx = key_idx lsr 4 in
     `Assoc [
       "ask_j", jhex ask_j;
       "key_idx", jint key_idx;
-      "seed", jhex seed;
-      "auth_pub_seed", jhex pub_seed;
-      "leaf", jhex leaf;
+      "secret_seed", jhex (Tzel.Lms.derive_auth_secret_seed ask_j);
+      "auth_pub_seed", jhex auth_pub_seed;
+      "ots_pk_hash", jhex ots_pk_hash;
+      "leaf", jhex (Tzel.Lms.auth_leaf_hash ask_j key_idx);
       "sighash", jhex sighash;
-      "signature", `List (Array.to_list (Array.map jhex sig_vals));
+      "signature", `List (Array.to_list (Array.map jhex signature));
+      "interior", `Assoc [
+        "level", jint level;
+        "parent_idx", jint parent_idx;
+        "left", jhex left;
+        "right", jhex right;
+        "node", jhex (Tzel.Lms.auth_tree_node_hash auth_pub_seed level parent_idx left right);
+      ];
     ]
-  ) asks)
+  ) [(42, 0); (100, 5); (999, Tzel.Lms.auth_tree_size - 1)])
 
 (* ── Merkle ── *)
 
@@ -386,9 +394,9 @@ let gen_wire_encoding () =
   } in
   let pa_bytes = Tzel.Encoding.encode_payment_address pa_wire in
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.init 1088 (fun i -> Char.chr (i mod 256));
+    ct_d = Bytes.init Tzel.Encoding.kem_ct_size (fun i -> Char.chr (i mod 256));
     tag = 42;
-    ct_v = Bytes.init 1088 (fun i -> Char.chr ((i + 50) mod 256));
+    ct_v = Bytes.init Tzel.Encoding.kem_ct_size (fun i -> Char.chr ((i + 50) mod 256));
     nonce = Bytes.make 12 '\xAA';
     encrypted_data = Bytes.init 1080 (fun i -> Char.chr ((i + 100) mod 256));
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\xBB';
@@ -413,14 +421,14 @@ let () =
     "blake2s", gen_blake2s ();
     "key_hierarchy", gen_key_hierarchy ();
     "addresses", gen_addresses ();
-    "mlkem_seeds", gen_mlkem_seeds ();
-    "mlkem_keygen", gen_mlkem_keygen ();
-    "mlkem_encaps_derand", gen_mlkem_encaps_derand ();
+    "kem_seeds", gen_kem_seeds ();
+    "kem_keygen", gen_kem_keygen ();
+    "kem_encaps_derand", gen_kem_encaps_derand ();
     "chacha20", gen_chacha20 ();
     "detection_tags", gen_detection_tags ();
     "memo_ct_hash", gen_memo_ct_hash ();
     "cross_impl_encrypt", gen_cross_impl_encrypt ();
-    "wots", gen_wots ();
+    "lms", gen_lms ();
     "merkle", gen_merkle ();
     "notes", gen_notes ();
     "sighash", gen_sighash ();

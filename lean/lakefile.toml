@@ -1,0 +1,28 @@
+name = "tzel"
+version = "0.1.0"
+defaultTargets = ["Tzel", "tzel-conformance"]
+
+[leanOptions]
+autoImplicit = false
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.36.0"
+
+# VCV-io: security games and the GXMSS unforgeability theorem (ROADMAP B4).
+# Pinned to a main-branch commit that uses the same Lean and Mathlib as above.
+[[require]]
+name = "VCVio"
+git = "https://github.com/Verified-zkEVM/VCV-io"
+rev = "3bfc878317f0c86d485914776f66ea20d9904870"
+
+[[lean_lib]]
+name = "Tzel"
+
+[[lean_lib]]
+name = "Conformance"
+
+[[lean_exe]]
+name = "tzel-conformance"
+root = "Conformance.Main"

@@ -1,22 +1,15 @@
+pub mod aggregate;
 mod bundle;
-mod verify_meta_codec;
-
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::PathBuf;
 
 use tzel_core::{
-    kernel_wire::{kernel_proof_to_host, KernelStarkProof, KernelVerifierConfig},
+    kernel_wire::{
+        kernel_proof_to_host, KernelBatchReq, KernelInboxMessage, KernelStarkProof,
+        KernelVerifierConfig,
+    },
     validate_single_task_program_hash, CircuitKind, ProgramHashes, Proof,
 };
 
-pub use bundle::ProofBundle;
-
-#[cfg(not(target_arch = "wasm32"))]
-use cairo_program_runner_lib::hints::compute_program_hash_chain;
-#[cfg(not(target_arch = "wasm32"))]
-use cairo_program_runner_lib::tasks::create_cairo1_program_task;
-#[cfg(not(target_arch = "wasm32"))]
-use cairo_program_runner_lib::types::HashFunc;
+pub use bundle::{ProofBundle, LEANVM_PROOF_MAGIC};
 
 #[derive(Debug, Clone)]
 pub struct DirectProofVerifier {
@@ -44,15 +37,16 @@ impl DirectProofVerifier {
         }
     }
 
-    pub fn from_executables_dir(
-        allow_trust_me_bro: bool,
-        executables_dir: &str,
-    ) -> Result<Self, String> {
-        let program_hashes = load_program_hashes(executables_dir)?;
-        Ok(Self::verified(allow_trust_me_bro, program_hashes))
+    pub fn verified_leanvm(allow_trust_me_bro: bool) -> Self {
+        Self::verified(allow_trust_me_bro, leanvm_program_hashes())
     }
 
     pub fn from_kernel_config(config: &KernelVerifierConfig) -> Result<Self, String> {
+        if config.verified_program_hashes != leanvm_program_hashes() {
+            return Err(
+                "verified_program_hashes do not match canonical leanVM program hashes".into(),
+            );
+        }
         Ok(Self::verified(
             false,
             config.verified_program_hashes.clone(),
@@ -77,6 +71,50 @@ impl DirectProofVerifier {
     ) -> Result<(), String> {
         let host_proof = kernel_proof_to_host(proof);
         self.validate(&host_proof, circuit)
+    }
+
+    /// Check a batch's root once for all its members: each member's output
+    /// preimage names its circuit's program, and the root proves the
+    /// members' outputs (then the last one `padding` more times) in order.
+    ///
+    /// Verified mode only: a batch has no trust-me-bro form.
+    pub fn validate_batch(&self, batch: &KernelBatchReq) -> Result<(), String> {
+        let preimages = self.validate_batch_statements(batch)?;
+        aggregate::verify_batch(&batch.shape, &batch.root, &preimages, batch.padding)
+            .map_err(stringify_bundle_verify_error)
+    }
+
+    /// Everything `validate_batch` checks except the root itself: each
+    /// member's output preimage names its circuit's program. Returns the
+    /// preimages, in order.
+    pub fn validate_batch_statements<'a>(
+        &self,
+        batch: &'a KernelBatchReq,
+    ) -> Result<Vec<&'a [tzel_core::F]>, String> {
+        let cfg = self
+            .verified_mode
+            .as_ref()
+            .ok_or_else(|| "batches require a verified proof verifier".to_string())?;
+        let mut preimages: Vec<&[tzel_core::F]> = Vec::with_capacity(batch.members.len());
+        for member in &batch.members {
+            let (proof, circuit) = batch_member_proof(member)?;
+            let host_proof = kernel_proof_to_host(proof);
+            validate_stark_circuit(&host_proof, circuit, &cfg.program_hashes)?;
+            preimages.push(&proof.output_preimage);
+        }
+        Ok(preimages)
+    }
+}
+
+/// A batch member's proof and the circuit it is for.
+pub fn batch_member_proof(
+    member: &KernelInboxMessage,
+) -> Result<(&KernelStarkProof, CircuitKind), String> {
+    match member {
+        KernelInboxMessage::Shield(req) => Ok((&req.proof, CircuitKind::Shield)),
+        KernelInboxMessage::Transfer(req) => Ok((&req.proof, CircuitKind::Transfer)),
+        KernelInboxMessage::Unshield(req) => Ok((&req.proof, CircuitKind::Unshield)),
+        _ => Err("batch members must be shield, transfer or unshield".into()),
     }
 }
 
@@ -161,42 +199,20 @@ fn stringify_bundle_verify_error(e: anyhow::Error) -> String {
     e.to_string()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn compute_executable_program_hash(executable_path: &PathBuf) -> Result<tzel_core::F, String> {
-    let task =
-        create_cairo1_program_task(executable_path, None, None).map_err(|e| e.to_string())?;
-    let program = task.get_program().map_err(|e| e.to_string())?;
-    compute_program_hash_chain(&program, 0, HashFunc::Blake)
-        .map(|felt| felt.to_bytes_le())
-        .map_err(|e| e.to_string())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn load_program_hashes(executables_dir: &str) -> Result<ProgramHashes, String> {
-    let base = PathBuf::from(executables_dir);
-    let shield = base.join(CircuitKind::Shield.executable_filename());
-    let transfer = base.join(CircuitKind::Transfer.executable_filename());
-    let unshield = base.join(CircuitKind::Unshield.executable_filename());
-
-    for path in [&shield, &transfer, &unshield] {
-        if !path.exists() {
-            return Err(format!(
-                "missing Cairo executable required for verified mode: {}",
-                path.display()
-            ));
-        }
+pub fn leanvm_program_hashes() -> ProgramHashes {
+    ProgramHashes {
+        shield: tzel_statement::felt_to_bytes_le(&tzel_statement::PROGRAM_HASH_SHIELD),
+        transfer: tzel_statement::felt_to_bytes_le(&tzel_statement::PROGRAM_HASH_TRANSFER),
+        unshield: tzel_statement::felt_to_bytes_le(&tzel_statement::PROGRAM_HASH_UNSHIELD),
     }
-
-    Ok(ProgramHashes {
-        shield: compute_executable_program_hash(&shield)?,
-        transfer: compute_executable_program_hash(&transfer)?,
-        unshield: compute_executable_program_hash(&unshield)?,
-    })
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn load_program_hashes(_executables_dir: &str) -> Result<ProgramHashes, String> {
-    Err("load_program_hashes is not available on wasm targets".into())
+pub fn compute_executable_program_hash(
+    executable_path: &std::path::Path,
+) -> Result<tzel_core::F, String> {
+    let kind = CircuitKind::from_executable_path(executable_path)?;
+    let hashes = leanvm_program_hashes();
+    Ok(*kind.expected_program_hash(&hashes))
 }
 
 #[cfg(test)]
@@ -204,9 +220,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use serde::Deserialize;
-    use tzel_core::{u64_to_felt, F, ZERO};
-
-    use crate::bundle::{canonical_verify_meta, validate_canonical_verify_meta};
+    use tzel_core::{u64_to_felt, F};
 
     use super::*;
 
@@ -245,6 +259,75 @@ mod tests {
             proof_bytes: vec![1, 2, 3],
             output_preimage,
         }
+    }
+
+    #[test]
+    fn test_core_program_hashes_leanvm_matches_host_constants() {
+        assert_eq!(ProgramHashes::leanvm(), leanvm_program_hashes());
+    }
+
+    /// `tzel_core::lms` (wallet signer, kernel config verifier) and the
+    /// guest's word-level `lms_verify` (in-circuit verifier) must agree
+    /// byte for byte on keys, leaves, interior nodes and signatures.
+    #[test]
+    fn test_core_lms_signatures_verify_in_guest() {
+        use tzel_host::exact;
+        let to_felt = tzel_host::felt_from_bytes_le;
+        let ask_j = tzel_core::hash(b"cross-impl lms");
+        let pub_seed = tzel_core::derive_auth_pub_seed(&ask_j);
+        let id = exact::lms_id(&to_felt(&pub_seed)).unwrap();
+        for q in [0u32, 1, 6, 1234, (tzel_core::AUTH_TREE_SIZE - 1) as u32] {
+            let msg = tzel_core::hash(&q.to_le_bytes());
+            let sig = tzel_core::auth_sign(&ask_j, q, &msg);
+            let leaf = tzel_core::auth_leaf_hash(&ask_j, q);
+            // Leaf from the guest's own public-key hash and leaf functions.
+            let sig_felts: Vec<_> = sig.iter().map(to_felt).collect();
+            let digits = exact::lmots_digits(&id, q, &sig_felts[0], &to_felt(&msg));
+            assert_eq!(
+                exact::lmots_verifier_steps(&digits),
+                tzel_core::LMOTS_TARGET_SUM
+            );
+            let y: [_; tzel_core::LMOTS_P] = sig_felts[1..].try_into().unwrap();
+            let k = exact::lmots_public_key_hash(&id, q, &y, &digits);
+            assert_eq!(exact::lms_leaf(&id, q, &k), to_felt(&leaf));
+            // Full verification against an arbitrary path: core computes the
+            // root, the guest must reach the same one.
+            let path: Vec<F> = (0..tzel_core::AUTH_DEPTH as u8)
+                .map(|l| tzel_core::hash(&[l, 7]))
+                .collect();
+            let root = tzel_core::auth_root_from_leaf(&pub_seed, q, &leaf, &path).unwrap();
+            let sig_arr: [_; exact::AUTH_SIG_FELTS] = sig_felts.clone().try_into().unwrap();
+            let path_arr: [_; exact::AUTH_DEPTH] = path
+                .iter()
+                .map(to_felt)
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            exact::lms_verify(
+                &to_felt(&msg),
+                &to_felt(&root),
+                &to_felt(&pub_seed),
+                u64::from(q),
+                &sig_arr,
+                &path_arr,
+            )
+            .expect("core signature must verify in the guest");
+            // And a tampered message must not.
+            let mut bad = msg;
+            bad[0] ^= 1;
+            assert!(exact::lms_verify(
+                &to_felt(&bad),
+                &to_felt(&root),
+                &to_felt(&pub_seed),
+                u64::from(q),
+                &sig_arr,
+                &path_arr
+            )
+            .is_err());
+        }
+        assert_eq!(exact::AUTH_DEPTH, tzel_core::AUTH_DEPTH);
+        assert_eq!(exact::AUTH_SIG_FELTS, tzel_core::AUTH_SIG_FELTS);
+        assert_eq!(exact::LMOTS_TARGET_SUM, tzel_core::LMOTS_TARGET_SUM);
     }
 
     #[test]
@@ -305,7 +388,7 @@ mod tests {
     fn test_verify_stark_bundle_rejects_invalid_proof_bytes_without_metadata() {
         let err = verify_stark_bundle(&sample_stark_proof(vec![f(1), f(5), f(22), f(99), f(100)]))
             .unwrap_err();
-        assert!(err.contains("zstd decompress"));
+        assert!(err.contains("not a standard zstd frame"), "{err}");
     }
 
     #[test]
@@ -335,9 +418,10 @@ mod tests {
 
     #[test]
     fn test_direct_verifier_validate_kernel_uses_host_conversion() {
+        let hashes = leanvm_program_hashes();
         let verifier = DirectProofVerifier::from_kernel_config(&KernelVerifierConfig {
             auth_domain: f(77),
-            verified_program_hashes: sample_hashes(),
+            verified_program_hashes: hashes.clone(),
         })
         .unwrap();
 
@@ -345,19 +429,19 @@ mod tests {
             .validate_kernel(
                 &KernelStarkProof {
                     proof_bytes: vec![1, 2, 3],
-                    output_preimage: vec![f(1), f(4), f(22), f(99), f(100)],
+                    output_preimage: vec![f(1), f(4), hashes.transfer, f(99), f(100)],
                 },
                 CircuitKind::Transfer,
             )
             .unwrap_err();
-        assert!(err.contains("zstd decompress"));
+        assert!(err.contains("not a standard zstd frame"), "{err}");
     }
 
     #[test]
     fn test_from_kernel_config_disables_trust_me_bro() {
         let verifier = DirectProofVerifier::from_kernel_config(&KernelVerifierConfig {
             auth_domain: f(77),
-            verified_program_hashes: sample_hashes(),
+            verified_program_hashes: leanvm_program_hashes(),
         })
         .unwrap();
 
@@ -368,10 +452,41 @@ mod tests {
     }
 
     #[test]
-    fn test_load_program_hashes_reports_missing_executables() {
-        let err = load_program_hashes("/definitely/missing/tzel-executables").unwrap_err();
-        assert!(err.contains("missing Cairo executable required for verified mode"));
-        assert!(err.contains("run_shield.executable.json"));
+    fn test_from_kernel_config_rejects_mismatched_program_hashes() {
+        let err = DirectProofVerifier::from_kernel_config(&KernelVerifierConfig {
+            auth_domain: f(77),
+            verified_program_hashes: sample_hashes(),
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("verified_program_hashes do not match canonical leanVM program hashes"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_compute_executable_program_hash_requires_canonical_name() {
+        let hashes = leanvm_program_hashes();
+        assert_eq!(
+            compute_executable_program_hash(std::path::Path::new(
+                "tzel_run_shield.executable.json"
+            ))
+            .unwrap(),
+            hashes.shield
+        );
+        assert_eq!(
+            compute_executable_program_hash(std::path::Path::new("run_transfer.executable.json"))
+                .unwrap(),
+            hashes.transfer
+        );
+        assert_eq!(
+            compute_executable_program_hash(std::path::Path::new("unshield")).unwrap(),
+            hashes.unshield
+        );
+        assert!(compute_executable_program_hash(std::path::Path::new(
+            "/nonexistent/foo_shield_v0.json"
+        ))
+        .is_err());
     }
 
     #[test]
@@ -388,13 +503,6 @@ mod tests {
         verifier
             .validate(&fixture.unshield.proof, CircuitKind::Unshield)
             .unwrap();
-    }
-
-    #[test]
-    fn test_embedded_verify_meta_matches_canonical_template() {
-        let meta = canonical_verify_meta().unwrap();
-        validate_canonical_verify_meta(&meta).unwrap();
-        assert!(!meta.public_output_values.is_empty());
     }
 
     #[test]
@@ -448,5 +556,117 @@ mod tests {
 
         let err = verify_stark_bundle(&proof).unwrap_err();
         assert!(err.contains("circuit verification FAILED"));
+    }
+
+    #[test]
+    fn test_leanvm_zk_stark_proof_validates_through_direct_verifier() {
+        let program = leanvm::Program::from_elf(tzel_host::ELF).expect("valid tzel.elf");
+        let (hdr, inputs, run) = tzel_host::build_exact_transfer(2, true);
+        let proven = leanvm::Prover::new(leanvm::Rate::MIN)
+            .zero_knowledge(leanvm::Randomness::Os)
+            .prove(&program, &run.advice)
+            .expect("leanVM ZK proof succeeds");
+        assert_eq!(proven.output, run.expected);
+
+        let pub_outputs = tzel_host::transfer_public_outputs(&hdr, &inputs);
+        let preimage_felts = tzel_host::wrap_bootloader_output_preimage(
+            tzel_host::PROGRAM_HASH_TRANSFER,
+            &pub_outputs,
+        );
+        let output_preimage: Vec<F> = preimage_felts
+            .iter()
+            .map(tzel_host::felt_to_bytes_le)
+            .collect();
+        let proof_bytes = ProofBundle::encode_leanvm_proof_bytes(&proven.proof.to_bytes()).unwrap();
+
+        let proof = Proof::Stark {
+            proof_bytes,
+            output_preimage: output_preimage.clone(),
+        };
+        let verifier = DirectProofVerifier::verified_leanvm(false);
+        verifier
+            .validate(&proof, CircuitKind::Transfer)
+            .expect("leanVM ZK STARK transfer proof should validate");
+
+        // Wrong circuit must be rejected.
+        assert!(verifier.validate(&proof, CircuitKind::Unshield).is_err());
+
+        // Non-ZK (plain STARK) proof must be rejected by DirectProofVerifier.
+        let plain_proven = leanvm::Prover::new(leanvm::Rate::MIN)
+            .prove(&program, &run.advice)
+            .expect("leanVM plain proof succeeds");
+        let plain_proof = Proof::Stark {
+            proof_bytes: ProofBundle::encode_leanvm_proof_bytes(&plain_proven.proof.to_bytes())
+                .unwrap(),
+            output_preimage,
+        };
+        let err = verifier
+            .validate(&plain_proof, CircuitKind::Transfer)
+            .unwrap_err();
+        assert!(
+            err.contains("non-ZK STARK proof rejected"),
+            "non-ZK proof must be rejected, got: {err}"
+        );
+
+        // Tampered output_preimage must be rejected.
+        let mut tampered = proof.clone();
+        if let Proof::Stark {
+            output_preimage, ..
+        } = &mut tampered
+        {
+            output_preimage[4] = f(999);
+        }
+        let err = verifier
+            .validate(&tampered, CircuitKind::Transfer)
+            .unwrap_err();
+        assert!(err.contains("circuit verification FAILED"), "{err}");
+    }
+
+    /// Only one standard zstd frame is accepted: no legacy (pre-1.0) frame,
+    /// which ignores the window limit, no skippable frame, nothing after.
+    #[test]
+    fn test_proof_bundle_accepts_exactly_one_standard_frame() {
+        let raw = [bundle::LEANVM_PROOF_MAGIC.as_slice(), b"not a proof"].concat();
+        let frame = zstd::encode_all(&raw[..], 3).unwrap();
+        let err = |proof_bytes: Vec<u8>| {
+            ProofBundle::from_proof_parts(proof_bytes, vec![])
+                .verify()
+                .unwrap_err()
+                .to_string()
+        };
+        // A standard frame gets past the framing.
+        let e = err(frame.clone());
+        assert!(!e.contains("zstd") && !e.contains("frame"), "{e}");
+        // A v0.7 frame's magic.
+        let mut legacy = frame.clone();
+        legacy[0] = 0x27;
+        assert!(err(legacy).contains("not a standard zstd frame"));
+        // A skippable frame in front.
+        let skippable = [[0x50, 0x2a, 0x4d, 0x18].as_slice(), &[0; 4], &frame].concat();
+        assert!(err(skippable).contains("not a standard zstd frame"));
+        // A second frame, or a stray byte, after the first.
+        let two = [frame.as_slice(), &frame].concat();
+        assert!(err(two).contains("exactly one zstd frame"));
+        let trailing = [frame.as_slice(), &[0]].concat();
+        assert!(err(trailing).contains("exactly one zstd frame"));
+        // A truncated frame.
+        assert!(err(frame[..frame.len() - 1].to_vec()).contains("exactly one zstd frame"));
+    }
+
+    #[test]
+    fn test_proof_bundle_rejects_oversized_zstd_payload() {
+        let oversized = vec![0u8; bundle::MAX_DECOMPRESSED_PROOF_BYTES + 1024];
+        let compressed = zstd::encode_all(&oversized[..], 3).expect("zstd compress");
+        // Tiny compressed payload (~hundreds of bytes) that expands past MAX_DECOMPRESSED_PROOF_BYTES.
+        assert!(compressed.len() < 4096);
+        let bundle = ProofBundle {
+            proof_bytes: compressed,
+            output_preimage: vec![],
+        };
+        let err = bundle.verify().unwrap_err().to_string();
+        assert!(
+            err.contains("exceeds maximum size"),
+            "expected size limit error, got: {err}"
+        );
     }
 }

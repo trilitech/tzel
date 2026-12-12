@@ -42,8 +42,8 @@ use tzel_core::{
         KERNEL_VERIFIER_CONFIG_KEY_INDEX,
     },
     prepare_shield, prepare_unshield, required_tx_fee_for_private_tx_count,
-    verify_wots_signature_against_leaf, EncryptedNote, Ledger, LedgerState,
-    ShieldResp, UnshieldResp, WithdrawalRecord, DEPTH, F, ZERO,
+    verify_auth_signature_against_leaf, EncryptedNote, Ledger, LedgerState, ShieldResp,
+    UnshieldResp, WithdrawalRecord, DEPTH, F, ZERO,
 };
 #[cfg(any(test, debug_assertions))]
 use tzel_core::{auth_leaf_hash, derive_auth_pub_seed};
@@ -54,6 +54,14 @@ pub const MAX_INPUT_BYTES: usize = 16 * 1024;
 pub const MAX_LEDGER_STATE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESULT_ERROR_MESSAGE_BYTES: usize = 4096;
 const MAX_DAL_PAYLOAD_BYTES: usize = 512 * 1024;
+/// A batch carries its members' notes: up to 64 transactions. The wire caps
+/// the batch body; the envelope around it adds a few bytes. A kernel without
+/// aggregation keeps the single-payload limit, so it never reveals a large
+/// batch only to refuse it.
+#[cfg(feature = "aggregation")]
+const MAX_DAL_BATCH_PAYLOAD_BYTES: usize = tzel_core::kernel_wire::MAX_BATCH_PAYLOAD_BYTES + 64;
+#[cfg(not(feature = "aggregation"))]
+const MAX_DAL_BATCH_PAYLOAD_BYTES: usize = MAX_DAL_PAYLOAD_BYTES;
 
 #[cfg(not(feature = "proof-verifier"))]
 #[derive(Debug, Clone)]
@@ -69,6 +77,14 @@ impl DirectProofVerifier {
         &self,
         _proof: &tzel_core::kernel_wire::KernelStarkProof,
         _circuit: tzel_core::CircuitKind,
+    ) -> Result<(), String> {
+        Err("kernel built without proof verifier support".into())
+    }
+
+    #[allow(dead_code)]
+    fn validate_batch(
+        &self,
+        _batch: &tzel_core::kernel_wire::KernelBatchReq,
     ) -> Result<(), String> {
         Err("kernel built without proof verifier support".into())
     }
@@ -95,7 +111,7 @@ const PATH_TREE_BRANCH_PREFIX: &[u8] = b"/tzel/v1/state/tree/branch/";
 const PATH_NOTE_PREFIX: &[u8] = b"/tzel/v1/state/notes/";
 const PATH_NOTE_LEN_SUFFIX: &[u8] = b"/len";
 const PATH_NOTE_CHUNK_PREFIX: &[u8] = b"/chunk/";
-const PATH_NULLIFIER_PREFIX: &[u8] = b"/tzel/v1/state/nullifiers/by-key/";
+
 const PATH_NULLIFIER_INDEX_PREFIX: &[u8] = b"/tzel/v1/state/nullifiers/index/";
 const PATH_VALID_ROOT_PREFIX: &[u8] = b"/tzel/v1/state/roots/by-key/";
 const PATH_VALID_ROOT_INDEX_PREFIX: &[u8] = b"/tzel/v1/state/roots/index/";
@@ -114,7 +130,7 @@ const PATH_DEPOSIT_BALANCE_PREFIX: &[u8] = b"/tzel/v1/state/deposits/balance/";
 /// at a fresh tree position (independently spendable, since nullifiers
 /// are per-position) at the dust-attacker's expense. Value at the path
 /// is a single-byte marker.
-const PATH_APPLIED_SHIELD_PREFIX: &[u8] = b"/tzel/v1/state/shields/applied_cm/";
+
 const MAX_STORE_STRING_BYTES: usize = 256;
 const MAX_STORE_BINARY_BYTES: usize = 1024;
 const MAX_STORED_INPUT_PAYLOAD_BYTES: usize = 2048;
@@ -181,6 +197,9 @@ pub trait Host {
 struct DurableLedgerState<'a, H: Host> {
     host: &'a mut H,
     zero_hashes: Vec<F>,
+    /// Inside a batch: members do not step up the per-level fee, the batch
+    /// counts once (`apply_batch`).
+    in_batch: bool,
 }
 
 impl<'a, H: Host> DurableLedgerState<'a, H> {
@@ -189,7 +208,11 @@ impl<'a, H: Host> DurableLedgerState<'a, H> {
         for i in 0..DEPTH {
             zero_hashes.push(hash_merkle(&zero_hashes[i], &zero_hashes[i]));
         }
-        let mut state = Self { host, zero_hashes };
+        let mut state = Self {
+            host,
+            zero_hashes,
+            in_batch: false,
+        };
         state.ensure_initialized()?;
         Ok(state)
     }
@@ -413,6 +436,9 @@ impl<H: Host> LedgerState for DurableLedgerState<'_, H> {
     }
 
     fn note_private_tx_applied(&mut self) {
+        if self.in_batch {
+            return;
+        }
         let Some(current_level) = read_i32(self.host, PATH_LAST_INPUT_LEVEL) else {
             return;
         };
@@ -431,22 +457,14 @@ impl<H: Host> LedgerState for DurableLedgerState<'_, H> {
             Some(bytes) if bytes.is_empty() => Ok(None),
             Some(bytes) => {
                 if bytes.len() != 8 {
-                    return Err(format!(
-                        "bad u64 at {}",
-                        String::from_utf8_lossy(&path)
-                    ));
+                    return Err(format!("bad u64 at {}", String::from_utf8_lossy(&path)));
                 }
                 Ok(Some(u64::from_le_bytes(bytes.try_into().unwrap())))
             }
         }
     }
 
-    fn credit_deposit(
-        &mut self,
-        asset_id: &F,
-        pubkey_hash: &F,
-        amount: u64,
-    ) -> Result<(), String> {
+    fn credit_deposit(&mut self, asset_id: &F, pubkey_hash: &F, amount: u64) -> Result<(), String> {
         let path = deposit_balance_path(asset_id, pubkey_hash);
         // Empty bytes indicate a previously fully-drained pool (the WASM
         // PVM has no native delete; `apply_durable_shield_commit` writes
@@ -459,10 +477,7 @@ impl<H: Host> LedgerState for DurableLedgerState<'_, H> {
             Some(bytes) if bytes.is_empty() => 0u64,
             Some(bytes) => {
                 if bytes.len() != 8 {
-                    return Err(format!(
-                        "bad u64 at {}",
-                        String::from_utf8_lossy(&path)
-                    ));
+                    return Err(format!("bad u64 at {}", String::from_utf8_lossy(&path)));
                 }
                 u64::from_le_bytes(bytes.try_into().unwrap())
             }
@@ -474,12 +489,7 @@ impl<H: Host> LedgerState for DurableLedgerState<'_, H> {
         Ok(())
     }
 
-    fn debit_deposit(
-        &mut self,
-        asset_id: &F,
-        pubkey_hash: &F,
-        amount: u64,
-    ) -> Result<(), String> {
+    fn debit_deposit(&mut self, asset_id: &F, pubkey_hash: &F, amount: u64) -> Result<(), String> {
         let path = deposit_balance_path(asset_id, pubkey_hash);
         let raw = self.host.read_store(&path, 8).ok_or_else(|| {
             format!(
@@ -592,10 +602,7 @@ fn root_marker_path(root: &F) -> Vec<u8> {
 }
 
 fn nullifier_path(nf: &F) -> Vec<u8> {
-    let mut path = Vec::with_capacity(PATH_NULLIFIER_PREFIX.len() + 64);
-    path.extend_from_slice(PATH_NULLIFIER_PREFIX);
-    path.extend_from_slice(hex::encode(nf).as_bytes());
-    path
+    tzel_core::kernel_wire::durable_paths::nullifier(nf).into_bytes()
 }
 
 /// Path for the per-pool deposit balance keyed by `pubkey_hash`. Encoded as
@@ -613,12 +620,8 @@ pub fn deposit_balance_path(asset_id: &F, pubkey_hash: &F) -> Vec<u8> {
 }
 
 fn applied_shield_path(client_cm: &F) -> Vec<u8> {
-    let mut path = Vec::with_capacity(PATH_APPLIED_SHIELD_PREFIX.len() + 64);
-    path.extend_from_slice(PATH_APPLIED_SHIELD_PREFIX);
-    path.extend_from_slice(hex::encode(client_cm).as_bytes());
-    path
+    tzel_core::kernel_wire::durable_paths::applied_shield(client_cm).into_bytes()
 }
-
 
 /// Durable layout: 32-byte asset_id || 8-byte LE amount || 4-byte LE
 /// recipient length || recipient utf-8 bytes. Pre-multiasset records
@@ -708,8 +711,9 @@ fn decode_rollup_message(
     bytes: &[u8],
     current_rollup: &[u8],
 ) -> Result<ParsedRollupMessage, String> {
-    let (rest, inbox) = TezosInboxMessage::<BridgeDepositPayload>::parse(bytes)
-        .map_err(|_| "invalid rollup inbox message: failed to parse TezosInboxMessage frame".to_string())?;
+    let (rest, inbox) = TezosInboxMessage::<BridgeDepositPayload>::parse(bytes).map_err(|_| {
+        "invalid rollup inbox message: failed to parse TezosInboxMessage frame".to_string()
+    })?;
     if !rest.is_empty() {
         return Err(
             "invalid rollup inbox message: trailing bytes after TezosInboxMessage frame".into(),
@@ -732,8 +736,7 @@ fn decode_rollup_message(
                     if address.hash().as_ref().as_slice() != current_rollup {
                         Ok(ParsedRollupMessage::Ignore)
                     } else {
-                        decode_kernel_inbox_message(contents)
-                            .map(ParsedRollupMessage::Kernel)
+                        decode_kernel_inbox_message(contents).map(ParsedRollupMessage::Kernel)
                     }
                 }
                 // Malformed external frame: surface as an Error
@@ -807,9 +810,7 @@ fn validate_bridge_deposit<H: Host>(
     // anchor the pool key; reject so the depositor doesn't burn an L1
     // ticket against a key the kernel can't recompute.
     if read_verifier_config(ledger.host)?.is_none() {
-        return Err(
-            "bridge deposits not accepted before verifier configuration".into(),
-        );
+        return Err("bridge deposits not accepted before verifier configuration".into());
     }
     Ok(())
 }
@@ -819,13 +820,28 @@ fn bounded_error_message(message: impl Into<String>) -> String {
     if message.len() > MAX_RESULT_ERROR_MESSAGE_BYTES {
         let suffix = "... [truncated]";
         let keep = MAX_RESULT_ERROR_MESSAGE_BYTES.saturating_sub(suffix.len());
-        message.truncate(keep);
+        // Cut on a character boundary: `truncate` panics inside a
+        // multi-byte character, and error text can carry user strings.
+        let mut cut = keep.min(message.len());
+        while !message.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        message.truncate(cut);
         message.push_str(suffix);
     }
     message
 }
 
 pub fn run_with_host<H: Host>(host: &mut H) {
+    // Advertise aggregation, so an operator can refuse to send batches to
+    // a kernel that would reject them all.
+    #[cfg(feature = "aggregation")]
+    {
+        let path = tzel_core::kernel_wire::durable_paths::AGGREGATION_FEATURE.as_bytes();
+        if host.read_store(path, 1).is_none() {
+            host.write_store(path, &[1]);
+        }
+    }
     let mut saw_input = false;
     while let Some(input) = host.next_input() {
         saw_input = true;
@@ -867,7 +883,12 @@ pub fn read_required_tx_fee<H: Host>(host: &H) -> u64 {
 pub fn read_last_input<H: Host>(host: &H) -> Option<InputMessage> {
     let stats = read_stats(host);
     let len = usize::try_from(stats.last_input_len?).ok()?;
-    let payload = host.read_store(PATH_LAST_INPUT_PAYLOAD, len)?;
+    // An empty payload is stored as no value (an empty write deletes).
+    let payload = if len == 0 {
+        Vec::new()
+    } else {
+        host.read_store(PATH_LAST_INPUT_PAYLOAD, len)?
+    };
     Some(InputMessage {
         level: stats.last_input_level?,
         id: stats.last_input_id?,
@@ -984,7 +1005,11 @@ pub fn read_verifier_config<H: Host>(host: &H) -> Result<Option<KernelVerifierCo
 }
 
 pub fn read_last_result<H: Host>(host: &H) -> Option<KernelResult> {
-    let bytes = host.read_store(PATH_LAST_RESULT, MAX_INPUT_BYTES)?;
+    // A batch result can be far longer than an input.
+    let bytes = host.read_store(
+        PATH_LAST_RESULT,
+        tzel_core::kernel_wire::MAX_BATCH_RESULT_BYTES + 64,
+    )?;
     decode_kernel_result(&bytes).ok()
 }
 
@@ -995,6 +1020,7 @@ fn dal_payload_kind_name(kind: &KernelDalPayloadKind) -> &'static str {
         KernelDalPayloadKind::Shield => "shield",
         KernelDalPayloadKind::Transfer => "transfer",
         KernelDalPayloadKind::Unshield => "unshield",
+        KernelDalPayloadKind::Batch => "batch",
     }
 }
 
@@ -1010,10 +1036,14 @@ fn fetch_kernel_message_from_dal<H: Host>(
     if payload_len == 0 {
         return Err("DAL payload length must be non-zero".into());
     }
-    if payload_len > MAX_DAL_PAYLOAD_BYTES {
+    let max_payload_len = match pointer.kind {
+        KernelDalPayloadKind::Batch => MAX_DAL_BATCH_PAYLOAD_BYTES,
+        _ => MAX_DAL_PAYLOAD_BYTES,
+    };
+    if payload_len > max_payload_len {
         return Err(format!(
             "DAL payload too large: {} > {}",
-            payload_len, MAX_DAL_PAYLOAD_BYTES
+            payload_len, max_payload_len
         ));
     }
 
@@ -1120,15 +1150,30 @@ fn fetch_kernel_message_from_dal<H: Host>(
         | (KernelDalPayloadKind::ConfigureBridge, KernelInboxMessage::ConfigureBridge(_))
         | (KernelDalPayloadKind::Shield, KernelInboxMessage::Shield(_))
         | (KernelDalPayloadKind::Transfer, KernelInboxMessage::Transfer(_))
-        | (KernelDalPayloadKind::Unshield, KernelInboxMessage::Unshield(_)) => Ok(message),
+        | (KernelDalPayloadKind::Unshield, KernelInboxMessage::Unshield(_))
+        | (KernelDalPayloadKind::Batch, KernelInboxMessage::Batch(_)) => Ok(message),
         (_, KernelInboxMessage::DalPointer(_)) => {
             Err("nested DAL pointer messages are not supported".into())
         }
+        // Name the decoded kind; formatting the message itself would copy
+        // up to the whole payload, user strings included, into the error.
         _ => Err(format!(
-            "DAL payload kind mismatch: pointer declared {}, decoded {:?}",
+            "DAL payload kind mismatch: pointer declared {}, decoded {}",
             dal_payload_kind_name(&pointer.kind),
-            message
+            kernel_message_kind_name(&message)
         )),
+    }
+}
+
+fn kernel_message_kind_name(message: &KernelInboxMessage) -> &'static str {
+    match message {
+        KernelInboxMessage::ConfigureVerifier(_) => "configure_verifier",
+        KernelInboxMessage::ConfigureBridge(_) => "configure_bridge",
+        KernelInboxMessage::Shield(_) => "shield",
+        KernelInboxMessage::Transfer(_) => "transfer",
+        KernelInboxMessage::Unshield(_) => "unshield",
+        KernelInboxMessage::DalPointer(_) => "dal_pointer",
+        KernelInboxMessage::Batch(_) => "batch",
     }
 }
 
@@ -1165,8 +1210,40 @@ fn apply_kernel_message<H: Host>(
             authenticate_bridge_config(&config)?;
             configure_bridge(ledger, &config.config).map(|_| KernelResult::Configured)
         }
+        KernelInboxMessage::Shield(_)
+        | KernelInboxMessage::Transfer(_)
+        | KernelInboxMessage::Unshield(_) => apply_transaction(ledger, message, false),
+        KernelInboxMessage::Batch(batch) => apply_batch(ledger, batch),
+        KernelInboxMessage::DalPointer(pointer) => {
+            let nested = fetch_kernel_message_from_dal(ledger.host, &pointer)?;
+            if matches!(nested, KernelInboxMessage::DalPointer(_)) {
+                return Err("nested DAL pointer messages are not supported".into());
+            }
+            apply_kernel_message(ledger, nested)
+        }
+    }
+}
+
+/// Apply a shield, transfer or unshield. `proven` means its proof was
+/// already checked, as a member of a verified batch.
+fn apply_transaction<H: Host>(
+    ledger: &mut DurableLedgerState<'_, H>,
+    message: KernelInboxMessage,
+    proven: bool,
+) -> Result<KernelResult, String> {
+    // A replayed or otherwise doomed transaction is refused before its
+    // proof is verified, the costly step. (Batch members were checked
+    // together by `apply_batch`; they still fail in the apply below.)
+    if !proven {
+        if let Some(reason) = transaction_cannot_apply(ledger, &message)? {
+            return Err(reason);
+        }
+    }
+    match message {
         KernelInboxMessage::Shield(req) => {
-            validate_transition_proof(ledger.host, &req.proof, tzel_core::CircuitKind::Shield)?;
+            if !proven {
+                validate_transition_proof(ledger.host, &req.proof, tzel_core::CircuitKind::Shield)?;
+            }
             let req = host_shield_req_for_transition(&req);
             let prepared = prepare_shield(ledger, &req)?;
             let commit = prepare_durable_shield_commit(ledger, &prepared)?;
@@ -1175,12 +1252,24 @@ fn apply_kernel_message<H: Host>(
             )))
         }
         KernelInboxMessage::Transfer(req) => {
-            validate_transition_proof(ledger.host, &req.proof, tzel_core::CircuitKind::Transfer)?;
+            if !proven {
+                validate_transition_proof(
+                    ledger.host,
+                    &req.proof,
+                    tzel_core::CircuitKind::Transfer,
+                )?;
+            }
             let req = host_transfer_req_for_transition(&req);
             apply_transfer(ledger, &req).map(KernelResult::Transfer)
         }
         KernelInboxMessage::Unshield(req) => {
-            validate_transition_proof(ledger.host, &req.proof, tzel_core::CircuitKind::Unshield)?;
+            if !proven {
+                validate_transition_proof(
+                    ledger.host,
+                    &req.proof,
+                    tzel_core::CircuitKind::Unshield,
+                )?;
+            }
             let req = host_unshield_req_for_transition(&req);
             let prepared = prepare_unshield(ledger, &req)?;
             let outbox = prepare_unshield_outbox(ledger, &prepared)?;
@@ -1190,14 +1279,105 @@ fn apply_kernel_message<H: Host>(
                 ledger, commit,
             )))
         }
-        KernelInboxMessage::DalPointer(pointer) => {
-            let nested = fetch_kernel_message_from_dal(ledger.host, &pointer)?;
-            if matches!(nested, KernelInboxMessage::DalPointer(_)) {
-                return Err("nested DAL pointer messages are not supported".into());
-            }
-            apply_kernel_message(ledger, nested)
-        }
+        _ => Err("not a shield, transfer or unshield".into()),
     }
+}
+
+/// Apply a batch (`specs/aggregation.md`): check its root once, then apply
+/// each member on its own. A member failing a state check gets an error
+/// result and the others still apply; the root says nothing about state.
+///
+/// The batch counts as one private transaction for the per-level fee: its
+/// members pay the fee required when it starts.
+///
+/// Built only with the `aggregation` feature. Verifying a root costs more
+/// than one kernel run allows on the PVM until the tree verifier commits to
+/// its fixed tables (`specs/aggregation.md`, "Go/no-go").
+#[cfg(feature = "aggregation")]
+fn apply_batch<H: Host>(
+    ledger: &mut DurableLedgerState<'_, H>,
+    batch: tzel_core::kernel_wire::KernelBatchReq,
+) -> Result<KernelResult, String> {
+    // Each member pays the fee required when the batch starts: the batch
+    // counts once toward the per-level step-up (one verification), so the
+    // required fee does not move while it applies. A rule on the members'
+    // total would count members that then fail (a duplicate with an
+    // inflated fee field), so each member pays its own way.
+    // A replayed batch (an old DAL pointer posted again) can apply nothing:
+    // every member's nullifier is spent or its shield applied. Refuse it
+    // before the proof check, which is the costly part. Refusing applies
+    // nothing, so skipping the proof here is sound.
+    if !batch.members.is_empty()
+        && batch
+            .members
+            .iter()
+            .map(|member| transaction_cannot_apply(ledger, member))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .all(|reason| reason.is_some())
+    {
+        return Err("batch replay: no member can apply".into());
+    }
+    validate_batch_proof(ledger.host, &batch)?;
+    ledger.in_batch = true;
+    let mut results = Vec::with_capacity(batch.members.len());
+    let mut applied = false;
+    for member in batch.members {
+        let result = apply_transaction(ledger, member, true);
+        applied |= result.is_ok();
+        results.push(result.unwrap_or_else(|message| {
+            let message = bounded_error_message(message);
+            ledger_debug(ledger.host, &format!("batch member failed: {}", message));
+            KernelResult::Error { message }
+        }));
+    }
+    ledger.in_batch = false;
+    if applied {
+        ledger.note_private_tx_applied();
+    }
+    Ok(KernelResult::Batch(results))
+}
+
+/// Why applying this transaction must fail, found with a few durable reads
+/// and no proof work: a shield whose commitment is already applied, a spend
+/// with a nullifier already spent, or a nullifier count out of range
+/// (checked first, so a huge list costs no reads). Used before the proof
+/// check, so a replayed transaction or batch costs no verification; `None`
+/// does not mean it will apply.
+fn transaction_cannot_apply<H: Host>(
+    ledger: &DurableLedgerState<'_, H>,
+    message: &KernelInboxMessage,
+) -> Result<Option<String>, String> {
+    let spent = |nullifiers: &[F]| -> Result<Option<String>, String> {
+        if nullifiers.is_empty() || nullifiers.len() > tzel_core::MAX_NULLIFIERS_PER_TX {
+            return Ok(Some("bad nullifier count".into()));
+        }
+        for nf in nullifiers {
+            if ledger.has_nullifier(nf)? {
+                return Ok(Some(format!(
+                    "nullifier {} already spent",
+                    tzel_core::short(nf)
+                )));
+            }
+        }
+        Ok(None)
+    };
+    match message {
+        KernelInboxMessage::Shield(req) => Ok(ledger
+            .has_applied_shield(&req.client_cm)?
+            .then(|| format!("shield replay: cm {} already applied", hex::encode(req.client_cm)))),
+        KernelInboxMessage::Transfer(req) => spent(&req.nullifiers),
+        KernelInboxMessage::Unshield(req) => spent(&req.nullifiers),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(not(feature = "aggregation"))]
+fn apply_batch<H: Host>(
+    _ledger: &mut DurableLedgerState<'_, H>,
+    _batch: tzel_core::kernel_wire::KernelBatchReq,
+) -> Result<KernelResult, String> {
+    Err("proof aggregation is not enabled in this kernel".into())
 }
 
 fn prepare_unshield_outbox<H: Host>(
@@ -1419,22 +1599,10 @@ struct PreparedDurableShieldCommit {
     branch_values: Vec<(usize, F)>,
     new_tree_root: F,
     new_tree_size: u64,
-    /// Path of the (asset_id, pubkey_hash) deposit-pool balance entry
-    /// to debit for v + fee. For tez shields this is also the path
-    /// debited for producer_fee (collapsed). For FA2 shields a
-    /// separate `tez_balance_path` debits the producer_fee tez.
-    balance_path: Vec<u8>,
-    /// New balance value to write to `balance_path`. If zero, the
-    /// apply step writes empty bytes (best-effort delete).
-    new_balance: u64,
-    /// Phase E.5 producer-fee fix: for FA2 shields the producer-fee
-    /// note is permanently tez, so the user must ALSO have a tez
-    /// deposit pool at `pubkey_hash` to back it. The kernel debits
-    /// `producer_fee` tez from `(ASSET_TEZ, pubkey_hash)` here.
-    /// `None` for tez shields (which collapse both debits into
-    /// `balance_path`).
-    tez_balance_path: Option<Vec<u8>>,
-    new_tez_balance: u64,
+    /// Staged deposit-pool balance updates `(balance_path, new_balance)`
+    /// derived from `PreparedShield::pool_debits()`. If `new_balance == 0`,
+    /// the apply step writes empty bytes (best-effort delete).
+    pool_updates: Vec<(Vec<u8>, u64)>,
     /// Optional new valid-root marker (only if the resulting root is fresh).
     root_marker: Option<(u64, F)>,
     /// Path of the replay-protection marker for this shield's
@@ -1464,96 +1632,43 @@ fn prepare_durable_shield_commit<H: Host>(
         ));
     }
 
-    // 1. Validate the asset pool balance. The user's (asset_id,
-    // pubkey_hash) pool pays for the recipient note + kernel fee.
-    // For tez shields this also covers the producer fee (same
-    // asset); for FA2 shields producer_fee comes out of the user's
-    // tez pool below.
-    let is_tez_shield = *prepared.asset_id() == tzel_core::ASSET_TEZ;
-    let asset_required = if is_tez_shield {
-        prepared
-            .asset_debit()
-            .checked_add(prepared.producer_fee_tez_debit())
-            .ok_or_else(|| "shield combined debit overflow".to_string())?
-    } else {
-        prepared.asset_debit()
-    };
-
-    let balance_path = deposit_balance_path(prepared.asset_id(), prepared.pubkey_hash());
-    let balance_bytes = ledger.host.read_store(&balance_path, 8).ok_or_else(|| {
-        format!(
-            "no deposit pool for (asset_id {}, pubkey_hash {}); submit an L1 bridge deposit first",
-            hex::encode(prepared.asset_id()),
-            hex::encode(prepared.pubkey_hash()),
-        )
-    })?;
-    if balance_bytes.is_empty() {
-        return Err(format!(
-            "no deposit pool for (asset_id {}, pubkey_hash {}); submit an L1 bridge deposit first",
-            hex::encode(prepared.asset_id()),
-            hex::encode(prepared.pubkey_hash()),
-        ));
-    }
-    if balance_bytes.len() != 8 {
-        return Err(format!(
-            "bad u64 at {}",
-            String::from_utf8_lossy(&balance_path)
-        ));
-    }
-    let balance = u64::from_le_bytes(balance_bytes.try_into().unwrap());
-    if balance < asset_required {
-        return Err(format!(
-            "deposit pool ({}, {}) balance {} too small for v + fee{} = {}",
-            hex::encode(prepared.asset_id()),
-            hex::encode(prepared.pubkey_hash()),
-            balance,
-            if is_tez_shield { " + producer_fee" } else { "" },
-            asset_required,
-        ));
-    }
-    let new_balance = balance - asset_required;
-
-    // For FA2 shields, also validate + plan the debit on the
-    // (ASSET_TEZ, pubkey_hash) pool for producer_fee. Without this
-    // separate debit, an FA2 shield would mint producer_fee tez
-    // into the commitment tree out of nothing — drainable by the
-    // producer (or anyone holding the resulting note) at unshield
-    // time, backed by other users' real tez deposits.
-    let (tez_balance_path, new_tez_balance) = if is_tez_shield {
-        (None, 0u64)
-    } else {
-        let tez_path = deposit_balance_path(&tzel_core::ASSET_TEZ, prepared.pubkey_hash());
-        let tez_bytes = ledger.host.read_store(&tez_path, 8).ok_or_else(|| {
-            format!(
-                "no tez deposit pool at pubkey_hash {} — non-tez shields require a tez pool to fund producer_fee ({})",
-                hex::encode(prepared.pubkey_hash()),
-                prepared.producer_fee_tez_debit(),
-            )
-        })?;
-        if tez_bytes.is_empty() {
-            return Err(format!(
-                "no tez deposit pool at pubkey_hash {} — non-tez shields require a tez pool to fund producer_fee ({})",
-                hex::encode(prepared.pubkey_hash()),
-                prepared.producer_fee_tez_debit(),
-            ));
-        }
-        if tez_bytes.len() != 8 {
+    // 1. Validate and stage each per-pool debit reported by
+    // `PreparedShield::pool_debits()` (for tez shields, one combined
+    // `(ASSET_TEZ, v + fee + producer_fee)` debit; for FA2 shields,
+    // `(asset_id, v)` followed by `(ASSET_TEZ, fee + producer_fee)`).
+    let debits = prepared.pool_debits()?;
+    let mut pool_updates = Vec::with_capacity(debits.len());
+    for (pool_asset_id, required) in debits {
+        let balance_path = deposit_balance_path(&pool_asset_id, prepared.pubkey_hash());
+        let balance_bytes = ledger
+            .host
+            .read_store(&balance_path, 8)
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "no deposit pool for (asset_id {}, pubkey_hash {}); submit an L1 bridge deposit first",
+                    hex::encode(pool_asset_id),
+                    hex::encode(prepared.pubkey_hash()),
+                )
+            })?;
+        if balance_bytes.len() != 8 {
             return Err(format!(
                 "bad u64 at {}",
-                String::from_utf8_lossy(&tez_path)
+                String::from_utf8_lossy(&balance_path)
             ));
         }
-        let tez_balance = u64::from_le_bytes(tez_bytes.try_into().unwrap());
-        if tez_balance < prepared.producer_fee_tez_debit() {
+        let balance = u64::from_le_bytes(balance_bytes.try_into().unwrap());
+        if balance < required {
             return Err(format!(
-                "tez deposit pool at pubkey_hash {} balance {} too small for producer_fee = {}",
+                "deposit pool ({}, {}) balance {} too small for required debit {}",
+                hex::encode(pool_asset_id),
                 hex::encode(prepared.pubkey_hash()),
-                tez_balance,
-                prepared.producer_fee_tez_debit(),
+                balance,
+                required,
             ));
         }
-        (Some(tez_path), tez_balance - prepared.producer_fee_tez_debit())
-    };
+        pool_updates.push((balance_path, balance - required));
+    }
 
     // 2. Reject shield replays. The kernel records each successfully
     // applied shield's `client_cm`; if the same `client_cm` arrives
@@ -1583,7 +1698,10 @@ fn prepare_durable_shield_commit<H: Host>(
     let (client_cm, client_enc) = prepared.client_note();
     let client_index_u64 = tree_size;
     let mut encoded_notes = Vec::with_capacity(2);
-    encoded_notes.push((client_index_u64, encode_published_note(client_cm, client_enc)?));
+    encoded_notes.push((
+        client_index_u64,
+        encode_published_note(client_cm, client_enc)?,
+    ));
     let _ = simulate_frontier_append(
         &ledger.zero_hashes,
         &mut branches,
@@ -1629,10 +1747,7 @@ fn prepare_durable_shield_commit<H: Host>(
             .collect(),
         new_tree_root: next_root,
         new_tree_size: tree_size,
-        balance_path,
-        new_balance,
-        tez_balance_path,
-        new_tez_balance,
+        pool_updates,
         root_marker,
         applied_shield_path,
         response: ShieldResp {
@@ -1655,26 +1770,16 @@ fn apply_durable_shield_commit<H: Host>(
     ledger: &mut DurableLedgerState<'_, H>,
     commit: PreparedDurableShieldCommit,
 ) -> ShieldResp {
-    // Debit the (asset_id, pubkey) deposit pool. Zero balance
-    // triggers a best-effort delete (empty value) to bound durable
-    // footprint.
-    if commit.new_balance == 0 {
-        ledger.host.write_store(&commit.balance_path, &[]);
-    } else {
-        ledger
-            .host
-            .write_store(&commit.balance_path, &commit.new_balance.to_le_bytes());
-    }
-    // For FA2 shields, also debit the user's (ASSET_TEZ, pubkey)
-    // pool for the producer_fee tez. See PreparedDurableShieldCommit's
-    // tez_balance_path doc for the rationale.
-    if let Some(tez_path) = &commit.tez_balance_path {
-        if commit.new_tez_balance == 0 {
-            ledger.host.write_store(tez_path, &[]);
+    // Debit each deposit pool staged by `prepare_durable_shield_commit`.
+    // Zero balance triggers a best-effort delete (empty value) to bound
+    // durable footprint.
+    for (balance_path, new_balance) in &commit.pool_updates {
+        if *new_balance == 0 {
+            ledger.host.write_store(balance_path, &[]);
         } else {
             ledger
                 .host
-                .write_store(tez_path, &commit.new_tez_balance.to_le_bytes());
+                .write_store(balance_path, &new_balance.to_le_bytes());
         }
     }
 
@@ -1901,7 +2006,7 @@ fn authenticate_verifier_config(config: &KernelSignedVerifierConfig) -> Result<(
     let pub_seed = compiled_config_admin_pub_seed()?;
     let expected_leaf = compiled_verifier_config_leaf()?;
     let sighash = kernel_verifier_config_sighash(&config.config)?;
-    verify_wots_signature_against_leaf(
+    verify_auth_signature_against_leaf(
         &sighash,
         &pub_seed,
         KERNEL_VERIFIER_CONFIG_KEY_INDEX,
@@ -1914,7 +2019,7 @@ fn authenticate_bridge_config(config: &KernelSignedBridgeConfig) -> Result<(), S
     let pub_seed = compiled_config_admin_pub_seed()?;
     let expected_leaf = compiled_bridge_config_leaf()?;
     let sighash = kernel_bridge_config_sighash(&config.config)?;
-    verify_wots_signature_against_leaf(
+    verify_auth_signature_against_leaf(
         &sighash,
         &pub_seed,
         KERNEL_BRIDGE_CONFIG_KEY_INDEX,
@@ -2069,6 +2174,41 @@ fn validate_transition_proof<H: Host>(
     verifier.validate_kernel(proof, circuit)
 }
 
+#[cfg(all(feature = "aggregation", not(any(test, tzel_insecure_sandbox))))]
+fn validate_batch_proof<H: Host>(
+    host: &H,
+    batch: &tzel_core::kernel_wire::KernelBatchReq,
+) -> Result<(), String> {
+    load_verifier(host)?.validate_batch(batch)
+}
+
+/// Tests skip a batch whose root is the skip marker, like a single proof.
+#[cfg(all(feature = "aggregation", test))]
+fn validate_batch_proof<H: Host>(
+    host: &H,
+    batch: &tzel_core::kernel_wire::KernelBatchReq,
+) -> Result<(), String> {
+    if batch.root == b"kernel-test-skip-verify" {
+        return Ok(());
+    }
+    load_verifier(host)?.validate_batch(batch)
+}
+
+/// The sandbox checks every batch's statements (each member's preimage
+/// names its circuit's program; the members' fields are then checked
+/// against their preimages when applied), but not the root: a root takes
+/// several times one PVM kernel run to verify until the tree verifier
+/// commits to its fixed tables (`specs/aggregation.md`, Go/no-go). This
+/// lets the sandbox end-to-end test run the whole pipeline on the PVM.
+/// Production kernels never take this path (`tzel_insecure_sandbox`).
+#[cfg(all(feature = "aggregation", tzel_insecure_sandbox, not(test)))]
+fn validate_batch_proof<H: Host>(
+    host: &H,
+    batch: &tzel_core::kernel_wire::KernelBatchReq,
+) -> Result<(), String> {
+    load_verifier(host)?.validate_batch_statements(batch).map(drop)
+}
+
 /// Install the verifier configuration. **One-shot, no reconfiguration**:
 /// once the rollup is configured, the verifier config is frozen for the
 /// life of the kernel. Deposits, shields, transfers, and unshields are
@@ -2080,12 +2220,15 @@ fn configure_verifier<H: Host>(
     ledger: &mut DurableLedgerState<'_, H>,
     config: &KernelVerifierConfig,
 ) -> Result<(), String> {
-    #[cfg(feature = "proof-verifier")]
-    DirectProofVerifier::from_kernel_config(config)?;
-
     if read_verifier_config(ledger.host)?.is_some() {
         return Err("rollup verifier is already configured".into());
     }
+    if config.verified_program_hashes != tzel_core::ProgramHashes::leanvm() {
+        return Err("verified_program_hashes do not match canonical leanVM program hashes".into());
+    }
+    #[cfg(feature = "proof-verifier")]
+    DirectProofVerifier::from_kernel_config(config)?;
+
     ledger.write_felt(PATH_AUTH_DOMAIN, &config.auth_domain);
     let encoded = encode_kernel_verifier_config(config)?;
     ledger.host.write_store(PATH_VERIFIER_CONFIG, &encoded);
@@ -2149,9 +2292,62 @@ fn read_i32<H: Host>(host: &H, path: &[u8]) -> Option<i32> {
     Some(i32::from_le_bytes(bytes.try_into().ok()?))
 }
 
+/// The PVM's raw durable-storage calls, as the kernel uses them. Each moves
+/// at most `STORE_CHUNK_BYTES`; a write overwrites bytes at an offset without
+/// truncating; a read at or past the end of a value fails. A negative
+/// return is an error.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+trait RawStore {
+    fn read(&self, path: &[u8], offset: usize, dst: &mut [u8]) -> i32;
+    fn write(&mut self, path: &[u8], offset: usize, src: &[u8]) -> i32;
+    fn delete_value(&mut self, path: &[u8]) -> i32;
+}
+
+/// The most bytes one `store_read` or `store_write` call moves.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+const STORE_CHUNK_BYTES: usize = 2048;
+
+/// Read up to `max_bytes` of a value, in chunks. `None` if absent.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+fn chunked_read(raw: &impl RawStore, path: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut value = Vec::new();
+    loop {
+        let want = STORE_CHUNK_BYTES.min(max_bytes - value.len());
+        let mut buffer = vec![0u8; want];
+        let read = raw.read(path, value.len(), &mut buffer);
+        if read < 0 {
+            // Absent; or, past the first chunk, ended exactly at a chunk
+            // boundary.
+            return if value.is_empty() { None } else { Some(value) };
+        }
+        let len = usize::try_from(read).ok()?;
+        value.extend_from_slice(&buffer[..len]);
+        if len < want || value.len() == max_bytes || want == 0 {
+            return Some(value);
+        }
+    }
+}
+
+/// Replace a value: delete the old one (so a shorter or empty value keeps
+/// none of its bytes), then write in chunks. An empty value deletes the key.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+fn chunked_write(raw: &mut impl RawStore, path: &[u8], value: &[u8]) -> Result<(), ()> {
+    // Fails only when there is no value, which is fine.
+    raw.delete_value(path);
+    for (index, chunk) in value.chunks(STORE_CHUNK_BYTES).enumerate() {
+        if raw.write(path, index * STORE_CHUNK_BYTES, chunk) < 0 {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_arch = "wasm32")]
 mod wasm_host {
-    use super::{run_with_host, DalParameters, Host, InputMessage, MAX_INPUT_BYTES};
+    use super::{
+        chunked_read, chunked_write, run_with_host, DalParameters, Host, InputMessage, RawStore,
+        MAX_INPUT_BYTES,
+    };
 
     #[repr(C)]
     struct ReadInputMessageInfo {
@@ -2181,6 +2377,7 @@ mod wasm_host {
             src: *const u8,
             num_bytes: usize,
         ) -> i32;
+        fn store_delete_value(path: *const u8, path_len: usize) -> i32;
         fn write_output(src: *const u8, num_bytes: usize) -> i32;
         fn reveal_metadata(dst: *mut u8, max_bytes: usize) -> i32;
         fn reveal(
@@ -2189,6 +2386,23 @@ mod wasm_host {
             destination_addr: *mut u8,
             max_bytes: usize,
         ) -> i32;
+    }
+
+    /// The PVM's durable-storage host functions.
+    struct Pvm;
+
+    impl RawStore for Pvm {
+        fn read(&self, path: &[u8], offset: usize, dst: &mut [u8]) -> i32 {
+            unsafe { store_read(path.as_ptr(), path.len(), offset, dst.as_mut_ptr(), dst.len()) }
+        }
+
+        fn write(&mut self, path: &[u8], offset: usize, src: &[u8]) -> i32 {
+            unsafe { store_write(path.as_ptr(), path.len(), offset, src.as_ptr(), src.len()) }
+        }
+
+        fn delete_value(&mut self, path: &[u8]) -> i32 {
+            unsafe { store_delete_value(path.as_ptr(), path.len()) }
+        }
     }
 
     pub struct WasmHost;
@@ -2213,28 +2427,11 @@ mod wasm_host {
         }
 
         fn read_store(&self, path: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-            let mut buffer = vec![0u8; max_bytes];
-            let read = unsafe {
-                store_read(
-                    path.as_ptr(),
-                    path.len(),
-                    0,
-                    buffer.as_mut_ptr(),
-                    buffer.len(),
-                )
-            };
-            if read < 0 {
-                return None;
-            }
-            let len = usize::try_from(read).ok()?;
-            buffer.truncate(len);
-            Some(buffer)
+            chunked_read(&Pvm, path, max_bytes)
         }
 
         fn write_store(&mut self, path: &[u8], value: &[u8]) {
-            let rc =
-                unsafe { store_write(path.as_ptr(), path.len(), 0, value.as_ptr(), value.len()) };
-            if rc < 0 {
+            if chunked_write(&mut Pvm, path, value).is_err() {
                 self.write_debug("tzel-rollup-kernel: store_write failed\n");
             }
         }
@@ -2331,7 +2528,6 @@ mod wasm_host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ml_kem::{ml_kem_768, KeyExport};
     use std::collections::{HashMap, VecDeque};
     use tezos_data_encoding_05::nom::NomReader as _;
     use tezos_smart_rollup_encoding::{
@@ -2351,16 +2547,15 @@ mod tests {
     use tzel_core::kernel_wire::KernelDalChunkPointer;
     use tzel_core::{
         commit, default_auth_domain, deposit_recipient_string, derive_account, derive_address,
-        derive_asset_id, ASSET_TEZ,
-        derive_ask, derive_auth_pub_seed, derive_kem_keys, derive_nk_spend, derive_nk_tag,
-        derive_rcm, encrypt_note_deterministic, felt_tag, hash, hash_two, memo_ct_hash,
+        derive_ask, derive_asset_id, derive_auth_pub_seed, derive_kem_keys, derive_nk_spend,
+        derive_nk_tag, derive_rcm, encrypt_note_deterministic, felt_tag, hash, hash_two,
         kernel_wire::{
             encode_kernel_inbox_message, sign_kernel_bridge_config, sign_kernel_verifier_config,
             KernelBridgeConfig, KernelInboxMessage, KernelShieldReq, KernelStarkProof,
             KernelTransferReq, KernelUnshieldReq, KernelVerifierConfig,
         },
-        owner_tag, PaymentAddress, ProgramHashes, ShieldResp,
-        TransferResp, UnshieldResp, MIN_TX_FEE, ZERO,
+        memo_ct_hash, owner_tag, PaymentAddress, ProgramHashes, ShieldResp, TransferResp,
+        UnshieldResp, ASSET_TEZ, MIN_TX_FEE, ZERO,
     };
 
     /// Test-only deterministic pubkey_hash derived from a label. The
@@ -2409,8 +2604,14 @@ mod tests {
             Some(value[..value.len().min(max_bytes)].to_vec())
         }
 
+        /// Like the WASM host: a write replaces the value, and an empty
+        /// value deletes the key.
         fn write_store(&mut self, path: &[u8], value: &[u8]) {
-            self.store.insert(path.to_vec(), value.to_vec());
+            if value.is_empty() {
+                self.store.remove(path);
+            } else {
+                self.store.insert(path.to_vec(), value.to_vec());
+            }
         }
 
         fn write_output(&mut self, value: &[u8]) -> Result<(), String> {
@@ -2607,8 +2808,10 @@ mod tests {
         let KernelResult::Error { message } = read_last_result(&host).unwrap() else {
             panic!("expected error result");
         };
-        assert!(message.len() <= MAX_RESULT_ERROR_MESSAGE_BYTES);
-        assert!(message.contains("truncated"));
+        // Decode errors name byte offsets, not the input, so even a
+        // maximal garbage message gives a short error.
+        assert!(message.len() <= 1024, "{} bytes", message.len());
+        assert!(!message.contains("170, 170"), "{message}");
     }
 
     #[test]
@@ -2823,24 +3026,25 @@ mod tests {
         let client_rseed = sample_felt(0x35);
         let client_enc = sample_encrypted_note(&address, 50, client_rseed, b"shield");
         let client_cm = sample_commitment(&address, 50, client_rseed);
-        let payload = encode_external_kernel_message(&KernelInboxMessage::Shield(KernelShieldReq {
-            asset_id: ASSET_TEZ,
-            pubkey_hash: pubkey_hash_from_label("alice"),
-            fee: MIN_TX_FEE,
-            producer_fee,
-            v: 50,
-            proof: sample_kernel_test_proof(),
-            client_cm,
-            client_enc,
-            producer_cm,
-            producer_enc,
-        }));
+        let payload =
+            encode_external_kernel_message(&KernelInboxMessage::Shield(KernelShieldReq {
+                asset_id: ASSET_TEZ,
+                pubkey_hash: pubkey_hash_from_label("alice"),
+                fee: MIN_TX_FEE,
+                producer_fee,
+                v: 50,
+                proof: sample_kernel_test_proof(),
+                client_cm,
+                client_enc,
+                producer_cm,
+                producer_enc,
+            }));
         let mut bad_hash = hash(&payload);
         bad_hash[0] ^= 0xFF;
         let pointer = KernelDalPayloadPointer {
             kind: KernelDalPayloadKind::Shield,
             chunks: vec![install_mock_dal_payload(
-                &mut host, 101, 4, 64, 8192, &payload,
+                &mut host, 101, 4, 4096, 131072, &payload,
             )],
             payload_len: payload.len() as u64,
             payload_hash: bad_hash,
@@ -2855,8 +3059,7 @@ mod tests {
 
         let _ = producer_fee;
         // DAL hash mismatch: kernel rejects, no balance entry mutated.
-        let balance_path =
-            deposit_balance_path(&ASSET_TEZ, &pubkey_hash_from_label("alice"));
+        let balance_path = deposit_balance_path(&ASSET_TEZ, &pubkey_hash_from_label("alice"));
         assert!(host.read_store(&balance_path, 8).is_none());
         let ledger = read_ledger(&host).unwrap();
         assert!(ledger.tree.leaves.is_empty());
@@ -2936,6 +3139,866 @@ mod tests {
         assert!(!host
             .store
             .contains_key(b"/tzel/v1/state/ledger.json".as_slice()));
+    }
+
+    /// A batch member: a transfer with one nullifier, its public outputs as
+    /// the preimage, and no proof bytes.
+    fn batch_transfer_member(root: F, nf: F, seed: u8) -> KernelInboxMessage {
+        batch_transfer_member_paying(root, nf, seed, MIN_TX_FEE)
+    }
+
+    /// `batch_transfer_member` paying `fee`.
+    fn batch_transfer_member_paying(root: F, nf: F, seed: u8, fee: u64) -> KernelInboxMessage {
+        let address = sample_payment_address();
+        let enc = |v: u64, s: u8| sample_encrypted_note(&address, v, [s; 32], b"batch");
+        let cm = |v: u64, s: u8| sample_commitment(&address, v, [s; 32]);
+        let (enc_1, enc_2, enc_3, enc_4) = (enc(5, seed), enc(6, seed + 1), enc(7, seed + 2), enc(1, seed + 3));
+        let (cm_1, cm_2, cm_3, cm_4) = (cm(5, seed), cm(6, seed + 1), cm(7, seed + 2), cm(1, seed + 3));
+        let output_preimage = vec![
+            default_auth_domain(),
+            root,
+            nf,
+            tzel_core::u64_to_felt(fee),
+            cm_1,
+            cm_2,
+            cm_3,
+            cm_4,
+            memo_ct_hash(&enc_1),
+            memo_ct_hash(&enc_2),
+            memo_ct_hash(&enc_3),
+            memo_ct_hash(&enc_4),
+        ];
+        KernelInboxMessage::Transfer(KernelTransferReq {
+            root,
+            nullifiers: vec![nf],
+            fee,
+            cm_1,
+            cm_2,
+            cm_3,
+            cm_4,
+            enc_1,
+            enc_2,
+            enc_3,
+            enc_4,
+            proof: KernelStarkProof {
+                proof_bytes: vec![],
+                output_preimage,
+            },
+        })
+    }
+
+    fn sample_batch(members: Vec<KernelInboxMessage>) -> tzel_core::kernel_wire::KernelBatchReq {
+        tzel_core::kernel_wire::KernelBatchReq {
+            shape: tzel_core::kernel_wire::KernelBatchShape {
+                leaf_stub: vec![],
+                arity_0: 2,
+                arity: 4,
+                tree_rate_log: 2,
+            },
+            padding: 0,
+            root: b"kernel-test-skip-verify".to_vec(),
+            members,
+        }
+    }
+
+    /// A batch applies each member on its own: a member spending an already
+    /// spent nullifier fails, the others apply, and the batch steps the
+    /// per-level fee counter once.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn applies_batch_members_independently() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let batch = sample_batch(vec![
+            batch_transfer_member(root, sample_felt(0xA1), 0x40),
+            batch_transfer_member(root, sample_felt(0xA1), 0x50),
+            batch_transfer_member(root, sample_felt(0xA2), 0x60),
+        ]);
+        let message = encode_external_kernel_message(&KernelInboxMessage::Batch(batch));
+        host.inputs.push_back(InputMessage {
+            level: 5,
+            id: 0,
+            payload: message,
+        });
+        run_with_host(&mut host);
+
+        match read_last_result(&host).unwrap() {
+            KernelResult::Batch(results) => {
+                assert_eq!(results.len(), 3);
+                assert!(matches!(results[0], KernelResult::Transfer(_)), "{:?}", results[0]);
+                match &results[1] {
+                    KernelResult::Error { message } => {
+                        assert!(message.contains("already spent"), "{message}")
+                    }
+                    other => panic!("double spend must fail, got {other:?}"),
+                }
+                assert!(matches!(results[2], KernelResult::Transfer(_)), "{:?}", results[2]);
+            }
+            other => panic!("unexpected result: {:?} | debug: {}", other, host.debug),
+        }
+        let ledger = read_ledger(&host).unwrap();
+        assert_eq!(ledger.tree.leaves.len(), 8);
+        assert!(ledger.nullifiers.contains(&sample_felt(0xA1)));
+        assert!(ledger.nullifiers.contains(&sample_felt(0xA2)));
+        assert_eq!(read_private_tx_count_in_current_level(&host), 1);
+    }
+
+    /// A batch whose member preimage does not match its fields applies
+    /// nothing for that member.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn batch_member_must_match_its_preimage() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let mut member = batch_transfer_member(root, sample_felt(0xB1), 0x70);
+        if let KernelInboxMessage::Transfer(req) = &mut member {
+            req.fee += 1;
+        }
+        let message =
+            encode_external_kernel_message(&KernelInboxMessage::Batch(sample_batch(vec![member])));
+        host.inputs.push_back(InputMessage {
+            level: 5,
+            id: 0,
+            payload: message,
+        });
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Batch(results) => match &results[0] {
+                KernelResult::Error { message } => assert!(message.contains("fee"), "{message}"),
+                other => panic!("mismatched member must fail, got {other:?}"),
+            },
+            other => panic!("unexpected result: {:?}", other),
+        }
+        assert!(read_ledger(&host).unwrap().tree.leaves.is_empty());
+        assert_eq!(read_private_tx_count_in_current_level(&host), 0);
+    }
+
+    /// A batch may mix circuits: a shield and a transfer apply together,
+    /// the shield draining its pool (deleted, not left at its old balance).
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn a_batch_mixes_shields_and_transfers() {
+        let mut host = MockHost::default();
+        install_test_bridge(&mut host);
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+
+        let address = sample_payment_address();
+        let (v, producer_fee) = (50u64, 1u64);
+        let client_rseed = sample_felt(0x61);
+        let client_enc = sample_encrypted_note(&address, v, client_rseed, b"batch shield");
+        let client_cm = sample_commitment(&address, v, client_rseed);
+        let producer_rseed = sample_felt(0x62);
+        let producer_enc = sample_encrypted_note(&address, producer_fee, producer_rseed, b"dal");
+        let producer_cm = sample_commitment(&address, producer_fee, producer_rseed);
+        let pubkey_hash = tzel_core::deposit_pubkey_hash(
+            &default_auth_domain(),
+            &address.auth_root,
+            &address.auth_pub_seed,
+            &sample_felt(0x63),
+        );
+        {
+            let mut state = DurableLedgerState::new(&mut host).unwrap();
+            apply_deposit(
+                &mut state,
+                &ASSET_TEZ,
+                &deposit_recipient_string(&pubkey_hash),
+                v + producer_fee + MIN_TX_FEE,
+            )
+            .unwrap();
+        }
+        let shield = KernelInboxMessage::Shield(KernelShieldReq {
+            asset_id: ASSET_TEZ,
+            pubkey_hash,
+            fee: MIN_TX_FEE,
+            producer_fee,
+            v,
+            proof: KernelStarkProof {
+                proof_bytes: vec![],
+                output_preimage: vec![
+                    default_auth_domain(),
+                    pubkey_hash,
+                    tzel_core::u64_to_felt(v),
+                    tzel_core::u64_to_felt(MIN_TX_FEE),
+                    tzel_core::u64_to_felt(producer_fee),
+                    client_cm,
+                    producer_cm,
+                    memo_ct_hash(&client_enc),
+                    memo_ct_hash(&producer_enc),
+                    ASSET_TEZ,
+                ],
+            },
+            client_cm,
+            client_enc,
+            producer_cm,
+            producer_enc,
+        });
+        let transfer = batch_transfer_member(root, sample_felt(0x64), 0x40);
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(sample_batch(vec![shield, transfer])));
+        run_with_host(&mut host);
+
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert_eq!(errors, vec![None, None], "{}", host.debug);
+        let ledger = read_ledger(&host).unwrap();
+        assert_eq!(ledger.tree.leaves.len(), 6);
+        assert!(ledger.nullifiers.contains(&sample_felt(0x64)));
+        assert!(host.store.contains_key(&applied_shield_path(&client_cm)));
+        assert_eq!(host.read_store(&deposit_balance_path(&ASSET_TEZ, &pubkey_hash), 8), None);
+        assert_eq!(read_private_tx_count_in_current_level(&host), 1);
+    }
+
+    /// A batch member: an unshield of `v_pub` with one nullifier, one change
+    /// note and the fee note, its public outputs as the preimage, and no
+    /// proof bytes.
+    #[cfg_attr(not(feature = "aggregation"), allow(dead_code))]
+    fn batch_unshield_member(root: F, nf: F, v_pub: u64, seed: u8) -> KernelInboxMessage {
+        let address = sample_payment_address();
+        let enc_change = sample_encrypted_note(&address, 7, [seed; 32], b"change");
+        let cm_change = sample_commitment(&address, 7, [seed; 32]);
+        let enc_fee = sample_encrypted_note(&address, 1, [seed + 1; 32], b"dal");
+        let cm_fee = sample_commitment(&address, 1, [seed + 1; 32]);
+        let mut req = sample_kernel_unshield_req(
+            root,
+            vec![nf],
+            v_pub,
+            sample_l1_receiver(),
+            cm_change,
+            Some(enc_change.clone()),
+            ZERO,
+            None,
+            cm_fee,
+            enc_fee.clone(),
+        );
+        req.proof = KernelStarkProof {
+            proof_bytes: vec![],
+            output_preimage: vec![
+                default_auth_domain(),
+                root,
+                nf,
+                tzel_core::u64_to_felt(v_pub),
+                ASSET_TEZ,
+                tzel_core::u64_to_felt(MIN_TX_FEE),
+                hash(sample_l1_receiver().as_bytes()),
+                cm_change,
+                memo_ct_hash(&enc_change),
+                ZERO,
+                ZERO,
+                cm_fee,
+                memo_ct_hash(&enc_fee),
+            ],
+        };
+        KernelInboxMessage::Unshield(req)
+    }
+
+    /// An unshield applies as a batch member and emits its withdrawal; an
+    /// unshield that fails in the same batch (its nullifier already spent)
+    /// emits none.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn a_batch_applies_unshields_and_emits_their_withdrawals() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        install_test_bridge(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let batch = sample_batch(vec![
+            batch_unshield_member(root, sample_felt(0x71), 33, 0x20),
+            batch_unshield_member(root, sample_felt(0x71), 44, 0x30),
+            batch_transfer_member(root, sample_felt(0x72), 0x40),
+        ]);
+        push_message(&mut host, 6, &KernelInboxMessage::Batch(batch));
+        run_with_host(&mut host);
+
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert!(errors[0].is_none(), "{:?} | {}", errors[0], host.debug);
+        assert!(errors[1].as_deref().unwrap_or("").contains("already spent"), "{:?}", errors[1]);
+        assert!(errors[2].is_none(), "{:?}", errors[2]);
+        let ledger = read_ledger(&host).unwrap();
+        assert_eq!(
+            ledger.withdrawals,
+            vec![WithdrawalRecord {
+                asset_id: ASSET_TEZ,
+                recipient: sample_l1_receiver().into(),
+                amount: 33,
+            }]
+        );
+        assert_eq!(host.outputs.len(), 1);
+        // Two unshield notes and four transfer notes.
+        assert_eq!(ledger.tree.leaves.len(), 6);
+    }
+
+    #[cfg(not(feature = "aggregation"))]
+    #[test]
+    fn rejects_batches_without_the_aggregation_feature() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let batch = sample_batch(vec![batch_transfer_member(root, sample_felt(0xC1), 0x10)]);
+        let message = encode_external_kernel_message(&KernelInboxMessage::Batch(batch));
+        host.inputs.push_back(InputMessage {
+            level: 5,
+            id: 0,
+            payload: message,
+        });
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => assert!(message.contains("not enabled"), "{message}"),
+            other => panic!("unexpected result: {:?}", other),
+        }
+        assert!(read_ledger(&host).unwrap().tree.leaves.is_empty());
+    }
+
+    fn push_message(host: &mut MockHost, level: i32, message: &KernelInboxMessage) {
+        let id = host.inputs.len() as i32;
+        host.inputs.push_back(InputMessage {
+            level,
+            id,
+            payload: encode_external_kernel_message(message),
+        });
+    }
+
+    #[cfg_attr(not(feature = "aggregation"), allow(dead_code))]
+    fn batch_member_errors(result: &KernelResult) -> Vec<Option<String>> {
+        match result {
+            KernelResult::Batch(results) => results
+                .iter()
+                .map(|r| match r {
+                    KernelResult::Error { message } => Some(message.clone()),
+                    _ => None,
+                })
+                .collect(),
+            other => panic!("expected a batch result, got {other:?}"),
+        }
+    }
+
+    /// `member` with its preimage as the prover emits it: the bootloader
+    /// task wrapping (task count, size, program hash, output count).
+    #[cfg(feature = "aggregation")]
+    fn with_wrapped_preimage(mut member: KernelInboxMessage) -> KernelInboxMessage {
+        let KernelInboxMessage::Transfer(req) = &mut member else {
+            panic!("a transfer");
+        };
+        let outputs = std::mem::take(&mut req.proof.output_preimage);
+        let mut wrapped = vec![
+            tzel_core::u64_to_felt(1),
+            tzel_core::u64_to_felt(outputs.len() as u64 + 3),
+            tzel_core::ProgramHashes::leanvm().transfer,
+            tzel_core::u64_to_felt(outputs.len() as u64),
+        ];
+        wrapped.extend(outputs);
+        req.proof.output_preimage = wrapped;
+        member
+    }
+
+    /// A member whose proof names another circuit's program is refused on
+    /// the real batch path before the root is looked at, and nothing
+    /// applies. (Other tests use the skip marker, which bypasses this.)
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn a_member_proved_by_another_circuit_rejects_the_batch() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let honest = with_wrapped_preimage(batch_transfer_member(root, sample_felt(0xC1), 0x10));
+        let mut forged = with_wrapped_preimage(batch_transfer_member(root, sample_felt(0xC2), 0x20));
+        if let KernelInboxMessage::Transfer(req) = &mut forged {
+            req.proof.output_preimage[2] = tzel_core::ProgramHashes::leanvm().shield;
+        }
+        let mut batch = sample_batch(vec![honest, forged]);
+        batch.shape.leaf_stub = tzel_verifier::aggregate::canonical_leaf_stubs().remove(0);
+        batch.root = b"not a tree proof".to_vec();
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(batch));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(
+                    message.contains("invalid output_preimage for transfer circuit"),
+                    "{message}"
+                );
+            }
+            other => panic!("a forged member must reject the batch, got {other:?}"),
+        }
+        let ledger = read_ledger(&host).unwrap();
+        assert!(ledger.tree.leaves.is_empty());
+        assert!(!ledger.nullifiers.contains(&sample_felt(0xC1)));
+    }
+
+    /// A root that does not verify rejects the whole batch: no member
+    /// applies, the fee counter does not move, and a later batch applies.
+    /// The members' statements are well formed (program hash, canonical
+    /// leaf shape), so the refusal is the root's.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn a_batch_whose_root_fails_applies_nothing() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let members = || {
+            vec![
+                with_wrapped_preimage(batch_transfer_member(root, sample_felt(0xD1), 0x10)),
+                with_wrapped_preimage(batch_transfer_member(root, sample_felt(0xD2), 0x20)),
+            ]
+        };
+        let mut bad = sample_batch(members());
+        bad.shape.leaf_stub = tzel_verifier::aggregate::canonical_leaf_stubs().remove(0);
+        bad.root = b"not a tree proof".to_vec();
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(bad));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(message.contains("deserialize root"), "{message}")
+            }
+            other => panic!("a bad root must reject the batch, got {other:?}"),
+        }
+        let ledger = read_ledger(&host).unwrap();
+        assert!(ledger.tree.leaves.is_empty());
+        assert!(!ledger.nullifiers.contains(&sample_felt(0xD1)));
+        assert_eq!(read_private_tx_count_in_current_level(&host), 0);
+
+        // The same members, under a root that verifies, still apply.
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(sample_batch(members())));
+        run_with_host(&mut host);
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert_eq!(errors, vec![None, None], "{}", host.debug);
+        assert_eq!(read_ledger(&host).unwrap().tree.leaves.len(), 8);
+        assert_eq!(read_private_tx_count_in_current_level(&host), 1);
+    }
+
+    /// Posting a batch again refuses it before its proof is checked, since
+    /// every member is already applied. A batch with one fresh member still
+    /// goes to the proof check.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn a_replayed_batch_is_refused_before_its_proof() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let members = vec![
+            batch_transfer_member(root, sample_felt(0xA1), 0x10),
+            batch_transfer_member(root, sample_felt(0xA2), 0x20),
+        ];
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(sample_batch(members.clone())));
+        run_with_host(&mut host);
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert_eq!(errors, vec![None, None], "{}", host.debug);
+        let leaves = read_ledger(&host).unwrap().tree.leaves.len();
+
+        // The same batch again, with a root that would fail: the replay
+        // check answers first.
+        let mut replay = sample_batch(members.clone());
+        replay.root = b"not a tree proof".to_vec();
+        push_message(&mut host, 6, &KernelInboxMessage::Batch(replay));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(message.contains("batch replay"), "{message}")
+            }
+            other => panic!("a replay must be refused, got {other:?}"),
+        }
+        assert_eq!(read_ledger(&host).unwrap().tree.leaves.len(), leaves);
+
+        // A member with more nullifiers than any circuit spends cannot
+        // apply: refused the same way, without reading them.
+        let mut oversized = batch_transfer_member(root, sample_felt(0xA4), 0x40);
+        if let KernelInboxMessage::Transfer(req) = &mut oversized {
+            req.nullifiers = (0..1000u32).map(|i| sample_felt(i as u8)).collect();
+        }
+        let mut junk = sample_batch(vec![oversized]);
+        junk.root = b"not a tree proof".to_vec();
+        push_message(&mut host, 6, &KernelInboxMessage::Batch(junk));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(message.contains("batch replay"), "{message}")
+            }
+            other => panic!("a batch that cannot apply must be refused, got {other:?}"),
+        }
+
+        // One fresh member is enough to reach the proof check.
+        let mut mixed = sample_batch(vec![
+            members[0].clone(),
+            batch_transfer_member(root, sample_felt(0xA3), 0x30),
+        ]);
+        mixed.root = b"not a tree proof".to_vec();
+        push_message(&mut host, 6, &KernelInboxMessage::Batch(mixed));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(!message.contains("batch replay"), "{message}")
+            }
+            other => panic!("a bad root must reject the batch, got {other:?}"),
+        }
+    }
+
+    /// Each batch steps the per-level fee counter once, and each member pays
+    /// the fee required when its batch starts: once the level's base
+    /// allowance is used, minimum-fee members fail, and a member paying more
+    /// does not cover another.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn batches_step_the_level_fee_once_each() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        for (i, nf) in [0xE1u8, 0xE2].into_iter().enumerate() {
+            let batch = sample_batch(vec![
+                batch_transfer_member(root, sample_felt(nf), 0x10 + 0x20 * i as u8),
+                batch_transfer_member(root, sample_felt(nf + 0x10), 0x18 + 0x20 * i as u8),
+            ]);
+            push_message(&mut host, 5, &KernelInboxMessage::Batch(batch));
+            run_with_host(&mut host);
+            let errors = batch_member_errors(&read_last_result(&host).unwrap());
+            assert_eq!(errors, vec![None, None], "batch {i}: {}", host.debug);
+            assert_eq!(read_private_tx_count_in_current_level(&host), i as u64 + 1);
+        }
+        let required = tzel_core::required_tx_fee_for_private_tx_count(2);
+        assert_eq!(required, 2 * MIN_TX_FEE, "the test assumes a base allowance of two");
+
+        let third = sample_batch(vec![
+            batch_transfer_member_paying(root, sample_felt(0xE3), 0x70, 10 * MIN_TX_FEE),
+            batch_transfer_member(root, sample_felt(0xE4), 0x80),
+        ]);
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(third));
+        run_with_host(&mut host);
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert!(errors[0].is_none(), "{:?}", errors[0]);
+        assert!(errors[1].as_deref().unwrap_or("").contains("fee"), "{:?}", errors[1]);
+        assert_eq!(read_private_tx_count_in_current_level(&host), 3);
+        assert!(!read_ledger(&host).unwrap().nullifiers.contains(&sample_felt(0xE4)));
+    }
+
+    /// Members that fail do not pay for others: a duplicate with an inflated
+    /// fee field (its preimage unchanged) fails, and the minimum-fee member
+    /// it would have "covered" still pays the stepped-up fee on its own.
+    #[cfg(feature = "aggregation")]
+    #[test]
+    fn failing_members_do_not_pay_for_others() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        for nf in [0xD1u8, 0xD2] {
+            let batch = sample_batch(vec![batch_transfer_member(root, sample_felt(nf), nf)]);
+            push_message(&mut host, 5, &KernelInboxMessage::Batch(batch));
+            run_with_host(&mut host);
+        }
+        assert_eq!(read_private_tx_count_in_current_level(&host), 2);
+        let cheap = batch_transfer_member(root, sample_felt(0xD3), 0x30);
+        let mut inflated = cheap.clone();
+        if let KernelInboxMessage::Transfer(req) = &mut inflated {
+            req.fee = u64::MAX;
+        }
+        push_message(&mut host, 5, &KernelInboxMessage::Batch(sample_batch(vec![cheap, inflated])));
+        run_with_host(&mut host);
+        let errors = batch_member_errors(&read_last_result(&host).unwrap());
+        assert!(errors[0].as_deref().unwrap_or("").contains("fee below minimum"), "{:?}", errors[0]);
+        assert!(errors[1].as_deref().unwrap_or("").contains("fee"), "{:?}", errors[1]);
+        assert!(!read_ledger(&host).unwrap().nullifiers.contains(&sample_felt(0xD3)));
+        assert_eq!(read_private_tx_count_in_current_level(&host), 2);
+    }
+
+    /// A replayed single transaction is refused before its proof is looked
+    /// at: the replay carries a proof that would not verify, and the error
+    /// is the spent nullifier, not the proof.
+    #[test]
+    fn a_replayed_transfer_is_refused_before_its_proof() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let mut transfer = batch_transfer_member(root, sample_felt(0xB1), 0x10);
+        if let KernelInboxMessage::Transfer(req) = &mut transfer {
+            req.proof.proof_bytes = b"kernel-test-skip-verify".to_vec();
+        }
+        push_message(&mut host, 5, &transfer);
+        run_with_host(&mut host);
+        assert!(
+            matches!(read_last_result(&host).unwrap(), KernelResult::Transfer(_)),
+            "{}",
+            host.debug
+        );
+        if let KernelInboxMessage::Transfer(req) = &mut transfer {
+            req.proof.proof_bytes = b"not a proof".to_vec();
+        }
+        push_message(&mut host, 6, &transfer);
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(message.contains("already spent"), "{message}")
+            }
+            other => panic!("a replay must be refused, got {other:?}"),
+        }
+    }
+
+    /// Error text is cut on a character boundary: a cut inside a multi-byte
+    /// character used to panic, trapping the kernel.
+    #[test]
+    fn a_long_error_is_cut_on_a_character_boundary() {
+        for pad in 0..4 {
+            let message = "a".repeat(MAX_RESULT_ERROR_MESSAGE_BYTES - 20 + pad) + &"é".repeat(100);
+            let cut = bounded_error_message(message);
+            assert!(cut.len() <= MAX_RESULT_ERROR_MESSAGE_BYTES, "{}", cut.len());
+            assert!(cut.ends_with("... [truncated]"));
+        }
+    }
+
+    /// A DAL payload whose kind differs from the pointer's is refused by
+    /// name, without copying the payload (user strings included) into the
+    /// error, and without trapping on non-ASCII text.
+    #[test]
+    fn a_dal_kind_mismatch_names_the_kind() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        let address = sample_payment_address();
+        let mut req = sample_kernel_unshield_req(
+            root,
+            (0..24u8).map(sample_felt).collect(),
+            1,
+            &"é".repeat(64),
+            ZERO,
+            None,
+            ZERO,
+            None,
+            sample_commitment(&address, 1, [3; 32]),
+            sample_encrypted_note(&address, 1, [3; 32], b"dal"),
+        );
+        req.proof = KernelStarkProof {
+            proof_bytes: vec![],
+            output_preimage: vec![],
+        };
+        let message = KernelInboxMessage::Unshield(req);
+        push_dal_pointer(&mut host, 16, KernelDalPayloadKind::Transfer, &message);
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => {
+                assert!(message.contains("decoded unshield"), "{message}");
+                assert!(message.len() < 200, "{message}");
+            }
+            other => panic!("a kind mismatch must be refused, got {other:?}"),
+        }
+    }
+
+    /// Install `message` as a DAL payload and point at it with `kind`.
+    fn push_dal_pointer(
+        host: &mut MockHost,
+        level: i32,
+        kind: KernelDalPayloadKind,
+        message: &KernelInboxMessage,
+    ) {
+        let payload = tzel_core::kernel_wire::encode_kernel_inbox_message(message).unwrap();
+        let slots: Vec<(i32, u8)> = (0..payload.len().div_ceil(131072))
+            .map(|i| (101, i as u8))
+            .collect();
+        let chunks = install_mock_dal_payload_chunks(host, &slots, 4096, 131072, &payload);
+        let pointer = KernelDalPayloadPointer {
+            kind,
+            chunks,
+            payload_len: payload.len() as u64,
+            payload_hash: hash(&payload),
+        };
+        push_message(host, level, &KernelInboxMessage::DalPointer(pointer));
+    }
+
+    /// A batch arrives through the DAL only under the batch kind, and only
+    /// that kind may exceed the single-transaction payload limit.
+    #[test]
+    fn a_dal_batch_needs_the_batch_kind() {
+        let mut host = MockHost::default();
+        install_test_verifier(&mut host);
+        let root = read_ledger(&host).unwrap().tree.root();
+        // Five transfers: past the single-payload limit.
+        let members: Vec<KernelInboxMessage> = (0..5u8)
+            .map(|i| batch_transfer_member(root, sample_felt(0xF0 + i), 0x10 * (i + 1)))
+            .collect();
+        let batch = KernelInboxMessage::Batch(sample_batch(members));
+        assert!(
+            tzel_core::kernel_wire::encode_kernel_inbox_message(&batch).unwrap().len()
+                > MAX_DAL_PAYLOAD_BYTES
+        );
+
+        push_dal_pointer(&mut host, 16, KernelDalPayloadKind::Transfer, &batch);
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => assert!(message.contains("too large"), "{message}"),
+            other => panic!("a large payload under a transfer kind must fail, got {other:?}"),
+        }
+
+        let single = batch_transfer_member(root, sample_felt(0xF9), 0x90);
+        let mut small = sample_batch(vec![single.clone()]);
+        small.root = b"kernel-test-skip-verify".to_vec();
+        push_dal_pointer(&mut host, 16, KernelDalPayloadKind::Transfer, &KernelInboxMessage::Batch(small));
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => assert!(message.contains("kind mismatch"), "{message}"),
+            other => panic!("a batch under a transfer kind must fail, got {other:?}"),
+        }
+        // A plain transfer under the batch kind is refused too, so a pointer's
+        // kind always names what the kernel applies.
+        push_dal_pointer(&mut host, 16, KernelDalPayloadKind::Batch, &single);
+        run_with_host(&mut host);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => assert!(message.contains("kind mismatch"), "{message}"),
+            other => panic!("a transfer under the batch kind must fail, got {other:?}"),
+        }
+        assert!(read_ledger(&host).unwrap().tree.leaves.is_empty());
+
+        push_dal_pointer(&mut host, 16, KernelDalPayloadKind::Batch, &batch);
+        run_with_host(&mut host);
+        let result = read_last_result(&host).unwrap();
+        #[cfg(feature = "aggregation")]
+        {
+            assert_eq!(batch_member_errors(&result), vec![None; 5], "{}", host.debug);
+            assert_eq!(read_ledger(&host).unwrap().tree.leaves.len(), 20);
+        }
+        // Without aggregation, a large batch is refused before it is revealed.
+        #[cfg(not(feature = "aggregation"))]
+        match result {
+            KernelResult::Error { message } => assert!(message.contains("too large"), "{message}"),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    /// A store with the PVM's durable-storage semantics: at most
+    /// `STORE_CHUNK_BYTES` per call, writes that never truncate, reads at or
+    /// past the end that fail.
+    #[derive(Default)]
+    struct FakePvmStore {
+        values: HashMap<Vec<u8>, Vec<u8>>,
+    }
+
+    impl RawStore for FakePvmStore {
+        fn read(&self, path: &[u8], offset: usize, dst: &mut [u8]) -> i32 {
+            let Some(value) = self.values.get(path) else {
+                return -1;
+            };
+            if offset >= value.len() && !(offset == 0 && value.is_empty()) {
+                return -1;
+            }
+            let n = dst.len().min(STORE_CHUNK_BYTES).min(value.len() - offset);
+            dst[..n].copy_from_slice(&value[offset..offset + n]);
+            n as i32
+        }
+
+        fn write(&mut self, path: &[u8], offset: usize, src: &[u8]) -> i32 {
+            if src.len() > STORE_CHUNK_BYTES {
+                return -1;
+            }
+            let value = self.values.entry(path.to_vec()).or_default();
+            if offset > value.len() {
+                return -1;
+            }
+            let end = offset + src.len();
+            if end > value.len() {
+                value.resize(end, 0);
+            }
+            value[offset..end].copy_from_slice(src);
+            0
+        }
+
+        fn delete_value(&mut self, path: &[u8]) -> i32 {
+            if self.values.remove(path).is_some() {
+                0
+            } else {
+                -1
+            }
+        }
+    }
+
+    /// On the PVM a plain write never shortens a value: what the chunked
+    /// writer exists to avoid.
+    #[test]
+    fn a_raw_pvm_write_does_not_truncate() {
+        let mut raw = FakePvmStore::default();
+        raw.write(b"/k", 0, &[1; 8]);
+        raw.write(b"/k", 0, &[]);
+        assert_eq!(chunked_read(&raw, b"/k", 64), Some(vec![1; 8]));
+        raw.write(b"/k", 0, &[2; 3]);
+        assert_eq!(chunked_read(&raw, b"/k", 64), Some([vec![2; 3], vec![1; 5]].concat()));
+    }
+
+    #[test]
+    fn chunked_writes_replace_values_of_any_length() {
+        let mut raw = FakePvmStore::default();
+        let long: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        chunked_write(&mut raw, b"/k", &long).unwrap();
+        assert_eq!(chunked_read(&raw, b"/k", 10_000), Some(long.clone()));
+        // A read stops at `max_bytes`.
+        assert_eq!(chunked_read(&raw, b"/k", 3000), Some(long[..3000].to_vec()));
+        // A shorter value keeps none of the longer one's bytes.
+        chunked_write(&mut raw, b"/k", &[7; 10]).unwrap();
+        assert_eq!(chunked_read(&raw, b"/k", 10_000), Some(vec![7; 10]));
+        // An empty value deletes the key.
+        chunked_write(&mut raw, b"/k", &[]).unwrap();
+        assert_eq!(chunked_read(&raw, b"/k", 10_000), None);
+        assert_eq!(chunked_read(&raw, b"/absent", 8), None);
+    }
+
+    /// A value ending exactly at a chunk boundary reads back whole.
+    #[test]
+    fn chunked_reads_handle_chunk_boundaries() {
+        let mut raw = FakePvmStore::default();
+        for len in [1, STORE_CHUNK_BYTES - 1, STORE_CHUNK_BYTES, STORE_CHUNK_BYTES + 1, 2 * STORE_CHUNK_BYTES] {
+            let value = vec![0x5a; len];
+            chunked_write(&mut raw, b"/k", &value).unwrap();
+            assert_eq!(chunked_read(&raw, b"/k", 4 * STORE_CHUNK_BYTES), Some(value), "len {len}");
+            assert_eq!(chunked_read(&raw, b"/k", len), Some(vec![0x5a; len]), "len {len}, exact max");
+        }
+    }
+
+    /// A long batch result (many long errors) is stored and read back whole.
+    #[test]
+    fn a_long_batch_result_reads_back_whole() {
+        let mut host = MockHost::default();
+        let results: Vec<KernelResult> = (0..64)
+            .map(|i| KernelResult::Error {
+                message: format!("{i}: {}", "x".repeat(MAX_RESULT_ERROR_MESSAGE_BYTES - 8)),
+            })
+            .collect();
+        let encoded = encode_kernel_result(&KernelResult::Batch(results)).unwrap();
+        assert!(encoded.len() > MAX_INPUT_BYTES);
+        host.write_store(PATH_LAST_RESULT, &encoded);
+        match read_last_result(&host).unwrap() {
+            KernelResult::Batch(results) => assert_eq!(results.len(), 64),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// An empty input payload is stored as no value, and reads back empty.
+    #[test]
+    fn an_empty_last_input_reads_back_empty() {
+        let mut host = MockHost::default();
+        host.inputs.push_back(InputMessage {
+            level: 3,
+            id: 0,
+            payload: vec![],
+        });
+        run_with_host(&mut host);
+        let input = read_last_input(&host).expect("the last input is recorded");
+        assert!(input.payload.is_empty());
+        assert_eq!(input.level, 3);
+    }
+
+    /// The durable keys the operator reads are the ones the kernel writes,
+    /// and they keep the layout of deployed kernels.
+    #[test]
+    fn marker_paths_keep_their_layout() {
+        assert_eq!(
+            nullifier_path(&[0xab; 32]),
+            [b"/tzel/v1/state/nullifiers/by-key/".as_slice(), "ab".repeat(32).as_bytes()].concat()
+        );
+        assert_eq!(
+            applied_shield_path(&[0x01; 32]),
+            [b"/tzel/v1/state/shields/applied_cm/".as_slice(), "01".repeat(32).as_bytes()].concat()
+        );
+    }
+
+    /// A kernel advertises aggregation exactly when it is built with it.
+    #[test]
+    fn advertises_aggregation_only_when_built_with_it() {
+        let mut host = MockHost::default();
+        run_with_host(&mut host);
+        let path = tzel_core::kernel_wire::durable_paths::AGGREGATION_FEATURE.as_bytes();
+        assert_eq!(host.read_store(path, 1).is_some(), cfg!(feature = "aggregation"));
     }
 
     #[test]
@@ -3028,7 +4091,8 @@ mod tests {
 
         match read_last_result(&host).unwrap() {
             KernelResult::Unshield(UnshieldResp {
-                change_index, change_index_2,
+                change_index,
+                change_index_2: _,
                 producer_index,
             }) => {
                 assert_eq!(change_index, Some(0));
@@ -3168,8 +4232,8 @@ mod tests {
         let cm_fee = sample_commitment(&address, 1, [0x53; 32]);
         let nf = sample_felt(0xAB);
         let root = read_ledger(&host).unwrap().tree.root();
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3179,8 +4243,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee
-            )));
+                enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 25,
@@ -3202,7 +4267,8 @@ mod tests {
         assert_eq!(host.outputs.len(), 1);
         match read_last_result(&host).unwrap() {
             KernelResult::Unshield(UnshieldResp {
-                change_index, change_index_2,
+                change_index,
+                change_index_2: _,
                 producer_index,
             }) => {
                 assert_eq!(change_index, None);
@@ -3226,8 +4292,8 @@ mod tests {
         let nf = sample_felt(0xA5);
         let root = read_ledger(&host).unwrap().tree.root();
 
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3237,8 +4303,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee.clone()
-            )));
+                enc_fee.clone(),
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 2,
@@ -3249,7 +4316,8 @@ mod tests {
 
         match read_last_result(&host).unwrap() {
             KernelResult::Unshield(UnshieldResp {
-                change_index, change_index_2,
+                change_index,
+                change_index_2: _,
                 producer_index,
             }) => {
                 assert_eq!(change_index, Some(0));
@@ -3298,8 +4366,8 @@ mod tests {
         let cm_fee = sample_commitment(&address, 1, [0x31; 32]);
         let nf = sample_felt(0xA6);
         let root = read_ledger(&host).unwrap().tree.root();
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3309,8 +4377,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee
-            )));
+                enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 3,
@@ -3342,8 +4411,8 @@ mod tests {
         let nf = sample_felt(0xA8);
         let root = read_ledger(&host).unwrap().tree.root();
         host.write_store(PATH_WITHDRAWAL_COUNT, &[0x01]);
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3353,8 +4422,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee
-            )));
+                enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 30,
@@ -3389,8 +4459,8 @@ mod tests {
         let cm_fee = sample_commitment(&address, 1, [0x32; 32]);
         let nf = sample_felt(0xA7);
         let root = read_ledger(&host).unwrap().tree.root();
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3400,8 +4470,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee
-            )));
+                enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 4,
@@ -3433,8 +4504,8 @@ mod tests {
         let first_enc_fee = sample_encrypted_note(&address, 1, [0x35; 32], b"dal-1");
         let first_cm_fee = sample_commitment(&address, 1, [0x35; 32]);
         let first_nf = sample_felt(0xA9);
-        let first_message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let first_message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 read_ledger(&host).unwrap().tree.root(),
                 vec![first_nf],
                 33,
@@ -3444,8 +4515,9 @@ mod tests {
                 ZERO,
                 None,
                 first_cm_fee,
-                first_enc_fee
-            )));
+                first_enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 31,
@@ -3459,8 +4531,8 @@ mod tests {
         let second_enc_fee = sample_encrypted_note(&address, 1, [0x36; 32], b"dal-2");
         let second_cm_fee = sample_commitment(&address, 1, [0x36; 32]);
         let second_nf = sample_felt(0xAA);
-        let second_message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let second_message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 second_root,
                 vec![second_nf],
                 34,
@@ -3470,8 +4542,9 @@ mod tests {
                 ZERO,
                 None,
                 second_cm_fee,
-                second_enc_fee
-            )));
+                second_enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 32,
@@ -3497,8 +4570,7 @@ mod tests {
         assert_eq!(host.outputs.len(), 1);
         match read_last_result(&host).unwrap() {
             KernelResult::Error { message } => assert!(
-                message.contains("corrupted Merkle frontier")
-                    && message.contains("level 0"),
+                message.contains("corrupted Merkle frontier") && message.contains("level 0"),
                 "unexpected error message: {message}"
             ),
             other => panic!("unexpected rollup result: {:?}", other),
@@ -3515,8 +4587,8 @@ mod tests {
         let cm_fee = sample_commitment(&address, 1, [0x33; 32]);
         let nf = sample_felt(0xA8);
         let root = read_ledger(&host).unwrap().tree.root();
-        let message =
-            encode_external_kernel_message(&KernelInboxMessage::Unshield(sample_kernel_unshield_req(
+        let message = encode_external_kernel_message(&KernelInboxMessage::Unshield(
+            sample_kernel_unshield_req(
                 root,
                 vec![nf],
                 33,
@@ -3526,8 +4598,9 @@ mod tests {
                 ZERO,
                 None,
                 cm_fee,
-                enc_fee
-            )));
+                enc_fee,
+            ),
+        ));
         host.inputs.push_back(InputMessage {
             level: 6,
             id: 5,
@@ -3618,6 +4691,53 @@ mod tests {
             read_last_result(&host).unwrap(),
             KernelResult::Configured
         ));
+    }
+
+    #[test]
+    fn rejects_verifier_configuration_with_non_canonical_program_hashes() {
+        let mut host = MockHost::default();
+        let bad_config = KernelVerifierConfig {
+            auth_domain: sample_felt(0x55),
+            verified_program_hashes: ProgramHashes {
+                shield: [1u8; 32],
+                transfer: [2u8; 32],
+                unshield: [3u8; 32],
+            },
+        };
+        host.inputs.push_back(InputMessage {
+            level: 1,
+            id: 0,
+            payload: encode_external_kernel_message(&signed_verifier_message(bad_config)),
+        });
+        run_with_host(&mut host);
+
+        match read_last_result(&host).unwrap() {
+            KernelResult::Error { message } => assert!(
+                message.contains(
+                    "verified_program_hashes do not match canonical leanVM program hashes"
+                ),
+                "unexpected error: {message}"
+            ),
+            other => panic!("expected bad program hashes rejection, got: {:?}", other),
+        }
+        // Because the bad config was rejected before persisting, a subsequent valid
+        // one-shot configuration succeeds.
+        let valid_domain = sample_felt(0x56);
+        let valid_config = KernelVerifierConfig {
+            auth_domain: valid_domain,
+            verified_program_hashes: sample_program_hashes(),
+        };
+        host.inputs.push_back(InputMessage {
+            level: 2,
+            id: 0,
+            payload: encode_external_kernel_message(&signed_verifier_message(valid_config)),
+        });
+        run_with_host(&mut host);
+        assert!(matches!(
+            read_last_result(&host).unwrap(),
+            KernelResult::Configured
+        ));
+        assert_eq!(read_ledger(&host).unwrap().auth_domain, valid_domain);
     }
 
     #[test]
@@ -3731,8 +4851,7 @@ mod tests {
 
         let ledger = read_ledger(&host).unwrap();
         assert_eq!(ledger.auth_domain, config.auth_domain);
-        let balance_path =
-            deposit_balance_path(&ASSET_TEZ, &pubkey_hash_from_label("alice"));
+        let balance_path = deposit_balance_path(&ASSET_TEZ, &pubkey_hash_from_label("alice"));
         let bytes = host.read_store(&balance_path, 8).expect("balance entry");
         assert_eq!(u64::from_le_bytes(bytes.try_into().unwrap()), 12);
         assert!(matches!(
@@ -4130,11 +5249,10 @@ mod tests {
         install_test_bridge(&mut host);
 
         for ticketer in [sample_ticketer(), sample_other_ticketer()] {
-            let message = encode_external_kernel_message(&signed_bridge_message(
-                KernelBridgeConfig {
+            let message =
+                encode_external_kernel_message(&signed_bridge_message(KernelBridgeConfig {
                     ticketer: ticketer.into(),
-                },
-            ));
+                }));
             host.inputs.push_back(InputMessage {
                 level: 12,
                 id: 0,
@@ -4190,10 +5308,11 @@ mod tests {
     #[test]
     fn pool_can_be_redeposited_after_full_drain() {
         // Regression: when a pool is drained to 0, the kernel writes an
-        // empty value at the balance path as a best-effort delete on the
-        // WASM PVM (which has no native delete primitive). A subsequent
-        // L1 deposit to that pool must treat the empty read as absence
-        // and credit a fresh balance, not error out with `bad u64 at ...`.
+        // empty value at the balance path, which deletes the key (the WASM
+        // host deletes the old value before writing; before that fix the
+        // empty write left the old balance in place, so a drained pool
+        // could be shielded from again). A subsequent L1 deposit to that
+        // pool must credit a fresh balance.
         let mut host = MockHost::default();
         install_test_bridge(&mut host);
         install_test_verifier(&mut host);
@@ -4201,9 +5320,9 @@ mod tests {
         let balance_path = deposit_balance_path(&ASSET_TEZ, &pubkey_hash);
 
         // Simulate the post-drain state: the apply step writes empty bytes.
+        host.write_store(&balance_path, &[1, 0, 0, 0, 0, 0, 0, 0]);
         host.write_store(&balance_path, &[]);
-        // Same shape `read_ledger` and the wallet treat as None.
-        assert_eq!(host.read_store(&balance_path, 8).map(|b| b.len()), Some(0));
+        assert_eq!(host.read_store(&balance_path, 8), None);
 
         // A fresh L1 ticket deposit to the drained pool must succeed.
         let recipient = deposit_recipient_string(&pubkey_hash);
@@ -4441,8 +5560,8 @@ mod tests {
             recipient: recipient.into(),
             cm_change,
             enc_change,
-            cm_change_2: ZERO,
-            enc_change_2: None,
+            cm_change_2,
+            enc_change_2,
             cm_fee,
             enc_fee,
             proof: sample_kernel_test_proof(),
@@ -4645,11 +5764,7 @@ mod tests {
     }
 
     fn sample_program_hashes() -> ProgramHashes {
-        ProgramHashes {
-            shield: [1u8; 32],
-            transfer: [2u8; 32],
-            unshield: [3u8; 32],
-        }
+        ProgramHashes::leanvm()
     }
 
     fn sample_kernel_test_proof() -> KernelStarkProof {
@@ -4694,14 +5809,8 @@ mod tests {
         rseed: F,
         memo: &[u8],
     ) -> EncryptedNote {
-        let ek_v = ml_kem_768::EncapsulationKey::new(
-            address.ek_v.as_slice().try_into().expect("ek_v size"),
-        )
-        .expect("valid ek_v");
-        let ek_d = ml_kem_768::EncapsulationKey::new(
-            address.ek_d.as_slice().try_into().expect("ek_d size"),
-        )
-        .expect("valid ek_d");
+        let ek_v = tzel_core::Ek::from_bytes(&address.ek_v).expect("valid ek_v");
+        let ek_d = tzel_core::Ek::from_bytes(&address.ek_d).expect("valid ek_d");
         encrypt_note_deterministic(
             value,
             &rseed,
@@ -4809,7 +5918,10 @@ mod tests {
         install_test_verifier(&mut host);
 
         let fa2_asset = derive_asset_id(sample_fa2_ticketer());
-        assert_ne!(fa2_asset, ASSET_TEZ, "FA2 asset_id must be distinct from tez");
+        assert_ne!(
+            fa2_asset, ASSET_TEZ,
+            "FA2 asset_id must be distinct from tez"
+        );
 
         let producer_fee = 1u64;
         let v = 500u64;
@@ -4818,7 +5930,8 @@ mod tests {
         // Producer-fee note STAYS tez even for FA2 shields — the
         // liquidity argument (DAL slot publisher) doesn't care which
         // asset the user moved.
-        let producer_enc = sample_encrypted_note(&recipient_address, producer_fee, producer_rseed, b"dal");
+        let producer_enc =
+            sample_encrypted_note(&recipient_address, producer_fee, producer_rseed, b"dal");
         let producer_cm = sample_commitment(&recipient_address, producer_fee, producer_rseed);
         let client_rseed = sample_felt(0xA2);
         // Client (recipient) note is an FA2 note: commit must use
@@ -4836,12 +5949,10 @@ mod tests {
         );
 
         // ─── 1. FA2 + tez deposits land in their respective pools.
-        // The FA2 pool covers the recipient note + kernel fee; the
-        // tez pool covers the producer_fee tez (a permanent
-        // requirement of the multiasset bridge, see
-        // prepare_shield's split-debit comment).
-        let fa2_deposit_amount = v + MIN_TX_FEE;
-        let tez_deposit_amount = producer_fee;
+        // The FA2 pool covers the recipient FA2 note (v); the tez
+        // pool covers the rollup fee + producer_fee tez.
+        let fa2_deposit_amount = v;
+        let tez_deposit_amount = MIN_TX_FEE + producer_fee;
         host.inputs.push_back(InputMessage {
             level: 2,
             id: 0,
@@ -4906,7 +6017,10 @@ mod tests {
             KernelResult::Shield(resp) => {
                 assert_eq!(resp.cm, client_cm);
             }
-            other => panic!("FA2 shield must succeed against registered FA2 pool, got {:?}", other),
+            other => panic!(
+                "FA2 shield must succeed against registered FA2 pool, got {:?}",
+                other
+            ),
         }
         // FA2 pool fully drained, best-effort-deleted (empty value
         // sits in the store).
@@ -5059,8 +6173,10 @@ mod tests {
         // the ticket creator, and v_pub as the burn amount.
         let outbox_bytes = &host.outputs[outputs_after - 1];
         let (rest, decoded) =
-            TezosOutboxMessage::<MichelsonPair<MichelsonContract, FA2_1Ticket>>::nom_read(outbox_bytes)
-                .expect("FA2 outbox must decode under the same FA2_1Ticket schema as tez");
+            TezosOutboxMessage::<MichelsonPair<MichelsonContract, FA2_1Ticket>>::nom_read(
+                outbox_bytes,
+            )
+            .expect("FA2 outbox must decode under the same FA2_1Ticket schema as tez");
         assert!(rest.is_empty());
         let batch = match decoded {
             TezosOutboxMessage::AtomicTransactionBatch(b) => b,
@@ -5085,5 +6201,4 @@ mod tests {
         );
         assert_eq!(tx.parameters.1.amount_as::<u64, _>().unwrap(), exit_amount);
     }
-
 }

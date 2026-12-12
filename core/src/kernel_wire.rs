@@ -3,8 +3,8 @@ use crate::canonical_wire::{
     wire_to_u64, WireEncryptedNote, WireFelt, WireU16Le, WireU64Le,
 };
 use crate::{
-    hash, wots_sign, EncryptedNote, ProgramHashes, Proof, ShieldReq, ShieldResp, TransferReq,
-    TransferResp, UnshieldReq, UnshieldResp, ENCRYPTED_NOTE_BYTES, F, ML_KEM768_CIPHERTEXT_BYTES,
+    auth_sign, hash, EncryptedNote, ProgramHashes, Proof, ShieldReq, ShieldResp, TransferReq,
+    TransferResp, UnshieldReq, UnshieldResp, ENCRYPTED_NOTE_BYTES, F, KEM_CIPHERTEXT_BYTES,
     NOTE_AEAD_NONCE_BYTES, OUTGOING_RECOVERY_CT_BYTES,
 };
 use tezos_data_encoding::enc::BinWriter;
@@ -12,6 +12,27 @@ use tezos_data_encoding::encoding::HasEncoding;
 use tezos_data_encoding::nom::NomReader;
 
 pub const KERNEL_WIRE_VERSION: u16 = 17;
+
+/// Durable-storage keys that the standalone rollup kernel writes and that
+/// off-chain services read from its rollup node.
+pub mod durable_paths {
+    use crate::F;
+
+    /// Present once a nullifier is spent.
+    pub const NULLIFIER_PREFIX: &str = "/tzel/v1/state/nullifiers/by-key/";
+    /// Present once a shield with this client commitment is applied.
+    pub const APPLIED_SHIELD_PREFIX: &str = "/tzel/v1/state/shields/applied_cm/";
+    /// Present in a kernel built with proof aggregation.
+    pub const AGGREGATION_FEATURE: &str = "/tzel/v1/features/aggregation";
+
+    pub fn nullifier(nf: &F) -> String {
+        format!("{}{}", NULLIFIER_PREFIX, hex::encode(nf))
+    }
+
+    pub fn applied_shield(client_cm: &F) -> String {
+        format!("{}{}", APPLIED_SHIELD_PREFIX, hex::encode(client_cm))
+    }
+}
 pub const KERNEL_VERIFIER_CONFIG_KEY_INDEX: u32 = 0;
 pub const KERNEL_BRIDGE_CONFIG_KEY_INDEX: u32 = 1;
 /// Maximum bytes the kernel-wire decoder accepts for a Tezos
@@ -31,8 +52,11 @@ const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_PREIMAGE_ITEMS: usize = 1024;
 const MAX_ERROR_MESSAGE_BYTES: usize = 4096;
 const MAX_DAL_CHUNK_POINTERS: usize = 256;
+/// Encoded size of one chunk pointer: an 8-byte level, a 1-byte slot index
+/// and an 8-byte length.
+const DAL_CHUNK_POINTER_BYTES: usize = 17;
 const MAX_DAL_CHUNK_LIST_BYTES: usize = 64 * 1024;
-const MAX_ENCODED_NOTE_WIRE_BYTES: usize = (ML_KEM768_CIPHERTEXT_BYTES * 2)
+const MAX_ENCODED_NOTE_WIRE_BYTES: usize = (KEM_CIPHERTEXT_BYTES * 2)
     + NOTE_AEAD_NONCE_BYTES
     + ENCRYPTED_NOTE_BYTES
     + OUTGOING_RECOVERY_CT_BYTES
@@ -41,9 +65,22 @@ const MAX_ENCODED_PROOF_WIRE_BYTES: usize =
     MAX_PROOF_BYTES + (MAX_OUTPUT_PREIMAGE_ITEMS * 64) + 4096;
 const MAX_ENCODED_NULLIFIER_LIST_BYTES: usize = 256 * 1024;
 const MAX_TRANSFER_PAYLOAD_BYTES: usize =
-    (5 * 32) + MAX_ENCODED_PROOF_WIRE_BYTES + (3 * MAX_ENCODED_NOTE_WIRE_BYTES) + 65536;
+    (5 * 32) + MAX_ENCODED_PROOF_WIRE_BYTES + (4 * MAX_ENCODED_NOTE_WIRE_BYTES) + 65536;
+/// Largest encoded batch (`KernelInboxMessage::Batch`): its members' notes
+/// and statements, and one root proof.
+pub const MAX_BATCH_PAYLOAD_BYTES: usize = 12 * 1024 * 1024;
+/// Most transactions in a batch.
+pub const MAX_BATCH_MEMBERS: usize = 64;
+/// Largest batch root proof.
+const MAX_BATCH_ROOT_BYTES: usize = 1024 * 1024;
+const MAX_BATCH_LEAF_STUB_BYTES: usize = 4096;
+/// Most padding leaves: a tree holds at most 128 leaves; the verifier checks
+/// the exact count.
+const MAX_BATCH_PADDING: u32 = 128;
+/// Largest encoded batch result (its members' results).
+pub const MAX_BATCH_RESULT_BYTES: usize = 512 * 1024;
 const MAX_UNSHIELD_PAYLOAD_BYTES: usize =
-    (4 * 32) + MAX_ENCODED_PROOF_WIRE_BYTES + (2 * MAX_ENCODED_NOTE_WIRE_BYTES) + 65536;
+    (5 * 32) + MAX_ENCODED_PROOF_WIRE_BYTES + (3 * MAX_ENCODED_NOTE_WIRE_BYTES) + 65536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelVerifierConfig {
@@ -84,22 +121,18 @@ pub struct KernelStarkProof {
 /// Shield message: drains the deposit pool keyed by `(asset_id,
 /// pubkey_hash)`. For tez shields the single asset pool is debited
 /// `v + fee + producer_fee`. For FA2 shields the FA2 pool is debited
-/// `v + fee` and the `(ASSET_TEZ, pubkey_hash)` pool at the same
-/// pubkey_hash is debited `producer_fee` — the producer-fee output note
-/// is permanently tez (bug-#2 fix, commit aff523a), so FA2 shields
-/// require BOTH an FA2 pool AND a tez pool at the same pubkey_hash.
+/// `v` and the `(ASSET_TEZ, pubkey_hash)` pool at the same
+/// pubkey_hash is debited `fee + producer_fee` — both the rollup burn
+/// fee and the producer-fee output note are permanently tez, so FA2
+/// shields require BOTH an FA2 pool AND a tez pool at the same pubkey_hash.
 /// Both notes are fully constructed client-side and the server has no
 /// role in fabricating them. The shield's STARK proof includes an
-/// in-circuit WOTS+ signature under the recipient's auth tree
+/// in-circuit LMS signature under the recipient's auth tree
 /// (matching `pubkey_hash = H(auth_domain, auth_root, auth_pub_seed, blind)`),
 /// authorizing this specific draw and binding `asset_new`.
 #[derive(Debug, Clone)]
 pub struct KernelShieldReq {
     /// L2 asset_id this shield is draining. Mirror of `ShieldReq::asset_id`.
-    /// The kernel-wire encoding gets a tagged-version byte so older
-    /// pre-multiasset messages (which had no asset field) decode to
-    /// ASSET_TEZ — but since the multiasset branch has no production
-    /// users, the canonical encoding from now on includes it.
     pub asset_id: F,
     pub pubkey_hash: F,
     pub fee: u64,
@@ -153,6 +186,36 @@ pub enum KernelDalPayloadKind {
     Shield,
     Transfer,
     Unshield,
+    Batch,
+}
+
+/// The shape of a batch's aggregation tree (`specs/aggregation.md`).
+///
+/// `leaf_stub` is a leaf proof cut after the scalars that announce its shape
+/// (table heights and rate): a verifier of the root holds no leaf proof, and
+/// leanVM reads a leaf shape only from a proof. Then the first level's and the
+/// higher nodes' arities, and the tree proofs' rate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KernelBatchShape {
+    pub leaf_stub: Vec<u8>,
+    pub arity_0: u8,
+    pub arity: u8,
+    pub tree_rate_log: u8,
+}
+
+/// Transactions whose proofs are aggregated into one tree proof.
+///
+/// Each member is a shield, transfer or unshield whose proof carries its
+/// output preimage and no proof bytes. `root` proves every member's proof,
+/// then the last member's `padding` more times, in order. The kernel checks
+/// the root once, then applies each member on its own: a member failing a
+/// state check is dropped and the others still apply.
+#[derive(Debug, Clone)]
+pub struct KernelBatchReq {
+    pub shape: KernelBatchShape,
+    pub padding: u32,
+    pub root: Vec<u8>,
+    pub members: Vec<KernelInboxMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +241,7 @@ pub enum KernelInboxMessage {
     Transfer(KernelTransferReq),
     Unshield(KernelUnshieldReq),
     DalPointer(KernelDalPayloadPointer),
+    Batch(KernelBatchReq),
 }
 
 #[derive(Debug, Clone)]
@@ -187,7 +251,11 @@ pub enum KernelResult {
     Shield(ShieldResp),
     Transfer(TransferResp),
     Unshield(UnshieldResp),
-    Error { message: String },
+    /// One result per batch member, in order.
+    Batch(Vec<KernelResult>),
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
@@ -311,6 +379,8 @@ enum WireKernelDalPayloadKind {
     ConfigureVerifier,
     #[encoding(tag = 4)]
     ConfigureBridge,
+    #[encoding(tag = 5)]
+    Batch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
@@ -322,7 +392,10 @@ struct WireKernelDalChunkPointer {
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
 struct WireKernelDalChunkList {
-    #[encoding(dynamic = "MAX_DAL_CHUNK_POINTERS")]
+    // On a list, `dynamic` length-prefixes each item and bounds it in bytes;
+    // the list is bounded by its `WireEncodedDalChunkList` wrapper and by
+    // the explicit `MAX_DAL_CHUNK_POINTERS` checks.
+    #[encoding(dynamic = "DAL_CHUNK_POINTER_BYTES")]
     items: Vec<WireKernelDalChunkPointer>,
 }
 
@@ -373,6 +446,20 @@ enum WireKernelInboxMessage {
     Unshield(WireKernelUnshieldReq),
     #[encoding(tag = 6)]
     DalPointer(WireKernelDalPayloadPointer),
+    #[encoding(tag = 7)]
+    Batch(WireKernelBatchReq),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
+struct WireKernelBatchReq {
+    #[encoding(dynamic = "MAX_BATCH_PAYLOAD_BYTES", bytes)]
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
+struct WireKernelBatchResult {
+    #[encoding(dynamic = "MAX_BATCH_RESULT_BYTES", bytes)]
+    bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, HasEncoding, NomReader, BinWriter)]
@@ -394,6 +481,8 @@ enum WireKernelResult {
     Transfer(WireTransferResp),
     #[encoding(tag = 4)]
     Unshield(WireUnshieldResp),
+    #[encoding(tag = 5)]
+    Batch(WireKernelBatchResult),
     #[encoding(tag = 255)]
     Error(WireErrorMessage),
 }
@@ -426,11 +515,24 @@ pub fn encode_kernel_inbox_message(message: &KernelInboxMessage) -> Result<Vec<u
             KernelInboxMessage::DalPointer(pointer) => {
                 WireKernelInboxMessage::DalPointer(kernel_dal_payload_pointer_to_wire(pointer)?)
             }
+            KernelInboxMessage::Batch(req) => {
+                WireKernelInboxMessage::Batch(kernel_batch_req_to_wire(req)?)
+            }
         },
     })
 }
 
 pub fn decode_kernel_inbox_message(bytes: &[u8]) -> Result<KernelInboxMessage, String> {
+    decode_kernel_inbox_message_at(bytes, false)
+}
+
+/// Decode one inbox message. Inside a batch (`in_batch`), a nested batch is
+/// refused before its body is decoded, so decoding never recurses: a 12 MiB
+/// payload of batches nested in batches would otherwise exhaust the stack.
+fn decode_kernel_inbox_message_at(
+    bytes: &[u8],
+    in_batch: bool,
+) -> Result<KernelInboxMessage, String> {
     let wire: WireKernelInboxEnvelope = decode_tze(bytes)?;
     let version = wire_to_u16(wire.version)?;
     if version != KERNEL_WIRE_VERSION {
@@ -458,6 +560,12 @@ pub fn decode_kernel_inbox_message(bytes: &[u8]) -> Result<KernelInboxMessage, S
         WireKernelInboxMessage::DalPointer(pointer) => Ok(KernelInboxMessage::DalPointer(
             kernel_dal_payload_pointer_from_wire(pointer)?,
         )),
+        WireKernelInboxMessage::Batch(_) if in_batch => {
+            Err("batch members must be shield, transfer or unshield".into())
+        }
+        WireKernelInboxMessage::Batch(req) => {
+            Ok(KernelInboxMessage::Batch(kernel_batch_req_from_wire(req)?))
+        }
     }
 }
 
@@ -474,6 +582,7 @@ pub fn encode_kernel_result(result: &KernelResult) -> Result<Vec<u8>, String> {
             KernelResult::Unshield(resp) => {
                 WireKernelResult::Unshield(unshield_resp_to_wire(resp)?)
             }
+            KernelResult::Batch(results) => WireKernelResult::Batch(batch_result_to_wire(results)?),
             KernelResult::Error { message } => WireKernelResult::Error(WireErrorMessage {
                 message: message.clone(),
             }),
@@ -482,6 +591,12 @@ pub fn encode_kernel_result(result: &KernelResult) -> Result<Vec<u8>, String> {
 }
 
 pub fn decode_kernel_result(bytes: &[u8]) -> Result<KernelResult, String> {
+    decode_kernel_result_at(bytes, false)
+}
+
+/// Decode one result; inside a batch's results, a nested batch is refused
+/// before its body is decoded, as for inbox messages.
+fn decode_kernel_result_at(bytes: &[u8], in_batch: bool) -> Result<KernelResult, String> {
     let wire: WireKernelResultEnvelope = decode_tze(bytes)?;
     let version = wire_to_u16(wire.version)?;
     if version != KERNEL_WIRE_VERSION {
@@ -499,6 +614,10 @@ pub fn decode_kernel_result(bytes: &[u8]) -> Result<KernelResult, String> {
         }
         WireKernelResult::Unshield(resp) => {
             Ok(KernelResult::Unshield(unshield_resp_from_wire(resp)?))
+        }
+        WireKernelResult::Batch(_) if in_batch => Err("nested batch result".into()),
+        WireKernelResult::Batch(results) => {
+            Ok(KernelResult::Batch(batch_result_from_wire(results)?))
         }
         WireKernelResult::Error(err) => Ok(KernelResult::Error {
             message: err.message,
@@ -531,7 +650,7 @@ pub fn sign_kernel_verifier_config(
     let sighash = kernel_verifier_config_sighash(&config)?;
     Ok(KernelSignedVerifierConfig {
         config,
-        signature: wots_sign(ask, KERNEL_VERIFIER_CONFIG_KEY_INDEX, &sighash).0,
+        signature: auth_sign(ask, KERNEL_VERIFIER_CONFIG_KEY_INDEX, &sighash),
     })
 }
 
@@ -542,7 +661,7 @@ pub fn sign_kernel_bridge_config(
     let sighash = kernel_bridge_config_sighash(&config)?;
     Ok(KernelSignedBridgeConfig {
         config,
-        signature: wots_sign(ask, KERNEL_BRIDGE_CONFIG_KEY_INDEX, &sighash).0,
+        signature: auth_sign(ask, KERNEL_BRIDGE_CONFIG_KEY_INDEX, &sighash),
     })
 }
 
@@ -555,7 +674,7 @@ fn decode_tze_prefix<'a, T>(bytes: &'a [u8]) -> Result<(&'a [u8], T), String>
 where
     T: NomReader<'a>,
 {
-    T::nom_read(bytes).map_err(|e| format!("tezos_data_encoding read failed: {:?}", e))
+    T::nom_read(bytes).map_err(|e| crate::canonical_wire::describe_decode_error(bytes, e))
 }
 
 fn take_u32_be_len(bytes: &mut &[u8], label: &str) -> Result<usize, String> {
@@ -704,6 +823,7 @@ fn kernel_dal_payload_kind_to_wire(kind: &KernelDalPayloadKind) -> WireKernelDal
         KernelDalPayloadKind::Shield => WireKernelDalPayloadKind::Shield,
         KernelDalPayloadKind::Transfer => WireKernelDalPayloadKind::Transfer,
         KernelDalPayloadKind::Unshield => WireKernelDalPayloadKind::Unshield,
+        KernelDalPayloadKind::Batch => WireKernelDalPayloadKind::Batch,
     }
 }
 
@@ -716,6 +836,7 @@ fn kernel_dal_payload_kind_from_wire(
         WireKernelDalPayloadKind::Shield => KernelDalPayloadKind::Shield,
         WireKernelDalPayloadKind::Transfer => KernelDalPayloadKind::Transfer,
         WireKernelDalPayloadKind::Unshield => KernelDalPayloadKind::Unshield,
+        WireKernelDalPayloadKind::Batch => KernelDalPayloadKind::Batch,
     })
 }
 
@@ -789,6 +910,164 @@ fn kernel_dal_payload_pointer_from_wire(
         payload_hash: wire_to_felt(wire.payload_hash)?,
         payload_len: wire_to_u64(wire.payload_len)?,
     })
+}
+
+fn put_u32_be(bytes: &mut Vec<u8>, value: usize, label: &str) -> Result<(), String> {
+    let value = u32::try_from(value).map_err(|_| format!("{label} does not fit in u32"))?;
+    bytes.extend_from_slice(&value.to_be_bytes());
+    Ok(())
+}
+
+fn take_u8(bytes: &mut &[u8], label: &str) -> Result<u8, String> {
+    Ok(take_bytes(bytes, 1, label)?[0])
+}
+
+/// A batch member: a shield, transfer or unshield whose proof has no bytes.
+fn check_batch_member(member: &KernelInboxMessage) -> Result<(), String> {
+    let proof = match member {
+        KernelInboxMessage::Shield(req) => &req.proof,
+        KernelInboxMessage::Transfer(req) => &req.proof,
+        KernelInboxMessage::Unshield(req) => &req.proof,
+        _ => return Err("batch members must be shield, transfer or unshield".into()),
+    };
+    if !proof.proof_bytes.is_empty() {
+        return Err("batch member carries proof bytes; the batch root proves it".into());
+    }
+    Ok(())
+}
+
+/// The batch body:
+///
+/// ```text
+/// | stub_len: u32 | leaf_stub | arity_0: u8 | arity: u8 | tree_rate_log: u8 |
+/// | padding: u32 | root_len: u32 | root | n_members: u32 | (len: u32 | encoded member message)* |
+/// ```
+///
+/// Integers are big endian; each member is a full inbox message envelope.
+fn kernel_batch_req_to_wire(req: &KernelBatchReq) -> Result<WireKernelBatchReq, String> {
+    if req.members.is_empty() || req.members.len() > MAX_BATCH_MEMBERS {
+        return Err(format!(
+            "batch must have 1 to {} members, got {}",
+            MAX_BATCH_MEMBERS,
+            req.members.len()
+        ));
+    }
+    if req.root.len() > MAX_BATCH_ROOT_BYTES {
+        return Err("batch root proof too large".into());
+    }
+    let shape = &req.shape;
+    if shape.leaf_stub.len() > MAX_BATCH_LEAF_STUB_BYTES {
+        return Err("batch leaf stub too large".into());
+    }
+    if req.padding > MAX_BATCH_PADDING {
+        return Err(format!("batch padding {} too large", req.padding));
+    }
+    let mut bytes = Vec::new();
+    put_u32_be(&mut bytes, shape.leaf_stub.len(), "batch leaf stub length")?;
+    bytes.extend_from_slice(&shape.leaf_stub);
+    bytes.extend_from_slice(&[shape.arity_0, shape.arity, shape.tree_rate_log]);
+    bytes.extend_from_slice(&req.padding.to_be_bytes());
+    put_u32_be(&mut bytes, req.root.len(), "batch root length")?;
+    bytes.extend_from_slice(&req.root);
+    put_u32_be(&mut bytes, req.members.len(), "batch member count")?;
+    for member in &req.members {
+        check_batch_member(member)?;
+        let encoded = encode_kernel_inbox_message(member)?;
+        put_u32_be(&mut bytes, encoded.len(), "batch member length")?;
+        bytes.extend_from_slice(&encoded);
+    }
+    if bytes.len() > MAX_BATCH_PAYLOAD_BYTES {
+        return Err(format!(
+            "batch too large for kernel wire: {} > {}",
+            bytes.len(),
+            MAX_BATCH_PAYLOAD_BYTES
+        ));
+    }
+    Ok(WireKernelBatchReq { bytes })
+}
+
+fn kernel_batch_req_from_wire(wire: WireKernelBatchReq) -> Result<KernelBatchReq, String> {
+    let mut rest = wire.bytes.as_slice();
+    let stub_len = take_u32_be_len(&mut rest, "batch leaf stub length")?;
+    if stub_len > MAX_BATCH_LEAF_STUB_BYTES {
+        return Err("batch leaf stub too large".into());
+    }
+    let leaf_stub = take_bytes(&mut rest, stub_len, "batch leaf stub")?.to_vec();
+    let shape = KernelBatchShape {
+        leaf_stub,
+        arity_0: take_u8(&mut rest, "batch arity_0")?,
+        arity: take_u8(&mut rest, "batch arity")?,
+        tree_rate_log: take_u8(&mut rest, "batch tree rate")?,
+    };
+    let padding = take_u32_be_len(&mut rest, "batch padding")?;
+    if padding > MAX_BATCH_PADDING as usize {
+        return Err(format!("batch padding {} too large", padding));
+    }
+    let padding = padding as u32;
+    let root_len = take_u32_be_len(&mut rest, "batch root length")?;
+    if root_len > MAX_BATCH_ROOT_BYTES {
+        return Err("batch root proof too large".into());
+    }
+    let root = take_bytes(&mut rest, root_len, "batch root")?.to_vec();
+    let n_members = take_u32_be_len(&mut rest, "batch member count")?;
+    if n_members == 0 || n_members > MAX_BATCH_MEMBERS {
+        return Err(format!(
+            "batch must have 1 to {} members, got {}",
+            MAX_BATCH_MEMBERS, n_members
+        ));
+    }
+    let mut members = Vec::with_capacity(n_members);
+    for _ in 0..n_members {
+        let len = take_u32_be_len(&mut rest, "batch member length")?;
+        let member =
+            decode_kernel_inbox_message_at(take_bytes(&mut rest, len, "batch member")?, true)?;
+        check_batch_member(&member)?;
+        members.push(member);
+    }
+    if !rest.is_empty() {
+        return Err("trailing bytes after batch".into());
+    }
+    Ok(KernelBatchReq {
+        shape,
+        padding,
+        root,
+        members,
+    })
+}
+
+fn batch_result_to_wire(results: &[KernelResult]) -> Result<WireKernelBatchResult, String> {
+    let mut bytes = Vec::new();
+    put_u32_be(&mut bytes, results.len(), "batch result count")?;
+    for result in results {
+        if matches!(result, KernelResult::Batch(_)) {
+            return Err("nested batch result".into());
+        }
+        let encoded = encode_kernel_result(result)?;
+        put_u32_be(&mut bytes, encoded.len(), "batch result length")?;
+        bytes.extend_from_slice(&encoded);
+    }
+    if bytes.len() > MAX_BATCH_RESULT_BYTES {
+        return Err("batch result too large".into());
+    }
+    Ok(WireKernelBatchResult { bytes })
+}
+
+fn batch_result_from_wire(wire: WireKernelBatchResult) -> Result<Vec<KernelResult>, String> {
+    let mut rest = wire.bytes.as_slice();
+    let n = take_u32_be_len(&mut rest, "batch result count")?;
+    if n > MAX_BATCH_MEMBERS {
+        return Err("too many batch results".into());
+    }
+    let mut results = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = take_u32_be_len(&mut rest, "batch result length")?;
+        let result = decode_kernel_result_at(take_bytes(&mut rest, len, "batch result")?, true)?;
+        results.push(result);
+    }
+    if !rest.is_empty() {
+        return Err("trailing bytes after batch result".into());
+    }
+    Ok(results)
 }
 
 fn program_hashes_to_wire(hashes: &ProgramHashes) -> WireProgramHashes {
@@ -1239,9 +1518,9 @@ mod tests {
 
     fn arb_encrypted_note() -> impl Strategy<Value = EncryptedNote> {
         (
-            prop::collection::vec(any::<u8>(), ML_KEM768_CIPHERTEXT_BYTES),
+            prop::collection::vec(any::<u8>(), KEM_CIPHERTEXT_BYTES),
             0u16..((1u16) << DETECT_K),
-            prop::collection::vec(any::<u8>(), ML_KEM768_CIPHERTEXT_BYTES),
+            prop::collection::vec(any::<u8>(), KEM_CIPHERTEXT_BYTES),
             prop::collection::vec(any::<u8>(), NOTE_AEAD_NONCE_BYTES),
             prop::collection::vec(any::<u8>(), ENCRYPTED_NOTE_BYTES),
             prop::collection::vec(any::<u8>(), OUTGOING_RECOVERY_CT_BYTES),
@@ -1697,9 +1976,9 @@ mod tests {
 
     fn sample_encrypted_note(fill: u8) -> EncryptedNote {
         EncryptedNote {
-            ct_d: vec![fill; crate::ML_KEM768_CIPHERTEXT_BYTES],
+            ct_d: vec![fill; crate::KEM_CIPHERTEXT_BYTES],
             tag: 17,
-            ct_v: vec![fill ^ 0x5a; crate::ML_KEM768_CIPHERTEXT_BYTES],
+            ct_v: vec![fill ^ 0x5a; crate::KEM_CIPHERTEXT_BYTES],
             nonce: vec![fill.wrapping_add(2); crate::NOTE_AEAD_NONCE_BYTES],
             encrypted_data: vec![fill.wrapping_add(1); crate::ENCRYPTED_NOTE_BYTES],
             outgoing_ct: vec![fill.wrapping_add(3); crate::OUTGOING_RECOVERY_CT_BYTES],
@@ -1716,6 +1995,7 @@ mod tests {
     proptest! {
         #[test]
         fn prop_kernel_shield_roundtrip_preserves_fields(
+            asset_id in arb_felt(),
             pubkey_hash in arb_felt(),
             fee in any::<u64>(),
             v in any::<u64>(),
@@ -1727,7 +2007,7 @@ mod tests {
             producer_enc in arb_encrypted_note(),
         ) {
             let message = KernelInboxMessage::Shield(KernelShieldReq {
-                asset_id: ASSET_TEZ,
+                asset_id,
                 pubkey_hash,
                 fee,
                 v,
@@ -1744,6 +2024,7 @@ mod tests {
             let KernelInboxMessage::Shield(req) = decoded else {
                 panic!("decoded wrong kernel message variant");
             };
+            prop_assert_eq!(req.asset_id, asset_id);
             prop_assert_eq!(req.pubkey_hash, pubkey_hash);
             prop_assert_eq!(req.fee, fee);
             prop_assert_eq!(req.v, v);
@@ -1762,14 +2043,16 @@ mod tests {
         #[test]
         fn prop_kernel_transfer_roundtrip_preserves_fields(
             root in arb_felt(),
-            nullifiers in prop::collection::vec(arb_felt(), 0..8),
+            nullifiers in prop::collection::vec(arb_felt(), 0..=5),
             fee in any::<u64>(),
             cm_1 in arb_felt(),
             cm_2 in arb_felt(),
             cm_3 in arb_felt(),
+            cm_4 in arb_felt(),
             enc_1 in arb_encrypted_note(),
             enc_2 in arb_encrypted_note(),
             enc_3 in arb_encrypted_note(),
+            enc_4 in arb_encrypted_note(),
             proof in arb_kernel_stark_proof(),
         ) {
             let req = KernelTransferReq {
@@ -1779,11 +2062,11 @@ mod tests {
                 cm_1,
                 cm_2,
                 cm_3,
+                cm_4,
                 enc_1: enc_1.clone(),
                 enc_2: enc_2.clone(),
                 enc_3: enc_3.clone(),
-                cm_4: ZERO, // Phase C placeholder
-                enc_4: enc_3.clone(),
+                enc_4: enc_4.clone(),
                 proof: proof.clone(),
             };
 
@@ -1795,6 +2078,7 @@ mod tests {
             prop_assert_eq!(decoded.cm_1, cm_1);
             prop_assert_eq!(decoded.cm_2, cm_2);
             prop_assert_eq!(decoded.cm_3, cm_3);
+            prop_assert_eq!(decoded.cm_4, cm_4);
             prop_assert_eq!(decoded.enc_1.ct_d, enc_1.ct_d);
             prop_assert_eq!(decoded.enc_1.tag, enc_1.tag);
             prop_assert_eq!(decoded.enc_1.ct_v, enc_1.ct_v);
@@ -1807,6 +2091,10 @@ mod tests {
             prop_assert_eq!(decoded.enc_3.tag, enc_3.tag);
             prop_assert_eq!(decoded.enc_3.ct_v, enc_3.ct_v);
             prop_assert_eq!(decoded.enc_3.encrypted_data, enc_3.encrypted_data);
+            prop_assert_eq!(decoded.enc_4.ct_d, enc_4.ct_d);
+            prop_assert_eq!(decoded.enc_4.tag, enc_4.tag);
+            prop_assert_eq!(decoded.enc_4.ct_v, enc_4.ct_v);
+            prop_assert_eq!(decoded.enc_4.encrypted_data, enc_4.encrypted_data);
             prop_assert_eq!(decoded.proof.proof_bytes, proof.proof_bytes);
             prop_assert_eq!(decoded.proof.output_preimage, proof.output_preimage);
         }
@@ -1814,12 +2102,14 @@ mod tests {
         #[test]
         fn prop_kernel_unshield_roundtrip_preserves_fields(
             root in arb_felt(),
-            nullifiers in prop::collection::vec(arb_felt(), 0..8),
+            nullifiers in prop::collection::vec(arb_felt(), 0..=5),
             v_pub in any::<u64>(),
             fee in any::<u64>(),
             recipient in small_string(32),
             cm_change in arb_felt(),
             enc_change in prop::option::of(arb_encrypted_note()),
+            cm_change_2 in arb_felt(),
+            enc_change_2 in prop::option::of(arb_encrypted_note()),
             cm_fee in arb_felt(),
             enc_fee in arb_encrypted_note(),
             proof in arb_kernel_stark_proof(),
@@ -1832,8 +2122,8 @@ mod tests {
                 recipient: recipient.clone(),
                 cm_change,
                 enc_change: enc_change.clone(),
-                cm_change_2: ZERO,
-                enc_change_2: None,
+                cm_change_2,
+                enc_change_2: enc_change_2.clone(),
                 cm_fee,
                 enc_fee: enc_fee.clone(),
                 proof: proof.clone(),
@@ -1847,9 +2137,17 @@ mod tests {
             prop_assert_eq!(decoded.fee, fee);
             prop_assert_eq!(decoded.recipient, recipient);
             prop_assert_eq!(decoded.cm_change, cm_change);
+            prop_assert_eq!(decoded.cm_change_2, cm_change_2);
             prop_assert_eq!(decoded.cm_fee, cm_fee);
             prop_assert_eq!(decoded.enc_change.is_some(), enc_change.is_some());
             if let (Some(actual), Some(expected)) = (decoded.enc_change.as_ref(), enc_change.as_ref()) {
+                prop_assert_eq!(&actual.ct_d, &expected.ct_d);
+                prop_assert_eq!(actual.tag, expected.tag);
+                prop_assert_eq!(&actual.ct_v, &expected.ct_v);
+                prop_assert_eq!(&actual.encrypted_data, &expected.encrypted_data);
+            }
+            prop_assert_eq!(decoded.enc_change_2.is_some(), enc_change_2.is_some());
+            if let (Some(actual), Some(expected)) = (decoded.enc_change_2.as_ref(), enc_change_2.as_ref()) {
                 prop_assert_eq!(&actual.ct_d, &expected.ct_d);
                 prop_assert_eq!(actual.tag, expected.tag);
                 prop_assert_eq!(&actual.ct_v, &expected.ct_v);
@@ -1872,7 +2170,9 @@ mod tests {
             transfer_index_1 in 0u64..10_000,
             transfer_index_2 in 0u64..10_000,
             transfer_index_3 in 0u64..10_000,
+            transfer_index_4 in 0u64..10_000,
             change_index in prop::option::of(0u64..10_000),
+            change_index_2 in prop::option::of(0u64..10_000),
             producer_note_index in 0u64..10_000,
             message in small_string(64),
         ) {
@@ -1889,11 +2189,11 @@ mod tests {
                     index_1: transfer_index_1 as usize,
                     index_2: transfer_index_2 as usize,
                     index_3: transfer_index_3 as usize,
-                    index_4: transfer_index_3.wrapping_add(1) as usize,
+                    index_4: transfer_index_4 as usize,
                 }),
                 KernelResult::Unshield(UnshieldResp {
                     change_index: change_index.map(|x| x as usize),
-                    change_index_2: None,
+                    change_index_2: change_index_2.map(|x| x as usize),
                     producer_index: producer_note_index as usize,
                 }),
                 KernelResult::Error { message: message.clone() },
@@ -1915,9 +2215,11 @@ mod tests {
                         prop_assert_eq!(actual.index_1, expected.index_1);
                         prop_assert_eq!(actual.index_2, expected.index_2);
                         prop_assert_eq!(actual.index_3, expected.index_3);
+                        prop_assert_eq!(actual.index_4, expected.index_4);
                     }
                     (KernelResult::Unshield(actual), KernelResult::Unshield(expected)) => {
                         prop_assert_eq!(actual.change_index, expected.change_index);
+                        prop_assert_eq!(actual.change_index_2, expected.change_index_2);
                         prop_assert_eq!(actual.producer_index, expected.producer_index);
                     }
                     (KernelResult::Error { message: actual }, KernelResult::Error { message: expected }) => {
@@ -2274,14 +2576,437 @@ mod tests {
     #[test]
     fn encoded_note_to_wire_rejects_invalid_note() {
         let err = encoded_note_to_wire(&EncryptedNote {
-            ct_d: vec![0; ML_KEM768_CIPHERTEXT_BYTES - 1],
+            ct_d: vec![0; KEM_CIPHERTEXT_BYTES - 1],
             tag: 0,
-            ct_v: vec![0; ML_KEM768_CIPHERTEXT_BYTES],
+            ct_v: vec![0; KEM_CIPHERTEXT_BYTES],
             nonce: vec![0; NOTE_AEAD_NONCE_BYTES],
             encrypted_data: vec![0; ENCRYPTED_NOTE_BYTES],
             outgoing_ct: vec![0; OUTGOING_RECOVERY_CT_BYTES],
         })
         .unwrap_err();
         assert!(err.contains("bad ct_d length"));
+    }
+
+    fn batch_member(fill: u8) -> KernelInboxMessage {
+        KernelInboxMessage::Transfer(KernelTransferReq {
+            root: [fill; 32],
+            nullifiers: vec![[fill.wrapping_add(1); 32]],
+            fee: 100_000,
+            cm_1: [1; 32],
+            cm_2: [2; 32],
+            cm_3: [3; 32],
+            cm_4: [4; 32],
+            enc_1: sample_encrypted_note(fill),
+            enc_2: sample_encrypted_note(fill.wrapping_add(1)),
+            enc_3: sample_encrypted_note(fill.wrapping_add(2)),
+            enc_4: sample_encrypted_note(fill.wrapping_add(3)),
+            proof: KernelStarkProof {
+                proof_bytes: vec![],
+                output_preimage: vec![[fill; 32], [9; 32]],
+            },
+        })
+    }
+
+    fn sample_batch(members: Vec<KernelInboxMessage>) -> KernelBatchReq {
+        KernelBatchReq {
+            shape: KernelBatchShape {
+                leaf_stub: vec![0x4c, 0x56, 0x4d, 0x50, 1, 0, 9, 9, 9],
+                arity_0: 2,
+                arity: 4,
+                tree_rate_log: 2,
+            },
+            padding: 3,
+            root: vec![0xee; 1000],
+            members,
+        }
+    }
+
+    /// The body of an encoded batch, and the envelope around a body.
+    fn batch_body(req: &KernelBatchReq) -> Vec<u8> {
+        kernel_batch_req_to_wire(req).unwrap().bytes
+    }
+
+    fn batch_envelope(body: Vec<u8>) -> Vec<u8> {
+        encode_tze(&WireKernelInboxEnvelope {
+            version: u16_to_wire(KERNEL_WIRE_VERSION),
+            message: WireKernelInboxMessage::Batch(WireKernelBatchReq { bytes: body }),
+        })
+        .unwrap()
+    }
+
+    fn transfer_root(message: &KernelInboxMessage) -> F {
+        let KernelInboxMessage::Transfer(req) = message else {
+            panic!("expected a transfer");
+        };
+        req.root
+    }
+
+    #[test]
+    fn batch_roundtrip_preserves_shape_root_padding_and_member_order() {
+        let req = sample_batch(vec![batch_member(10), batch_member(20), batch_member(30)]);
+        let encoded = encode_kernel_inbox_message(&KernelInboxMessage::Batch(req.clone())).unwrap();
+        let KernelInboxMessage::Batch(decoded) = decode_kernel_inbox_message(&encoded).unwrap()
+        else {
+            panic!("decoded wrong variant");
+        };
+        assert_eq!(decoded.shape, req.shape);
+        assert_eq!(decoded.padding, req.padding);
+        assert_eq!(decoded.root, req.root);
+        let roots: Vec<F> = decoded.members.iter().map(transfer_root).collect();
+        assert_eq!(roots, vec![[10; 32], [20; 32], [30; 32]]);
+        // Members re-encode to the same bytes, so their notes and preimages survive.
+        for (a, b) in decoded.members.iter().zip(&req.members) {
+            assert_eq!(
+                encode_kernel_inbox_message(a).unwrap(),
+                encode_kernel_inbox_message(b).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn batch_needs_one_to_max_members() {
+        let empty = sample_batch(vec![]);
+        assert!(kernel_batch_req_to_wire(&empty)
+            .unwrap_err()
+            .contains("1 to"));
+        let full = sample_batch(
+            (0..MAX_BATCH_MEMBERS)
+                .map(|i| batch_member(i as u8))
+                .collect(),
+        );
+        assert!(kernel_batch_req_to_wire(&full).is_ok());
+        let over = sample_batch(
+            (0..=MAX_BATCH_MEMBERS)
+                .map(|i| batch_member(i as u8))
+                .collect(),
+        );
+        assert!(kernel_batch_req_to_wire(&over).is_err());
+
+        // A decoder refuses a hand-made count of zero or past the limit.
+        let one = batch_body(&sample_batch(vec![batch_member(1)]));
+        let count_at =
+            one.len() - (4 + encode_kernel_inbox_message(&batch_member(1)).unwrap().len()) - 4;
+        for count in [0u32, MAX_BATCH_MEMBERS as u32 + 1, u32::MAX] {
+            let mut body = one.clone();
+            body[count_at..count_at + 4].copy_from_slice(&count.to_be_bytes());
+            let err = decode_kernel_inbox_message(&batch_envelope(body)).unwrap_err();
+            assert!(err.contains("1 to"), "count {count}: {err}");
+        }
+    }
+
+    #[test]
+    fn batch_members_carry_no_proof_bytes_and_are_transactions() {
+        let mut with_proof = batch_member(1);
+        if let KernelInboxMessage::Transfer(req) = &mut with_proof {
+            req.proof.proof_bytes = vec![1];
+        }
+        let err = kernel_batch_req_to_wire(&sample_batch(vec![with_proof.clone()])).unwrap_err();
+        assert!(err.contains("proof bytes"), "{err}");
+
+        let pointer = KernelInboxMessage::DalPointer(KernelDalPayloadPointer {
+            kind: KernelDalPayloadKind::Transfer,
+            chunks: vec![KernelDalChunkPointer {
+                published_level: 1,
+                slot_index: 0,
+                payload_len: 10,
+            }],
+            payload_len: 10,
+            payload_hash: [0; 32],
+        });
+        let err = kernel_batch_req_to_wire(&sample_batch(vec![pointer.clone()])).unwrap_err();
+        assert!(err.contains("shield, transfer or unshield"), "{err}");
+
+        // The same members smuggled past the encoder are refused by the decoder.
+        let template = batch_body(&sample_batch(vec![batch_member(1)]));
+        let member_len = encode_kernel_inbox_message(&batch_member(1)).unwrap().len();
+        let prefix = &template[..template.len() - member_len - 4];
+        for bad in [with_proof, pointer] {
+            let encoded = encode_kernel_inbox_message(&bad).unwrap();
+            let mut body = prefix.to_vec();
+            body.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+            body.extend_from_slice(&encoded);
+            assert!(decode_kernel_inbox_message(&batch_envelope(body)).is_err());
+        }
+    }
+
+    #[test]
+    fn nested_batches_are_refused_without_recursing() {
+        let inner = encode_kernel_inbox_message(&KernelInboxMessage::Batch(sample_batch(vec![
+            batch_member(1),
+        ])))
+        .unwrap();
+        let template = batch_body(&sample_batch(vec![batch_member(1)]));
+        let member_len = encode_kernel_inbox_message(&batch_member(1)).unwrap().len();
+        let prefix = template[..template.len() - member_len - 4].to_vec();
+        let wrap = |member: &[u8]| {
+            let mut body = prefix.clone();
+            body.extend_from_slice(&(member.len() as u32).to_be_bytes());
+            body.extend_from_slice(member);
+            batch_envelope(body)
+        };
+        let err = decode_kernel_inbox_message(&wrap(&inner)).unwrap_err();
+        assert!(err.contains("shield, transfer or unshield"), "{err}");
+
+        // Deep nesting fails at the first level instead of overflowing the stack:
+        // each level adds a few dozen bytes, so this is thousands of levels.
+        let mut nested = inner;
+        for _ in 0..5000 {
+            nested = wrap(&nested);
+        }
+        assert!(nested.len() < MAX_BATCH_PAYLOAD_BYTES);
+        let err = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || decode_kernel_inbox_message(&nested).unwrap_err())
+            .unwrap()
+            .join()
+            .expect("decoding must not overflow a small stack");
+        assert!(err.contains("shield, transfer or unshield"), "{err}");
+    }
+
+    #[test]
+    fn batch_decoder_refuses_truncation_trailing_bytes_and_oversize_fields() {
+        let body = batch_body(&sample_batch(vec![batch_member(1), batch_member(2)]));
+        assert!(decode_kernel_inbox_message(&batch_envelope(body.clone())).is_ok());
+        for cut in [0, 1, 4, 12, 20, body.len() / 2, body.len() - 1] {
+            assert!(
+                decode_kernel_inbox_message(&batch_envelope(body[..cut].to_vec())).is_err(),
+                "truncated at {cut}"
+            );
+        }
+        let mut trailing = body.clone();
+        trailing.push(0);
+        let err = decode_kernel_inbox_message(&batch_envelope(trailing)).unwrap_err();
+        assert!(err.contains("trailing"), "{err}");
+
+        // An announced stub or root past its limit is refused before allocation.
+        let mut stub = body.clone();
+        stub[..4].copy_from_slice(&(MAX_BATCH_LEAF_STUB_BYTES as u32 + 1).to_be_bytes());
+        assert!(decode_kernel_inbox_message(&batch_envelope(stub))
+            .unwrap_err()
+            .contains("stub"));
+        let stub_len = sample_batch(vec![]).shape.leaf_stub.len();
+        // Padding past the largest tree is refused at decode.
+        let padding_at = 4 + stub_len + 3;
+        for (padding, ok) in [(128u32, true), (129, false), (u32::MAX, false)] {
+            let mut padded = body.clone();
+            padded[padding_at..padding_at + 4].copy_from_slice(&padding.to_be_bytes());
+            let decoded = decode_kernel_inbox_message(&batch_envelope(padded));
+            assert_eq!(decoded.is_ok(), ok, "padding {padding}");
+        }
+        let root_at = 4 + stub_len + 3 + 4;
+        let mut root = body;
+        root[root_at..root_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_kernel_inbox_message(&batch_envelope(root))
+            .unwrap_err()
+            .contains("root"));
+
+        let mut big_root = sample_batch(vec![batch_member(1)]);
+        big_root.root = vec![0; MAX_BATCH_ROOT_BYTES + 1];
+        assert!(kernel_batch_req_to_wire(&big_root).is_err());
+        let mut big_stub = sample_batch(vec![batch_member(1)]);
+        big_stub.shape.leaf_stub = vec![0; MAX_BATCH_LEAF_STUB_BYTES + 1];
+        assert!(kernel_batch_req_to_wire(&big_stub).is_err());
+    }
+
+    /// Writes one small valid encoding of each inbox message kind, plus a
+    /// result and a verifier config, as seeds for the fuzz targets:
+    /// `TZEL_FUZZ_SEED_DIR=fuzz/corpus cargo test -p tzel-core write_fuzz_seeds -- --ignored`.
+    /// A fuzzer starting from nothing never builds a message this long.
+    #[test]
+    #[ignore]
+    fn write_fuzz_seeds() {
+        let Ok(dir) = std::env::var("TZEL_FUZZ_SEED_DIR") else {
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        let write = |target: &str, name: &str, bytes: Vec<u8>| {
+            let target_dir = dir.join(target);
+            std::fs::create_dir_all(&target_dir).unwrap();
+            std::fs::write(target_dir.join(name), bytes).unwrap();
+        };
+        let shield = KernelInboxMessage::Shield(KernelShieldReq {
+            asset_id: ASSET_TEZ,
+            pubkey_hash: [0x42; 32],
+            fee: 100_000,
+            v: 42,
+            producer_fee: 1,
+            proof: sample_kernel_stark_proof(),
+            client_cm: [0x55; 32],
+            client_enc: sample_encrypted_note(0x66),
+            producer_cm: [9; 32],
+            producer_enc: sample_encrypted_note(0x77),
+        });
+        let unshield = KernelInboxMessage::Unshield(KernelUnshieldReq {
+            root: [1; 32],
+            nullifiers: vec![[2; 32], [3; 32]],
+            v_pub: 7,
+            fee: 100_000,
+            recipient: "tz1Ke2h7sDdakHJQh8WX4Z372du1KChsksyU".into(),
+            cm_change: [4; 32],
+            enc_change: Some(sample_encrypted_note(0x11)),
+            cm_change_2: [0; 32],
+            enc_change_2: None,
+            cm_fee: [5; 32],
+            enc_fee: sample_encrypted_note(0x22),
+            proof: sample_kernel_stark_proof(),
+        });
+        let pointer = KernelInboxMessage::DalPointer(KernelDalPayloadPointer {
+            kind: KernelDalPayloadKind::Transfer,
+            chunks: vec![KernelDalChunkPointer {
+                published_level: 101,
+                slot_index: 3,
+                payload_len: 4096,
+            }],
+            payload_len: 4096,
+            payload_hash: [0xA5; 32],
+        });
+        let config = KernelVerifierConfig {
+            auth_domain: [6; 32],
+            verified_program_hashes: ProgramHashes {
+                shield: [7; 32],
+                transfer: [8; 32],
+                unshield: [9; 32],
+            },
+        };
+        let messages = [
+            ("shield", shield),
+            ("transfer", batch_member(0x30)),
+            ("unshield", unshield),
+            ("dal_pointer", pointer),
+            (
+                "batch",
+                KernelInboxMessage::Batch(sample_batch(vec![batch_member(1), batch_member(2)])),
+            ),
+            (
+                "configure_verifier",
+                KernelInboxMessage::ConfigureVerifier(KernelSignedVerifierConfig {
+                    config: config.clone(),
+                    signature: vec![[1; 32], [2; 32]],
+                }),
+            ),
+            (
+                "configure_bridge",
+                KernelInboxMessage::ConfigureBridge(KernelSignedBridgeConfig {
+                    config: KernelBridgeConfig {
+                        ticketer: "KT1ThEdxfUcWUwqsdergy3QnbCWGHSUHeHJq".into(),
+                    },
+                    signature: vec![[3; 32]],
+                }),
+            ),
+        ];
+        for (name, message) in messages {
+            write(
+                "kernel_inbox",
+                name,
+                encode_kernel_inbox_message(&message).unwrap(),
+            );
+        }
+        write(
+            "kernel_aux",
+            "result",
+            [
+                vec![0],
+                encode_kernel_result(&KernelResult::Error {
+                    message: "x".into(),
+                })
+                .unwrap(),
+            ]
+            .concat(),
+        );
+        write(
+            "kernel_aux",
+            "verifier_config",
+            [vec![1], encode_kernel_verifier_config(&config).unwrap()].concat(),
+        );
+    }
+
+    #[test]
+    fn a_dal_pointer_holds_up_to_the_chunk_limit() {
+        let pointer = |n: usize| {
+            KernelInboxMessage::DalPointer(KernelDalPayloadPointer {
+                kind: KernelDalPayloadKind::Batch,
+                chunks: (0..n)
+                    .map(|i| KernelDalChunkPointer {
+                        published_level: 1_000 + i as u64,
+                        slot_index: (i % 32) as u8,
+                        payload_len: 126_944,
+                    })
+                    .collect(),
+                payload_len: 126_944 * n as u64,
+                payload_hash: [0xA5; 32],
+            })
+        };
+        for n in [1, 16, MAX_DAL_CHUNK_POINTERS] {
+            let encoded = encode_kernel_inbox_message(&pointer(n)).unwrap();
+            let KernelInboxMessage::DalPointer(decoded) =
+                decode_kernel_inbox_message(&encoded).unwrap()
+            else {
+                panic!("unexpected message");
+            };
+            assert_eq!(decoded.chunks.len(), n);
+        }
+        assert!(encode_kernel_inbox_message(&pointer(MAX_DAL_CHUNK_POINTERS + 1)).is_err());
+    }
+
+    #[test]
+    fn batch_dal_pointer_kind_roundtrips() {
+        let message = KernelInboxMessage::DalPointer(KernelDalPayloadPointer {
+            kind: KernelDalPayloadKind::Batch,
+            chunks: vec![KernelDalChunkPointer {
+                published_level: 7,
+                slot_index: 1,
+                payload_len: 100,
+            }],
+            payload_len: 100,
+            payload_hash: [3; 32],
+        });
+        let encoded = encode_kernel_inbox_message(&message).unwrap();
+        let KernelInboxMessage::DalPointer(pointer) =
+            decode_kernel_inbox_message(&encoded).unwrap()
+        else {
+            panic!("decoded wrong variant");
+        };
+        assert_eq!(pointer.kind, KernelDalPayloadKind::Batch);
+    }
+
+    #[test]
+    fn batch_results_roundtrip_in_order_and_refuse_nesting() {
+        let results = KernelResult::Batch(vec![
+            KernelResult::Error {
+                message: "first".into(),
+            },
+            KernelResult::Error {
+                message: "second".into(),
+            },
+        ]);
+        let encoded = encode_kernel_result(&results).unwrap();
+        let KernelResult::Batch(decoded) = decode_kernel_result(&encoded).unwrap() else {
+            panic!("decoded wrong variant");
+        };
+        let messages: Vec<String> = decoded
+            .into_iter()
+            .map(|r| match r {
+                KernelResult::Error { message } => message,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(messages, vec!["first", "second"]);
+
+        let nested = KernelResult::Batch(vec![KernelResult::Batch(vec![])]);
+        assert!(encode_kernel_result(&nested)
+            .unwrap_err()
+            .contains("nested"));
+
+        // A hand-made nested result is refused by the decoder.
+        let inner = encode_kernel_result(&KernelResult::Batch(vec![])).unwrap();
+        let mut body = 1u32.to_be_bytes().to_vec();
+        body.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+        body.extend_from_slice(&inner);
+        let outer = encode_tze(&WireKernelResultEnvelope {
+            version: u16_to_wire(KERNEL_WIRE_VERSION),
+            result: WireKernelResult::Batch(WireKernelBatchResult { bytes: body }),
+        })
+        .unwrap();
+        assert!(decode_kernel_result(&outer).unwrap_err().contains("nested"));
     }
 }

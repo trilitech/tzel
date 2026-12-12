@@ -6,13 +6,13 @@
 //! hash and that tampering with the public-output preimage breaks
 //! verification.
 //!
-//! The shield circuit verifies an in-circuit WOTS+ signature under the
+//! The shield circuit verifies an in-circuit LM-OTS signature under the
 //! recipient's auth tree (post-Phase-3 deposit-pool design), so the shield
-//! consumes one WOTS+ key from the pool-owning address. To keep the fixture
+//! consumes one LM-OTS key from the pool-owning address. To keep the fixture
 //! a single connected flow (`shield -> transfer -> unshield`) the transfer
 //! input spends the shield recipient note via the pool address's *next*
 //! auth-tree key (`auth_idx = 1`), whose path is computed up-front via
-//! `auth_tree_path` (one full XMSS rebuild — acceptable for a one-shot
+//! `auth_tree_path` (one full LMS rebuild — acceptable for a one-shot
 //! generator).
 //!
 //! Run with:
@@ -21,14 +21,12 @@
 //! The binary builds the `reprove` prover via the `apps/prover` workspace if
 //! it isn't already present, then writes the fixture JSON in place.
 
-use ml_kem::{ml_kem_768, KeyExport};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tzel_services::*;
-use tzel_verifier::{load_program_hashes, DirectProofVerifier, ProofBundle as VerifyProofBundle};
+use tzel_verifier::{leanvm_program_hashes, DirectProofVerifier, ProofBundle as VerifyProofBundle};
 
-const PROVER_TOOLCHAIN: &str = "+nightly-2025-07-14";
 const FIXTURE_PATH: &str = "tezos/rollup-kernel/testdata/verified_bridge_flow.json";
 const BRIDGE_TICKETER: &str = "KT1BuEZtb68c1Q4yjtckcNjGELqWt56Xyesc";
 const WITHDRAWAL_RECIPIENT: &str = "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx";
@@ -84,9 +82,34 @@ struct FixtureBdsState {
     auth_path: Vec<F>,
 }
 
+/// The unshield recipient: the L1 address by default, or
+/// `TZEL_FIXTURE_RECIPIENT` (e.g. `tezos:tz1...` for the Tezos X runtime).
+fn withdrawal_recipient() -> String {
+    std::env::var("TZEL_FIXTURE_RECIPIENT").unwrap_or_else(|_| WITHDRAWAL_RECIPIENT.into())
+}
+
+/// The auth domain the proofs are bound to: the local-dev default, or
+/// `TZEL_FIXTURE_AUTH_DOMAIN` (64 hex digits), e.g. the one a Tezos X kernel
+/// derives from its chain ids and deployment salt.
+fn fixture_auth_domain() -> Result<F, String> {
+    match std::env::var("TZEL_FIXTURE_AUTH_DOMAIN") {
+        Err(_) => Ok(default_auth_domain()),
+        Ok(h) => {
+            let v = hex::decode(h.trim()).map_err(|e| format!("TZEL_FIXTURE_AUTH_DOMAIN: {e}"))?;
+            v.try_into()
+                .map_err(|_| "TZEL_FIXTURE_AUTH_DOMAIN must be 32 bytes".to_string())
+        }
+    }
+}
+
 fn main() -> Result<(), String> {
     let fixture = build_fixture()?;
-    let output_path = workspace_root().join(FIXTURE_PATH);
+    // `TZEL_FIXTURE_PATH` writes the fixture elsewhere (absolute, or
+    // relative to the workspace root).
+    let output_path = match std::env::var("TZEL_FIXTURE_PATH") {
+        Ok(p) => workspace_root().join(p),
+        Err(_) => workspace_root().join(FIXTURE_PATH),
+    };
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create fixture dir: {}", e))?;
     }
@@ -98,8 +121,8 @@ fn main() -> Result<(), String> {
 }
 
 fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
-    let auth_domain = default_auth_domain();
-    let program_hashes = load_program_hashes(executables_dir().to_str().unwrap())?;
+    let auth_domain = fixture_auth_domain()?;
+    let program_hashes = leanvm_program_hashes();
     let wallet = load_base_wallet_fixture()?;
 
     let alice_addr_0 = fixture_address(&wallet, 0)?;
@@ -107,7 +130,7 @@ fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
     let bob_addr_0 = fixture_address(&wallet, 2)?;
 
     // Shield: pool key derived from alice_addr_0; recipient note owned by
-    // alice_addr_0 (the circuit binds these); WOTS+ signature consumes
+    // alice_addr_0 (the circuit binds these); LM-OTS signature consumes
     // alice_addr_0's auth_idx=0.
     let shield_blind = fixed_felt(0x10);
     let shield_pubkey_hash = deposit_pubkey_hash(
@@ -170,7 +193,7 @@ fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
     let root_after_shield = tree.root();
     let shield_nf = nullifier(&alice_addr_0.nk_spend, &shield_cm, 0);
 
-    eprintln!("computing alice_addr_0 auth path for auth_idx=1 (full XMSS rebuild)...");
+    eprintln!("computing alice_addr_0 auth path for auth_idx=1 (full LMS rebuild)...");
     let alice_addr_0_auth_path_1 = auth_tree_path(&alice_addr_0.ask_j, 1);
 
     let transfer_rseed_change = fixed_felt(0x22);
@@ -215,36 +238,35 @@ fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
         DAL_PRODUCER_FEE,
         &transfer_rseed_producer,
     );
-    let (transfer_proof, transfer_cm_change_2, transfer_enc_change_2) =
-        generate_transfer_proof(
-            auth_domain,
-            &program_hashes,
-            root_after_shield,
-            shield_nf,
-            &alice_addr_0,
-            shield_cm,
-            SHIELD_AMOUNT,
-            &shield_rseed,
-            1,
-            &alice_addr_0_auth_path_1,
-            MIN_TX_FEE,
-            transfer_cm_change,
-            &alice_addr_1.payment,
-            TRANSFER_CHANGE_AMOUNT,
-            &transfer_rseed_change,
-            &transfer_enc_change,
-            transfer_cm_bob,
-            &bob_addr_0.payment,
-            TRANSFER_RECIPIENT_AMOUNT,
-            &transfer_rseed_bob,
-            &transfer_enc_bob,
-            transfer_cm_producer,
-            &alice_addr_1.payment,
-            DAL_PRODUCER_FEE,
-            &transfer_rseed_producer,
-            &transfer_enc_producer,
-            &tree,
-        )?;
+    let (transfer_proof, transfer_cm_change_2, transfer_enc_change_2) = generate_transfer_proof(
+        auth_domain,
+        &program_hashes,
+        root_after_shield,
+        shield_nf,
+        &alice_addr_0,
+        shield_cm,
+        SHIELD_AMOUNT,
+        &shield_rseed,
+        1,
+        &alice_addr_0_auth_path_1,
+        MIN_TX_FEE,
+        transfer_cm_change,
+        &alice_addr_1.payment,
+        TRANSFER_CHANGE_AMOUNT,
+        &transfer_rseed_change,
+        &transfer_enc_change,
+        transfer_cm_bob,
+        &bob_addr_0.payment,
+        TRANSFER_RECIPIENT_AMOUNT,
+        &transfer_rseed_bob,
+        &transfer_enc_bob,
+        transfer_cm_producer,
+        &alice_addr_1.payment,
+        DAL_PRODUCER_FEE,
+        &transfer_rseed_producer,
+        &transfer_enc_producer,
+        &tree,
+    )?;
 
     tree.append(transfer_cm_change);
     tree.append(transfer_cm_bob);
@@ -278,7 +300,7 @@ fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
         &transfer_rseed_bob,
         UNSHIELD_AMOUNT,
         MIN_TX_FEE,
-        WITHDRAWAL_RECIPIENT,
+        &withdrawal_recipient(),
         &alice_addr_1.payment,
         DAL_PRODUCER_FEE,
         &unshield_fee_rseed,
@@ -321,7 +343,7 @@ fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
             nullifiers: vec![bob_nf],
             v_pub: UNSHIELD_AMOUNT,
             fee: MIN_TX_FEE,
-            recipient: WITHDRAWAL_RECIPIENT.into(),
+            recipient: withdrawal_recipient(),
             cm_change: ZERO,
             enc_change: None,
             cm_change_2: ZERO,
@@ -339,7 +361,7 @@ fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
 ///   total_fields, auth_domain, pubkey_hash, v, fee, producer_fee,
 ///   cm_new, cm_producer, mh, producer_mh,
 ///   auth_root, auth_pub_seed, nk_tag, d_j, rseed, blind,
-///   auth_idx, wots_sig[WOTS_CHAINS], auth_siblings[AUTH_DEPTH],
+///   auth_idx, auth_sig[AUTH_SIG_FELTS], auth_siblings[AUTH_DEPTH],
 ///   producer_auth_root, producer_auth_pub_seed, producer_nk_tag,
 ///   producer_d_j, producer_rseed
 #[allow(clippy::too_many_arguments)]
@@ -376,9 +398,9 @@ fn generate_shield_proof(
         &ASSET_TEZ,
         &ASSET_TEZ,
     );
-    let (sig, _, _) = wots_sign(&recipient.ask_j, auth_idx, &sighash);
+    let sig = auth_sign(&recipient.ask_j, auth_idx, &sighash);
 
-    let total_fields = 16 + WOTS_CHAINS + AUTH_DEPTH + 5 + 2;
+    let total_fields = 16 + AUTH_SIG_FELTS + AUTH_DEPTH + 5 + 2;
     let mut args = vec![
         felt_u64_to_hex(total_fields as u64),
         felt_to_hex(auth_domain),
@@ -471,7 +493,11 @@ fn generate_transfer_proof(
     // but pin the value to 0 and use a different rseed.
     let rseed_3 = fixed_felt(0xC2);
     let rcm_3 = derive_rcm(&rseed_3);
-    let otag_3 = owner_tag(&output_4.auth_root, &output_4.auth_pub_seed, &output_4.nk_tag);
+    let otag_3 = owner_tag(
+        &output_4.auth_root,
+        &output_4.auth_pub_seed,
+        &output_4.nk_tag,
+    );
     let cm_3 = commit(&output_4.d_j, 0, &ASSET_TEZ, &rcm_3, &otag_3);
     let enc_3 = deterministic_note(output_4, 0, &rseed_3, b"phase-c change_2", 0xCC, 0xDD)?;
     let mh_3 = memo_ct_hash(&enc_3);
@@ -492,14 +518,14 @@ fn generate_transfer_proof(
         &mh_1,
         &mh_2,
         &mh_3,
-        &mh_4
+        &mh_4,
     );
-    let (sig, _, _) = wots_sign(&input_addr.ask_j, input_auth_idx, &sighash);
+    let sig = auth_sign(&input_addr.ask_j, input_auth_idx, &sighash);
 
     // Phase C: 4 output blocks × 9 fields = 36, plus N input asset (1)
     // and primary_non_tez_asset (1) = 38 extra fields total beyond the
-    // base 4 + 9 + DEPTH + AUTH_DEPTH + WOTS_CHAINS.
-    let total_fields = 4 + 9 + DEPTH + AUTH_DEPTH + WOTS_CHAINS + 36 + 2;
+    // base 4 + 9 + DEPTH + AUTH_DEPTH + AUTH_SIG_FELTS.
+    let total_fields = 4 + 9 + DEPTH + AUTH_DEPTH + AUTH_SIG_FELTS + 36 + 2;
     let mut args = vec![
         felt_u64_to_hex(total_fields as u64),
         felt_u64_to_hex(1),
@@ -636,14 +662,13 @@ fn generate_unshield_proof(
         &ZERO,
         &ZERO,
         &fee_cm,
-        &fee_mh
-    
+        &fee_mh,
     );
-    let (sig, _, _) = wots_sign(&input_addr.ask_j, 0, &sighash);
+    let sig = auth_sign(&input_addr.ask_j, 0, &sighash);
 
     // Phase B + C: +1 input_asset + change_2 block (8 felts + 1 asset)
     // + asset_fee + asset_pub + primary_non_tez_asset.
-    let total_fields = 6 + 9 + DEPTH + AUTH_DEPTH + WOTS_CHAINS + 15 + 5 + 9;
+    let total_fields = 6 + 9 + DEPTH + AUTH_DEPTH + AUTH_SIG_FELTS + 15 + 5 + 9;
     let mut args = vec![
         felt_u64_to_hex(total_fields as u64),
         felt_u64_to_hex(1),
@@ -731,10 +756,7 @@ fn generate_stark_bundle(
     executable_filename: &str,
     args: &[String],
 ) -> Result<VerifyProofBundle, String> {
-    let executable = executables_dir().join(executable_filename);
-    if !executable.exists() {
-        return Err(format!("missing executable {}", executable.display()));
-    }
+    let executable = PathBuf::from(executable_filename);
 
     let args_file = tempfile::NamedTempFile::new().map_err(|e| format!("tempfile: {}", e))?;
     std::fs::write(
@@ -767,14 +789,21 @@ fn generate_stark_bundle(
 }
 
 fn build_reprove_bin() -> PathBuf {
-    let path = workspace_root().join("apps/prover/target/release/reprove");
+    let path = workspace_root().join("target/release/reprove");
     if path.exists() {
         return path;
     }
 
     let output = Command::new("cargo")
-        .current_dir(workspace_root().join("apps/prover"))
-        .args([PROVER_TOOLCHAIN, "build", "--release", "--bin", "reprove"])
+        .current_dir(workspace_root())
+        .args([
+            "build",
+            "--release",
+            "-p",
+            "tzel-prover-app",
+            "--bin",
+            "reprove",
+        ])
         .output()
         .expect("failed to build reprove");
     assert!(
@@ -792,10 +821,6 @@ fn workspace_root() -> PathBuf {
         .nth(2)
         .unwrap()
         .to_path_buf()
-}
-
-fn executables_dir() -> PathBuf {
-    workspace_root().join("cairo/target/dev")
 }
 
 fn base_wallet_fixture_path() -> PathBuf {
@@ -847,10 +872,8 @@ fn deterministic_note(
     detect_seed: u8,
     view_seed: u8,
 ) -> Result<EncryptedNote, String> {
-    let ek_v = ml_kem_768::EncapsulationKey::new(address.ek_v.as_slice().try_into().unwrap())
-        .map_err(|_| "invalid ek_v".to_string())?;
-    let ek_d = ml_kem_768::EncapsulationKey::new(address.ek_d.as_slice().try_into().unwrap())
-        .map_err(|_| "invalid ek_d".to_string())?;
+    let ek_v = Ek::from_bytes(&address.ek_v).map_err(|e| format!("invalid ek_v: {e}"))?;
+    let ek_d = Ek::from_bytes(&address.ek_d).map_err(|e| format!("invalid ek_d: {e}"))?;
     Ok(encrypt_note_deterministic(
         value,
         rseed,
@@ -868,7 +891,8 @@ fn note_commitment(address: &PaymentAddress, value: u64, rseed: &F) -> F {
         value,
         &ASSET_TEZ,
         &derive_rcm(rseed),
-        &owner_tag(&address.auth_root, &address.auth_pub_seed, &address.nk_tag))
+        &owner_tag(&address.auth_root, &address.auth_pub_seed, &address.nk_tag),
+    )
 }
 
 fn fixed_felt(seed: u8) -> F {
