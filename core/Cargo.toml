@@ -9,6 +9,7 @@ path = "src/lib.rs"
 
 [dependencies]
 blake2s_simd = "1.0"
+tzel-hashes = { path = "../hashes" }
 hex = "0.4"
 chacha20poly1305 = "0.10"
 frodo-kem = { version = "=0.1.0", default-features = false, features = ["frodo976shake"] }

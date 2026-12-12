@@ -11778,7 +11778,6 @@ fn cmd_shield_rollup(
         &note_recipient.mh,
         &note_producer.mh,
         &asset_id,
-        &ASSET_TEZ,
     );
 
     let ask_j = derive_ask(&w.account().ask_base, address_index);

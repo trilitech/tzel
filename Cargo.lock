@@ -3092,6 +3092,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tezos_data_encoding 0.6.0",
+ "tzel-hashes",
  "zeroize",
 ]
 

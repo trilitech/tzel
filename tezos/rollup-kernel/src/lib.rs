@@ -206,7 +206,7 @@ impl<'a, H: Host> DurableLedgerState<'a, H> {
     fn new(host: &'a mut H) -> Result<Self, String> {
         let mut zero_hashes = vec![ZERO];
         for i in 0..DEPTH {
-            zero_hashes.push(hash_merkle(&zero_hashes[i], &zero_hashes[i]));
+            zero_hashes.push(hash_merkle(i, &zero_hashes[i], &zero_hashes[i]));
         }
         let mut state = Self {
             host,
@@ -387,12 +387,12 @@ impl<H: Host> LedgerState for DurableLedgerState<'_, H> {
         for level in 0..DEPTH {
             if index & 1 == 0 {
                 self.write_felt(&branch_path(level), &current);
-                current = hash_merkle(&current, &self.zero_hashes[level]);
+                current = hash_merkle(level, &current, &self.zero_hashes[level]);
             } else {
                 let left = self
                     .read_felt(&branch_path(level))?
                     .ok_or_else(|| format!("missing Merkle frontier at level {}", level))?;
-                current = hash_merkle(&left, &current);
+                current = hash_merkle(level, &left, &current);
             }
             index >>= 1;
         }
@@ -1454,11 +1454,11 @@ fn simulate_frontier_append(
     for level in 0..DEPTH {
         if index & 1 == 0 {
             branches[level] = Some(current);
-            current = hash_merkle(&current, &zero_hashes[level]);
+            current = hash_merkle(level, &current, &zero_hashes[level]);
         } else {
             let left = branches[level]
                 .ok_or_else(|| format!("missing Merkle frontier at level {}", level))?;
-            current = hash_merkle(&left, &current);
+            current = hash_merkle(level, &left, &current);
         }
         index >>= 1;
     }

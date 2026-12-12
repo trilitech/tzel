@@ -490,38 +490,33 @@ pub fn hash_two(a: &F, b: &F) -> F {
     hash(&buf)
 }
 
-pub fn hash_merkle(a: &F, b: &F) -> F {
-    let mut buf = [0u8; 64];
-    buf[..32].copy_from_slice(a);
-    buf[32..].copy_from_slice(b);
-    blake2s(b"mrklSP__", &buf)
+// ═══════════════════════════════════════════════════════════════════════
+// The statements' hashes: Keccak-256 with a tag trailer (circuit/HASHES.md),
+// from `tzel-hashes`, which the circuit shares. Full 256-bit digests.
+// ═══════════════════════════════════════════════════════════════════════
+
+pub use tzel_hashes as statement_hashes;
+
+/// The 16-byte LMS identifier `I` an `auth_pub_seed` holds: its first 16
+/// bytes. A canonical `auth_pub_seed` is `I` padded with 16 zero bytes
+/// (`lms::auth_lms_id` checks it); the hashes below read `I` only.
+pub fn lms_id_of(auth_pub_seed: &F) -> lms::LmsId {
+    let mut id = [0u8; lms::LMS_I_BYTES];
+    id.copy_from_slice(&auth_pub_seed[..lms::LMS_I_BYTES]);
+    id
 }
 
-fn hash_commit_raw(data: &[u8]) -> F {
-    blake2s(b"cmmtSP__", data)
+/// A commitment-tree node at `level` (0 for the parent of two leaves).
+pub fn hash_merkle(level: usize, a: &F, b: &F) -> F {
+    tzel_hashes::merkle_node(level, a, b)
 }
 
 pub fn derive_rcm(rseed: &F) -> F {
-    let mut tag = ZERO;
-    tag[0] = 0x6D;
-    tag[1] = 0x63;
-    tag[2] = 0x72;
-    hash_two(&hash(&tag), rseed)
+    tzel_hashes::rcm(rseed)
 }
 
-/// Intent-bound shield deposit identifier.
-///
-/// The L1 deposit transaction commits to the *entire* shield it authorizes by
-/// using `intent` as the deposit balance key. Shield's role is then to prove
-/// it knows the preimage opening of the recipient and producer notes; it does
-/// NOT need an in-circuit signature, because any modification of the shielded
-/// outputs would change `intent` and miss the funded balance.
-///
-/// Fold layout:
-///   intent = fold(0x03, auth_domain, v, fee, producer_fee,
-///                 cm_recipient, cm_producer, mh, mh_producer)
-/// using `sighash_fold` (BLAKE2s personalized "sighSP__"). The leading
-/// Hash binding a wallet's spending key tree (`auth_root`, `auth_pub_seed`)
+/// The deposit pool's `pubkey_hash`, `H(auth_domain ‖ auth_root ‖ I ‖ blind)`
+/// (circuit/HASHES.md): the hash binding a wallet's spending key tree (`auth_root`, `auth_pub_seed`)
 /// plus a per-deposit `blind` scalar plus the deployment's `auth_domain`.
 /// The L1 deposit recipient string is `deposit:<hex(deposit_pubkey_hash)>`.
 /// Multiple L1 tickets to the same recipient string aggregate into the same
@@ -530,20 +525,15 @@ pub fn derive_rcm(rseed: &F) -> F {
 /// on two deployments produces two distinct pool ids, so neither can claim
 /// the other's L1 mutez.
 pub fn deposit_pubkey_hash(auth_domain: &F, auth_root: &F, auth_pub_seed: &F, blind: &F) -> F {
-    let mut type_tag = ZERO;
-    type_tag[0] = 0x04;
-    let mut h = sighash_fold(&type_tag, auth_domain);
-    h = sighash_fold(&h, auth_root);
-    h = sighash_fold(&h, auth_pub_seed);
-    h = sighash_fold(&h, blind);
-    h
+    tzel_hashes::pubkey_hash(auth_domain, auth_root, &lms_id_of(auth_pub_seed), blind)
 }
 
-/// Sighash bound by the in-circuit LMS signature for shield requests. The
-/// signature authorizes a specific draw `(v, fee, producer_fee, cm_recipient,
-/// cm_producer, mh_recipient, mh_producer)` against the deposit pool keyed by
-/// `pubkey_hash`. Type tag 0x03 distinguishes from transfer (0x01) and
-/// unshield (0x02).
+/// Sighash bound by the in-circuit LMS signature for shield requests: one
+/// hash of the shield's public outputs, in order (circuit/HASHES.md, kind 3).
+/// The signature authorizes a specific draw `(v, fee, producer_fee,
+/// cm_recipient, cm_producer, mh_recipient, mh_producer, asset_recipient)`
+/// against the deposit pool keyed by `pubkey_hash`. The producer note's asset
+/// is not a field: the statement fixes it to tez.
 pub fn shield_sighash(
     auth_domain: &F,
     pubkey_hash: &F,
@@ -555,22 +545,28 @@ pub fn shield_sighash(
     memo_ct_hash_recipient: &F,
     memo_ct_hash_producer: &F,
     asset_recipient: &F,
-    asset_producer: &F,
 ) -> F {
-    let mut type_tag = ZERO;
-    type_tag[0] = 0x03;
-    let mut h = sighash_fold(&type_tag, auth_domain);
-    h = sighash_fold(&h, pubkey_hash);
-    h = sighash_fold(&h, &u64_to_felt(v));
-    h = sighash_fold(&h, &u64_to_felt(fee));
-    h = sighash_fold(&h, &u64_to_felt(producer_fee));
-    h = sighash_fold(&h, asset_recipient);
-    h = sighash_fold(&h, asset_producer);
-    h = sighash_fold(&h, cm_recipient);
-    h = sighash_fold(&h, cm_producer);
-    h = sighash_fold(&h, memo_ct_hash_recipient);
-    h = sighash_fold(&h, memo_ct_hash_producer);
-    h
+    let (v, fee, producer_fee) = (
+        tzel_hashes::u64_field(v),
+        tzel_hashes::u64_field(fee),
+        tzel_hashes::u64_field(producer_fee),
+    );
+    tzel_hashes::sighash(
+        tzel_hashes::kind::SHIELD,
+        0,
+        &[
+            auth_domain,
+            pubkey_hash,
+            &v,
+            &fee,
+            &producer_fee,
+            cm_recipient,
+            cm_producer,
+            memo_ct_hash_recipient,
+            memo_ct_hash_producer,
+            asset_recipient,
+        ],
+    )
 }
 
 pub const DEPOSIT_RECIPIENT_PREFIX: &str = "deposit:";
@@ -659,52 +655,24 @@ pub fn derive_nk_spend(nk: &F, d_j: &F) -> F {
 }
 
 pub fn derive_nk_tag(nk_spend: &F) -> F {
-    blake2s(b"nktgSP__", nk_spend)
+    tzel_hashes::nk_tag(nk_spend)
 }
 
+/// `H(auth_root ‖ nk_tag ‖ I)`, `I` the identifier `auth_pub_seed` holds.
 pub fn owner_tag(auth_root: &F, auth_pub_seed: &F, nk_tag: &F) -> F {
-    blake2s_parts_personalized(b"ownrSP__", &[auth_root, auth_pub_seed, nk_tag])
+    tzel_hashes::owner_tag(auth_root, nk_tag, &lms_id_of(auth_pub_seed))
 }
 
+/// The note commitment `H(d_j ‖ asset ‖ rcm ‖ otag ‖ T(v))`. The asset is
+/// hashed alongside value and randomness, so observers cannot tell which
+/// asset a given commitment encodes.
 pub fn commit(d_j: &F, v: u64, asset: &F, rcm: &F, otag: &F) -> F {
-    // Multiasset commitment encoding (160 bytes, mirrors the Cairo
-    // `hash5` layout in blake_hash.cairo):
-    //   [  0.. 32) d_j
-    //   [ 32.. 40) v as u64 little-endian
-    //   [ 40.. 64) zeros (padding for v's felt slot)
-    //   [ 64.. 96) asset tag (32 bytes)
-    //   [ 96..128) rcm
-    //   [128..160) owner_tag
-    // The asset tag is hashed alongside value/randomness, so observers
-    // cannot tell which asset a given commitment encodes.
-    let mut buf = [0u8; 160];
-    buf[..32].copy_from_slice(d_j);
-    buf[32..40].copy_from_slice(&v.to_le_bytes());
-    buf[64..96].copy_from_slice(asset);
-    buf[96..128].copy_from_slice(rcm);
-    buf[128..160].copy_from_slice(otag);
-    hash_commit_raw(&buf)
+    tzel_hashes::commitment(d_j, v, asset, rcm, otag)
 }
 
+/// `H(nk_spend ‖ cm ‖ T(pos))`.
 pub fn nullifier(nk_spend: &F, cm: &F, pos: u64) -> F {
-    let mut buf1 = [0u8; 64];
-    buf1[..32].copy_from_slice(cm);
-    let mut pos_f = ZERO;
-    pos_f[..8].copy_from_slice(&pos.to_le_bytes());
-    buf1[32..].copy_from_slice(&pos_f);
-    let cm_pos = blake2s(b"nulfSP__", &buf1);
-    let mut buf2 = [0u8; 64];
-    buf2[..32].copy_from_slice(nk_spend);
-    buf2[32..].copy_from_slice(&cm_pos);
-    blake2s(b"nulfSP__", &buf2)
-}
-
-/// Sighash fold: H_sighash(a, b) using "sighSP__" personalization.
-pub fn sighash_fold(a: &F, b: &F) -> F {
-    let mut buf = [0u8; 64];
-    buf[..32].copy_from_slice(a);
-    buf[32..].copy_from_slice(b);
-    blake2s(b"sighSP__", &buf)
+    tzel_hashes::nullifier(nk_spend, cm, pos)
 }
 
 /// Development default for spend-authorization domain binding.
@@ -713,7 +681,9 @@ pub fn default_auth_domain() -> F {
     hash(b"tzel-auth-domain-local-dev-v1")
 }
 
-/// Compute transfer sighash from public outputs.
+/// Compute transfer sighash from public outputs: one hash of them, in order
+/// (circuit/HASHES.md, kind 1, the fee a 16-byte field).
+#[allow(clippy::too_many_arguments)]
 pub fn transfer_sighash(
     auth_domain: &F,
     root: &F,
@@ -728,27 +698,16 @@ pub fn transfer_sighash(
     mh_3: &F,
     mh_4: &F,
 ) -> F {
-    // Circuit-type tag 0x01 for transfer
-    let mut type_tag = ZERO;
-    type_tag[0] = 0x01;
-    let mut sh = sighash_fold(&type_tag, auth_domain);
-    sh = sighash_fold(&sh, root);
-    for nf in nullifiers {
-        sh = sighash_fold(&sh, nf);
-    }
-    sh = sighash_fold(&sh, &u64_to_felt(fee));
-    sh = sighash_fold(&sh, cm_1);
-    sh = sighash_fold(&sh, cm_2);
-    sh = sighash_fold(&sh, cm_3);
-    sh = sighash_fold(&sh, cm_4);
-    sh = sighash_fold(&sh, mh_1);
-    sh = sighash_fold(&sh, mh_2);
-    sh = sighash_fold(&sh, mh_3);
-    sh = sighash_fold(&sh, mh_4);
-    sh
+    let fee = tzel_hashes::u64_field(fee);
+    let mut fields: Vec<&[u8]> = vec![auth_domain, root];
+    fields.extend(nullifiers.iter().map(|nf| nf.as_slice()));
+    fields.extend([&fee[..], cm_1, cm_2, cm_3, cm_4, mh_1, mh_2, mh_3, mh_4]);
+    tzel_hashes::sighash(tzel_hashes::kind::TRANSFER, nullifiers.len(), &fields)
 }
 
-/// Compute unshield sighash from public outputs.
+/// Compute unshield sighash from public outputs: one hash of them, in order
+/// (circuit/HASHES.md, kind 2, `v_pub` and the fee 16-byte fields).
+#[allow(clippy::too_many_arguments)]
 pub fn unshield_sighash(
     auth_domain: &F,
     root: &F,
@@ -764,25 +723,22 @@ pub fn unshield_sighash(
     cm_fee: &F,
     mh_fee: &F,
 ) -> F {
-    // Circuit-type tag 0x02 for unshield
-    let mut type_tag = ZERO;
-    type_tag[0] = 0x02;
-    let mut sh = sighash_fold(&type_tag, auth_domain);
-    sh = sighash_fold(&sh, root);
-    for nf in nullifiers {
-        sh = sighash_fold(&sh, nf);
-    }
-    sh = sighash_fold(&sh, &u64_to_felt(v_pub));
-    sh = sighash_fold(&sh, asset_pub);
-    sh = sighash_fold(&sh, &u64_to_felt(fee));
-    sh = sighash_fold(&sh, recipient);
-    sh = sighash_fold(&sh, cm_change);
-    sh = sighash_fold(&sh, mh_change);
-    sh = sighash_fold(&sh, cm_change_2);
-    sh = sighash_fold(&sh, mh_change_2);
-    sh = sighash_fold(&sh, cm_fee);
-    sh = sighash_fold(&sh, mh_fee);
-    sh
+    let (v_pub, fee) = (tzel_hashes::u64_field(v_pub), tzel_hashes::u64_field(fee));
+    let mut fields: Vec<&[u8]> = vec![auth_domain, root];
+    fields.extend(nullifiers.iter().map(|nf| nf.as_slice()));
+    fields.extend([
+        &v_pub[..],
+        asset_pub,
+        &fee[..],
+        recipient,
+        cm_change,
+        mh_change,
+        cm_change_2,
+        mh_change_2,
+        cm_fee,
+        mh_fee,
+    ]);
+    tzel_hashes::sighash(tzel_hashes::kind::UNSHIELD, nullifiers.len(), &fields)
 }
 
 /// Hash of all encrypted note data — binds the full on-chain note to the proof.
@@ -1317,7 +1273,7 @@ impl MerkleTree {
     pub fn new() -> Self {
         let mut z = vec![ZERO];
         for i in 0..DEPTH {
-            z.push(hash_merkle(&z[i], &z[i]));
+            z.push(hash_merkle(i, &z[i], &z[i]));
         }
         Self {
             leaves: vec![],
@@ -1367,7 +1323,7 @@ impl MerkleTree {
             } else {
                 self.zero_hashes[depth]
             };
-            next.push(hash_merkle(&left, &right));
+            next.push(hash_merkle(depth, &left, &right));
             i += 2;
             if i >= level.len() && !next.is_empty() {
                 break;
@@ -1400,7 +1356,7 @@ impl MerkleTree {
                 } else {
                     self.zero_hashes[d]
                 };
-                next.push(hash_merkle(&left, &right));
+                next.push(hash_merkle(d, &left, &right));
                 i += 2;
                 if i >= level.len() {
                     break;
@@ -2926,11 +2882,11 @@ mod tests {
     fn recompute_root_from_path(leaf: F, index: usize, siblings: &[F]) -> F {
         let mut current = leaf;
         let mut idx = index;
-        for sibling in siblings {
+        for (level, sibling) in siblings.iter().enumerate() {
             current = if idx & 1 == 0 {
-                hash_merkle(&current, sibling)
+                hash_merkle(level, &current, sibling)
             } else {
-                hash_merkle(sibling, &current)
+                hash_merkle(level, sibling, &current)
             };
             idx >>= 1;
         }
@@ -3864,7 +3820,6 @@ mod tests {
             &mh_recipient,
             &mh_producer,
             &ASSET_TEZ,
-            &ASSET_TEZ,
         );
 
         let perturbations: Vec<F> = vec![
@@ -3879,7 +3834,6 @@ mod tests {
                 &mh_recipient,
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -3891,7 +3845,6 @@ mod tests {
                 &cm_producer,
                 &mh_recipient,
                 &mh_producer,
-                &ASSET_TEZ,
                 &ASSET_TEZ,
             ),
             shield_sighash(
@@ -3905,7 +3858,6 @@ mod tests {
                 &mh_recipient,
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -3917,7 +3869,6 @@ mod tests {
                 &cm_producer,
                 &mh_recipient,
                 &mh_producer,
-                &ASSET_TEZ,
                 &ASSET_TEZ,
             ),
             shield_sighash(
@@ -3931,7 +3882,6 @@ mod tests {
                 &mh_recipient,
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -3943,7 +3893,6 @@ mod tests {
                 &cm_producer,
                 &mh_recipient,
                 &mh_producer,
-                &ASSET_TEZ,
                 &ASSET_TEZ,
             ),
             shield_sighash(
@@ -3957,7 +3906,6 @@ mod tests {
                 &mh_recipient,
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -3970,7 +3918,6 @@ mod tests {
                 &u(99),
                 &mh_producer,
                 &ASSET_TEZ,
-                &ASSET_TEZ,
             ),
             shield_sighash(
                 &auth_domain,
@@ -3982,7 +3929,6 @@ mod tests {
                 &cm_producer,
                 &mh_recipient,
                 &u(99),
-                &ASSET_TEZ,
                 &ASSET_TEZ,
             ),
         ];

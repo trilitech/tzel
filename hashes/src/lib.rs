@@ -118,7 +118,11 @@ pub fn pubkey_hash(auth_domain: &Value, auth_root: &Value, id: &LmsId, blind: &V
 
 /// The sighash of a transaction: its public fields in order, then the trailer of its kind and input count.
 pub fn sighash(kind: u8, n_inputs: usize, fields: &[&[u8]]) -> Value {
-    hash(fields, tag::SIGHASH, u64::from(kind) | ((n_inputs as u64) << 8))
+    hash(
+        fields,
+        tag::SIGHASH,
+        u64::from(kind) | ((n_inputs as u64) << 8),
+    )
 }
 
 /// The transfer's public fields, in the sighash's order.
@@ -223,6 +227,15 @@ pub fn lms_root(id: &LmsId, q: u32, k: &Value, siblings: &[Value]) -> Value {
 }
 
 /// LMS verification: the signature `(c, y, siblings)` of `msg` by key `q` under `root`.
-pub fn lms_verify(root: &Value, id: &LmsId, q: u32, msg: &Value, c: &Value, y: &[Value], siblings: &[Value]) -> bool {
-    q < (1 << AUTH_DEPTH) && lmots_candidate(id, q, msg, c, y).is_some_and(|k| &lms_root(id, q, &k, siblings) == root)
+pub fn lms_verify(
+    root: &Value,
+    id: &LmsId,
+    q: u32,
+    msg: &Value,
+    c: &Value,
+    y: &[Value],
+    siblings: &[Value],
+) -> bool {
+    q < (1 << AUTH_DEPTH)
+        && lmots_candidate(id, q, msg, c, y).is_some_and(|k| &lms_root(id, q, &k, siblings) == root)
 }

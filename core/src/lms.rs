@@ -1,11 +1,13 @@
 //! Spend-authorization signatures: LMS / LM-OTS (RFC 8554, NIST SP 800-208)
-//! with SHA-256 replaced by BLAKE2s-256.
+//! over TzEL's Keccak-256 hash layer (circuit/HASHES.md).
 //!
-//! Every byte layout, domain-separation constant, the checksum and the
-//! digit extraction follow RFC 8554 exactly; the only substitution is the
-//! hash function `H`. The structure is generic over [`LmsHash`] so the
-//! official RFC 8554 SHA-256 test vectors run through the same code that
-//! TzEL instantiates with BLAKE2s (see the tests at the bottom).
+//! The structure (chains, checksum, digit extraction, node numbering, the
+//! verification algorithm) follows RFC 8554 exactly. Each hash's input
+//! layout is a [`LmsScheme`]: [`Rfc8554`] gives RFC 8554's byte strings over
+//! any hash, so the official SHA-256 test vectors run through the same code
+//! (see the tests at the bottom); [`Tzel`] gives HASHES.md's layouts
+//! (fields, then `I`, then a trailer with the integers and a tag), from
+//! `tzel-hashes`, which the circuit shares.
 //!
 //! TzEL parameters:
 //! - LM-OTS: `n = 32`, `w = 2` (RFC name `LMOTS_SHA256_N32_W2` shape):
@@ -13,7 +15,8 @@
 //! - LMS: `m = 32`, `h = 15` (`LMS_SHA256_M32_H15` shape): 32,768 one-time
 //!   keys per address.
 //! - Private keys use the RFC 8554 Appendix A derivation
-//!   `x_q[i] = H(I || u32str(q) || u16str(i) || u8str(0xff) || SEED)`.
+//!   `x_q[i] = H(I || u32str(q) || u16str(i) || u8str(0xff) || SEED)` with
+//!   `H` BLAKE2s-256: it is the signer's alone, never verified.
 //!
 //! TzEL-specific conventions (outside what RFC 8554 specifies):
 //! - The 16-byte LMS identifier `I` travels in the 32-byte
@@ -50,6 +53,97 @@ impl LmsHash for Blake2s256 {
             state.update(part);
         }
         *state.finalize().as_array()
+    }
+}
+
+/// The input layout of each hash of the LMS structure.
+pub trait LmsScheme {
+    /// `Q`, the message digest.
+    fn mesg(id: &LmsId, q: u32, c: &[u8; 32], message: &[u8]) -> [u8; 32];
+    /// The private element `x_q[i]` (the signer's).
+    fn private_element(id: &LmsId, seed: &[u8; 32], q: u32, i: u16) -> [u8; 32];
+    /// One step of chain `i`, from position `j`.
+    fn chain_step(id: &LmsId, q: u32, i: u16, j: u8, tmp: &[u8; 32]) -> [u8; 32];
+    /// `K`, the public key hash of the chain ends.
+    fn pblc(id: &LmsId, q: u32, ends: &[[u8; 32]]) -> [u8; 32];
+    /// The leaf of node number `r`.
+    fn leaf(id: &LmsId, r: u32, k: &[u8; 32]) -> [u8; 32];
+    /// The interior node number `r`.
+    fn intr(id: &LmsId, r: u32, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32];
+}
+
+/// RFC 8554's byte strings over the hash `H`.
+pub struct Rfc8554<H>(core::marker::PhantomData<H>);
+
+impl<H: LmsHash> LmsScheme for Rfc8554<H> {
+    /// `Q = H(I || u32str(q) || u16str(D_MESG) || C || message)`.
+    fn mesg(id: &LmsId, q: u32, c: &[u8; 32], message: &[u8]) -> [u8; 32] {
+        H::digest(&[id, &q.to_be_bytes(), &D_MESG, c, message])
+    }
+
+    /// RFC 8554 Appendix A: `x_q[i] = H(I || u32str(q) || u16str(i) || u8str(0xff) || SEED)`.
+    fn private_element(id: &LmsId, seed: &[u8; 32], q: u32, i: u16) -> [u8; 32] {
+        H::digest(&[id, &q.to_be_bytes(), &i.to_be_bytes(), &[0xff], seed])
+    }
+
+    /// `tmp = H(I || u32str(q) || u16str(i) || u8str(j) || tmp)`.
+    fn chain_step(id: &LmsId, q: u32, i: u16, j: u8, tmp: &[u8; 32]) -> [u8; 32] {
+        H::digest(&[id, &q.to_be_bytes(), &i.to_be_bytes(), &[j], tmp])
+    }
+
+    /// `K = H(I || u32str(q) || u16str(D_PBLC) || y[0] || ... || y[p-1])`.
+    fn pblc(id: &LmsId, q: u32, ends: &[[u8; 32]]) -> [u8; 32] {
+        let q_be = q.to_be_bytes();
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(3 + ends.len());
+        parts.push(id);
+        parts.push(&q_be);
+        parts.push(&D_PBLC);
+        for end in ends {
+            parts.push(end);
+        }
+        H::digest(&parts)
+    }
+
+    /// `T[r] = H(I || u32str(r) || u16str(D_LEAF) || K)`.
+    fn leaf(id: &LmsId, r: u32, k: &[u8; 32]) -> [u8; 32] {
+        H::digest(&[id, &r.to_be_bytes(), &D_LEAF, k])
+    }
+
+    /// `T[r] = H(I || u32str(r) || u16str(D_INTR) || T[2r] || T[2r+1])`.
+    fn intr(id: &LmsId, r: u32, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+        H::digest(&[id, &r.to_be_bytes(), &D_INTR, left, right])
+    }
+}
+
+/// TzEL's layouts (circuit/HASHES.md): Keccak-256 of the fields, then `I`,
+/// then a trailer of the integers and the role's tag. Only for `w = 2`,
+/// `p = 133` and 32-byte messages, the parameters the circuit verifies.
+pub struct Tzel;
+
+impl LmsScheme for Tzel {
+    fn mesg(id: &LmsId, q: u32, c: &[u8; 32], message: &[u8]) -> [u8; 32] {
+        let message: &[u8; 32] = message.try_into().expect("a TzEL LMS message is 32 bytes");
+        tzel_hashes::lmots_mesg(id, q, c, message)
+    }
+
+    fn private_element(id: &LmsId, seed: &[u8; 32], q: u32, i: u16) -> [u8; 32] {
+        Rfc8554::<Blake2s256>::private_element(id, seed, q, i)
+    }
+
+    fn chain_step(id: &LmsId, q: u32, i: u16, j: u8, tmp: &[u8; 32]) -> [u8; 32] {
+        tzel_hashes::lmots_chain(id, q, usize::from(i), u32::from(j), tmp)
+    }
+
+    fn pblc(id: &LmsId, q: u32, ends: &[[u8; 32]]) -> [u8; 32] {
+        tzel_hashes::lmots_pblc(id, q, ends)
+    }
+
+    fn leaf(id: &LmsId, r: u32, k: &[u8; 32]) -> [u8; 32] {
+        tzel_hashes::hash(&[k, id], tzel_hashes::tag::LMS_LEAF, u64::from(r))
+    }
+
+    fn intr(id: &LmsId, r: u32, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+        tzel_hashes::lms_intr(id, r, left, right)
     }
 }
 
@@ -147,46 +241,44 @@ pub fn verifier_chain_steps(params: LmotsParams, digits: &[u8]) -> u32 {
     digits.iter().map(|&a| top - u32::from(a)).sum()
 }
 
-/// `Q = H(I || u32str(q) || u16str(D_MESG) || C || message)`.
-pub fn message_digest<H: LmsHash>(id: &LmsId, q: u32, c: &[u8; 32], message: &[u8]) -> [u8; 32] {
-    H::digest(&[id, &q.to_be_bytes(), &D_MESG, c, message])
+/// The message digest `Q`.
+pub fn message_digest<S: LmsScheme>(id: &LmsId, q: u32, c: &[u8; 32], message: &[u8]) -> [u8; 32] {
+    S::mesg(id, q, c, message)
 }
 
 /// RFC 8554 Appendix A private element:
 /// `x_q[i] = H(I || u32str(q) || u16str(i) || u8str(0xff) || SEED)`.
-pub fn ots_private_element<H: LmsHash>(id: &LmsId, seed: &[u8; 32], q: u32, i: u16) -> [u8; 32] {
-    H::digest(&[id, &q.to_be_bytes(), &i.to_be_bytes(), &[0xff], seed])
+pub fn ots_private_element<S: LmsScheme>(id: &LmsId, seed: &[u8; 32], q: u32, i: u16) -> [u8; 32] {
+    S::private_element(id, seed, q, i)
 }
 
-/// Iterates chain `i` from step `from` up to (not including) step `to`:
-/// `tmp = H(I || u32str(q) || u16str(i) || u8str(j) || tmp)`.
-pub fn chain<H: LmsHash>(id: &LmsId, q: u32, i: u16, x: &[u8; 32], from: u32, to: u32) -> [u8; 32] {
+/// Iterates chain `i` from step `from` up to (not including) step `to`.
+pub fn chain<S: LmsScheme>(
+    id: &LmsId,
+    q: u32,
+    i: u16,
+    x: &[u8; 32],
+    from: u32,
+    to: u32,
+) -> [u8; 32] {
     let mut tmp = *x;
     for j in from..to {
-        tmp = H::digest(&[id, &q.to_be_bytes(), &i.to_be_bytes(), &[j as u8], &tmp]);
+        tmp = S::chain_step(id, q, i, j as u8, &tmp);
     }
     tmp
 }
 
-/// LM-OTS public key hash `K = H(I || u32str(q) || u16str(D_PBLC) || y[0] || ... || y[p-1])`.
-pub fn ots_public_key_hash_from_ends<H: LmsHash>(
+/// LM-OTS public key hash `K` of the chain ends.
+pub fn ots_public_key_hash_from_ends<S: LmsScheme>(
     id: &LmsId,
     q: u32,
     ends: &[[u8; 32]],
 ) -> [u8; 32] {
-    let q_be = q.to_be_bytes();
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(3 + ends.len());
-    parts.push(id);
-    parts.push(&q_be);
-    parts.push(&D_PBLC);
-    for end in ends {
-        parts.push(end);
-    }
-    H::digest(&parts)
+    S::pblc(id, q, ends)
 }
 
 /// LM-OTS public key hash for one-time key `q`, from the private seed.
-pub fn ots_public_key_hash<H: LmsHash>(
+pub fn ots_public_key_hash<S: LmsScheme>(
     params: LmotsParams,
     id: &LmsId,
     seed: &[u8; 32],
@@ -195,15 +287,15 @@ pub fn ots_public_key_hash<H: LmsHash>(
     let top = (1u32 << params.w) - 1;
     let ends: Vec<[u8; 32]> = (0..params.p)
         .map(|i| {
-            let x = ots_private_element::<H>(id, seed, q, i as u16);
-            chain::<H>(id, q, i as u16, &x, 0, top)
+            let x = ots_private_element::<S>(id, seed, q, i as u16);
+            chain::<S>(id, q, i as u16, &x, 0, top)
         })
         .collect();
-    ots_public_key_hash_from_ends::<H>(id, q, &ends)
+    ots_public_key_hash_from_ends::<S>(id, q, &ends)
 }
 
 /// LM-OTS signature body `y[0..p]` for a given randomizer `C`.
-pub fn ots_sign_with_c<H: LmsHash>(
+pub fn ots_sign_with_c<S: LmsScheme>(
     params: LmotsParams,
     id: &LmsId,
     seed: &[u8; 32],
@@ -211,19 +303,19 @@ pub fn ots_sign_with_c<H: LmsHash>(
     c: &[u8; 32],
     message: &[u8],
 ) -> Vec<[u8; 32]> {
-    let digits = digits_of(params, &message_digest::<H>(id, q, c, message));
+    let digits = digits_of(params, &message_digest::<S>(id, q, c, message));
     digits
         .iter()
         .enumerate()
         .map(|(i, &a)| {
-            let x = ots_private_element::<H>(id, seed, q, i as u16);
-            chain::<H>(id, q, i as u16, &x, 0, u32::from(a))
+            let x = ots_private_element::<S>(id, seed, q, i as u16);
+            chain::<S>(id, q, i as u16, &x, 0, u32::from(a))
         })
         .collect()
 }
 
 /// Algorithm 4b: candidate LM-OTS public key hash `Kc` from a signature.
-pub fn ots_recover_public_key_hash<H: LmsHash>(
+pub fn ots_recover_public_key_hash<S: LmsScheme>(
     params: LmotsParams,
     id: &LmsId,
     q: u32,
@@ -239,30 +331,29 @@ pub fn ots_recover_public_key_hash<H: LmsHash>(
         ));
     }
     let top = (1u32 << params.w) - 1;
-    let digits = digits_of(params, &message_digest::<H>(id, q, c, message));
+    let digits = digits_of(params, &message_digest::<S>(id, q, c, message));
     let ends: Vec<[u8; 32]> = digits
         .iter()
         .zip(y)
         .enumerate()
-        .map(|(i, (&a, yi))| chain::<H>(id, q, i as u16, yi, u32::from(a), top))
+        .map(|(i, (&a, yi))| chain::<S>(id, q, i as u16, yi, u32::from(a), top))
         .collect();
-    Ok(ots_public_key_hash_from_ends::<H>(id, q, &ends))
+    Ok(ots_public_key_hash_from_ends::<S>(id, q, &ends))
 }
 
-/// Leaf `T[r] = H(I || u32str(r) || u16str(D_LEAF) || K)` with `r = 2^h + q`.
-pub fn leaf_hash<H: LmsHash>(id: &LmsId, height: usize, q: u32, k: &[u8; 32]) -> [u8; 32] {
-    let r = (1u32 << height) + q;
-    H::digest(&[id, &r.to_be_bytes(), &D_LEAF, k])
+/// Leaf `T[r]` with `r = 2^h + q`.
+pub fn leaf_hash<S: LmsScheme>(id: &LmsId, height: usize, q: u32, k: &[u8; 32]) -> [u8; 32] {
+    S::leaf(id, (1u32 << height) + q, k)
 }
 
-/// Interior node `T[r] = H(I || u32str(r) || u16str(D_INTR) || T[2r] || T[2r+1])`.
-pub fn interior_hash<H: LmsHash>(
+/// Interior node `T[r]` of children `T[2r]` and `T[2r+1]`.
+pub fn interior_hash<S: LmsScheme>(
     id: &LmsId,
     r: u32,
     left: &[u8; 32],
     right: &[u8; 32],
 ) -> [u8; 32] {
-    H::digest(&[id, &r.to_be_bytes(), &D_INTR, left, right])
+    S::intr(id, r, left, right)
 }
 
 /// Node number `r` of the parent of a level-`level` node pair whose parent
@@ -272,7 +363,7 @@ pub fn parent_node_number(height: usize, level: u32, parent_idx: u32) -> u32 {
 }
 
 /// Algorithm 6a steps 2-4: root candidate from a leaf's `Kc` and auth path.
-pub fn root_from_path<H: LmsHash>(
+pub fn root_from_path<S: LmsScheme>(
     id: &LmsId,
     height: usize,
     q: u32,
@@ -290,12 +381,12 @@ pub fn root_from_path<H: LmsHash>(
         ));
     }
     let mut node_num = (1u32 << height) + q;
-    let mut tmp = leaf_hash::<H>(id, height, q, k);
+    let mut tmp = leaf_hash::<S>(id, height, q, k);
     for sibling in path {
         tmp = if node_num & 1 == 1 {
-            interior_hash::<H>(id, node_num / 2, sibling, &tmp)
+            interior_hash::<S>(id, node_num / 2, sibling, &tmp)
         } else {
-            interior_hash::<H>(id, node_num / 2, &tmp, sibling)
+            interior_hash::<S>(id, node_num / 2, &tmp, sibling)
         };
         node_num /= 2;
     }
@@ -303,7 +394,7 @@ pub fn root_from_path<H: LmsHash>(
 }
 
 /// Root of the subtree of height `sub_height` whose leftmost leaf is `start`.
-pub fn subtree_root<H: LmsHash>(
+pub fn subtree_root<S: LmsScheme>(
     params: LmotsParams,
     height: usize,
     id: &LmsId,
@@ -312,21 +403,21 @@ pub fn subtree_root<H: LmsHash>(
     sub_height: usize,
 ) -> [u8; 32] {
     if sub_height == 0 {
-        let k = ots_public_key_hash::<H>(params, id, seed, start);
-        return leaf_hash::<H>(id, height, start, &k);
+        let k = ots_public_key_hash::<S>(params, id, seed, start);
+        return leaf_hash::<S>(id, height, start, &k);
     }
     let split = 1u32 << (sub_height - 1);
-    let left = subtree_root::<H>(params, height, id, seed, start, sub_height - 1);
-    let right = subtree_root::<H>(params, height, id, seed, start + split, sub_height - 1);
+    let left = subtree_root::<S>(params, height, id, seed, start, sub_height - 1);
+    let right = subtree_root::<S>(params, height, id, seed, start + split, sub_height - 1);
     let r = (1u32 << (height - sub_height)) + (start >> sub_height);
-    interior_hash::<H>(id, r, &left, &right)
+    interior_hash::<S>(id, r, &left, &right)
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// TzEL instantiation (BLAKE2s-256, LM-OTS W2, LMS H15)
+// TzEL instantiation (circuit/HASHES.md's layouts, LM-OTS W2, LMS H15)
 // ═══════════════════════════════════════════════════════════════════════
 
-type TzH = Blake2s256;
+type TzH = Tzel;
 
 fn blake2s_tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let t = felt_tag(tag);
@@ -663,7 +754,7 @@ mod tests {
     #[test]
     fn rfc8554_tc2_keygen_reproduces_public_keys() {
         // Appendix A key derivation + D_PBLC/D_LEAF/D_INTR tree hashing.
-        let top = subtree_root::<Sha256>(
+        let top = subtree_root::<Rfc8554<Sha256>>(
             LMOTS_N32_W4,
             10,
             &h16(tc2::TOP_I),
@@ -672,8 +763,14 @@ mod tests {
             10,
         );
         assert_eq!(top, h32(tc2::TOP_K));
-        let sub =
-            subtree_root::<Sha256>(LMOTS_N32_W8, 5, &h16(tc2::SUB_I), &h32(tc2::SUB_SEED), 0, 5);
+        let sub = subtree_root::<Rfc8554<Sha256>>(
+            LMOTS_N32_W8,
+            5,
+            &h16(tc2::SUB_I),
+            &h32(tc2::SUB_SEED),
+            0,
+            5,
+        );
         assert_eq!(sub, h32(tc2::SUB_K));
     }
 
@@ -723,21 +820,23 @@ mod tests {
             let path: Vec<[u8; 32]> = path.iter().map(|s| h32(s)).collect();
             // Signing with the RFC's C reproduces y exactly.
             assert_eq!(
-                ots_sign_with_c::<Sha256>(params, &id, &h32(seed), q, &c, &msg),
+                ots_sign_with_c::<Rfc8554<Sha256>>(params, &id, &h32(seed), q, &c, &msg),
                 y
             );
             // Verification recovers the published root.
-            let k = ots_recover_public_key_hash::<Sha256>(params, &id, q, &c, &y, &msg).unwrap();
+            let k = ots_recover_public_key_hash::<Rfc8554<Sha256>>(params, &id, q, &c, &y, &msg)
+                .unwrap();
             assert_eq!(
-                root_from_path::<Sha256>(&id, h, q, &k, &path).unwrap(),
+                root_from_path::<Rfc8554<Sha256>>(&id, h, q, &k, &path).unwrap(),
                 h32(root)
             );
             // A different message does not.
             let mut bad = msg.clone();
             bad[0] ^= 1;
-            let k = ots_recover_public_key_hash::<Sha256>(params, &id, q, &c, &y, &bad).unwrap();
+            let k = ots_recover_public_key_hash::<Rfc8554<Sha256>>(params, &id, q, &c, &y, &bad)
+                .unwrap();
             assert_ne!(
-                root_from_path::<Sha256>(&id, h, q, &k, &path).unwrap(),
+                root_from_path::<Rfc8554<Sha256>>(&id, h, q, &k, &path).unwrap(),
                 h32(root)
             );
         }
@@ -905,9 +1004,9 @@ mod tests {
         let mut tmp = leaves[q as usize];
         for sib in [leaves[4], l1[3], l2[0]] {
             tmp = if node & 1 == 1 {
-                interior_hash::<Blake2s256>(&id, node / 2, &sib, &tmp)
+                interior_hash::<Tzel>(&id, node / 2, &sib, &tmp)
             } else {
-                interior_hash::<Blake2s256>(&id, node / 2, &tmp, &sib)
+                interior_hash::<Tzel>(&id, node / 2, &tmp, &sib)
             };
             node /= 2;
         }
@@ -923,10 +1022,7 @@ mod tests {
         let msg = crate::hash(b"target sum");
         let q = 4u32;
         let sig = auth_sign(&ask_j, q, &msg);
-        let digits = digits_of(
-            AUTH_LMOTS,
-            &message_digest::<Blake2s256>(&id, q, &sig[0], &msg),
-        );
+        let digits = digits_of(AUTH_LMOTS, &message_digest::<Tzel>(&id, q, &sig[0], &msg));
         assert_eq!(verifier_chain_steps(AUTH_LMOTS, &digits), LMOTS_TARGET_SUM);
         // A valid RFC 8554 signature with a randomizer off the target sum
         // verifies under the generic algorithm but not under TzEL's.
@@ -935,14 +1031,11 @@ mod tests {
             .find(|c| !meets_target_sum(&id, q, c, &msg))
             .unwrap();
         let mut off = vec![c];
-        off.extend(ots_sign_with_c::<Blake2s256>(
-            AUTH_LMOTS, &id, &seed, q, &c, &msg,
-        ));
-        let k =
-            ots_recover_public_key_hash::<Blake2s256>(AUTH_LMOTS, &id, q, &off[0], &off[1..], &msg)
-                .unwrap();
+        off.extend(ots_sign_with_c::<Tzel>(AUTH_LMOTS, &id, &seed, q, &c, &msg));
+        let k = ots_recover_public_key_hash::<Tzel>(AUTH_LMOTS, &id, q, &off[0], &off[1..], &msg)
+            .unwrap();
         assert_eq!(
-            leaf_hash::<Blake2s256>(&id, AUTH_DEPTH, q, &k),
+            leaf_hash::<Tzel>(&id, AUTH_DEPTH, q, &k),
             auth_leaf_hash(&ask_j, q)
         );
         assert!(auth_recover_leaf(&pub_seed, q, &msg, &off).is_err());
@@ -969,5 +1062,45 @@ mod tests {
         let msg = crate::hash(b"stable");
         assert_eq!(auth_sign(&ask_j, 2, &msg), auth_sign(&ask_j, 2, &msg));
         assert_ne!(auth_sign(&ask_j, 2, &msg)[0], auth_sign(&ask_j, 3, &msg)[0]);
+    }
+
+    /// A wallet signature verifies under the hash layer's own LMS
+    /// verification (tzel-hashes, which the circuit is tested against).
+    #[test]
+    fn tzel_signatures_verify_under_the_hash_layer() {
+        let ask_j = ask(21);
+        let pub_seed = derive_auth_pub_seed(&ask_j);
+        let id = auth_lms_id(&pub_seed).unwrap();
+        let path: Vec<F> = (0..AUTH_DEPTH as u8)
+            .map(|l| crate::hash(&[l, 9]))
+            .collect();
+        for q in [0u32, 5, (AUTH_TREE_SIZE - 1) as u32] {
+            let msg = crate::hash(&q.to_le_bytes());
+            let sig = auth_sign(&ask_j, q, &msg);
+            let leaf = auth_leaf_hash(&ask_j, q);
+            let root = auth_root_from_leaf(&pub_seed, q, &leaf, &path).unwrap();
+            assert!(tzel_hashes::lms_verify(
+                &root,
+                &id,
+                q,
+                &msg,
+                &sig[0],
+                &sig[1..],
+                &path
+            ));
+            let k = tzel_hashes::lmots_candidate(&id, q, &msg, &sig[0], &sig[1..]).unwrap();
+            assert_eq!(tzel_hashes::lms_leaf(&id, q, &k), leaf);
+            let mut bad = msg;
+            bad[0] ^= 1;
+            assert!(!tzel_hashes::lms_verify(
+                &root,
+                &id,
+                q,
+                &bad,
+                &sig[0],
+                &sig[1..],
+                &path
+            ));
+        }
     }
 }
