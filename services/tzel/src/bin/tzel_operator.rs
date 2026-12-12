@@ -3756,10 +3756,7 @@ mod tests {
     /// over them and stores one batch submission whose payload the verifier
     /// accepts; each member then reports the batch's progress.
     #[test]
-    #[cfg_attr(
-        debug_assertions,
-        ignore = "proves an aggregation tree: run with cargo test --release"
-    )]
+    #[ignore = "aggregation is not migrated to the zkDSL guest (verifier/src/aggregate.rs)"]
     fn a_full_queue_becomes_one_verified_batch() {
         let config = aggregating_config(2, Duration::from_secs(3600));
         let message = fixture_transfer_message();

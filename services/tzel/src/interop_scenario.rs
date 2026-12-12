@@ -767,15 +767,17 @@ mod tests {
         );
     }
 
-    // Golden per-flow sighash values on fixed inputs.  These are the
-    // SHARED cross-impl reference: ocaml/test/test_main.ml pins
+    // Golden per-flow sighash values on fixed inputs, over the Keccak hash
+    // layer (circuit/HASHES.md). The OCaml port is NOT yet migrated to it:
+    // ocaml/test/test_main.ml still pins the BLAKE2s values. Once migrated,
+    // these are again the SHARED cross-impl reference: test_main.ml pins
     // Transaction.{shield,transfer,unshield}_sighash to the SAME three
     // constants, so the OCaml port's sighash field-sets/order stay
     // byte-identical to the kernel's core::*_sighash.  If either side's
     // sighash drifts (a dropped or reordered field — exactly the
     // multiasset regression this fixes), its test fails.  Inputs:
     // shield  (auth=1, pkh=2, v=10, fee=3, pfee=4, cm_r=5, cm_p=6, mh_r=7,
-    //          mh_p=8, asset_r=0, asset_p=0)
+    //          mh_p=8, asset_r=0)
     // transfer(auth=1, root=2, nf=[3], fee=4, cm1=5, cm2=6, cm3=0, cm4=7,
     //          mh1=8, mh2=9, mh3=0, mh4=10)
     // unshield(auth=1, root=2, nf=[3], v=10, asset_pub=0, fee=4, recip=5,
@@ -797,7 +799,7 @@ mod tests {
                 &f(8),
                 &f(0),
             )),
-            "fbd968dd9f9d00603a75c08046c200d3d8d6fb7e7119187c84e37837585f4b04"
+            "2d94dbd7cd99d7135304f62ae79989f346dc4a4cd64bc9020b55a7e9573425fc"
         );
         assert_eq!(
             hex::encode(transfer_sighash(
@@ -814,7 +816,7 @@ mod tests {
                 &f(0),
                 &f(10)
             )),
-            "cb2f332c6f6047f457a611cab39719e3378f864124504d6334ae70536a2f0401"
+            "68a1b766f86ca4dea8677ff5b222767af02fe8ed3b555608553670cef57d6456"
         );
         assert_eq!(
             hex::encode(unshield_sighash(
@@ -832,10 +834,10 @@ mod tests {
                 &f(8),
                 &f(9)
             )),
-            "360b52a6051b21dbe78b12baf6a933f769b9a4b081481e9186c78aeaa07ca507"
+            "ab1f2f0af32e116b96b770e012bfe4bfd08da634e2eb3e3db1a211da40304c47"
         );
         // Multiasset: a shield whose recipient note carries a real FA2
-        // asset_id (asset_producer stays ASSET_TEZ). Pins the nonzero
+        // asset_id (the producer's note is always tez). Pins the nonzero
         // asset_recipient fold so the OCaml port's FA2 shield sighash is
         // verified byte-identical (mirror in ocaml test_main.ml).
         let fa2 = derive_asset_id("KT1BuEZtb68c1Q4yjtckcNjGELqWt56Xyesc");
@@ -852,7 +854,7 @@ mod tests {
                 &f(8),
                 &fa2,
             )),
-            "bcc633ff2b15f460d810b0e307a6ab6e0001521645bc7c404eb1071a5e75b603"
+            "0a227610b232c287bd8f57ac92e2daf853cd4fde718e091ee81693b0d4295148"
         );
         // Multiasset: a note commitment binding a nonzero FA2 asset tag.
         // The tez protocol vectors only exercise asset = ASSET_TEZ (zero);
@@ -860,7 +862,7 @@ mod tests {
         // hash_commit is verified byte-identical for FA2 notes too.
         assert_eq!(
             hex::encode(commit(&f(1), 10, &fa2, &f(2), &f(3))),
-            "fce43f618a4cb4dfcabb5a7d1b472125d025f98899c4c2a350b0c7c8a65b3807"
+            "d24fec445f7ddeec486a37c7e4e3c93cc45ad8fd5cbef7f2ddab125afd8d9a03"
         );
     }
 }

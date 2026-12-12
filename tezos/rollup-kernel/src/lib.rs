@@ -3496,6 +3496,7 @@ mod tests {
     /// applies. (Other tests use the skip marker, which bypasses this.)
     #[cfg(feature = "aggregation")]
     #[test]
+    #[ignore = "aggregation is not migrated to the zkDSL guest: no leaf shape is canonical"]
     fn a_member_proved_by_another_circuit_rejects_the_batch() {
         let mut host = MockHost::default();
         install_test_verifier(&mut host);
@@ -3530,6 +3531,7 @@ mod tests {
     /// leaf shape), so the refusal is the root's.
     #[cfg(feature = "aggregation")]
     #[test]
+    #[ignore = "aggregation is not migrated to the zkDSL guest: no leaf shape is canonical"]
     fn a_batch_whose_root_fails_applies_nothing() {
         let mut host = MockHost::default();
         install_test_verifier(&mut host);

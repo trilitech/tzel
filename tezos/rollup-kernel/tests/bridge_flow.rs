@@ -1217,8 +1217,7 @@ fn sample_rollup_address() -> SmartRollupAddress {
 /// from what the root proves applies nothing.
 #[cfg(feature = "aggregation")]
 #[test]
-#[ignore = "proves an aggregation tree: run with \
-    CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo test --release --features aggregation -- --ignored"]
+#[ignore = "aggregation is not migrated to the zkDSL guest (verifier/src/aggregate.rs)"]
 fn verified_batch_applies_members_independently() {
     use tzel_core::kernel_wire::{KernelBatchReq, KernelBatchShape};
 
