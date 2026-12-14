@@ -74,15 +74,17 @@ opt-level = 3
 [profile.dev.package.tzel-core]
 opt-level = 3
 
-# leanVM in zk mode with the aggregation of zk proofs: the fork's branch `zk-agg` (../leanVM-zkagg), on zk-mode
-# (the one-commitment design) with the prepared-bytecode commit, the aggregation trees and the zk child verifier.
-# Every leanVM crate comes from it, so the prover, the compiler and the verifier agree.
+# leanVM in zk mode with the aggregation of zk proofs, at F192 (upstream #1160: E = K[y]/(y^3 + y + 1) over
+# K = GF(2^64), plain WHIR, the WHIR query grind alone): the fork's branch `zk-agg` 481f678f61 (../leanVM-zkagg-f192),
+# on zk-mode b8f65f06de with the prepared-bytecode commit, the aggregation trees and the zk child verifier. Every
+# leanVM crate comes from it, so the prover, the compiler and the verifier agree. The F128 series is tagged
+# `zk-agg-f128-final` (in TzEL too, at b8cb8bd).
 [patch."https://github.com/leanEthereum/leanVM"]
-isa = { path = "../leanVM-zkagg/crates/isa" }
-verifier = { path = "../leanVM-zkagg/crates/verifier" }
-zkdsl_compiler = { path = "../leanVM-zkagg/crates/zkdsl_compiler" }
-keccak256 = { path = "../leanVM-zkagg/crates/keccak256" }
-stable_primitives = { path = "../leanVM-zkagg/crates/stable_prover/primitives" }
-stable_lean_vm_core = { path = "../leanVM-zkagg/crates/stable_prover/lean_vm_core" }
-experimental_dispatch = { path = "../leanVM-zkagg/crates/experimental_dispatch" }
-aggregation = { path = "../leanVM-zkagg/crates/aggregation" }
+isa = { path = "../leanVM-zkagg-f192/crates/isa" }
+verifier = { path = "../leanVM-zkagg-f192/crates/verifier" }
+zkdsl_compiler = { path = "../leanVM-zkagg-f192/crates/zkdsl_compiler" }
+keccak256 = { path = "../leanVM-zkagg-f192/crates/keccak256" }
+stable_primitives = { path = "../leanVM-zkagg-f192/crates/stable_prover/primitives" }
+stable_lean_vm_core = { path = "../leanVM-zkagg-f192/crates/stable_prover/lean_vm_core" }
+experimental_dispatch = { path = "../leanVM-zkagg-f192/crates/experimental_dispatch" }
+aggregation = { path = "../leanVM-zkagg-f192/crates/aggregation" }

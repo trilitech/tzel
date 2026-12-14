@@ -1,10 +1,9 @@
 //! Unshield: `n` inputs to a public withdrawal `v_pub` of `asset_pub` to `recipient`, up to two change notes and the
 //! producer's fee note.
 
-use crate::Streams;
 use crate::hashes::{self, Value};
 use crate::notes::{self, Field, Input, Invalid, MAX_INPUTS, Output, PublicOutputs, Statement, TEZ};
-use lean_primitives::field::F128;
+use crate::{Streams, u64_cell};
 
 /// A change slot. A disabled one has every field zero and commits to zero.
 #[derive(Clone, Default)]
@@ -117,7 +116,7 @@ impl Statement for Unshield {
         notes::push_inputs(&mut s, &self.inputs, &public.sighash());
         for slot in &self.change {
             s.push("out_note", notes::output_cells(&slot.note));
-            s.push("has_change", vec![F128::from(u128::from(slot.has_change))]);
+            s.push("has_change", vec![u64_cell(u64::from(slot.has_change))]);
         }
         s.push("out_note", notes::output_cells(&self.fee_note));
         let ins: Vec<(u64, bool)> = self.inputs.iter().map(|i| (i.v, i.asset != TEZ)).collect();

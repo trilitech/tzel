@@ -741,7 +741,6 @@ dependencies = [
  "experimental_parallel",
  "experimental_pcs",
  "experimental_primitives",
- "fiat_shamir_prover",
  "tracing",
  "verifier",
 ]
@@ -784,6 +783,7 @@ dependencies = [
  "experimental_parallel",
  "fiat_shamir_prover",
  "keccak256",
+ "verifier",
 ]
 
 [[package]]
@@ -2438,7 +2438,6 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "stable_keccak_gkr"
 version = "0.1.0"
 dependencies = [
- "fiat_shamir_prover",
  "stable_parallel",
  "stable_pcs",
  "stable_primitives",

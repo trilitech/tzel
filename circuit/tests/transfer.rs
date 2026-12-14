@@ -1,8 +1,8 @@
 //! The Transfer guest against the native check (`Transfer::check`): valid transfers prove, and every mutation the
 //! check rejects fails to prove.
 
+use lean_primitives::field::F192;
 use lean_vm_core::StableProver;
-use lean_primitives::field::F128;
 use tzel_circuit::notes::{self, Field, GUEST, Invalid, MAX_INPUTS, Statement, TEZ};
 use tzel_circuit::sample::{self, Seeded};
 use tzel_circuit::signer::OneTimeKey;
@@ -182,7 +182,7 @@ fn mutations_are_rejected() {
 /// Sets the route of entry `k` of stream `name` (a note's last cell) to the primary asset's.
 fn route_as_primary(s: &mut Streams, name: &str, k: usize) {
     let (_, entries) = s.0.iter_mut().find(|(n, _)| n == name).expect("the stream");
-    *entries[k].last_mut().expect("the route") = F128::from(0u128);
+    *entries[k].last_mut().expect("the route") = F192::ZERO;
 }
 
 /// With a primary asset of zero, tez's id, the route bit would not be a function of the asset: a tez note could be

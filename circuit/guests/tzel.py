@@ -7,8 +7,9 @@
 # program hints that preimage, hashes it, publishes the digest, and checks every note against the fields it holds:
 # a computed commitment or nullifier lands on its hinted field, a write-once assertion.
 #
-# Cells: a 32-byte value is two cells, each 16 bytes little-endian; a u64 is one cell, its low limb; an LMS identifier
-# is one cell. Every hinted value is pinned by a hash, a range check or an equality.
+# Cells: a 32-byte value is two cells, each 16 bytes little-endian in the limbs c0, c1 (c2 zero); a u64 is one cell,
+# its low limb; an LMS identifier is one cell. Every hinted value is pinned by a hash, a range check or an equality:
+# a KECCAK reads each cell with c2 = 0, so a hinted cell a hash binds has no third limb.
 #
 # A Transfer's or an Unshield's primary non-tez asset is a witness, and must not be tez's (zero): a note's route, the
 # balance it counts in, is then a function of its asset.

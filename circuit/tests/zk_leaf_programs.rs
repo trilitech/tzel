@@ -13,7 +13,7 @@ use isa::Prover;
 use lean_aggregation::tree::prove_leaf_zk;
 use lean_aggregation::zk_child::ZkShapes;
 use lean_aggregation::zk_child::check::{entry_is_native, rows_agree};
-use lean_primitives::field::F128;
+use lean_primitives::field::F192;
 use lean_vm_core::StableProver;
 use std::time::Instant;
 use tzel_circuit::notes::{GUEST, Statement};
@@ -41,11 +41,11 @@ fn check(label: &str, tx: &dyn Statement, prove: bool) {
     if prove {
         let start = Instant::now();
         let (leaf, stats) =
-            prove_leaf_zk::<StableProver>(&program, [F128::ZERO; 2], &[(pi, proof)], LEAF_RATE, &shapes)
+            prove_leaf_zk::<StableProver>(&program, [F192::ZERO; 2], &[(pi, proof)], LEAF_RATE, &shapes)
                 .unwrap_or_else(|e| panic!("{label}: the leaf: {e:?}"));
         assert!(leaf.verify_zk(&program, &[pi], &shapes), "{label}: the leaf as a root");
         let mut other = pi;
-        other[0] += F128::ONE;
+        other[0] += F192::ONE;
         assert!(
             !leaf.verify_zk(&program, &[other], &shapes),
             "{label}: another public input"

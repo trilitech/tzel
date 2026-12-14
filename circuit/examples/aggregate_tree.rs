@@ -141,7 +141,7 @@ fn main() {
         );
     }
     let mut lie = root.clone();
-    lie.foreign.value += lean_primitives::field::F128::ONE;
+    lie.foreign.value += lean_primitives::field::F192::ONE;
     assert!(!verify(&lie, &statements), "a changed claim is refused");
 
     let mean = |times: &[Duration]| {

@@ -4,13 +4,16 @@
 //!   program, and the cycles per child.
 //! - `KIND=shapes`: each program's announcement, as leanVM's `aggregation::zk_child::TZEL_CHILDREN` bakes it, from
 //!   two witnesses each (`circuit/tests/zk_children.rs` checks the entries against real proofs).
+//! - `KIND=fixtures DIR=<dir>`: writes the guest (`tzel.py`) and, per program and witness, the public input's 32 bytes
+//!   and the zk proof (`<kind>_<n>_<w>.pi`, `.proof`, `w` 1 or 2), for leanVM's ignored test of the zk leaf on TzEL's
+//!   shapes (`aggregation::zk_child::tests::tzels_shapes`, `TZEL_ZK_FIXTURES=<dir>`).
 //!
 //! Run it in release: `cargo run --release -p tzel-circuit --example zk_agg_cost`.
 
 use lean_aggregation::zk_child::{ZkChild, ZkShapes};
 use tzel_circuit::notes::{GUEST, Statement};
 use tzel_circuit::sample::{self, Seeded};
-use tzel_circuit::{compile, prove_zk};
+use tzel_circuit::{compile, prove_zk, public_input_bytes};
 
 /// The rate of every zk child the TzEL leaf admits.
 const RATE: usize = 4;
@@ -36,6 +39,12 @@ fn programs() -> Vec<(String, [Box<dyn Statement>; 2])> {
 
 fn main() {
     let kind = std::env::var("KIND").unwrap_or_else(|_| "node".into());
+    let dir = (kind == "fixtures").then(|| {
+        let dir = std::path::PathBuf::from(std::env::var("DIR").expect("DIR, the fixtures' directory"));
+        std::fs::create_dir_all(&dir).expect("the fixtures' directory");
+        std::fs::write(dir.join("tzel.py"), tzel_circuit::notes::GUEST).expect("write the guest");
+        dir
+    });
     for (label, txs) in programs() {
         let program = compile(GUEST, &txs[0].replacements());
         let children: Vec<_> = txs
@@ -50,8 +59,25 @@ fn main() {
             "shapes" => {
                 for (pi, proof) in &children {
                     let child = ZkChild::announced(&program, pi, proof).expect("a zk proof");
-                    println!("{label}: {child:?}");
+                    println!("{label}: {child:?}, front scalars {}", child.front_scalars());
                 }
+            }
+            "fixtures" => {
+                let dir = dir.as_ref().expect("the fixtures' directory");
+                let name = label
+                    .replace("shield 0", "3_0")
+                    .replace("transfer ", "1_")
+                    .replace("unshield ", "2_");
+                for (w, (pi, proof)) in children.iter().enumerate() {
+                    let base = dir.join(format!("{name}_{}", w + 1));
+                    std::fs::write(base.with_extension("pi"), public_input_bytes(pi)).expect("write");
+                    std::fs::write(base.with_extension("proof"), proof).expect("write");
+                }
+                println!(
+                    "{label}: {name}, proofs of {} and {} bytes",
+                    children[0].1.len(),
+                    children[1].1.len()
+                );
             }
             "node" => {
                 let cycles = |n: usize| {

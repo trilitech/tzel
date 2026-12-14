@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use isa::{Program, Stats};
-use lean_primitives::field::{F128, g_pow};
+pub use lean_primitives::field::F192;
+use lean_primitives::field::g_pow;
 
 pub use tzel_hashes as hashes;
 pub mod args;
@@ -19,7 +20,7 @@ pub mod unshield;
 use hashes::Value;
 
 /// A witness stream: its name and its entries.
-pub type Stream = (String, Vec<Vec<F128>>);
+pub type Stream = (String, Vec<Vec<F192>>);
 
 /// Witness streams in the order a guest first pops them.
 #[derive(Default)]
@@ -27,7 +28,7 @@ pub struct Streams(pub Vec<Stream>);
 
 impl Streams {
     /// Append `entry` to stream `name`.
-    pub fn push(&mut self, name: &str, entry: Vec<F128>) {
+    pub fn push(&mut self, name: &str, entry: Vec<F192>) {
         match self.0.iter_mut().find(|(n, _)| n == name) {
             Some((_, entries)) => entries.push(entry),
             None => self.0.push((name.to_string(), vec![entry])),
@@ -35,24 +36,31 @@ impl Streams {
     }
 }
 
-/// A 16-byte field as one cell, little-endian.
-pub fn cell(bytes: &[u8]) -> F128 {
-    F128::from(u128::from_le_bytes(bytes.try_into().expect("16 bytes")))
+/// A 16-byte field as one cell, little-endian: its low two limbs, the top one zero (a `KECCAK` reads and writes a
+/// cell as two lanes, in `c0` and `c1`, and requires `c2 = 0`).
+pub fn cell(bytes: &[u8]) -> F192 {
+    let bytes: &[u8; 16] = bytes.try_into().expect("16 bytes");
+    let (lo, hi) = bytes.split_at(8);
+    F192::new(
+        u64::from_le_bytes(lo.try_into().expect("8 bytes")),
+        u64::from_le_bytes(hi.try_into().expect("8 bytes")),
+        0,
+    )
 }
 
 /// A 32-byte value as its two cells.
-pub fn cells(v: &Value) -> [F128; 2] {
+pub fn cells(v: &Value) -> [F192; 2] {
     [cell(&v[..16]), cell(&v[16..])]
 }
 
 /// A u64 as a cell: the word whose low limb is its bits.
-pub fn u64_cell(v: u64) -> F128 {
-    F128::from(u128::from(v))
+pub fn u64_cell(v: u64) -> F192 {
+    F192::new(v, 0, 0)
 }
 
 /// `g^n`, a count or a digit in the exponent.
-pub fn gpow(n: usize) -> F128 {
-    F128::from(g_pow(n))
+pub fn gpow(n: usize) -> F192 {
+    F192::from(g_pow(n))
 }
 
 /// Compile a guest, its placeholders filled.
@@ -65,7 +73,13 @@ pub fn compile(src: &str, replacements: &[(&str, String)]) -> Program {
 /// The program of statement `kind` (`hashes::kind`) over `n_inputs` inputs (0 for a shield): the guest compiled
 /// with its placeholders filled. One of the fixed table of programs a verifier accepts.
 pub fn program(kind: u8, n_inputs: usize) -> Program {
-    compile(notes::GUEST, &[("KIND_PLACEHOLDER", kind.to_string()), ("N_INPUTS", n_inputs.to_string())])
+    compile(
+        notes::GUEST,
+        &[
+            ("KIND_PLACEHOLDER", kind.to_string()),
+            ("N_INPUTS", n_inputs.to_string()),
+        ],
+    )
 }
 
 /// The rate TzEL proofs are made at: `2^-1`.
@@ -105,7 +119,7 @@ impl std::fmt::Display for Measured {
 pub fn prove<P: isa::Prover>(
     program: &Program,
     streams: &Streams,
-    public_input: [F128; 2],
+    public_input: [F192; 2],
     log_inv_rate: usize,
 ) -> Result<(Vec<u8>, Stats), String> {
     P::init();
@@ -122,7 +136,7 @@ pub fn prove<P: isa::Prover>(
 pub fn prove_and_verify<P: isa::Prover>(
     program: &Program,
     streams: &Streams,
-    public_input: [F128; 2],
+    public_input: [F192; 2],
     log_inv_rate: usize,
 ) -> Result<Measured, String> {
     let t = Instant::now();
@@ -143,7 +157,7 @@ pub fn prove_and_verify<P: isa::Prover>(
 pub fn prove_and_verify_zk(
     program: &Program,
     streams: &Streams,
-    public_input: [F128; 2],
+    public_input: [F192; 2],
     log_inv_rate: usize,
 ) -> Result<Measured, String> {
     let t = Instant::now();
@@ -165,31 +179,34 @@ pub fn prove_and_verify_zk(
 pub fn prove_zk(
     program: &Program,
     streams: &Streams,
-    public_input: [F128; 2],
+    public_input: [F192; 2],
     log_inv_rate: usize,
 ) -> Result<(Vec<u8>, Stats), String> {
     <lean_vm_core::StableProver as isa::Prover>::init();
     let mut rng = lean_vm_core::cpu::os_zk_stream();
-    lean_vm_core::cpu::prove_zk(program, &streams.0, public_input, log_inv_rate, &mut rng)
-        .map_err(|e| format!("{e:?}"))
+    lean_vm_core::cpu::prove_zk(program, &streams.0, public_input, log_inv_rate, &mut rng).map_err(|e| format!("{e:?}"))
+}
+
+/// The 32 bytes the verifier takes for a public input: each cell's two low limbs, little-endian. Panics on a cell
+/// with a nonzero top limb, which no TzEL public input has ([`cells`]).
+pub fn public_input_bytes(public_input: &[F192; 2]) -> [u8; 32] {
+    lean_vm_core::cpu::public_input_bytes(public_input)
 }
 
 /// Verify a zk-mode proof of `program` on `public_input`.
 pub fn verify_zk(
     program: &Program,
-    public_input: &[F128; 2],
+    public_input: &[F192; 2],
     proof: &[u8],
 ) -> Result<lean_verifier::Summary, lean_verifier::VerifierError> {
-    let pi = lean_verifier::Digest::from_halves(public_input[0].into(), public_input[1].into());
-    lean_verifier::verify_execution_zk(program.bytecode(), &pi.0, proof)
+    lean_verifier::verify_execution_zk(program.bytecode(), &public_input_bytes(public_input), proof)
 }
 
 /// Verify a proof of `program` on `public_input`.
 pub fn verify(
     program: &Program,
-    public_input: &[F128; 2],
+    public_input: &[F192; 2],
     proof: &[u8],
 ) -> Result<lean_verifier::Summary, lean_verifier::VerifierError> {
-    let pi = lean_verifier::Digest::from_halves(public_input[0].into(), public_input[1].into());
-    lean_verifier::verify_execution(program.bytecode(), &pi.0, proof)
+    lean_verifier::verify_execution(program.bytecode(), &public_input_bytes(public_input), proof)
 }

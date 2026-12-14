@@ -11,7 +11,7 @@ Every hash TzEL's circuits compute, with its exact input. The implementation is 
 - Every role hashes **fields, then a trailer**: `H(f_1 ‖ … ‖ f_n ‖ T)`, where `T` is 16 bytes, `T = le64(low) ‖ tag`. `tag` is 8 ASCII bytes naming the role, and `low` holds the role's small integers (0 when it has none).
 - Each role takes a fixed number of fields of fixed widths, so its input has a fixed length and the encoding is injective. Two roles of the same input length differ in their tag, which sits at the same offset, so no input of one role is an input of another. The sighash's input length depends on the transaction kind and input count, which its trailer also holds.
 
-In the VM a 32-byte value is two memory cells, bytes 0 to 16 and 16 to 32, each cell 16 bytes little-endian (its low limb is bytes 0 to 8). `I`, a trailer and a 16-byte field are one cell each. A trailer's cell is the word `low + 2^64 · tag_le`, its high limb the tag read as a little-endian `u64`. The layouts below put every field on a cell boundary, which is why a trailer comes last and `I` takes a cell of its own.
+In the VM a 32-byte value is two memory cells, bytes 0 to 16 and 16 to 32, each cell 16 bytes little-endian (its low limb `c0` is bytes 0 to 8, `c1` bytes 8 to 16; its top limb `c2`, the F192 word's third, is zero, as a `KECCAK` requires of every cell it reads or writes). `I`, a trailer and a 16-byte field are one cell each. A trailer's cell is the word `low + 2^64 · tag_le`, its high limb the tag read as a little-endian `u64`. The layouts below put every field on a cell boundary, which is why a trailer comes last and `I` takes a cell of its own.
 
 ## Roles
 

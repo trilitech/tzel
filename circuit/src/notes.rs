@@ -2,8 +2,7 @@
 //! balance's carries.
 
 use crate::hashes::{self, AUTH_DEPTH, LMOTS_MAX_DIGIT, LMOTS_P, LmsId, TREE_DEPTH, Value};
-use crate::{Streams, cell, cells, gpow, u64_cell};
-use lean_primitives::field::F128;
+use crate::{F192, Streams, cell, cells, gpow, u64_cell};
 
 /// The guest of every statement: `KIND_PLACEHOLDER` and `N_INPUTS` to fill.
 pub const GUEST: &str = include_str!("../guests/tzel.py");
@@ -85,7 +84,7 @@ impl Field {
         }
     }
 
-    pub fn cells(&self) -> Vec<F128> {
+    pub fn cells(&self) -> Vec<F192> {
         match self {
             Self::Value(v) => cells(v).to_vec(),
             Self::U64(x) => vec![u64_cell(*x)],
@@ -110,7 +109,7 @@ impl PublicOutputs {
     }
 
     /// The public input of a proof of these outputs: the sighash's two cells.
-    pub fn public_input(&self) -> [F128; 2] {
+    pub fn public_input(&self) -> [F192; 2] {
         cells(&self.sighash())
     }
 }
@@ -199,14 +198,14 @@ pub fn check_distinct(nfs: &[Value]) -> Result<(), Invalid> {
 }
 
 /// The route the guest takes for `asset`: 1 for tez, 0 for the primary asset.
-pub fn route(asset: &Value) -> F128 {
-    F128::from(u128::from(asset == &TEZ))
+pub fn route(asset: &Value) -> F192 {
+    u64_cell(u64::from(asset == &TEZ))
 }
 
 /// The primary asset's streams: the asset, and the selector of a half where it is nonzero.
 pub fn push_primary(s: &mut Streams, primary: &Value) {
     s.push("primary", cells(primary).to_vec());
-    s.push("primary_sel", vec![F128::from(u128::from(primary[..16] == [0; 16]))]);
+    s.push("primary_sel", vec![u64_cell(u64::from(primary[..16] == [0; 16]))]);
 }
 
 /// Checks the primary asset is not tez's, so each note's asset names one balance.
@@ -224,7 +223,7 @@ pub fn push_public(s: &mut Streams, public: &PublicOutputs) {
 }
 
 /// An output's cells, as the guest reads them: `d_j`, `v`, `rseed`, `auth_root`, `I`, `nk_tag`, `asset`, route.
-pub fn output_cells(out: &Output) -> Vec<F128> {
+pub fn output_cells(out: &Output) -> Vec<F192> {
     let mut n = Vec::new();
     n.extend(cells(&out.d_j));
     n.push(u64_cell(out.v));
@@ -259,7 +258,7 @@ pub fn push_inputs(s: &mut Streams, inputs: &[Input], sighash: &Value) {
     for i in 0..nfs.len() {
         for j in i + 1..nfs.len() {
             // The selector picks a half where the nullifiers differ.
-            s.push("nf_sel", vec![F128::from(u128::from(nfs[i][..16] == nfs[j][..16]))]);
+            s.push("nf_sel", vec![u64_cell(u64::from(nfs[i][..16] == nfs[j][..16]))]);
         }
     }
 }
@@ -293,7 +292,7 @@ pub fn push_lms(s: &mut Streams, id: &LmsId, sig: &LmsSignature, msg: &Value) {
 
 /// The balance's carries, `g^(c + 16)` per byte column but the last: over every value, then over the primary
 /// asset's. `ins` and `outs` are the values with whether each is the primary asset's.
-pub fn carries(ins: &[(u64, bool)], outs: &[(u64, bool)]) -> Vec<F128> {
+pub fn carries(ins: &[(u64, bool)], outs: &[(u64, bool)]) -> Vec<F192> {
     let mut out = Vec::new();
     for only_primary in [false, true] {
         let column = |side: &[(u64, bool)], k: usize| -> i64 {

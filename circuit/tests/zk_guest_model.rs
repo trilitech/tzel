@@ -7,16 +7,15 @@
 //! Run it in release: `cargo test --release -p tzel-circuit --test zk_guest_model`. `ZK_MODEL_STRIDE=n` checks every
 //! n-th case of each kind (default 1, all of them).
 
-use lean_verifier::Digest;
 use tzel_circuit::notes::{GUEST, Statement};
-use tzel_circuit::{compile, prove_zk, sample};
+use tzel_circuit::{compile, prove_zk, public_input_bytes, sample};
 
 fn agree(tx: &impl Statement, rate: usize) {
     let stride: usize = std::env::var("ZK_MODEL_STRIDE").map_or(1, |s| s.parse().unwrap());
     tx.check().expect("a valid statement");
     let program = compile(GUEST, &tx.replacements());
     let (streams, pi) = (tx.streams(), tx.public_outputs().public_input());
-    let public_input = Digest::from_halves(pi[0].into(), pi[1].into()).0;
+    let public_input = public_input_bytes(&pi);
     let (proof, _) = prove_zk(&program, &streams, pi, rate).expect("zk proof");
     let summary = lean_verifier::verify_execution_zk(program.bytecode(), &public_input, &proof).expect("verifies");
     let value = program.bytecode().evaluate(&summary.bytecode_point).unwrap();
