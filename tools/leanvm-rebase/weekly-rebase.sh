@@ -2,7 +2,8 @@
 # Weekly rebase of our leanVM patch branches onto upstream leanEthereum/leanVM main.
 #
 # For each branch in BRANCHES, on the fork trilitech/leanVM:
-#   1. rebase it onto upstream main (never merge);
+#   1. rebase it onto upstream main (never merge), or, for a branch stacked on another (PARENT), onto that
+#      branch's new tip, carrying only its own commits; a stacked branch is skipped if its parent failed;
 #   2. run the branch's checks (fmt, clippy -D warnings, tests);
 #   3. if all pass, force-push it (with lease) and tag the new state <branch>-YYYY-MM-DD;
 #      otherwise push the attempt to <branch>-rebase-failed and open (or comment on) an issue on trilitech/tzel.
@@ -26,8 +27,14 @@ DATE=$(date -u +%Y-%m-%d)
 declare -A CRATES=(
   [zk-mode]="verifier stable_pcs stable_lean_vm_core leanvm-bench fiat_shamir_prover"
   [prepared-bytecode]="verifier"
+  [zk-agg]="aggregation verifier zkdsl_compiler"
 )
-BRANCHES=(${LEANVM_REBASE_BRANCHES:-zk-mode prepared-bytecode})
+# Stacked branch -> the branch it sits on (which must come earlier in BRANCHES).
+declare -A PARENT=(
+  [zk-agg]=zk-mode
+)
+BRANCHES=(${LEANVM_REBASE_BRANCHES:-zk-mode zk-agg prepared-bytecode})
+declare -A NEW=() FAILED=()
 
 mkdir -p "$LOGDIR"
 exec 9>"$LOGDIR/lock"
@@ -60,15 +67,30 @@ for b in "${BRANCHES[@]}"; do
   log="$LOGDIR/$DATE-$b.log"
   : >"$log"
   old=$(git rev-parse "origin/$b")
-  if git merge-base --is-ancestor "$UPSTREAM" "$old"; then
-    echo "$b: already on upstream ${UPSTREAM:0:10}" | tee -a "$log"
+  p=${PARENT[$b]:-}
+  if [ -n "$p" ]; then
+    if [ -n "${FAILED[$p]:-}" ]; then
+      echo "$b: skipped, its parent $p failed" | tee -a "$log"
+      report_failure "$b" "parent $p failed" "$log"; status=1; FAILED[$b]=1; continue
+    fi
+    onto=${NEW[$p]:-$(git rev-parse "origin/$p")}
+    what="$p ${onto:0:10}"
+    # The branch's own commits are those not in the parent's old tip.
+    base=$(git merge-base "$old" "origin/$p")
+  else
+    onto=$UPSTREAM
+    what="upstream ${UPSTREAM:0:10}"
+    base=$(git merge-base "$old" "$UPSTREAM")
+  fi
+  NEW[$b]=$old
+  if git merge-base --is-ancestor "$onto" "$old"; then
+    echo "$b: already on $what" | tee -a "$log"
     continue
   fi
-  base=$(git merge-base "$old" "$UPSTREAM")
   git checkout -q --detach "$old"
-  if ! git rebase -q --onto "$UPSTREAM" "$base" >>"$log" 2>&1; then
+  if ! git rebase -q --onto "$onto" "$base" >>"$log" 2>&1; then
     git rebase --abort || true
-    report_failure "$b" "rebase conflict" "$log"; status=1; continue
+    report_failure "$b" "rebase conflict" "$log"; status=1; FAILED[$b]=1; continue
   fi
   pkgs=(); for c in ${CRATES[$b]}; do pkgs+=(-p "$c"); done
   stage=""
@@ -77,16 +99,17 @@ for b in "${BRANCHES[@]}"; do
   [ -z "$stage" ] && { cargo test --release "${pkgs[@]}" || stage="cargo test"; } >>"$log" 2>&1
   if [ -n "$stage" ]; then
     git push -q --force origin "HEAD:refs/heads/$b-rebase-failed" >>"$log" 2>&1 || true
-    report_failure "$b" "$stage" "$log"; status=1; continue
+    report_failure "$b" "$stage" "$log"; status=1; FAILED[$b]=1; continue
   fi
   git push -q --force-with-lease="refs/heads/$b:$old" origin "HEAD:refs/heads/$b" >>"$log" 2>&1
+  NEW[$b]=$(git rev-parse HEAD)
   tag=$b-$DATE
   if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
     tag=$b-$DATE-$(git rev-parse --short=10 HEAD)
   fi
-  git tag -f -a "$tag" -m "$b rebased on upstream ${UPSTREAM:0:10}" HEAD
+  git tag -f -a "$tag" -m "$b rebased on $what" HEAD
   git push -q origin "refs/tags/$tag" >>"$log" 2>&1
-  echo "$b: rebased onto ${UPSTREAM:0:10}, checks pass, pushed and tagged $tag" | tee -a "$log"
+  echo "$b: rebased onto $what, checks pass, pushed and tagged $tag" | tee -a "$log"
 done
 git checkout -q --detach "$UPSTREAM"
 exit $status
