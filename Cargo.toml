@@ -43,6 +43,7 @@ keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e451
 lean-primitives = { package = "stable_primitives", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
 lean-vm-core = { package = "stable_lean_vm_core", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
 experimental_dispatch = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+lean-aggregation = { package = "aggregation", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
 libc = "0.2"
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
@@ -73,14 +74,15 @@ opt-level = 3
 [profile.dev.package.tzel-core]
 opt-level = 3
 
-# leanVM in zk mode: the fork's zk-mode branch (e2e8e0b9bb, the one-commitment design, on upstream aa7745c18b) with
-# the prepared-bytecode commit on top (local branch `zk-prepared`, ../leanVM-zk-prepared). Every leanVM crate comes
-# from it, so the prover, the compiler and the verifier agree.
+# leanVM in zk mode with the aggregation of zk proofs: the fork's branch `zk-agg` (../leanVM-zkagg), on zk-mode
+# (the one-commitment design) with the prepared-bytecode commit, the aggregation trees and the zk child verifier.
+# Every leanVM crate comes from it, so the prover, the compiler and the verifier agree.
 [patch."https://github.com/leanEthereum/leanVM"]
-isa = { path = "../leanVM-zk-prepared/crates/isa" }
-verifier = { path = "../leanVM-zk-prepared/crates/verifier" }
-zkdsl_compiler = { path = "../leanVM-zk-prepared/crates/zkdsl_compiler" }
-keccak256 = { path = "../leanVM-zk-prepared/crates/keccak256" }
-stable_primitives = { path = "../leanVM-zk-prepared/crates/stable_prover/primitives" }
-stable_lean_vm_core = { path = "../leanVM-zk-prepared/crates/stable_prover/lean_vm_core" }
-experimental_dispatch = { path = "../leanVM-zk-prepared/crates/experimental_dispatch" }
+isa = { path = "../leanVM-zkagg/crates/isa" }
+verifier = { path = "../leanVM-zkagg/crates/verifier" }
+zkdsl_compiler = { path = "../leanVM-zkagg/crates/zkdsl_compiler" }
+keccak256 = { path = "../leanVM-zkagg/crates/keccak256" }
+stable_primitives = { path = "../leanVM-zkagg/crates/stable_prover/primitives" }
+stable_lean_vm_core = { path = "../leanVM-zkagg/crates/stable_prover/lean_vm_core" }
+experimental_dispatch = { path = "../leanVM-zkagg/crates/experimental_dispatch" }
+aggregation = { path = "../leanVM-zkagg/crates/aggregation" }

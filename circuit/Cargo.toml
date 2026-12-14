@@ -20,4 +20,5 @@ lean-vm-core.workspace = true
 
 [dev-dependencies]
 experimental_dispatch.workspace = true
+lean-aggregation.workspace = true
 keccak256.workspace = true
