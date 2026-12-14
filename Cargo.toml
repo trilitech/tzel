@@ -73,9 +73,9 @@ opt-level = 3
 [profile.dev.package.tzel-core]
 opt-level = 3
 
-# leanVM in zk mode: the fork's zk-mode branch (1505813f0c, on upstream aa7745c18b) with the prepared-bytecode commit
-# cherry-picked (local branch `zk-prepared`, ../leanVM-zk-prepared). Every leanVM crate comes from it, so the
-# prover, the compiler and the verifier agree.
+# leanVM in zk mode: the fork's zk-mode branch (e2e8e0b9bb, the one-commitment design, on upstream aa7745c18b) with
+# the prepared-bytecode commit on top (local branch `zk-prepared`, ../leanVM-zk-prepared). Every leanVM crate comes
+# from it, so the prover, the compiler and the verifier agree.
 [patch."https://github.com/leanEthereum/leanVM"]
 isa = { path = "../leanVM-zk-prepared/crates/isa" }
 verifier = { path = "../leanVM-zk-prepared/crates/verifier" }
