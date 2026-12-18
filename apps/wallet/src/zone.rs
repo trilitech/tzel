@@ -393,6 +393,7 @@ pub(crate) fn required_fee(base_fee_per_gas: u128, inputs: usize, payload_len: u
 /// it, for the base fee rising before inclusion (§9.2: `TZEL_FEE_MARGIN`).
 pub(crate) fn offered_fee(base_fee_per_gas: u128, margin_percent: u32) -> u64 {
     let worst = required_fee(base_fee_per_gas, wire::MAX_INPUTS, wire::MAX_PAYLOAD_BYTES);
+    // The profile's validation keeps the margin in 100..=MAX_FEE_MARGIN_PERCENT.
     let margined = u128::from(worst) * u128::from(margin_percent.max(100)) / 100;
     u64::try_from(margined).unwrap_or(u64::MAX)
 }
@@ -431,6 +432,89 @@ fn default_fee_margin_percent() -> u32 {
     150
 }
 
+/// Largest `fee_margin_percent` a profile may set. The margin covers the
+/// base fee rising between the quote and inclusion; three times the worst
+/// case at the quoted base fee is already far more than a normal rise, and a
+/// larger value is more likely a typo than a choice.
+pub(crate) const MAX_FEE_MARGIN_PERCENT: u32 = 300;
+
+/// Default cap on the burned fee, in mutez (1 tez). The fee is computed
+/// from the base fee the configured node reports, so the cap is what bounds
+/// what a lying or misconfigured node can make the wallet burn. At a base
+/// fee of 1 gwei the worst-case operation (5 inputs, 1 MiB payload) needs
+/// 10,550 mutez, offered with the default 150% margin as 15,825 mutez: the
+/// cap leaves about 63x headroom (base fees up to about 63 gwei at that
+/// margin) before the user has to confirm with `--allow-fee-above-max`.
+pub(crate) const DEFAULT_MAX_FEE_MUTEZ: u64 = 1_000_000;
+
+fn default_max_fee_mutez() -> u64 {
+    DEFAULT_MAX_FEE_MUTEZ
+}
+
+/// Whether `host` (as written in a URL, IPv6 without brackets) is the
+/// loopback interface: `localhost`, `127.0.0.0/8`, `::1` (or an IPv4-mapped
+/// loopback address).
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// The host of an `http(s)://` URL, without brackets, user info or port.
+fn url_host(rest: &str) -> &str {
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some(v6) = authority.strip_prefix('[') {
+        v6.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    }
+}
+
+/// Refuse a URL the wallet would talk to in clear over the network: `https`
+/// is required, except for a loopback host (a node on the same machine) or
+/// when `allow_insecure` (local testing). The node's answers drive what the
+/// wallet signs and burns, and a sync reveals which notes the wallet reads.
+pub(crate) fn require_secure_url(url: &str, what: &str, allow_insecure: bool) -> Result<(), String> {
+    let url = url.trim();
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("{} {:?} is not an http(s) URL", what, url))?;
+    let host = url_host(rest);
+    if host.is_empty() {
+        return Err(format!("{} {:?} names no host", what, url));
+    }
+    if scheme.eq_ignore_ascii_case("https") {
+        return Ok(());
+    }
+    if !scheme.eq_ignore_ascii_case("http") {
+        return Err(format!(
+            "{} {:?}: unsupported scheme {:?} (use https)",
+            what, url, scheme
+        ));
+    }
+    if is_loopback_host(host) || allow_insecure {
+        return Ok(());
+    }
+    Err(format!(
+        "{} {:?} uses plain http to a non-loopback host; use https, or pass \
+         --insecure-http (or set allow_insecure_http in the profile) for local testing",
+        what, url
+    ))
+}
+
 /// How the wallet reaches a Tezos X zone. Saved next to the wallet file.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ZoneProfile {
@@ -449,9 +533,18 @@ pub(crate) struct ZoneProfile {
     /// to. A wallet that publishes its own payloads can pay itself.
     pub producer_fee: u64,
     pub producer_address: PaymentAddress,
-    /// Burned fee offered, in percent of the current required fee.
+    /// Burned fee offered, in percent of the current required fee
+    /// (100..=[`MAX_FEE_MARGIN_PERCENT`]).
     #[serde(default = "default_fee_margin_percent")]
     pub fee_margin_percent: u32,
+    /// Largest burned fee the wallet pays, in mutez, unless the command is
+    /// run with `--allow-fee-above-max`. See [`DEFAULT_MAX_FEE_MUTEZ`].
+    #[serde(default = "default_max_fee_mutez")]
+    pub max_fee_mutez: u64,
+    /// Accept plain `http` URLs to non-loopback hosts. For local testing
+    /// only: see [`require_secure_url`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_insecure_http: bool,
     /// Needed to submit operations, not to read the zone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dal: Option<DalPublisherProfile>,
@@ -476,6 +569,15 @@ impl ZoneProfile {
         if self.fee_margin_percent < 100 {
             return Err("fee_margin_percent must be at least 100".into());
         }
+        if self.fee_margin_percent > MAX_FEE_MARGIN_PERCENT {
+            return Err(format!(
+                "fee_margin_percent must be at most {}",
+                MAX_FEE_MARGIN_PERCENT
+            ));
+        }
+        if self.max_fee_mutez == 0 {
+            return Err("max_fee_mutez must be greater than zero".into());
+        }
         if let Some(dal) = &self.dal {
             if dal.slots.is_empty() {
                 return Err("the DAL publisher needs at least one slot index".into());
@@ -492,6 +594,21 @@ impl ZoneProfile {
 
     pub fn state_rpc_url(&self) -> &str {
         self.state_rpc_url.as_deref().unwrap_or(&self.rpc_url)
+    }
+
+    /// Every URL the wallet talks to must be https or loopback, unless the
+    /// profile or the command line (`insecure_override`) allows plain http.
+    pub fn check_transport(&self, insecure_override: bool) -> Result<(), String> {
+        let allow = self.allow_insecure_http || insecure_override;
+        require_secure_url(&self.rpc_url, "rpc_url", allow)?;
+        if let Some(url) = &self.state_rpc_url {
+            require_secure_url(url, "state_rpc_url", allow)?;
+        }
+        if let Some(dal) = &self.dal {
+            require_secure_url(&dal.dal_node_url, "dal_node_url", allow)?;
+            require_secure_url(&dal.octez_node_endpoint, "octez_node_endpoint", allow)?;
+        }
+        Ok(())
     }
 }
 
@@ -1805,6 +1922,44 @@ mod tests {
         assert_eq!(required_fee(1_000_000_000, 2, 1 << 20), 10_430);
         let worst = required_fee(1_000_000_000, 5, 1 << 20);
         assert_eq!(offered_fee(1_000_000_000, 150), worst * 3 / 2);
+        // The numbers DEFAULT_MAX_FEE_MUTEZ is chosen from.
+        assert_eq!(worst, 10_550);
+        assert_eq!(offered_fee(1_000_000_000, 150), 15_825);
+        assert!(offered_fee(63_000_000_000, 150) < DEFAULT_MAX_FEE_MUTEZ);
+        assert!(offered_fee(64_000_000_000, 150) > DEFAULT_MAX_FEE_MUTEZ);
+    }
+
+    #[test]
+    fn urls_must_be_https_unless_loopback_or_allowed() {
+        for ok in [
+            "https://node.example.com",
+            "HTTPS://node.example.com:8443/rpc",
+            "http://127.0.0.1:8545",
+            "http://127.3.4.5",
+            "http://localhost:8545/",
+            "http://LocalHost",
+            "http://[::1]:8545",
+            "http://[::ffff:127.0.0.1]:1",
+            "http://user:pw@127.0.0.1:1/x",
+        ] {
+            assert!(require_secure_url(ok, "rpc_url", false).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://node.example.com",
+            "http://10.0.0.1:8545",
+            "http://[::2]:8545",
+            "http://localhost.example.com",
+            "http://127.0.0.1.example.com",
+            "http://127.0.0.1@evil.example.com/",
+            "http://evil.example.com/?h=127.0.0.1",
+        ] {
+            let err = require_secure_url(bad, "rpc_url", false).unwrap_err();
+            assert!(err.contains("--insecure-http"), "{bad}: {err}");
+            assert!(require_secure_url(bad, "rpc_url", true).is_ok(), "{bad}");
+        }
+        for never in ["ftp://127.0.0.1", "127.0.0.1:8545", "http://", "file:///x"] {
+            assert!(require_secure_url(never, "rpc_url", true).is_err(), "{never}");
+        }
     }
 
     #[test]

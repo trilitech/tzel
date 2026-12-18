@@ -1863,6 +1863,7 @@ fn display_network_profile_json(profile: &ZoneProfile) -> String {
 
 fn save_network_profile(path: &Path, profile: &ZoneProfile) -> Result<(), String> {
     profile.validate()?;
+    profile.check_transport(insecure_http_override())?;
     let data =
         serde_json::to_string_pretty(profile).map_err(|e| format!("serialize profile: {}", e))?;
     let (tmp, mut file) = create_private_temp_file(path, "network profile")?;
@@ -1884,6 +1885,7 @@ fn load_required_network_profile(wallet_path: &str) -> Result<ZoneProfile, Strin
         )
     })?;
     profile.validate()?;
+    profile.check_transport(insecure_http_override())?;
     Ok(profile)
 }
 
@@ -2049,6 +2051,13 @@ struct UserCli {
     #[arg(long, global = true)]
     proving_service_url: Option<String>,
 
+    /// FOR LOCAL TESTING ONLY: accept plain `http://` URLs to non-loopback
+    /// hosts (zone node, state node, DAL node, L1 node, proving service).
+    /// Without it every such URL must be `https://` or a loopback address
+    /// (`localhost`, `127.0.0.0/8`, `::1`).
+    #[arg(long, global = true)]
+    insecure_http: bool,
+
     #[command(subcommand)]
     cmd: UserCmd,
 }
@@ -2167,6 +2176,17 @@ const JSON_SCHEMA_VERSION: u32 = 1;
 
 fn json_mode() -> bool {
     JSON_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `--insecure-http`: accept plain http to non-loopback hosts for this run.
+static INSECURE_HTTP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn insecure_http_override() -> bool {
+    INSECURE_HTTP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_insecure_http_override(v: bool) {
+    INSECURE_HTTP.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn set_json_mode(v: bool) {
@@ -2357,9 +2377,11 @@ enum UserCmd {
         /// Hex pubkey_hash identifying the deposit pool to drain.
         #[arg(long)]
         pubkey_hash: String,
-        /// Recipient note value. Defaults to the pool balance minus
-        /// `required_tx_fee + producer_fee`. Pool balance must be at least
-        /// `amount + required_tx_fee + producer_fee`.
+        /// Recipient note value. Defaults to the pool balance minus the
+        /// burned fee and the producer fee (the whole pool is drained).
+        /// Pool balance must be at least `amount + fee + producer_fee`. The
+        /// fee is printed before proving; a tez shield whose fees exceed
+        /// 10% of what it draws is refused without --allow-high-fee-share.
         #[arg(long)]
         amount: Option<u64>,
         /// Asset to shield. Defaults to tez (asset_id = 0). Pass a hex
@@ -2367,6 +2389,12 @@ enum UserCmd {
         /// `tzel_core::derive_asset_id`) to drain an FA2 pool instead.
         #[arg(long)]
         asset: Option<String>,
+        /// Pay a burned fee above the profile's max_fee_mutez.
+        #[arg(long)]
+        allow_fee_above_max: bool,
+        /// Shield even when the fees take more than 10% of the draw.
+        #[arg(long)]
+        allow_high_fee_share: bool,
     },
     /// Send shielded funds to another payment address.
     Send {
@@ -2374,8 +2402,13 @@ enum UserCmd {
         to: String,
         #[arg(long)]
         amount: u64,
+        /// Burned fee in mutez; defaults to the profile's quote. Must cover
+        /// the current worst-case required fee.
         #[arg(long)]
         fee: Option<u64>,
+        /// Pay a burned fee above the profile's max_fee_mutez.
+        #[arg(long)]
+        allow_fee_above_max: bool,
         #[arg(long)]
         memo: Option<String>,
         /// Asset the recipient receives. Defaults to tez. Pass a hex
@@ -2390,8 +2423,13 @@ enum UserCmd {
     Unshield {
         #[arg(long)]
         amount: u64,
+        /// Burned fee in mutez; defaults to the profile's quote. Must cover
+        /// the current worst-case required fee.
         #[arg(long)]
         fee: Option<u64>,
+        /// Pay a burned fee above the profile's max_fee_mutez.
+        #[arg(long)]
+        allow_fee_above_max: bool,
         /// The recipient: `tezos:<tz1|tz2|tz3|KT1>` or
         /// `ethereum:0x<40 hex>`; a bare Tezos or `0x` address is
         /// qualified.
@@ -2478,9 +2516,20 @@ enum UserProfileCmd {
         /// Payment address file of the producer-fee recipient.
         #[arg(long)]
         producer_address: String,
-        /// Burned fee offered, in percent of the current required fee.
+        /// Burned fee offered, in percent of the current worst-case required
+        /// fee (100 to 300).
         #[arg(long, default_value_t = 150)]
         fee_margin_percent: u32,
+        /// Largest burned fee, in mutez, the wallet pays without
+        /// `--allow-fee-above-max`. The fee follows the base fee the node
+        /// reports; the default (1 tez) is about 60 times the fee at a base
+        /// fee of 1 gwei.
+        #[arg(long, default_value_t = zone::DEFAULT_MAX_FEE_MUTEZ)]
+        max_fee_mutez: u64,
+        /// FOR LOCAL TESTING ONLY: save the profile with plain `http://`
+        /// URLs to non-loopback hosts allowed for every later command.
+        #[arg(long)]
+        allow_insecure_http: bool,
         /// DAL node that publishes payloads. Needed to submit operations.
         #[arg(long, requires_all = ["dal_slot", "dal_source_alias", "octez_node_endpoint"])]
         dal_node_url: Option<String>,
@@ -2686,6 +2735,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
     // the 14 subcommand handlers' `user_out!` calls pick it up without
     // needing a per-call parameter.
     set_json_mode(cli.json);
+    set_insecure_http_override(cli.insecure_http);
 
     let pc = ProveConfig {
         reprove_bin: cli.reprove_bin,
@@ -2762,18 +2812,34 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             pubkey_hash,
             amount,
             asset,
+            allow_fee_above_max,
+            allow_high_fee_share,
         } => {
             let profile = load_required_network_profile(&cli.wallet)?;
             let asset_id = match asset {
                 None => ASSET_TEZ,
                 Some(ref hex) => parse_asset_id_hex(hex)?,
             };
-            cmd_shield(&cli.wallet, &profile, &pubkey_hash, amount, asset_id, &pc)
+            let fee = FeeChoice {
+                requested: None,
+                allow_above_max: allow_fee_above_max,
+                allow_high_share: allow_high_fee_share,
+            };
+            cmd_shield(
+                &cli.wallet,
+                &profile,
+                &pubkey_hash,
+                amount,
+                asset_id,
+                fee,
+                &pc,
+            )
         }
         UserCmd::Send {
             to,
             amount,
             fee,
+            allow_fee_above_max,
             memo,
             asset,
         } => {
@@ -2782,11 +2848,17 @@ fn run_user(cli: UserCli) -> Result<(), String> {
                 None => ASSET_TEZ,
                 Some(ref hex) => parse_asset_id_hex(hex)?,
             };
+            let fee = FeeChoice {
+                requested: fee,
+                allow_above_max: allow_fee_above_max,
+                allow_high_share: false,
+            };
             cmd_send(&cli.wallet, &profile, &to, amount, fee, memo, asset_id, &pc)
         }
         UserCmd::Unshield {
             amount,
             fee,
+            allow_fee_above_max,
             recipient,
             asset,
         } => {
@@ -2794,6 +2866,11 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             let asset_id = match asset {
                 None => ASSET_TEZ,
                 Some(ref hex) => parse_asset_id_hex(hex)?,
+            };
+            let fee = FeeChoice {
+                requested: fee,
+                allow_above_max: allow_fee_above_max,
+                allow_high_share: false,
             };
             cmd_unshield_zone(
                 &cli.wallet,
@@ -2852,6 +2929,8 @@ fn run_user_profile(wallet_path: &str, cmd: UserProfileCmd) -> Result<(), String
             producer_fee,
             producer_address,
             fee_margin_percent,
+            max_fee_mutez,
+            allow_insecure_http,
             dal_node_url,
             dal_slot,
             dal_source_alias,
@@ -2889,6 +2968,8 @@ fn run_user_profile(wallet_path: &str, cmd: UserProfileCmd) -> Result<(), String
                 producer_fee,
                 producer_address: load_address(&producer_address)?,
                 fee_margin_percent,
+                max_fee_mutez,
+                allow_insecure_http,
                 dal,
             };
             save_network_profile(&path, &profile)?;
@@ -4274,6 +4355,8 @@ mod tests {
             producer_fee: 1,
             producer_address: payment_address_for_wallet_address(&wallet, 0),
             fee_margin_percent: 150,
+            max_fee_mutez: zone::DEFAULT_MAX_FEE_MUTEZ,
+            allow_insecure_http: false,
             dal: None,
         }
     }
@@ -7098,6 +7181,8 @@ fn cmd_user_balance(path: &str) -> Result<(), String> {
     let profile_path = default_network_profile_path(path);
     if profile_path.exists() {
         let profile = load_network_profile(&profile_path)?;
+        profile.validate()?;
+        profile.check_transport(insecure_http_override())?;
         let zone = zone::zone_state(&profile);
         let balances = load_pool_balances(&zone, zone.head()?, &w.pending_deposits)?;
         print_deposit_pool_summary(&w, &balances);
@@ -7837,29 +7922,148 @@ fn submit_to_zone(
     Ok(submission)
 }
 
+/// How the user lets a command choose its burned fee.
+#[derive(Clone, Copy, Debug, Default)]
+struct FeeChoice {
+    /// `--fee`: an explicit burned fee instead of the profile's quote.
+    requested: Option<u64>,
+    /// `--allow-fee-above-max`: pay a burned fee above the profile's
+    /// `max_fee_mutez`.
+    allow_above_max: bool,
+    /// `shield --allow-high-fee-share`: shield even when the fees take more
+    /// than [`MAX_SHIELD_FEE_SHARE_PERCENT`] of what the shield draws.
+    allow_high_share: bool,
+}
+
+/// The burned fee of an operation, and what it was computed from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FeeQuote {
+    fee: u64,
+    /// The node's current base fee, in wei per gas.
+    base_fee_per_gas: u128,
+    /// The fee the worst-case operation needs at that base fee.
+    worst_required: u64,
+    /// The profile's margin, when the fee is the quote and not `--fee`.
+    margin_percent: Option<u32>,
+    max_fee: u64,
+}
+
 /// The burned fee of a new operation. The fee is a public output of the
 /// proof, fixed before the payload's size is known, so it covers the
 /// largest payload and the most inputs: by default the current required
 /// fee for those, with the profile's margin. A requested fee must at least
 /// cover that worst case at the current base fee.
+///
+/// The base fee comes from the configured node, so the fee is capped by the
+/// profile's `max_fee_mutez`: above it the wallet refuses unless the user
+/// passes `--allow-fee-above-max`.
 fn zone_tx_fee(
     zone: &impl zone::ZoneState,
     profile: &ZoneProfile,
-    requested: Option<u64>,
-) -> Result<u64, String> {
-    let base_fee = zone.base_fee_per_gas()?;
-    match requested {
+    choice: FeeChoice,
+) -> Result<FeeQuote, String> {
+    quote_tx_fee(zone.base_fee_per_gas()?, profile, choice)
+}
+
+fn quote_tx_fee(
+    base_fee_per_gas: u128,
+    profile: &ZoneProfile,
+    choice: FeeChoice,
+) -> Result<FeeQuote, String> {
+    let worst_required = zone::required_fee(
+        base_fee_per_gas,
+        zone::wire::MAX_INPUTS,
+        zone::wire::MAX_PAYLOAD_BYTES,
+    );
+    let (fee, margin_percent) = match choice.requested {
         Some(fee) => {
-            let worst = zone::required_fee(
-                base_fee,
-                zone::wire::MAX_INPUTS,
-                zone::wire::MAX_PAYLOAD_BYTES,
-            );
-            ensure_required_tx_fee(fee, worst)?;
-            Ok(fee)
+            ensure_required_tx_fee(fee, worst_required)?;
+            (fee, None)
         }
-        None => Ok(zone::offered_fee(base_fee, profile.fee_margin_percent)),
+        None => (
+            zone::offered_fee(base_fee_per_gas, profile.fee_margin_percent),
+            Some(profile.fee_margin_percent),
+        ),
+    };
+    if fee > profile.max_fee_mutez && !choice.allow_above_max {
+        return Err(format!(
+            "burned fee {} mutez ({} tez) is above this profile's max_fee_mutez {} mutez ({} tez): \
+             the node reports a base fee of {} wei/gas, so the worst-case operation needs {} mutez. \
+             If that is expected, rerun with --allow-fee-above-max (or raise max_fee_mutez with \
+             `tzel-wallet profile init --max-fee-mutez ...`)",
+            fee,
+            mutez_to_tez_string(fee),
+            profile.max_fee_mutez,
+            mutez_to_tez_string(profile.max_fee_mutez),
+            base_fee_per_gas,
+            worst_required,
+        ));
     }
+    Ok(FeeQuote {
+        fee,
+        base_fee_per_gas,
+        worst_required,
+        margin_percent,
+        max_fee: profile.max_fee_mutez,
+    })
+}
+
+/// Tell the user what the operation will cost, before the (slow) proof is
+/// made: on stderr, so `--json` output stays one document.
+fn announce_fee(kind: &str, quote: &FeeQuote, producer_fee: u64) {
+    let basis = match quote.margin_percent {
+        Some(m) => format!(
+            "{}% of the worst-case required fee {} mutez",
+            m, quote.worst_required
+        ),
+        None => format!(
+            "--fee (worst-case required fee {} mutez)",
+            quote.worst_required
+        ),
+    };
+    eprintln!(
+        "Fee for this {}: {} mutez burned ({} tez) + {} mutez producer fee; burned fee = {} at \
+         a base fee of {} wei/gas (cap {} mutez)",
+        kind,
+        quote.fee,
+        mutez_to_tez_string(quote.fee),
+        producer_fee,
+        basis,
+        quote.base_fee_per_gas,
+        quote.max_fee,
+    );
+    user_json_put(
+        "fee_quote",
+        serde_json::json!({
+            "fee": quote.fee,
+            "producer_fee": producer_fee,
+            "base_fee_per_gas": quote.base_fee_per_gas.to_string(),
+            "worst_required_fee": quote.worst_required,
+            "margin_percent": quote.margin_percent,
+            "max_fee": quote.max_fee,
+        }),
+    );
+}
+
+/// Largest share, in percent, the fees (burned + producer) may take of what
+/// a tez shield draws from its pool without `--allow-high-fee-share`. A
+/// shield without `--amount` drains the whole pool, so a small deposit at a
+/// high base fee would otherwise silently turn mostly into fees.
+const MAX_SHIELD_FEE_SHARE_PERCENT: u64 = 10;
+
+/// Refuse a tez shield whose fees exceed [`MAX_SHIELD_FEE_SHARE_PERCENT`] of
+/// its total draw (`amount + fees`) unless the user allowed it.
+fn check_shield_fee_share(amount: u64, fees: u64, allow_high_share: bool) -> Result<(), String> {
+    let draw = u128::from(amount) + u128::from(fees);
+    if allow_high_share || u128::from(fees) * 100 <= draw * u128::from(MAX_SHIELD_FEE_SHARE_PERCENT)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "the fees ({} mutez) are more than {}% of what this shield draws ({} mutez: {} to the \
+         note + fees); rerun with --allow-high-fee-share to shield anyway",
+        fees, MAX_SHIELD_FEE_SHARE_PERCENT, draw, amount
+    ))
 }
 
 /// Balances of the wallet's deposit pools, keyed by `(asset_id,
@@ -7912,6 +8116,7 @@ fn cmd_shield(
     pubkey_hash_arg: &str,
     amount_arg: Option<u64>,
     asset_id: F,
+    fee_choice: FeeChoice,
     pc: &ProveConfig,
 ) -> Result<(), String> {
     // Upstream patch ④: phase event — entered the shield path, deposit
@@ -7927,7 +8132,8 @@ fn cmd_shield(
 
     let block = zone.head()?;
     let auth_domain = zone.auth_domain(block)?;
-    let fee = zone_tx_fee(&zone, profile, None)?;
+    let quote = zone_tx_fee(&zone, profile, fee_choice)?;
+    let fee = quote.fee;
     let producer_fee = profile.producer_fee;
     let producer_address = profile.producer_address.clone();
 
@@ -8019,6 +8225,19 @@ fn cmd_shield(
             asset_min_fees,
         ));
     }
+    if amount_arg.is_none() {
+        eprintln!(
+            "No --amount: shielding the whole pool, {} mutez minus fees = {} mutez",
+            pool_balance, amount
+        );
+    }
+    // An FA2 shield pays its fees from the tez pool, which holds nothing
+    // else: the share check is for tez shields, whose fees come out of the
+    // deposit itself.
+    if is_tez_shield {
+        check_shield_fee_share(amount, tez_fees, fee_choice.allow_high_share)?;
+    }
+    announce_fee("shield", &quote, producer_fee);
 
     let mut w = load_wallet(path)?;
     let pending_match =
@@ -8215,7 +8434,7 @@ fn cmd_send(
     profile: &ZoneProfile,
     to_path: &str,
     amount: u64,
-    fee: Option<u64>,
+    fee: FeeChoice,
     memo: Option<String>,
     recipient_asset_id: F,
     pc: &ProveConfig,
@@ -8229,7 +8448,9 @@ fn cmd_send(
     });
     let zone = zone::zone_state(profile);
     let snapshot = zone.snapshot(zone.head()?)?;
-    let fee = zone_tx_fee(&zone, profile, fee)?;
+    let quote = zone_tx_fee(&zone, profile, fee)?;
+    let fee = quote.fee;
+    announce_fee("transfer", &quote, profile.producer_fee);
     let root = snapshot.current_root();
 
     let mut w = load_wallet(path)?;
@@ -8553,7 +8774,7 @@ fn cmd_unshield_zone(
     path: &str,
     profile: &ZoneProfile,
     amount: u64,
-    fee: Option<u64>,
+    fee: FeeChoice,
     recipient: &str,
     exit_asset_id: F,
     pc: &ProveConfig,
@@ -8579,7 +8800,9 @@ fn cmd_unshield_zone(
     let recipient = zone::zone_recipient(recipient)?;
     let zone = zone::zone_state(profile);
     let snapshot = zone.snapshot(zone.head()?)?;
-    let fee = zone_tx_fee(&zone, profile, fee)?;
+    let quote = zone_tx_fee(&zone, profile, fee)?;
+    let fee = quote.fee;
+    announce_fee("unshield", &quote, profile.producer_fee);
     let root = snapshot.current_root();
 
     let mut w = load_wallet(path)?;
@@ -8977,6 +9200,104 @@ mod network_profile_tests {
         let mut bad = saved.clone();
         bad.dal.as_mut().unwrap().slots.clear();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn the_fee_is_capped_by_the_profile_unless_overridden() {
+        let mut profile = sample_profile();
+        profile.max_fee_mutez = 20_000;
+        let one_gwei = 1_000_000_000u128;
+        // 15,825 mutez at 1 gwei with the default 150% margin: under the cap.
+        let quote = quote_tx_fee(one_gwei, &profile, FeeChoice::default()).unwrap();
+        assert_eq!(quote.fee, 15_825);
+        assert_eq!(quote.worst_required, 10_550);
+        assert_eq!(quote.margin_percent, Some(150));
+        // A node reporting 100 gwei pushes it over: refused...
+        let err = quote_tx_fee(100 * one_gwei, &profile, FeeChoice::default()).unwrap_err();
+        assert!(err.contains("max_fee_mutez") && err.contains("--allow-fee-above-max"), "{err}");
+        // ...unless the user allows it.
+        let allow = FeeChoice {
+            allow_above_max: true,
+            ..FeeChoice::default()
+        };
+        assert_eq!(
+            quote_tx_fee(100 * one_gwei, &profile, allow).unwrap().fee,
+            1_582_429
+        );
+        // An explicit --fee is capped too, and must still cover the worst case.
+        let requested = |fee| FeeChoice {
+            requested: Some(fee),
+            ..FeeChoice::default()
+        };
+        assert!(quote_tx_fee(one_gwei, &profile, requested(20_001)).is_err());
+        assert_eq!(
+            quote_tx_fee(one_gwei, &profile, requested(20_000)).unwrap(),
+            FeeQuote {
+                fee: 20_000,
+                base_fee_per_gas: one_gwei,
+                worst_required: 10_550,
+                margin_percent: None,
+                max_fee: 20_000,
+            }
+        );
+        assert!(quote_tx_fee(one_gwei, &profile, requested(10_549))
+            .unwrap_err()
+            .contains("below minimum"));
+    }
+
+    #[test]
+    fn the_fee_margin_and_the_cap_are_validated() {
+        let mut profile = sample_profile();
+        profile.fee_margin_percent = zone::MAX_FEE_MARGIN_PERCENT;
+        assert!(profile.validate().is_ok());
+        profile.fee_margin_percent = zone::MAX_FEE_MARGIN_PERCENT + 1;
+        assert!(profile.validate().unwrap_err().contains("at most"));
+        profile.fee_margin_percent = 99;
+        assert!(profile.validate().is_err());
+        let mut profile = sample_profile();
+        profile.max_fee_mutez = 0;
+        assert!(profile.validate().is_err());
+
+        // A profile saved before the cap existed gets the default one.
+        let mut old = serde_json::to_value(sample_profile()).unwrap();
+        old.as_object_mut().unwrap().remove("max_fee_mutez");
+        let parsed: ZoneProfile = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.max_fee_mutez, zone::DEFAULT_MAX_FEE_MUTEZ);
+        assert!(!parsed.allow_insecure_http);
+    }
+
+    #[test]
+    fn a_shield_refuses_fees_that_eat_the_deposit() {
+        // 10% of the draw is the limit.
+        assert!(check_shield_fee_share(90, 10, false).is_ok());
+        let err = check_shield_fee_share(89, 11, false).unwrap_err();
+        assert!(err.contains("--allow-high-fee-share"), "{err}");
+        assert!(check_shield_fee_share(89, 11, true).is_ok());
+        assert!(check_shield_fee_share(0, 1, false).is_err());
+        assert!(check_shield_fee_share(u64::MAX, u64::MAX, false).is_err());
+    }
+
+    #[test]
+    fn profile_urls_must_be_https_or_loopback() {
+        let mut profile = sample_profile();
+        assert!(profile.check_transport(false).is_ok());
+        profile.state_rpc_url = Some("http://state.example.com".into());
+        assert!(profile.check_transport(false).is_err());
+        assert!(profile.check_transport(true).is_ok());
+        profile.state_rpc_url = Some("https://state.example.com".into());
+        profile.dal = Some(zone::DalPublisherProfile {
+            dal_node_url: "https://dal.example.com".into(),
+            slots: vec![4],
+            source_alias: "publisher".into(),
+            octez_client_bin: "octez-client".into(),
+            octez_client_dir: None,
+            octez_node_endpoint: "http://l1.example.com".into(),
+            octez_protocol: None,
+        });
+        let err = profile.check_transport(false).unwrap_err();
+        assert!(err.contains("octez_node_endpoint"), "{err}");
+        profile.allow_insecure_http = true;
+        assert!(profile.check_transport(false).is_ok());
     }
 
     /// Sync with a zone where the wallet's note was spent and its deposit
