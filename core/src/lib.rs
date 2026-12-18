@@ -1,5 +1,6 @@
 //! TzEL core protocol/state library.
 
+pub mod batch_wire;
 pub mod canonical_wire;
 pub mod kem;
 pub mod kernel_wire;

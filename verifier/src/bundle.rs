@@ -51,6 +51,11 @@ impl ProofBundle {
         zstd::encode_all(&tagged[..], 3).map_err(|e| anyhow!("zstd compress leanVM proof: {e}"))
     }
 
+    /// The raw leanVM proof inside the bundle's proof bytes (`LVZ1`, one zstd frame, bounded), for an aggregator.
+    pub fn raw_leanvm_proof(&self) -> Result<Vec<u8>> {
+        decompress_leanvm_proof(&self.proof_bytes)
+    }
+
     pub fn proof_bytes(&self) -> Vec<u8> {
         self.proof_bytes.clone()
     }
