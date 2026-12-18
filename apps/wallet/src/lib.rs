@@ -1744,9 +1744,7 @@ fn apply_lms_floors(
         let current = current_wallet_ots_floor(wallet, j);
         let mut target = current.max(required.get(&j).copied().unwrap_or(0));
         if restored {
-            target = target
-                .saturating_add(skip())
-                .min(AUTH_TREE_SIZE as u32);
+            target = target.saturating_add(skip()).min(AUTH_TREE_SIZE as u32);
         }
         if target > current {
             raise_ots_floor(wallet, j, target);
@@ -1858,7 +1856,12 @@ fn host_floor_dir() -> Option<PathBuf> {
                 return Some(dir.join("tzel"));
             }
         }
-        var("HOME").map(|home| PathBuf::from(home).join(".local").join("state").join("tzel"))
+        var("HOME").map(|home| {
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("tzel")
+        })
     }
 }
 
@@ -1877,7 +1880,12 @@ fn read_host_auth_floor(fingerprint: &F) -> Result<Option<WalletAuthFloor>, Stri
     match std::fs::read_to_string(&path) {
         Ok(data) => parse_auth_floor(&data, &path, fingerprint)?
             .map(Some)
-            .ok_or_else(|| format!("host-wide LMS floor {} names another wallet", path.display())),
+            .ok_or_else(|| {
+                format!(
+                    "host-wide LMS floor {} names another wallet",
+                    path.display()
+                )
+            }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!(
             "read host-wide LMS floor {}: {} (set {} to move it)",
@@ -2314,7 +2322,13 @@ fn verify_proof_bundle(
         &bundle.output_preimage,
         expected.circuit.expected_program_hash(&hashes),
     )
-    .map_err(|e| format!("the proof is not of the {} program: {}", expected.circuit.name(), e))?;
+    .map_err(|e| {
+        format!(
+            "the proof is not of the {} program: {}",
+            expected.circuit.name(),
+            e
+        )
+    })?;
     let statement = tzel_verifier::statement_of_preimage(&bundle.output_preimage)
         .map_err(|e| format!("the proof states no TzEL statement: {}", e))?;
     let expected_kind = match expected.circuit {
@@ -3243,9 +3257,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         UserCmd::ExportDetect { out, force } => {
             cmd_export_detect(&cli.wallet, out.as_deref(), force)
         }
-        UserCmd::ExportView { out, force } => {
-            cmd_export_view(&cli.wallet, out.as_deref(), force)
-        }
+        UserCmd::ExportView { out, force } => cmd_export_view(&cli.wallet, out.as_deref(), force),
         UserCmd::ExportOutgoing { out, force } => {
             cmd_export_outgoing(&cli.wallet, out.as_deref(), force)
         }
@@ -3671,9 +3683,14 @@ fn generate_proof_via_service(
     circuit: &str,
     args: &[String],
 ) -> Result<VerifyProofBundle, String> {
-    zone::require_secure_url(service_url, "--proving-service-url", insecure_http_override())?;
+    zone::require_secure_url(
+        service_url,
+        "--proving-service-url",
+        insecure_http_override(),
+    )?;
     let kind = circuit_kind(circuit)?;
-    let program_hash = hex::encode(kind.expected_program_hash(&tzel_verifier::leanvm_program_hashes()));
+    let program_hash =
+        hex::encode(kind.expected_program_hash(&tzel_verifier::leanvm_program_hashes()));
 
     let url = format!("{}/v1/jobs", service_url.trim_end_matches('/'));
     let body = serde_json::json!({
@@ -6149,7 +6166,10 @@ mod tests {
         let mut restored = load_wallet(wallet_path_str).expect("stale restore loads");
         assert_eq!(restored.addresses[0].bds.next_index, 0);
         assert_eq!(restored.ots_skip_to.get(&0), Some(&6));
-        assert_eq!(restored.wallet_auth_floor().ots_key_indices.get(&0), Some(&6));
+        assert_eq!(
+            restored.wallet_auth_floor().ots_key_indices.get(&0),
+            Some(&6)
+        );
         let (key_idx, _, _, _) = restored.reserve_next_auth(0).expect("sign after the skip");
         assert_eq!(key_idx, 6);
         assert!(restored.ots_skip_to.is_empty());
@@ -6245,11 +6265,15 @@ mod tests {
         // The override lets it load (as a restored wallet, which skips).
         let loaded: WalletFile =
             serde_json::from_str(&std::fs::read_to_string(&wallet_path).unwrap()).unwrap();
-        assert!(refuse_signed_wallet_without_floor(wallet_path_str, &loaded, false, false, true)
-            .is_ok());
+        assert!(
+            refuse_signed_wallet_without_floor(wallet_path_str, &loaded, false, false, true)
+                .is_ok()
+        );
         // A host-wide floor is a floor.
-        assert!(refuse_signed_wallet_without_floor(wallet_path_str, &loaded, false, true, false)
-            .is_ok());
+        assert!(
+            refuse_signed_wallet_without_floor(wallet_path_str, &loaded, false, true, false)
+                .is_ok()
+        );
         TEST_LMS_RESTORE_SKIP.with(|c| c.set(None));
     }
 
@@ -6262,12 +6286,18 @@ mod tests {
         );
         for r in [1, 1535, 1536, 1537, 77_777, u32::MAX - 1, u32::MAX] {
             let skip = lms_restore_skip_from(r);
-            assert!((LMS_RESTORE_SKIP_MIN..=LMS_RESTORE_SKIP_MAX).contains(&skip), "{skip}");
+            assert!(
+                (LMS_RESTORE_SKIP_MIN..=LMS_RESTORE_SKIP_MAX).contains(&skip),
+                "{skip}"
+            );
         }
         // Real draws, too.
         for _ in 0..32 {
             let skip = lms_restore_skip();
-            assert!((LMS_RESTORE_SKIP_MIN..=LMS_RESTORE_SKIP_MAX).contains(&skip), "{skip}");
+            assert!(
+                (LMS_RESTORE_SKIP_MIN..=LMS_RESTORE_SKIP_MAX).contains(&skip),
+                "{skip}"
+            );
         }
         // At least 16 restores fit in every address's keys.
         assert!(16 * LMS_RESTORE_SKIP_MAX as usize <= AUTH_TREE_SIZE);
@@ -6288,14 +6318,24 @@ mod tests {
         // Up to date with both floors: nothing changes.
         let mut w = test_wallet(2);
         let level = floor_of(&w, 2, &[(0, 0), (1, 0)]);
-        assert!(!apply_lms_floors(&mut w, &[&level, &level], false, &mut skip));
+        assert!(!apply_lms_floors(
+            &mut w,
+            &[&level, &level],
+            false,
+            &mut skip
+        ));
         assert!(w.ots_skip_to.is_empty());
 
         // Behind the sidecar on address 0 and the host floor on address 1:
         // the max of all three, then the restore skip on every address.
         let sidecar = floor_of(&w, 2, &[(0, 4), (1, 1)]);
         let host = floor_of(&w, 2, &[(0, 2), (1, 7)]);
-        assert!(apply_lms_floors(&mut w, &[&sidecar, &host], false, &mut skip));
+        assert!(apply_lms_floors(
+            &mut w,
+            &[&sidecar, &host],
+            false,
+            &mut skip
+        ));
         assert_eq!(w.ots_skip_to.get(&0), Some(&14));
         assert_eq!(w.ots_skip_to.get(&1), Some(&17));
         assert_eq!(w.wallet_auth_floor().ots_key_indices.get(&1), Some(&17));
@@ -7601,20 +7641,19 @@ mod tests {
             reprove_bin: "/definitely/missing/reprove".into(),
             proving_service_url: None,
         };
-        let err =
-            persist_wallet_and_make_proof(
-                wallet_path_str,
-                &loaded,
-                &pc,
-                "run_transfer",
-                &args,
-                &ExpectedStatement {
-                    circuit: CircuitKind::Transfer,
-                    n_inputs: 1,
-                    sighash: ZERO,
-                },
-            )
-                .unwrap_err();
+        let err = persist_wallet_and_make_proof(
+            wallet_path_str,
+            &loaded,
+            &pc,
+            "run_transfer",
+            &args,
+            &ExpectedStatement {
+                circuit: CircuitKind::Transfer,
+                n_inputs: 1,
+                sighash: ZERO,
+            },
+        )
+        .unwrap_err();
 
         assert!(
             err.contains("reprove failed to start"),
@@ -7652,20 +7691,19 @@ mod tests {
             reprove_bin: "/definitely/missing/reprove".into(),
             proving_service_url: None,
         };
-        let err =
-            persist_wallet_and_make_proof(
-                wallet_path_str,
-                &loaded,
-                &pc,
-                "run_unshield",
-                &args,
-                &ExpectedStatement {
-                    circuit: CircuitKind::Unshield,
-                    n_inputs: 1,
-                    sighash: ZERO,
-                },
-            )
-                .unwrap_err();
+        let err = persist_wallet_and_make_proof(
+            wallet_path_str,
+            &loaded,
+            &pc,
+            "run_unshield",
+            &args,
+            &ExpectedStatement {
+                circuit: CircuitKind::Unshield,
+                n_inputs: 1,
+                sighash: ZERO,
+            },
+        )
+        .unwrap_err();
 
         assert!(
             err.contains("reprove failed to start"),
@@ -9810,7 +9848,10 @@ mod network_profile_tests {
         assert_eq!(quote.margin_percent, Some(150));
         // A node reporting 100 gwei pushes it over: refused...
         let err = quote_tx_fee(100 * one_gwei, &profile, FeeChoice::default()).unwrap_err();
-        assert!(err.contains("max_fee_mutez") && err.contains("--allow-fee-above-max"), "{err}");
+        assert!(
+            err.contains("max_fee_mutez") && err.contains("--allow-fee-above-max"),
+            "{err}"
+        );
         // ...unless the user allows it.
         let allow = FeeChoice {
             allow_above_max: true,
@@ -9995,7 +10036,12 @@ mod network_profile_tests {
         let zone = sync_zone_for_window(&wallet, 3, &recoverable);
         save_wallet(wallet_path_str, &wallet).expect("save wallet");
         let url = super::tests::spawn_mock_zone(zone.clone());
-        cmd_sync(wallet_path_str, &super::tests::zone_profile_for_url(&url), 2).expect("sync");
+        cmd_sync(
+            wallet_path_str,
+            &super::tests::zone_profile_for_url(&url),
+            2,
+        )
+        .expect("sync");
         let synced = load_wallet(wallet_path_str).expect("reload");
         let nf = |index: usize| {
             synced
@@ -10015,15 +10061,27 @@ mod network_profile_tests {
         spend_in_new_note(&mut honest, vec![nf0]);
 
         let url = super::tests::spawn_mock_zone(liar);
-        cmd_sync(wallet_path_str, &super::tests::zone_profile_for_url(&url), 2).expect("sync");
+        cmd_sync(
+            wallet_path_str,
+            &super::tests::zone_profile_for_url(&url),
+            2,
+        )
+        .expect("sync");
         let lied_to = load_wallet(wallet_path_str).expect("reload");
-        assert_eq!(lied_to.notes.iter().map(|n| n.index).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(
+            lied_to.notes.iter().map(|n| n.index).collect::<Vec<_>>(),
+            vec![0]
+        );
         assert_eq!(lied_to.spent_notes.len(), 1);
         assert_eq!(lied_to.scanned, 4);
 
         let url = super::tests::spawn_mock_zone(honest);
-        cmd_rescan(wallet_path_str, &super::tests::zone_profile_for_url(&url), 2)
-            .expect("rescan");
+        cmd_rescan(
+            wallet_path_str,
+            &super::tests::zone_profile_for_url(&url),
+            2,
+        )
+        .expect("rescan");
         let rescanned = load_wallet(wallet_path_str).expect("reload");
         assert_eq!(rescanned.scanned, 4);
         assert_eq!(
@@ -10038,7 +10096,12 @@ mod network_profile_tests {
                 .collect::<Vec<_>>(),
             vec![0]
         );
-        assert!(cmd_rescan(wallet_path_str, &super::tests::zone_profile_for_url(&url), 0).is_err());
+        assert!(cmd_rescan(
+            wallet_path_str,
+            &super::tests::zone_profile_for_url(&url),
+            0
+        )
+        .is_err());
     }
 
     #[cfg(unix)]
@@ -11361,8 +11424,8 @@ mod path_tests {
             assert!(check_export_destination(wallet_str, link.to_str().unwrap(), true).is_err());
             let hard = dir.path().join("hard.json");
             std::fs::hard_link(&wallet, &hard).unwrap();
-            let err = check_export_destination(wallet_str, hard.to_str().unwrap(), true)
-                .unwrap_err();
+            let err =
+                check_export_destination(wallet_str, hard.to_str().unwrap(), true).unwrap_err();
             assert!(err.contains("hard link"), "{err}");
         }
 

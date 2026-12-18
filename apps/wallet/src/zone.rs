@@ -469,10 +469,7 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// The host of an `http(s)://` URL, without brackets, user info or port.
 fn url_host(rest: &str) -> &str {
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let authority = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
@@ -487,7 +484,11 @@ fn url_host(rest: &str) -> &str {
 /// is required, except for a loopback host (a node on the same machine) or
 /// when `allow_insecure` (local testing). The node's answers drive what the
 /// wallet signs and burns, and a sync reveals which notes the wallet reads.
-pub(crate) fn require_secure_url(url: &str, what: &str, allow_insecure: bool) -> Result<(), String> {
+pub(crate) fn require_secure_url(
+    url: &str,
+    what: &str,
+    allow_insecure: bool,
+) -> Result<(), String> {
     let url = url.trim();
     let (scheme, rest) = url
         .split_once("://")
@@ -1489,7 +1490,9 @@ impl OctezDalPublisher {
         if !output.status.success() {
             return Err(format!(
                 "publishing the DAL commitment failed: {}",
-                sanitize_process_output(&[output.stdout.as_slice(), output.stderr.as_slice()].concat())
+                sanitize_process_output(
+                    &[output.stdout.as_slice(), output.stderr.as_slice()].concat()
+                )
             ));
         }
         Ok(format!(
@@ -1960,7 +1963,10 @@ mod tests {
             assert!(require_secure_url(bad, "rpc_url", true).is_ok(), "{bad}");
         }
         for never in ["ftp://127.0.0.1", "127.0.0.1:8545", "http://", "file:///x"] {
-            assert!(require_secure_url(never, "rpc_url", true).is_err(), "{never}");
+            assert!(
+                require_secure_url(never, "rpc_url", true).is_err(),
+                "{never}"
+            );
         }
     }
 
