@@ -2006,20 +2006,100 @@ fn build_output_note_with_outgoing_asset(
 
 struct ProveConfig {
     reprove_bin: String,
-    /// Upstream patch ②: when set, the CLI delegates proof generation to an
-    /// HTTP proving-service (POST /v1/jobs + long-poll) instead of spawning
-    /// `reprove` as a subprocess.
+    /// When set, the CLI delegates proof generation to an HTTP
+    /// proving-service (POST /v1/jobs + long-poll) instead of spawning
+    /// `reprove` as a subprocess. See [`generate_proof_via_service`] for
+    /// what the service is trusted with.
     proving_service_url: Option<String>,
 }
 
+/// The statement a proof must be of: the wallet builds it from the
+/// operation it is about to submit (its circuit, input count and sighash,
+/// which binds every public output), before asking for the proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExpectedStatement {
+    circuit: CircuitKind,
+    n_inputs: usize,
+    sighash: F,
+}
+
 impl ProveConfig {
-    fn make_proof(&self, circuit: &str, args: &[String]) -> Result<Proof, String> {
-        if let Some(url) = &self.proving_service_url {
-            generate_proof_via_service(url, &self.reprove_bin, circuit, args)
-        } else {
-            generate_proof(&self.reprove_bin, circuit, args)
+    /// Prove `args` for `circuit`, then check the proof locally against
+    /// `expected` before the wallet uses it, wherever it came from.
+    fn make_proof(
+        &self,
+        circuit: &str,
+        args: &[String],
+        expected: &ExpectedStatement,
+    ) -> Result<Proof, String> {
+        let kind = circuit_kind(circuit)?;
+        if kind != expected.circuit {
+            return Err(format!(
+                "internal error: proving {} for a {} statement",
+                circuit,
+                expected.circuit.name()
+            ));
         }
+        let bundle = if let Some(url) = &self.proving_service_url {
+            generate_proof_via_service(url, circuit, args)?
+        } else {
+            generate_proof(&self.reprove_bin, circuit, args)?
+        };
+        verify_proof_bundle(&bundle, expected)?;
+        Ok(Proof::Stark {
+            proof_bytes: bundle.proof_bytes,
+            output_preimage: bundle.output_preimage,
+        })
     }
+}
+
+/// The circuit of a `run_*` program name.
+fn circuit_kind(circuit: &str) -> Result<CircuitKind, String> {
+    CircuitKind::from_executable_path(Path::new(&format!("{}.executable.json", circuit)))
+}
+
+/// Check a proof bundle before the wallet publishes it: its output preimage
+/// must name the pinned program hash of the expected circuit (the canonical
+/// leanVM hashes compiled into the wallet, never ones a service reports),
+/// state exactly the expected statement (kind, input count and sighash over
+/// the public outputs the wallet computed), and the proof must verify. A
+/// prover, local or remote, can therefore not make the wallet publish an
+/// invalid proof, or a proof of another transaction.
+fn verify_proof_bundle(
+    bundle: &VerifyProofBundle,
+    expected: &ExpectedStatement,
+) -> Result<(), String> {
+    let hashes = tzel_verifier::leanvm_program_hashes();
+    validate_single_task_program_hash(
+        &bundle.output_preimage,
+        expected.circuit.expected_program_hash(&hashes),
+    )
+    .map_err(|e| format!("the proof is not of the {} program: {}", expected.circuit.name(), e))?;
+    let statement = tzel_verifier::statement_of_preimage(&bundle.output_preimage)
+        .map_err(|e| format!("the proof states no TzEL statement: {}", e))?;
+    let expected_kind = match expected.circuit {
+        CircuitKind::Shield => statement_hashes::kind::SHIELD,
+        CircuitKind::Transfer => statement_hashes::kind::TRANSFER,
+        CircuitKind::Unshield => statement_hashes::kind::UNSHIELD,
+    };
+    if statement.kind != expected_kind
+        || statement.n_inputs != expected.n_inputs
+        || statement.sighash != expected.sighash
+    {
+        return Err(format!(
+            "the proof is of another statement than the one the wallet asked for \
+             ({} with {} inputs, sighash {}; expected {} with {} inputs, sighash {}): refusing it",
+            statement.kind,
+            statement.n_inputs,
+            short(&statement.sighash),
+            expected_kind,
+            expected.n_inputs,
+            short(&expected.sighash),
+        ));
+    }
+    bundle
+        .verify()
+        .map_err(|e| format!("the proof does not verify: {}", e))
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -2045,7 +2125,16 @@ struct UserCli {
 
     /// HTTP endpoint of a tzel proving-service. When set, every command
     /// that needs a STARK proof delegates to the service instead of
-    /// spawning the local `reprove` binary.
+    /// spawning the local `reprove` binary. Must be https or loopback
+    /// (unless --insecure-http).
+    ///
+    /// Trust: the service sees the whole witness (the spent notes, their
+    /// values and assets, nullifier keys, one-time signatures, recipients
+    /// and amounts), so it learns everything about the transaction. It
+    /// cannot make the wallet publish an invalid or different
+    /// transaction: the returned proof is checked locally against the
+    /// pinned program hash and the statement the wallet built, and
+    /// verified, before it is used.
     ///
     /// See tzel-infra/docs/proving-service-api.md for the API contract.
     #[arg(long, global = true)]
@@ -3181,7 +3270,11 @@ fn remove_stale_witness_files(_dir: &Path) {}
 /// Call the reprover to generate a ZK proof.
 /// `circuit` is "run_shield", "run_transfer", or "run_unshield".
 /// `args` is the list of felt252 values (already length-prefixed for Array<felt252>).
-fn generate_proof(reprove_bin: &str, circuit: &str, args: &[String]) -> Result<Proof, String> {
+fn generate_proof(
+    reprove_bin: &str,
+    circuit: &str,
+    args: &[String],
+) -> Result<VerifyProofBundle, String> {
     // leanVM embeds the guest programs: `reprove` only reads the circuit
     // from the executable's file name.
     let executable = format!("{}.executable.json", circuit);
@@ -3242,10 +3335,7 @@ fn generate_proof(reprove_bin: &str, circuit: &str, args: &[String]) -> Result<P
         bundle.output_preimage.len()
     );
 
-    Ok(Proof::Stark {
-        proof_bytes: bundle.proof_bytes,
-        output_preimage: bundle.output_preimage,
-    })
+    Ok(bundle)
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -3253,8 +3343,8 @@ fn generate_proof(reprove_bin: &str, circuit: &str, args: &[String]) -> Result<P
 // ═══════════════════════════════════════════════════════════════════════
 //
 // POST the witness to a proving-service endpoint and long-poll until the
-// proof bundle is ready. Returns a `Proof::Stark` equivalent to what
-// `generate_proof` returns when spawning `reprove` locally.
+// proof bundle is ready. Returns the bundle, as `generate_proof` does when
+// spawning `reprove` locally; `ProveConfig::make_proof` verifies either.
 //
 // API contract (see tzel-infra/docs/proving-service-api.md):
 //   POST {url}/v1/jobs    {"program_hash": "<64-hex>", "arguments": [...]}
@@ -3262,15 +3352,11 @@ fn generate_proof(reprove_bin: &str, circuit: &str, args: &[String]) -> Result<P
 //   GET  {url}/v1/jobs/{id}?wait=30
 //     → 200 {"status": "queued|running|done|failed", "proof_bundle": {...}, ...}
 //
-// The `program_hash` is computed locally by invoking `reprove --program-hash`
-// — the reprove binary is still required at runtime to derive the hash for
-// the specific cairo executable. Deferring this to the service would
-// require the service to know which executable corresponds to which
-// `circuit` name, which is a premature coupling.
+// The `program_hash` is the canonical leanVM hash of the circuit, pinned in
+// the wallet (`tzel_verifier::leanvm_program_hashes`): the service's own
+// program registry is not consulted.
 //
-// HTTP transport uses `ureq` (already a wallet dep — same crate that
-// powers `get_text`, `get_json`, `post_json` above) with explicit
-// per-request timeouts to match the CLI-wide liveness story:
+// HTTP transport uses `ureq` with explicit per-request timeouts:
 //   - connect timeout  5 s — slow DNS / unreachable host fails fast
 //   - global  timeout 35 s — per call, covering ?wait=30 long-poll + slack
 //
@@ -3294,33 +3380,31 @@ const PROVING_SERVICE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration
 /// has a chance to respond before the client side aborts.
 const PROVING_SERVICE_GLOBAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
+/// Prove through a remote proving service.
+///
+/// Trust model: the service receives the whole witness, which is everything
+/// about the transaction: the spent notes (values, assets, openings), the
+/// nullifier keys of their addresses, the one-time signatures, the
+/// recipients and amounts. It therefore learns the transaction completely,
+/// and with the nullifier keys it can also recognise later spends of other
+/// notes of those addresses: use one only if you accept that loss of
+/// privacy towards its operator. It cannot spend: the witness holds no reusable spending key,
+/// and every signature in it is bound to this transaction. Nor can it make
+/// the wallet publish an invalid or a different transaction: the bundle it
+/// returns is checked locally against the pinned program hash, the
+/// statement the wallet built, and the proof verifier
+/// ([`verify_proof_bundle`]), and refused otherwise. At worst it withholds
+/// the proof.
+///
+/// The service URL must be https or loopback, unless `--insecure-http`.
 fn generate_proof_via_service(
     service_url: &str,
-    reprove_bin: &str,
     circuit: &str,
     args: &[String],
-) -> Result<Proof, String> {
-    // Resolve program_hash by querying the proving-service's program
-    // registry (`GET /v1/programs`). This avoids requiring the CLI's
-    // environment to have the cairo executables at `{executables_dir}/
-    // {circuit}.executable.json`: when the daemon spawns the CLI as a
-    // subprocess with only `--proving-service-url` set, it does not also
-    // pass `--executables-dir`, so the legacy local-hash path fails with
-    // a spurious "Failed to open file" error before the HTTP POST runs.
-    //
-    // Falls back to the local `reprove --program-hash` path if the service
-    // does not expose `/v1/programs` or the circuit is not registered.
-    let program_hash = match resolve_program_hash_via_service(service_url, circuit) {
-        Ok(hash) => hash,
-        Err(e) => {
-            eprintln!(
-                "proving-service: /v1/programs lookup failed ({}), falling back to local reprove --program-hash",
-                e
-            );
-            let executable = format!("{}.executable.json", circuit);
-            compute_program_hash(reprove_bin, &executable)?
-        }
-    };
+) -> Result<VerifyProofBundle, String> {
+    zone::require_secure_url(service_url, "--proving-service-url", insecure_http_override())?;
+    let kind = circuit_kind(circuit)?;
+    let program_hash = hex::encode(kind.expected_program_hash(&tzel_verifier::leanvm_program_hashes()));
 
     let url = format!("{}/v1/jobs", service_url.trim_end_matches('/'));
     let body = serde_json::json!({
@@ -3390,14 +3474,11 @@ fn generate_proof_via_service(
                     "duration_ms": proving_started_at.elapsed().as_millis() as u64,
                 });
                 eprintln!(
-                    "Proof generated: {} KB, {} public outputs",
+                    "Proof received: {} KB, {} public outputs; verifying it locally",
                     bundle.proof_bytes.len() / 1024,
                     bundle.output_preimage.len()
                 );
-                return Ok(Proof::Stark {
-                    proof_bytes: bundle.proof_bytes,
-                    output_preimage: bundle.output_preimage,
-                });
+                return Ok(bundle);
             }
             "failed" => {
                 let err = resp
@@ -3438,58 +3519,7 @@ fn generate_proof_via_service(
     ))
 }
 
-/// Query the proving-service's program registry (`GET /v1/programs`) and
-/// return the `program_hash` whose `name` matches `circuit`. The
-/// proving-service strips `.executable.json` from the filename stem, so
-/// `circuit = "run_shield"` matches a registered program at
-/// `…/run_shield.executable.json`.
-///
-/// This is the preferred way to resolve the hash in daemon / container
-/// environments where the CLI does not have access to the cairo
-/// executables on disk. Falls through to the caller's `reprove
-/// --program-hash` path on any error (network failure, non-2xx, empty
-/// result, or unknown circuit).
-fn resolve_program_hash_via_service(service_url: &str, circuit: &str) -> Result<String, String> {
-    let url = format!("{}/v1/programs", service_url.trim_end_matches('/'));
-    let resp = http_get_json(&url).map_err(|e| format!("GET {} failed: {}", url, e))?;
-    let programs = resp
-        .get("programs")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| format!("GET {}: response missing 'programs' array", url))?;
-    for prog in programs {
-        let name = prog.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if name == circuit {
-            let hash = prog
-                .get("program_hash")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("GET {}: program {} missing program_hash", url, circuit))?;
-            return Ok(hash.to_string());
-        }
-    }
-    Err(format!(
-        "proving-service has no registered program named '{}' (found {} programs)",
-        circuit,
-        programs.len()
-    ))
-}
-
-fn compute_program_hash(reprove_bin: &str, executable: &str) -> Result<String, String> {
-    let out = std::process::Command::new(reprove_bin)
-        .arg(executable)
-        .arg("--program-hash")
-        .output()
-        .map_err(|e| format!("reprove --program-hash failed to start: {}", e))?;
-    if !out.status.success() {
-        return Err(format!(
-            "reprove --program-hash failed: {}",
-            zone::sanitize_process_output(&out.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// HTTP JSON POST via `ureq` — the wallet CLI already depends on ureq
-/// (see `post_json`, `get_text` above). Adds explicit connect + global
+/// HTTP JSON POST via `ureq`, with explicit connect + global
 /// timeouts so a stalled proving-service cannot wedge the CLI. Non-2xx
 /// responses are surfaced as errors (no retry at this layer — the caller
 /// does the long-polling).
@@ -3515,8 +3545,7 @@ fn http_post_json(url: &str, body: &serde_json::Value) -> Result<serde_json::Val
 }
 
 /// HTTP JSON GET via `ureq`, with the same timeout discipline as
-/// `http_post_json`. Matches the error semantics of upstream's `get_text`
-/// so failures surface consistently across the CLI.
+/// `http_post_json`.
 fn http_get_json(url: &str) -> Result<serde_json::Value, String> {
     let req = ureq::get(url)
         .config()
@@ -3542,9 +3571,10 @@ fn persist_wallet_and_make_proof(
     pc: &ProveConfig,
     circuit: &str,
     args: &[String],
+    expected: &ExpectedStatement,
 ) -> Result<Proof, String> {
     save_wallet(path, w)?;
-    pc.make_proof(circuit, args)
+    pc.make_proof(circuit, args, expected)
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -7063,7 +7093,18 @@ mod tests {
             proving_service_url: None,
         };
         let err =
-            persist_wallet_and_make_proof(wallet_path_str, &loaded, &pc, "run_transfer", &args)
+            persist_wallet_and_make_proof(
+                wallet_path_str,
+                &loaded,
+                &pc,
+                "run_transfer",
+                &args,
+                &ExpectedStatement {
+                    circuit: CircuitKind::Transfer,
+                    n_inputs: 1,
+                    sighash: ZERO,
+                },
+            )
                 .unwrap_err();
 
         assert!(
@@ -7103,7 +7144,18 @@ mod tests {
             proving_service_url: None,
         };
         let err =
-            persist_wallet_and_make_proof(wallet_path_str, &loaded, &pc, "run_unshield", &args)
+            persist_wallet_and_make_proof(
+                wallet_path_str,
+                &loaded,
+                &pc,
+                "run_unshield",
+                &args,
+                &ExpectedStatement {
+                    circuit: CircuitKind::Unshield,
+                    n_inputs: 1,
+                    sighash: ZERO,
+                },
+            )
                 .unwrap_err();
 
         assert!(
@@ -8374,7 +8426,12 @@ fn cmd_shield(
             .map(|s| s.len() as u64)
             .unwrap_or(0);
         phase_event!("witness_built", { "args_count": args.len() as u64, "args_bytes": args_bytes });
-        persist_wallet_and_make_proof(path, &w, pc, "run_shield", &args)?
+        let expected = ExpectedStatement {
+            circuit: CircuitKind::Shield,
+            n_inputs: 0,
+            sighash,
+        };
+        persist_wallet_and_make_proof(path, &w, pc, "run_shield", &args, &expected)?
     };
 
     save_wallet(path, &w)?;
@@ -8710,7 +8767,12 @@ fn cmd_send(
             .map(|s| s.len() as u64)
             .unwrap_or(0);
         phase_event!("witness_built", { "args_count": args.len() as u64, "args_bytes": args_bytes });
-        persist_wallet_and_make_proof(path, &w, pc, "run_transfer", &args)?
+        let expected = ExpectedStatement {
+            circuit: CircuitKind::Transfer,
+            n_inputs: n,
+            sighash,
+        };
+        persist_wallet_and_make_proof(path, &w, pc, "run_transfer", &args, &expected)?
     };
 
     save_wallet(path, &w)?;
@@ -9080,7 +9142,12 @@ fn cmd_unshield_zone(
             .map(|s| s.len() as u64)
             .unwrap_or(0);
         phase_event!("witness_built", { "args_count": args.len() as u64, "args_bytes": args_bytes });
-        persist_wallet_and_make_proof(path, &w, pc, "run_unshield", &args)?
+        let expected = ExpectedStatement {
+            circuit: CircuitKind::Unshield,
+            n_inputs: n,
+            sighash,
+        };
+        persist_wallet_and_make_proof(path, &w, pc, "run_unshield", &args, &expected)?
     };
 
     save_wallet(path, &w)?;
@@ -10697,5 +10764,157 @@ mod path_tests {
         let err = check_export_destination(wallet_str, other_str, false).unwrap_err();
         assert!(err.contains("--force"), "{err}");
         assert!(check_export_destination(wallet_str, other_str, true).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proving_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// A shield statement's output preimage and the statement it names.
+    fn shield_preimage() -> (Vec<F>, ExpectedStatement) {
+        let mut outputs: Vec<F> = (1..=10u8).map(|i| [i; 32]).collect();
+        outputs[2] = u64_to_felt(1_000);
+        outputs[3] = u64_to_felt(20);
+        outputs[4] = u64_to_felt(3);
+        let sighash = shield_sighash(
+            &outputs[0],
+            &outputs[1],
+            1_000,
+            20,
+            3,
+            &outputs[5],
+            &outputs[6],
+            &outputs[7],
+            &outputs[8],
+            &outputs[9],
+        );
+        (
+            tzel_verifier::output_preimage(statement_hashes::kind::SHIELD, &outputs),
+            ExpectedStatement {
+                circuit: CircuitKind::Shield,
+                n_inputs: 0,
+                sighash,
+            },
+        )
+    }
+
+    fn bundle(output_preimage: Vec<F>) -> VerifyProofBundle {
+        VerifyProofBundle::from_proof_parts(vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0], output_preimage)
+    }
+
+    #[test]
+    fn a_proof_of_another_statement_is_refused() {
+        let (preimage, expected) = shield_preimage();
+
+        // Another sighash: another transaction.
+        let other = ExpectedStatement {
+            sighash: [0xaa; 32],
+            ..expected
+        };
+        let err = verify_proof_bundle(&bundle(preimage.clone()), &other).unwrap_err();
+        assert!(err.contains("another statement"), "{err}");
+
+        // Another circuit: the program hash does not match the pinned one.
+        let transfer = ExpectedStatement {
+            circuit: CircuitKind::Transfer,
+            n_inputs: 1,
+            ..expected
+        };
+        let err = verify_proof_bundle(&bundle(preimage.clone()), &transfer).unwrap_err();
+        assert!(err.contains("not of the transfer program"), "{err}");
+
+        // A program hash other than the pinned one, as a service could claim.
+        let mut forged = preimage.clone();
+        forged[2] = [0x55; 32];
+        let err = verify_proof_bundle(&bundle(forged), &expected).unwrap_err();
+        assert!(err.contains("not of the shield program"), "{err}");
+
+        // The right statement, but no valid proof of it.
+        let err = verify_proof_bundle(&bundle(preimage), &expected).unwrap_err();
+        assert!(err.contains("does not verify"), "{err}");
+    }
+
+    /// A proving service that answers one job with `bundle`; the job
+    /// request it received.
+    fn mock_service(
+        bundle: &VerifyProofBundle,
+    ) -> (String, std::sync::mpsc::Receiver<serde_json::Value>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = serde_json::json!({"status": "done", "proof_bundle": bundle}).to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut data = Vec::new();
+                let mut buf = [0u8; 65536];
+                let (head, body) = loop {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&data[..end]).to_string();
+                    let len: usize = head
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if data.len() >= end + 4 + len {
+                        break (head, data[end + 4..end + 4 + len].to_vec());
+                    }
+                };
+                let answer = if head.starts_with("POST /v1/jobs") {
+                    let _ = tx.send(serde_json::from_slice(&body).unwrap_or_default());
+                    r#"{"job_id":"j1","status":"queued"}"#.to_string()
+                } else {
+                    done.clone()
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        answer.len(),
+                        answer
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        (format!("http://{}", addr), rx)
+    }
+
+    #[test]
+    fn a_proving_service_is_given_the_pinned_program_and_its_proof_is_checked() {
+        let (preimage, expected) = shield_preimage();
+        let (url, jobs) = mock_service(&bundle(preimage));
+        let pc = ProveConfig {
+            reprove_bin: "/definitely/missing/reprove".into(),
+            proving_service_url: Some(url),
+        };
+        let other = ExpectedStatement {
+            sighash: [0xaa; 32],
+            ..expected
+        };
+        let err = pc
+            .make_proof("run_shield", &["0x1".to_string()], &other)
+            .unwrap_err();
+        assert!(err.contains("another statement"), "{err}");
+        let job = jobs.recv().expect("the service got a job");
+        let pinned = tzel_verifier::leanvm_program_hashes().shield;
+        assert_eq!(job["program_hash"], hex::encode(pinned));
+        assert_eq!(job["arguments"], serde_json::json!(["0x1"]));
+    }
+
+    #[test]
+    fn a_remote_proving_service_needs_https() {
+        let err =
+            generate_proof_via_service("http://prover.example.com", "run_shield", &[]).unwrap_err();
+        assert!(err.contains("--insecure-http"), "{err}");
     }
 }
