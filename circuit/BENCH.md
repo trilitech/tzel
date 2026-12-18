@@ -4,6 +4,31 @@ All on one 16-core machine, which another agent's jobs kept loaded through every
 
 To reproduce: `cargo run --release -p tzel-circuit --example bench` (environment variables `KINDS`, `INPUTS`, `RATES`, `REPEAT`, `PROVER`; the median of `REPEAT` runs is kept).
 
+## Zero-knowledge proofs at the protocol's rate
+
+TzEL user proofs are zk-mode proofs at rate 1/16 (`LOG_INV_RATE`), the only rate leanVM's aggregation leaf admits;
+the verifier refuses any other. `ZK=1 RATES=1,4 REPEAT=5`, the median of 5 runs, stable prover, on the 16-core box
+with a load average of 5.5 to 9 from other jobs (so the prove times are pessimistic). Proof sizes are raw (before
+zstd, which barely shrinks them).
+
+| statement | proof 1/2 | proof 1/16 | prove 1/2 | prove 1/16 | verify 1/2 | verify 1/16 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Transfer, 1 input | 269.0 KiB | 140.8 KiB | 1.97 s | 2.09 s | 24 ms | 18 ms |
+| Transfer, 2 inputs | 274.2 KiB | 144.9 KiB | 2.71 s | 3.21 s | 24 ms | 19 ms |
+| Transfer, 3 inputs | 295.6 KiB | 160.0 KiB | 4.56 s | 5.53 s | 25 ms | 23 ms |
+| Transfer, 4 inputs | 296.2 KiB | 161.6 KiB | 5.01 s | 5.76 s | 25 ms | 30 ms |
+| Transfer, 5 inputs | 297.1 KiB | 161.6 KiB | 5.32 s | 5.54 s | 26 ms | 20 ms |
+| Unshield, 1 input | 270.3 KiB | 140.1 KiB | 1.94 s | 2.26 s | 24 ms | 21 ms |
+| Unshield, 2 inputs | 276.0 KiB | 144.2 KiB | 2.70 s | 3.06 s | 25 ms | 18 ms |
+| Unshield, 3 inputs | 293.9 KiB | 160.3 KiB | 5.03 s | 5.74 s | 29 ms | 19 ms |
+| Unshield, 4 inputs | 298.2 KiB | 162.0 KiB | 4.41 s | 5.14 s | 25 ms | 19 ms |
+| Unshield, 5 inputs | 293.5 KiB | 161.8 KiB | 4.44 s | 5.18 s | 25 ms | 18 ms |
+| Shield | 268.5 KiB | 139.5 KiB | 1.97 s | 2.16 s | 25 ms | 19 ms |
+
+At 1/16 proofs are 45 to 48% smaller and took 4 to 21% longer to prove (under that load).
+
+The rest of this file measures plain proofs.
+
 ## Statements (`guests/tzel.py`)
 
 Rate 1/2, the median of 5 runs, with the primary-asset check (b2390e2f62). The last run had a load average of 25 to 34. The "earlier" column is a run of the Transfer guest before that check (2 cycles fewer) at a lower but unmeasured load.

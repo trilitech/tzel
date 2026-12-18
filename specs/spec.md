@@ -374,7 +374,7 @@ Consumes N private notes, queues an L1 withdrawal of `v_pub` units of `asset_pub
 
 The shield, transfer and unshield circuits are one zkDSL program, `circuit/guests/tzel.py`, compiled with upstream leanVM's zkDSL compiler ([leanEthereum/leanVM](https://github.com/leanEthereum/leanVM), pinned by git revision in `Cargo.toml`) into one program per operation kind and input count: transfers and unshields of 1 to 5 inputs, and the shield, 11 programs. leanVM is a hash-based STARK over GF(2^128) with a Keccak-f[1600] instruction. Every hash the circuits compute is a Keccak-256 role of `circuit/HASHES.md`, implemented once in `hashes/` and shared by `tzel-core` and the circuit.
 
-**Zero knowledge.** Transaction proofs are made in leanVM's zk mode (`prove_zk`, with fresh OS randomness per proof; the fork's zk-mode branch) and verified with `verify_execution_zk`, which refuses a plain proof (`tzel_verifier::ZERO_KNOWLEDGE`). Aggregation, when migrated, stays plain: its witness is the transaction proofs, which are public.
+**Zero knowledge.** Transaction proofs are made in leanVM's zk mode (`prove_zk`, with fresh OS randomness per proof; the fork's zk-mode branch) and verified with `verify_execution_zk`, which refuses a plain proof (`tzel_verifier::ZERO_KNOWLEDGE`). They are made at rate 1/16, the protocol's fixed rate for TzEL (`tzel_circuit::LOG_INV_RATE`), the only one leanVM's aggregation leaf admits. Aggregation stays plain: its witness is the transaction proofs, which are public.
 
 ### Statement
 
@@ -395,11 +395,12 @@ A proof bundle carries `proof_bytes` and `output_preimage`. The reference verifi
 1. zstd-decompresses `proof_bytes` (exactly one standard frame, at most 2 MiB of output) and strips the 4-byte magic `LVZ1`;
 2. parses `output_preimage`: the framing, the operation named by `program_hash`, `N` from `k`, integer outputs below `2^64`;
 3. rebuilds the sighash from the public outputs;
-4. verifies the zk-mode leanVM proof against the program of that operation and `N` (compiled into the verifier at build time from `circuit/guests/tzel.py`; its bytecode seeds the transcript), with the sighash as public input.
+4. verifies the zk-mode leanVM proof against the program of that operation and `N` (compiled into the verifier at build time from `circuit/guests/tzel.py`; its bytecode seeds the transcript), with the sighash as public input;
+5. requires the proof to be at rate 1/16 (`batch_wire::BATCH_USER_LOG_INV_RATE`), so that a proof accepted alone can always be aggregated.
 
 The verifier then checks the program hash for the operation type ([Program binding](#program-binding-all-proof-verified-transactions)) and the ledger checks the public outputs against the request.
 
-**Aggregation** (`specs/aggregation.md`) is not migrated: no proof shape is aggregated, every proof is published alone, and the kernel refuses batches.
+**Aggregation** (`specs/aggregation.md`): an aggregator proves leanVM trees over a batch of zk transaction proofs, one root per program, and a verifier checks the roots instead of each proof (`tzel_verifier::batch`). The zone does not take batches yet: every proof is published and verified alone.
 
 ## Contract Consensus Rules
 

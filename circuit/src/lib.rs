@@ -82,8 +82,11 @@ pub fn program(kind: u8, n_inputs: usize) -> Program {
     )
 }
 
-/// The rate TzEL proofs are made at: `2^-1`.
-pub const LOG_INV_RATE: usize = 1;
+/// The rate TzEL user proofs are made at: `2^-4`, the protocol's fixed rate for TzEL. leanVM's aggregation leaf admits
+/// zk TzEL children at this rate only (`ZkShapes::TZEL`), and the single-proof verifier refuses any other, so a proof
+/// accepted alone can always be aggregated. Equal to `tzel_core::batch_wire::BATCH_USER_LOG_INV_RATE` (this crate does
+/// not depend on `tzel-core`; the prover app and the aggregator assert it).
+pub const LOG_INV_RATE: usize = 4;
 
 /// What one proof cost.
 pub struct Measured {

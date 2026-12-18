@@ -1,13 +1,9 @@
-pub mod aggregate;
 pub mod batch;
 mod bundle;
 pub mod programs;
 
 use tzel_core::{
-    kernel_wire::{
-        kernel_proof_to_host, KernelBatchReq, KernelInboxMessage, KernelStarkProof,
-        KernelVerifierConfig,
-    },
+    kernel_wire::{kernel_proof_to_host, KernelStarkProof, KernelVerifierConfig},
     validate_single_task_program_hash, CircuitKind, ProgramHashes, Proof,
 };
 
@@ -76,17 +72,6 @@ impl DirectProofVerifier {
         self.validate(&host_proof, circuit)
     }
 
-    /// Check a batch's root once for all its members: each member's output
-    /// preimage names its circuit's program, and the root proves the
-    /// members' outputs (then the last one `padding` more times) in order.
-    ///
-    /// Verified mode only: a batch has no trust-me-bro form.
-    pub fn validate_batch(&self, batch: &KernelBatchReq) -> Result<(), String> {
-        let preimages = self.validate_batch_statements(batch)?;
-        aggregate::verify_batch(&batch.shape, &batch.root, &preimages, batch.padding)
-            .map_err(stringify_bundle_verify_error)
-    }
-
     /// Check an aggregate batch (`batch::verify_aggregate_batch`) whose members are for `circuits`, in order: each
     /// member's output preimage names its circuit's program (as [`Self::validate`] checks a single proof's), and
     /// the batch's roots prove every member. Returns each member's statement, in order.
@@ -121,39 +106,6 @@ impl DirectProofVerifier {
             })?;
         }
         batch::verify_aggregate_batch(batch).map_err(stringify_bundle_verify_error)
-    }
-
-    /// Everything `validate_batch` checks except the root itself: each
-    /// member's output preimage names its circuit's program. Returns the
-    /// preimages, in order.
-    pub fn validate_batch_statements<'a>(
-        &self,
-        batch: &'a KernelBatchReq,
-    ) -> Result<Vec<&'a [tzel_core::F]>, String> {
-        let cfg = self
-            .verified_mode
-            .as_ref()
-            .ok_or_else(|| "batches require a verified proof verifier".to_string())?;
-        let mut preimages: Vec<&[tzel_core::F]> = Vec::with_capacity(batch.members.len());
-        for member in &batch.members {
-            let (proof, circuit) = batch_member_proof(member)?;
-            let host_proof = kernel_proof_to_host(proof);
-            validate_stark_circuit(&host_proof, circuit, &cfg.program_hashes)?;
-            preimages.push(&proof.output_preimage);
-        }
-        Ok(preimages)
-    }
-}
-
-/// A batch member's proof and the circuit it is for.
-pub fn batch_member_proof(
-    member: &KernelInboxMessage,
-) -> Result<(&KernelStarkProof, CircuitKind), String> {
-    match member {
-        KernelInboxMessage::Shield(req) => Ok((&req.proof, CircuitKind::Shield)),
-        KernelInboxMessage::Transfer(req) => Ok((&req.proof, CircuitKind::Transfer)),
-        KernelInboxMessage::Unshield(req) => Ok((&req.proof, CircuitKind::Unshield)),
-        _ => Err("batch members must be shield, transfer or unshield".into()),
     }
 }
 
@@ -626,6 +578,33 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("circuit verification FAILED"), "{err}");
+
+        // A zk proof of a valid witness at a rate other than the protocol's: rejected, as a batch's leaf would
+        // refuse it.
+        assert_eq!(
+            tzel_circuit::LOG_INV_RATE,
+            tzel_core::batch_wire::BATCH_USER_LOG_INV_RATE
+        );
+        let (other_rate, _) = tzel_circuit::prove_zk(
+            &tzel_circuit::program(public.kind, public.n_inputs),
+            &witness.streams(),
+            public.public_input(),
+            1,
+        )
+        .unwrap();
+        let err = verifier
+            .validate(
+                &Proof::Stark {
+                    proof_bytes: ProofBundle::encode_leanvm_proof_bytes(&other_rate).unwrap(),
+                    output_preimage: output_preimage.clone(),
+                },
+                CircuitKind::Transfer,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("circuit verification FAILED: proof at rate 2^-1, not 2^-4"),
+            "{err}"
+        );
 
         // Any changed public output changes the sighash: rejected.
         let Proof::Stark {

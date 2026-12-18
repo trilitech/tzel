@@ -6,21 +6,21 @@
 
 > **WARNING: This project is under active development. Neither the cryptographic scheme nor the implementation should be assumed secure. Do not use for real value. See `specs/spec.md` for the protocol definition used by the code in this repository.**
 
-Privacy on blockchains today relies on elliptic curve cryptography that quantum computers will break. TzEL replaces every elliptic curve with post-quantum alternatives — Keccak-256 hashing in the circuits (BLAKE2s client-side), FrodoKEM-976 unstructured-lattice encryption, LMS hash-based one-time spend authorization (RFC 8554 structure) verified inside the STARK, and STARK proofs from leanVM. Proofs are zero-knowledge (leanVM's zk mode) and about 310 to 320 KiB.
+Privacy on blockchains today relies on elliptic curve cryptography that quantum computers will break. TzEL replaces every elliptic curve with post-quantum alternatives — Keccak-256 hashing in the circuits (BLAKE2s client-side), FrodoKEM-976 unstructured-lattice encryption, LMS hash-based one-time spend authorization (RFC 8554 structure) verified inside the STARK, and STARK proofs from leanVM. Proofs are zero-knowledge (leanVM's zk mode, rate 1/16) and about 140 to 162 KiB.
 
 TzEL is deployed as a **zone of Tezos X**: a runtime of the Tezos X kernel (`tezosx-tzel-runtime`, in the Tezos X repository) next to its Michelson and EVM runtimes. Users deposit tez from a public account of either runtime, transact privately inside the zone, and unshield to a Tezos or EVM account. This repository holds the protocol, the circuits, the proof verifier, the shared state-transition library the runtime links (`tzel-core`, `tzel-verifier`), the wallet, and the specs.
 
 ### Features
 
 - **Post-quantum end-to-end.** No elliptic curves anywhere. Keccak-256 for commitments, nullifiers and every hash in the circuits (`circuit/HASHES.md`), FrodoKEM-976 for encrypted memos, LMS / LM-OTS one-time signatures (RFC 8554 structure over the Keccak hash layer) for spend authorization (verified inside the STARK), and hash-based STARKs (leanVM) for proofs.
-- **~310-320 KiB zero-knowledge STARK proofs from leanVM.** The circuits are one zkDSL guest (`circuit/guests/tzel.py`) compiled for upstream [leanEthereum/leanVM](https://github.com/leanEthereum/leanVM) (pinned by git revision in `Cargo.toml`) into 11 programs, one per operation and input count. The verifier checks each proof against the program compiled into it, with the transaction's sighash as public input. There is a single proof layer; no recursion or wrapping. Proofs are made in leanVM's zk mode.
+- **~140-162 KiB zero-knowledge STARK proofs from leanVM.** The circuits are one zkDSL guest (`circuit/guests/tzel.py`) compiled for upstream [leanEthereum/leanVM](https://github.com/leanEthereum/leanVM) (pinned by git revision in `Cargo.toml`) into 11 programs, one per operation and input count. The verifier checks each proof against the program compiled into it, with the transaction's sighash as public input. There is a single proof layer; no recursion or wrapping. Proofs are made in leanVM's zk mode, at rate 1/16.
 - **Delegated proving with spend-bound authorization.** Outsource proof generation to an untrusted server. Each spend uses a fresh one-time hash-signature key from a Merkle tree, and the signature is verified inside the STARK, so the prover cannot redirect funds by changing outputs.
 - **Fuzzy message detection.** FrodoKEM-based detection keys let a lightweight indexer flag likely-incoming transactions without being able to read them.
 - **Diversified addresses.** Generate unlimited unlinkable addresses from a single master key.
 - **1 KB encrypted memos.** End-to-end encrypted with FrodoKEM-976 + ChaCha20-Poly1305.
 - **Flexible N->4 transfers.** Spend up to 5 notes in a single proof and produce a recipient, up to two change notes (one per asset under the multiasset 2-accumulator design), and a DAL-producer fee note without dummy notes.
 - **Multiasset.** Notes carry an `asset_id`; the protocol, circuits and state transitions handle any number of assets, with fees always in tez. The on-chain commitment hides which asset a note carries, so rare-asset transactions blend with the common-asset crowd. The zone registers assets under `/tzel/state/asset/`; today only tez can be deposited, and token deposits are future work.
-- **Aggregated batches (in progress).** User proofs are zero-knowledge; an aggregator folds a batch of them into one plain leanVM proof, so the kernel verifies one proof per batch (`specs/aggregation.md`). This work is on a parallel branch.
+- **Aggregated batches (in progress).** User proofs are zero-knowledge, at rate 1/16; an aggregator folds a batch of them into plain leanVM proofs, one root per program, so the kernel verifies the roots instead of every proof (`specs/aggregation.md`, `aggregator/`). The zone does not take batches yet.
 
 ### How it works
 
@@ -86,7 +86,7 @@ For local testing and fast integration loops, `--trust-me-bro` is useful: `sp-cl
 | v, rseed, paths,    |      |                          | |
 | auth_sig            | STARK prover (zk mode)          | |
 |                     |      |                          | |
-|                     | proof (~310-320 KiB)            | |
+|                     | proof (~140-162 KiB)            | |
 |                     | (LMS sig verified in-circuit)   | |
 |                     +------+--------------------------+ |
 |                            |                            |
@@ -196,7 +196,7 @@ Known figures for the current stack (zkDSL guest on upstream leanVM, plain proof
 
 | Quantity | Value | Source |
 | --- | ---: | --- |
-| Proof size (zstd-compressed `proof_bytes`) | about 175 KiB (`N=1`) to 195 KiB (`N=5`) | `circuit/BENCH.md` |
+| Proof size (zstd-compressed `proof_bytes`, zk, rate 1/16) | about 140 KiB (`N=1`) to 162 KiB (`N=3..5`) | `circuit/BENCH.md` |
 | Note data per output | 32,895 bytes | `specs/spec.md`, "On-Chain Note Data" |
 | Verification, WASM verifier (wasmtime fuel) | 2.9e8 to 3.2e8 instructions; heap peak 9.5 MB | `specs/tezosx-detailed.md` §9.1 |
 | Verification in the WASM PVM | 2.68e9 ticks (transfer `N=1`), 2.83e9 (shield), 3.08e9 (transfer `N=5`) | `specs/tezosx-detailed.md` §9.1 |

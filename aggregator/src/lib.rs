@@ -256,6 +256,9 @@ pub fn aggregate_to_wire(transactions: &[Transaction]) -> Result<(Vec<u8>, Repor
     ))
 }
 
+// The prover app's rate is the one the leaf admits.
+const _: () = assert!(tzel_circuit::LOG_INV_RATE == tzel_core::batch_wire::BATCH_USER_LOG_INV_RATE);
+
 /// A zk proof of `witness` at the rate a batch admits (`BATCH_USER_LOG_INV_RATE`), as the prover app bundles it: the
 /// `LVZ1` proof bytes and the bootloader-framed output preimage. For tests, benchmarks and the example.
 pub fn prove_transaction(witness: &dyn tzel_circuit::notes::Statement) -> Result<ProofBundle> {
