@@ -233,8 +233,7 @@ use wire::{DalRef, Operation, Payload, Segment};
 fn proof_bytes(proof: &Proof) -> Result<Vec<u8>, String> {
     match proof {
         Proof::Stark { proof_bytes, .. } if !proof_bytes.is_empty() => Ok(proof_bytes.clone()),
-        Proof::Stark { .. } => Err("the zone needs a proof; this one is empty".into()),
-        Proof::TrustMeBro => Err("the zone accepts real proofs only (no TrustMeBro)".into()),
+        _ => Err("the zone needs a STARK proof; this one is empty".into()),
     }
 }
 
@@ -1703,7 +1702,10 @@ mod tests {
         );
         assert_eq!(payload.proof, vec![0xaa; 10]);
         let bad = UnshieldReq {
-            proof: Proof::TrustMeBro,
+            proof: Proof::Stark {
+                proof_bytes: vec![],
+                output_preimage: vec![],
+            },
             ..req
         };
         assert!(unshield_operation(&bad, ZERO).is_err());

@@ -4,10 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "sp-client"
-path = "src/bin/sp-client.rs"
-
-[[bin]]
 name = "tzel-wallet"
 path = "src/bin/tzel-wallet.rs"
 

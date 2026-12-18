@@ -925,6 +925,7 @@ impl WalletFile {
             .collect()
     }
 
+    #[cfg(test)]
     fn available_balance(&self) -> u128 {
         let pending = self.pending_nullifier_set();
         self.notes
@@ -1085,6 +1086,7 @@ impl WalletFile {
     /// Tez-only convenience for callers that haven't been generalised
     /// to multi-asset yet. New code should call `select_notes_of_asset`
     /// directly with an explicit asset_id.
+    #[cfg(test)]
     fn select_notes(&self, amount: u64) -> Result<Vec<usize>, String> {
         self.select_notes_of_asset(&ASSET_TEZ, amount)
     }
@@ -1798,25 +1800,6 @@ fn load_address(path: &str) -> Result<PaymentAddress, String> {
 // HTTP helpers
 // ═══════════════════════════════════════════════════════════════════════
 
-fn post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
-    url: &str,
-    body: &Req,
-) -> Result<Resp, String> {
-    let resp = ureq::post(url)
-        .send_json(serde_json::to_value(body).unwrap())
-        .map_err(|e| format!("HTTP error: {}", e))?;
-    let status = resp.status();
-    if status != 200 {
-        let body = resp.into_body().read_to_string().unwrap_or_default();
-        return Err(format!("HTTP {}: {}", status, body));
-    }
-    let mut body = resp.into_body();
-    body.with_config()
-        .limit(HTTP_JSON_MAX_BYTES)
-        .read_json()
-        .map_err(|e| format!("parse response: {}", e))
-}
-
 /// Maximum bytes the wallet will read from any HTTP JSON response.
 /// Bounds memory usage when fetching from an untrusted operator /
 /// rollup node — without this cap, a malicious endpoint could return
@@ -1826,81 +1809,6 @@ fn post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
 /// `MAX_DAL_PAYLOAD_BYTES`) but small enough to prevent runaway
 /// allocation.
 const HTTP_JSON_MAX_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Attempts for an idempotent GET before giving up, and the pause before
-/// each retry. Only transport failures (refused or dropped connections;
-/// not timeouts, which would multiply a long wait) and gateway statuses
-/// (502/503/504) are retried: they are what a
-/// rollup node or operator behind a proxy returns while it restarts. Any
-/// other status is a real answer and is returned at once.
-const HTTP_GET_ATTEMPTS: usize = 3;
-const HTTP_GET_RETRY_DELAYS_MS: [u64; HTTP_GET_ATTEMPTS - 1] = [250, 1000];
-const HTTP_GET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Generous: `get_json` also fetches feed pages of up to `HTTP_JSON_MAX_BYTES`.
-const HTTP_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-
-fn http_get_is_transient(err: &ureq::Error) -> bool {
-    match err {
-        ureq::Error::StatusCode(code) => matches!(code, 502 | 503 | 504),
-        ureq::Error::Io(_)
-        | ureq::Error::ConnectionFailed
-        | ureq::Error::HostNotFound
-        | ureq::Error::Protocol(_) => true,
-        _ => false,
-    }
-}
-
-fn http_get_error(err: &ureq::Error, attempts: usize) -> String {
-    if http_get_is_transient(err) {
-        format!(
-            "HTTP error: {err} (node unreachable or restarting; tried {attempts} times, \
-             try again later)"
-        )
-    } else {
-        format!("HTTP error: {err}")
-    }
-}
-
-/// GET with retries on transient failures. A sync issues many reads in a
-/// row, and before this one dropped connection failed the whole operation.
-fn http_get_retrying(
-    url: &str,
-    bearer_token: Option<&str>,
-) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-    let mut attempt = 0;
-    loop {
-        let mut req = ureq::get(url);
-        if let Some(token) = bearer_token {
-            req = req.header("Authorization", &format!("Bearer {}", token));
-        }
-        // ureq's default agent has no timeouts: a host that drops packets
-        // would hold each attempt for the OS connect timeout (minutes).
-        // A timeout is not retried.
-        let req = req
-            .config()
-            .timeout_connect(Some(HTTP_GET_CONNECT_TIMEOUT))
-            .timeout_global(Some(HTTP_GET_TIMEOUT))
-            .build();
-        match req.call() {
-            Err(e) if attempt + 1 < HTTP_GET_ATTEMPTS && http_get_is_transient(&e) => {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    HTTP_GET_RETRY_DELAYS_MS[attempt],
-                ));
-                attempt += 1;
-            }
-            other => return other,
-        }
-    }
-}
-
-fn get_json<Resp: for<'de> Deserialize<'de>>(url: &str) -> Result<Resp, String> {
-    let resp = http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
-    let mut body = resp.into_body();
-    body.with_config()
-        .limit(HTTP_JSON_MAX_BYTES)
-        .read_json()
-        .map_err(|e| format!("parse response: {}", e))
-}
 
 fn ensure_path_matches_root(
     path_root: &F,
@@ -1992,12 +1900,6 @@ fn ensure_required_tx_fee(fee: u64, required_fee: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_requested_tx_fee(requested_fee: Option<u64>, required_fee: u64) -> Result<u64, String> {
-    let fee = requested_fee.unwrap_or(required_fee);
-    ensure_required_tx_fee(fee, required_fee)?;
-    Ok(fee)
-}
-
 struct PreparedOutputNote {
     cm: F,
     enc: EncryptedNote,
@@ -2074,115 +1976,12 @@ fn build_output_note_with_outgoing_asset(
     build_output_note_inner(address, value, asset_id, memo, Some((outgoing_seed, role)))
 }
 
-fn ensure_positive_dal_fee(dal_fee: u64) -> Result<(), String> {
-    if dal_fee == 0 {
-        return Err("dal_fee must be greater than zero".into());
-    }
-    Ok(())
-}
-
 // ═══════════════════════════════════════════════════════════════════════
-// sp-client CLI
+// Proving configuration
 // ═══════════════════════════════════════════════════════════════════════
-
-#[derive(Parser)]
-#[command(name = "sp-client", about = "TzEL developer/test CLI wallet")]
-struct Cli {
-    #[arg(short, long, default_value = "wallet.json")]
-    wallet: String,
-
-    /// DANGEROUS: skip STARK proof generation and send TrustMeBro instead.
-    /// The ledger accepts transactions without cryptographic verification.
-    /// Only for local development/testing.
-    #[arg(long)]
-    trust_me_bro: bool,
-
-    /// Path to the reprove binary
-    #[arg(long, default_value = "reprove")]
-    reprove_bin: String,
-
-    /// Deprecated no-op (retained for CLI backwards compatibility; leanVM embeds its guest ELF).
-    #[arg(long, default_value = ".", hide = true)]
-    executables_dir: String,
-
-    #[command(subcommand)]
-    cmd: Cmd,
-}
-
-#[derive(Subcommand)]
-enum Cmd {
-    /// Generate a new wallet
-    Keygen,
-    /// Derive a new payment address
-    Address,
-    /// Export detection key (for delegation)
-    ExportDetect {
-        #[arg(long)]
-        out: Option<String>,
-    },
-    /// Export viewing material for delegated scanning and note validation.
-    ExportView {
-        #[arg(long)]
-        out: Option<String>,
-    },
-    /// Export outgoing viewing material for sent-output recovery.
-    ExportOutgoing {
-        #[arg(long)]
-        out: Option<String>,
-    },
-    /// Scan ledger for new notes
-    Scan {
-        #[arg(short, long, default_value = "http://localhost:8080")]
-        ledger: String,
-    },
-    /// Show wallet balance
-    Balance,
-    /// Transfer private notes to a recipient
-    Transfer {
-        #[arg(short, long, default_value = "http://localhost:8080")]
-        ledger: String,
-        #[arg(long)]
-        to: String,
-        #[arg(long)]
-        amount: u64,
-        #[arg(long)]
-        fee: Option<u64>,
-        #[arg(long)]
-        dal_fee: u64,
-        #[arg(long)]
-        dal_fee_address: String,
-        #[arg(long)]
-        memo: Option<String>,
-    },
-    /// Unshield: withdraw private notes to an L1 address
-    Unshield {
-        #[arg(short, long, default_value = "http://localhost:8080")]
-        ledger: String,
-        #[arg(long)]
-        amount: u64,
-        #[arg(long)]
-        fee: Option<u64>,
-        #[arg(long)]
-        dal_fee: u64,
-        #[arg(long)]
-        dal_fee_address: String,
-        #[arg(long)]
-        recipient: String,
-    },
-}
-
-pub fn sp_client_entry() {
-    let cli = Cli::parse();
-    if let Err(e) = run(cli) {
-        eprintln!("error: {}", e);
-        std::process::exit(1);
-    }
-}
 
 struct ProveConfig {
-    skip_proof: bool,
     reprove_bin: String,
-    executables_dir: String,
     /// Upstream patch ②: when set, the CLI delegates proof generation to an
     /// HTTP proving-service (POST /v1/jobs + long-poll) instead of spawning
     /// `reprove` as a subprocess.
@@ -2191,82 +1990,11 @@ struct ProveConfig {
 
 impl ProveConfig {
     fn make_proof(&self, circuit: &str, args: &[String]) -> Result<Proof, String> {
-        if self.skip_proof {
-            eprintln!("WARNING: --trust-me-bro is set. Skipping STARK proof generation.");
-            eprintln!(
-                "WARNING: Transaction has NO cryptographic guarantee. DO NOT use in production."
-            );
-            Ok(Proof::TrustMeBro)
-        } else if let Some(url) = &self.proving_service_url {
-            generate_proof_via_service(url, &self.reprove_bin, &self.executables_dir, circuit, args)
+        if let Some(url) = &self.proving_service_url {
+            generate_proof_via_service(url, &self.reprove_bin, circuit, args)
         } else {
-            generate_proof(&self.reprove_bin, &self.executables_dir, circuit, args)
+            generate_proof(&self.reprove_bin, circuit, args)
         }
-    }
-}
-
-fn run(cli: Cli) -> Result<(), String> {
-    let _wallet_lock = match &cli.cmd {
-        Cmd::Keygen
-        | Cmd::Address
-        | Cmd::Scan { .. }
-        | Cmd::Transfer { .. }
-        | Cmd::Unshield { .. } => Some(acquire_wallet_lock(&cli.wallet)?),
-        Cmd::ExportDetect { .. }
-        | Cmd::ExportView { .. }
-        | Cmd::ExportOutgoing { .. }
-        | Cmd::Balance => None,
-    };
-    let pc = ProveConfig {
-        skip_proof: cli.trust_me_bro,
-        reprove_bin: cli.reprove_bin,
-        executables_dir: cli.executables_dir,
-        proving_service_url: None,
-    };
-    match cli.cmd {
-        Cmd::Keygen => cmd_keygen(&cli.wallet, None),
-        Cmd::Address => cmd_address(&cli.wallet),
-        Cmd::ExportDetect { out } => cmd_export_detect(&cli.wallet, out.as_deref()),
-        Cmd::ExportView { out } => cmd_export_view(&cli.wallet, out.as_deref()),
-        Cmd::ExportOutgoing { out } => cmd_export_outgoing(&cli.wallet, out.as_deref()),
-        Cmd::Scan { ledger } => cmd_scan(&cli.wallet, &ledger),
-        Cmd::Balance => cmd_balance(&cli.wallet),
-        Cmd::Transfer {
-            ledger,
-            to,
-            amount,
-            fee,
-            dal_fee,
-            dal_fee_address,
-            memo,
-        } => cmd_transfer(
-            &cli.wallet,
-            &ledger,
-            &to,
-            amount,
-            fee,
-            dal_fee,
-            &dal_fee_address,
-            memo,
-            &pc,
-        ),
-        Cmd::Unshield {
-            ledger,
-            amount,
-            fee,
-            dal_fee,
-            dal_fee_address,
-            recipient,
-        } => cmd_unshield(
-            &cli.wallet,
-            &ledger,
-            amount,
-            fee,
-            dal_fee,
-            &dal_fee_address,
-            &recipient,
-            &pc,
-        ),
     }
 }
 
@@ -2283,10 +2011,6 @@ struct UserCli {
     /// Path to the reprove binary.
     #[arg(long, default_value = "reprove")]
     reprove_bin: String,
-
-    /// Deprecated no-op (retained for CLI backwards compatibility; leanVM embeds its guest ELF).
-    #[arg(long, default_value = ".", hide = true)]
-    executables_dir: String,
 
     /// Emit user-facing output as structured JSON on stdout instead of
     /// human-readable text. Human progress messages go to stderr.
@@ -2927,9 +2651,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
     set_json_mode(cli.json);
 
     let pc = ProveConfig {
-        skip_proof: false,
         reprove_bin: cli.reprove_bin,
-        executables_dir: cli.executables_dir,
         // Upstream patch ②: propagate --proving-service-url (declared by
         // patch ① on UserCli) into ProveConfig.
         proving_service_url: cli.proving_service_url,
@@ -3335,13 +3057,10 @@ fn remove_stale_witness_files(_dir: &Path) {}
 /// Call the reprover to generate a ZK proof.
 /// `circuit` is "run_shield", "run_transfer", or "run_unshield".
 /// `args` is the list of felt252 values (already length-prefixed for Array<felt252>).
-fn generate_proof(
-    reprove_bin: &str,
-    executables_dir: &str,
-    circuit: &str,
-    args: &[String],
-) -> Result<Proof, String> {
-    let executable = format!("{}/{}.executable.json", executables_dir, circuit);
+fn generate_proof(reprove_bin: &str, circuit: &str, args: &[String]) -> Result<Proof, String> {
+    // leanVM embeds the guest programs: `reprove` only reads the circuit
+    // from the executable's file name.
+    let executable = format!("{}.executable.json", circuit);
     let args_file = witness_temp_file()?;
     let args_json = serde_json::to_string(&args).map_err(|e| format!("json: {}", e))?;
     std::fs::write(args_file.path(), &args_json).map_err(|e| format!("write: {}", e))?;
@@ -3452,7 +3171,6 @@ const PROVING_SERVICE_GLOBAL_TIMEOUT: std::time::Duration = std::time::Duration:
 fn generate_proof_via_service(
     service_url: &str,
     reprove_bin: &str,
-    executables_dir: &str,
     circuit: &str,
     args: &[String],
 ) -> Result<Proof, String> {
@@ -3473,7 +3191,7 @@ fn generate_proof_via_service(
                 "proving-service: /v1/programs lookup failed ({}), falling back to local reprove --program-hash",
                 e
             );
-            let executable = format!("{}/{}.executable.json", executables_dir, circuit);
+            let executable = format!("{}.executable.json", circuit);
             compute_program_hash(reprove_bin, &executable)?
         }
     };
@@ -4125,100 +3843,6 @@ pub fn validate_detection_service_wallet(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetch each tracked deposit pool's current balance from the demo
-/// HTTP ledger. Returns a sparse map keyed by `(asset_id, pubkey_hash)`;
-/// pools with no recorded balance are absent. The demo HTTP ledger's
-/// /deposits/balance endpoint is tez-only by construction (it backs a
-/// single-asset toy), so non-tez pending entries silently report
-/// absent. Production callers route through `load_pool_balances` on
-/// the zone instead.
-fn fetch_pool_balances_http(
-    ledger: &str,
-    pending: &[PendingDeposit],
-) -> Result<std::collections::HashMap<(F, F), u64>, String> {
-    let mut map: std::collections::HashMap<(F, F), u64> = std::collections::HashMap::new();
-    let mut seen: std::collections::HashSet<(F, F)> = std::collections::HashSet::new();
-    for p in pending {
-        let key = (p.asset_id, p.pubkey_hash);
-        if !seen.insert(key) {
-            continue;
-        }
-        if p.asset_id != ASSET_TEZ {
-            // The demo HTTP ledger's /deposits/balance endpoint is
-            // tez-only by construction. Earlier drafts silently
-            // skipped non-tez entries, but that left an FA2
-            // PendingDeposit absent from the returned map. The
-            // downstream prune predicate then reads `absent → 0 →
-            // drained_on_chain = true`, so any FA2 PendingDeposit
-            // whose recipient cm had been observed in the feed got
-            // silently pruned while still funded on-chain. Refuse
-            // explicitly so the caller routes through the real
-            // zone (`load_pool_balances`) instead.
-            return Err(format!(
-                "cmd_scan / fetch_pool_balances_http is tez-only (the demo HTTP \
-                 ledger doesn't expose FA2 pool balances) but wallet has a \
-                 non-tez PendingDeposit (asset_id {}, pubkey_hash {}). Use \
-                 `tzel-wallet sync` instead, which reads the zone's \
-                 asset-aware pool state.",
-                hex::encode(p.asset_id),
-                hex::encode(p.pubkey_hash),
-            ));
-        }
-        let url = format!(
-            "{}/deposits/balance?pubkey_hash={}",
-            ledger,
-            hex::encode(p.pubkey_hash)
-        );
-        #[derive(serde::Deserialize)]
-        struct BalanceBody {
-            balance: u64,
-        }
-        // Treat 404 / missing keys as "no pool yet"; surface other errors.
-        match get_json::<BalanceBody>(&url) {
-            Ok(body) => {
-                map.insert(key, body.balance);
-            }
-            Err(e) if e.contains("404") => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(map)
-}
-
-fn cmd_scan(path: &str, ledger: &str) -> Result<(), String> {
-    let mut w = load_wallet(path)?;
-
-    let url = format!("{}/notes?cursor={}", ledger, w.scanned);
-    let feed: NotesFeedResp = get_json(&url)?;
-    let nf_resp: NullifiersResp = get_json(&format!("{}/nullifiers", ledger))?;
-    let pool_balances = fetch_pool_balances_http(ledger, &w.pending_deposits)?;
-    let summary = apply_scan_feed(&mut w, &feed, nf_resp.nullifiers, &pool_balances);
-    save_wallet(path, &w)?;
-    println!(
-        "Scanned: {} new notes found, {} spent removed, balance={}",
-        summary.found,
-        summary.spent,
-        w.available_balance()
-    );
-    if !summary.pool_balances.is_empty() {
-        println!("Deposit pools:");
-        for ((asset_id, pubkey_hash), balance) in &summary.pool_balances {
-            let label = if *asset_id == ASSET_TEZ {
-                "tez".to_string()
-            } else {
-                hex::encode(asset_id)
-            };
-            println!(
-                "  pool [{}] {} = {}",
-                label,
-                pubkey_hash_hex(pubkey_hash),
-                balance
-            );
-        }
-    }
-    Ok(())
-}
-
 struct ScanSummary {
     found: usize,
     spent: usize,
@@ -4231,99 +3855,21 @@ struct ScanSummary {
     pruned_drained_pools: usize,
 }
 
+/// One whole scan step, as `cmd_sync` runs it over a single batch: recover
+/// the feed's notes, then prune spent notes, confirmed pending spends and
+/// drained pools.
+#[cfg(test)]
 fn apply_scan_feed(
     w: &mut WalletFile,
     feed: &NotesFeedResp,
     nullifiers: impl IntoIterator<Item = F>,
     pool_balances: &std::collections::HashMap<(F, F), u64>,
 ) -> ScanSummary {
-    let mut found = 0usize;
-    let mut known_notes: std::collections::HashSet<(usize, F)> =
-        w.notes.iter().map(|n| (n.index, n.cm)).collect();
-
-    // FrodoKEM-976 trial-decrypt is ~5-6 ms per attempt × |addresses| per memo,
-    // and the loop is embarrassingly parallel: `try_recover_note` only reads
-    // `&self`, the `master_sk` and address list don't change inside this
-    // call, and recovered `Note` values are independent. We hand the
-    // per-memo recovery off to rayon's default thread pool here, then merge
-    // sequentially below to preserve the deterministic
-    // `println!`-then-push order the existing test suite relies on.
-    use rayon::prelude::*;
-    let scanner = w.note_scanner();
-    let recovered: Vec<Option<Note>> = feed
-        .notes
-        .par_iter()
-        .map(|nm| scanner.try_recover(nm))
-        .collect();
-
-    for note in recovered.into_iter().flatten() {
-        if known_notes.insert((note.index, note.cm)) {
-            println!(
-                "  found: v={} cm={} index={}",
-                note.v,
-                short(&note.cm),
-                note.index
-            );
-            w.notes.push(note);
-            found += 1;
-        }
-    }
-
-    // Build the cumulative known-cm set BEFORE the nullifier-driven
-    // note prune. We merge two sources:
-    //   * `w.notes` (after this round's recovery, before nullifier
-    //     pruning) — every shield/transfer/unshield output cm the
-    //     wallet has ever recovered. Cumulative across syncs, which
-    //     handles "user runs sync twice and only the first contained
-    //     the cm" and "user multi-stage drains a pool, sync 2 only
-    //     contains cm2 but cm1 was absorbed in sync 1".
-    //   * `feed.notes` — defensively covers cms in this round's feed
-    //     that the wallet didn't recover (e.g., wallet restored
-    //     without the kem keys for the recipient address).
-    // Building before nullifier pruning matters because a shielded cm
-    // that has since been spent would otherwise drop out of `w.notes`
-    // and leave the `PendingDeposit` pinned forever.
-    let mut known_cms: std::collections::HashSet<F> = w.notes.iter().map(|n| n.cm).collect();
-    known_cms.extend(feed.notes.iter().map(|nm| nm.cm));
-
-    let nf_set: std::collections::HashSet<F> = nullifiers.into_iter().collect();
-    let before = w.notes.len();
-    w.notes.retain(|n| !nf_set.contains(&note_nullifier(n)));
-    let spent = before - w.notes.len();
-    let before_pending = w.pending_spends.len();
-    w.pending_spends
-        .retain(|pending| !pending.nullifiers.iter().all(|nf| nf_set.contains(nf)));
-
-    // Prune `PendingDeposit` entries whose recipient note has been
-    // seen on chain (any of the wallet's shielded cms appears in the
-    // cumulative known-cm set above) AND whose pool now reads zero
-    // balance. Until both signals align, the entry stays around so a
-    // wallet that ran shield but never re-synced still has the
-    // metadata it needs.
-    let before_pools = w.pending_deposits.len();
-    w.pending_deposits.retain(|p| {
-        let drained_on_chain = pool_balances
-            .get(&(p.asset_id, p.pubkey_hash))
-            .copied()
-            .unwrap_or(0)
-            == 0;
-        let cm_observed = p
-            .shielded_cm
-            .as_ref()
-            .map(|cm| known_cms.contains(cm))
-            .unwrap_or(false);
-        !(drained_on_chain && cm_observed)
-    });
-    let pruned_drained_pools = before_pools - w.pending_deposits.len();
-
-    w.scanned = feed.next_cursor;
-    ScanSummary {
-        found,
-        spent,
-        confirmed_pending: before_pending - w.pending_spends.len(),
-        pool_balances: pool_balances.clone(),
-        pruned_drained_pools,
-    }
+    let mut seen_cms = Vec::new();
+    let found = apply_scan_feed_recover_batch(w, feed, &mut seen_cms);
+    let mut summary = apply_scan_feed_finalize(w, &seen_cms, nullifiers, pool_balances);
+    summary.found = found;
+    summary
 }
 
 /// Cooperative-yield sync: process the feed for one batch of commits
@@ -4336,8 +3882,8 @@ fn apply_scan_feed(
 ///
 /// Returns the number of newly-recovered notes for the running tally and
 /// extends `seen_cms` with every cm in this batch (including unrecovered
-/// ones — see the cumulative-known-cm comment in `apply_scan_feed` for
-/// why that defensive cm set matters).
+/// ones — see `apply_scan_feed_finalize` for why that defensive cm set
+/// matters).
 fn apply_scan_feed_recover_batch(
     w: &mut WalletFile,
     feed: &NotesFeedResp,
@@ -4347,7 +3893,8 @@ fn apply_scan_feed_recover_batch(
 
     // Extend `seen_cms` with every cm in this batch (recoverable or not).
     // The defensive cm set matters for the finalize-pin fix from PR #24's
-    // audit — see the cumulative-known-cm rationale in `apply_scan_feed`.
+    // audit — see the cumulative-known-cm rationale in
+    // `apply_scan_feed_finalize`.
     seen_cms.extend(feed.notes.iter().map(|nm| nm.cm));
 
     // FrodoKEM-976 trial-decrypt is ~5-6 ms per attempt × |addresses| per
@@ -4357,12 +3904,6 @@ fn apply_scan_feed_recover_batch(
     // default thread pool here, then merge sequentially below to preserve
     // the deterministic `println!`-then-push order the test suite relies
     // on.
-    //
-    // Pre-fix B2: this loop was sequential, which meant the rayon par_iter
-    // in `apply_scan_feed` (the legacy `cmd_scan` entrypoint) was the only
-    // parallel-decrypt site — and `cmd_scan` is dead code in the
-    // cooperative-yield era. The "M=auto decrypt" banner emitted by
-    // `cmd_sync` was a lie until this `par_iter` landed.
     let scanner = w.note_scanner();
     let recovered: Vec<Option<Note>> = feed
         .notes
@@ -4391,8 +3932,22 @@ fn apply_scan_feed_recover_batch(
 
 /// Final pass after batched scanning: applies the nullifier prune and the
 /// pending-pool prune using the cumulative `seen_cms` accumulated across
-/// every batch, plus the wallet's own running `w.notes` set. Mirrors the
-/// post-recovery half of `apply_scan_feed`.
+/// every batch, plus the wallet's own running `w.notes` set.
+///
+/// The known-cm set merges two sources, built BEFORE the nullifier prune:
+///   * `w.notes` — every shield/transfer/unshield output cm the wallet has
+///     ever recovered. Cumulative across syncs, which handles "user runs
+///     sync twice and only the first contained the cm" and "user
+///     multi-stage drains a pool, sync 2 only contains cm2 but cm1 was
+///     absorbed in sync 1".
+///   * `seen_cms` — defensively covers cms in this run's feed that the
+///     wallet didn't recover (e.g., wallet restored without the kem keys
+///     for the recipient address).
+///
+/// Building it before the nullifier prune matters because a shielded cm
+/// that has since been spent would otherwise drop out of `w.notes` and
+/// leave the `PendingDeposit` pinned forever. A `PendingDeposit` is pruned
+/// once its recipient cm is known AND its pool reads zero balance.
 fn apply_scan_feed_finalize(
     w: &mut WalletFile,
     seen_cms: &[F],
@@ -7047,69 +6602,6 @@ mod tests {
         );
     }
 
-    /// Phase E.5 regression for the demo HTTP `cmd_scan` FA2 prune
-    /// hazard. `fetch_pool_balances_http` previously skipped non-tez
-    /// PendingDeposits silently — absent from the returned map. The
-    /// downstream prune predicate then reads `absent → 0 →
-    /// drained_on_chain = true`, so an FA2 PendingDeposit whose
-    /// recipient cm had been observed would be silently pruned
-    /// despite being still funded on-chain. Production
-    /// `cmd_sync` is unaffected (asset-aware RPC); the fix
-    /// makes the demo path refuse to run when any non-tez entry is
-    /// present rather than silently mis-prune.
-    #[test]
-    fn test_fetch_pool_balances_http_refuses_non_tez_pending_deposit() {
-        let pubkey_hash = felt_tag(b"fetch-pool-fa2-pkh");
-        let fa2_asset = derive_asset_id("KT1FetchPoolFA2");
-        let pending = vec![PendingDeposit {
-            asset_id: fa2_asset,
-            pubkey_hash,
-            blind: felt_tag(b"fetch-pool-fa2-blind"),
-            address_index: 0,
-            auth_domain: felt_tag(b"fetch-pool-fa2-domain"),
-            amount: 100,
-            operation_hash: None,
-            shielded_cm: None,
-        }];
-
-        // Use an unreachable ledger URL — the function must fail at
-        // the asset-check BEFORE any HTTP call.
-        let err =
-            fetch_pool_balances_http("http://invalid.example.tzel-test:0", &pending).unwrap_err();
-        assert!(
-            err.contains("tez-only") && err.contains("tzel-wallet sync"),
-            "expected the asset-mismatch error pointing at sync; got: {}",
-            err,
-        );
-    }
-
-    /// Mirror positive case: a tez-only PendingDeposit list passes
-    /// the asset check (and will fail later at the HTTP layer because
-    /// the URL is unreachable, but it must not fail at the
-    /// asset-check step).
-    #[test]
-    fn test_fetch_pool_balances_http_accepts_tez_only() {
-        let pending = vec![PendingDeposit {
-            asset_id: ASSET_TEZ,
-            pubkey_hash: felt_tag(b"fetch-pool-tez-pkh"),
-            blind: felt_tag(b"fetch-pool-tez-blind"),
-            address_index: 0,
-            auth_domain: felt_tag(b"fetch-pool-tez-domain"),
-            amount: 100,
-            operation_hash: None,
-            shielded_cm: None,
-        }];
-
-        let err =
-            fetch_pool_balances_http("http://invalid.example.tzel-test:0", &pending).unwrap_err();
-        // Must surface an HTTP failure, NOT the asset-check error.
-        assert!(
-            !err.contains("tez-only"),
-            "tez-only pending must not trigger the asset-check error; got: {}",
-            err,
-        );
-    }
-
     #[test]
     fn test_apply_scan_feed_keeps_funded_pool_even_when_cm_observed() {
         // Defensive: a pool with a positive kernel-side balance is
@@ -7376,263 +6868,6 @@ mod tests {
     }
 
     #[test]
-    fn test_transfer_skip_proof_multiple_inputs_uses_preseeded_change_address() {
-        let dir = tempfile::tempdir().unwrap();
-        let wallet_path = dir.path().join("wallet.json");
-        let wallet_path_str = wallet_path.to_str().unwrap();
-        let recipient_path = dir.path().join("recipient.json");
-        let recipient_path_str = recipient_path.to_str().unwrap();
-
-        let mut w = test_wallet(2);
-        w.addr_counter = 1;
-        w.notes = vec![
-            wallet_note_for_address(&w, 0, 40, felt_tag(b"wallet-transfer-note-0"), 7),
-            wallet_note_for_address(&w, 0, 25, felt_tag(b"wallet-transfer-note-1"), 11),
-        ];
-        save_wallet(wallet_path_str, &w).expect("wallet should save");
-
-        let recipient = payment_address_for_wallet_address(&w, 0);
-        std::fs::write(
-            &recipient_path,
-            serde_json::to_string_pretty(&recipient).expect("serialize recipient address"),
-        )
-        .expect("write recipient address");
-
-        let expected_nullifiers: std::collections::HashSet<F> = w
-            .notes
-            .iter()
-            .map(|n| nullifier(&n.nk_spend, &n.cm, n.index as u64))
-            .collect();
-        let change_addr = w.addresses[1].clone();
-        let producer_address = payment_address_for_wallet_address(&w, 0);
-        let (_ek_v0, dk_v0, _ek_d0, dk_d0) = w.kem_keys(0);
-        let (_ek_v1, dk_v1, _ek_d1, dk_d1) = w.kem_keys(1);
-
-        let ledger_root = felt_tag(b"wallet-transfer-root");
-        let recipient = load_address(recipient_path_str).expect("recipient should load");
-        let mut loaded = load_wallet(wallet_path_str).expect("wallet should reload");
-        let prepared = prepare_transfer_skip_proof(
-            &mut loaded,
-            ledger_root,
-            &recipient,
-            50,
-            0,
-            1,
-            &producer_address,
-            Some("memo-1"),
-        )
-        .expect("skip-proof transfer request should build");
-        save_wallet(wallet_path_str, &loaded).expect("wallet should save before submit");
-        let req = &prepared.req;
-
-        assert_eq!(req.root, ledger_root);
-        assert_eq!(
-            req.nullifiers
-                .iter()
-                .copied()
-                .collect::<std::collections::HashSet<F>>(),
-            expected_nullifiers
-        );
-        assert!(matches!(&req.proof, Proof::TrustMeBro));
-
-        assert!(detect(&req.enc_1, &dk_d0));
-        let (recipient_value, recipient_rseed, recipient_memo) =
-            decrypt_memo(&req.enc_1, &dk_v0).expect("recipient note should decrypt");
-        assert_eq!(recipient_value, 50);
-        assert_eq!(&recipient_memo[..6], b"memo-1");
-        let recipient_otag = owner_tag(
-            &recipient.auth_root,
-            &recipient.auth_pub_seed,
-            &recipient.nk_tag,
-        );
-        assert_eq!(
-            commit(
-                &recipient.d_j,
-                recipient_value,
-                &ASSET_TEZ,
-                &derive_rcm(&recipient_rseed),
-                &recipient_otag
-            ),
-            req.cm_1
-        );
-
-        assert!(detect(&req.enc_2, &dk_d1));
-        let (change_value, change_rseed, change_memo) =
-            decrypt_memo(&req.enc_2, &dk_v1).expect("change note should decrypt");
-        assert_eq!(change_value, 14);
-        assert_eq!(change_memo[0], 0xF6);
-        let change_otag = owner_tag(
-            &change_addr.auth_root,
-            &change_addr.auth_pub_seed,
-            &change_addr.nk_tag,
-        );
-        assert_eq!(
-            commit(
-                &change_addr.d_j,
-                change_value,
-                &ASSET_TEZ,
-                &derive_rcm(&change_rseed),
-                &change_otag
-            ),
-            req.cm_2
-        );
-
-        // Phase C: req.cm_3 / req.enc_3 are now the zero-value change_2
-        // placeholder (owned by the change address); the producer fee
-        // moved to cm_4 / enc_4.
-        assert!(detect(&req.enc_3, &dk_d1));
-        let (change_2_value, change_2_rseed, _change_2_memo) =
-            decrypt_memo(&req.enc_3, &dk_v1).expect("change_2 note should decrypt");
-        assert_eq!(change_2_value, 0);
-        assert_eq!(
-            commit(
-                &change_addr.d_j,
-                change_2_value,
-                &ASSET_TEZ,
-                &derive_rcm(&change_2_rseed),
-                &change_otag
-            ),
-            req.cm_3
-        );
-
-        assert!(detect(&req.enc_4, &dk_d0));
-        let (producer_value, producer_rseed, producer_memo) =
-            decrypt_memo(&req.enc_4, &dk_v0).expect("producer note should decrypt");
-        assert_eq!(producer_value, 1);
-        assert_eq!(&producer_memo[..3], b"dal");
-        let producer_otag = owner_tag(
-            &producer_address.auth_root,
-            &producer_address.auth_pub_seed,
-            &producer_address.nk_tag,
-        );
-        assert_eq!(
-            commit(
-                &producer_address.d_j,
-                producer_value,
-                &ASSET_TEZ,
-                &derive_rcm(&producer_rseed),
-                &producer_otag
-            ),
-            req.cm_4
-        );
-
-        finalize_successful_spend(wallet_path_str, &mut loaded, &prepared.selected)
-            .expect("wallet should finalize");
-
-        let finalized = load_wallet(wallet_path_str).expect("wallet should reload");
-        assert!(finalized.notes.is_empty(), "spent notes should be removed");
-        assert_eq!(finalized.addr_counter, 2);
-        assert_eq!(finalized.addresses.len(), 2);
-    }
-
-    #[test]
-    fn test_unshield_skip_proof_multiple_inputs_uses_preseeded_change_address() {
-        let dir = tempfile::tempdir().unwrap();
-        let wallet_path = dir.path().join("wallet.json");
-        let wallet_path_str = wallet_path.to_str().unwrap();
-
-        let mut w = test_wallet(2);
-        w.addr_counter = 1;
-        w.notes = vec![
-            wallet_note_for_address(&w, 0, 35, felt_tag(b"wallet-unshield-note-0"), 5),
-            wallet_note_for_address(&w, 0, 30, felt_tag(b"wallet-unshield-note-1"), 9),
-        ];
-        save_wallet(wallet_path_str, &w).expect("wallet should save");
-
-        let expected_nullifiers: std::collections::HashSet<F> = w
-            .notes
-            .iter()
-            .map(|n| nullifier(&n.nk_spend, &n.cm, n.index as u64))
-            .collect();
-        let change_addr = w.addresses[1].clone();
-        let producer_address = payment_address_for_wallet_address(&w, 0);
-        let (_ek_v0, dk_v0, _ek_d0, dk_d0) = w.kem_keys(0);
-        let (_ek_v1, dk_v1, _ek_d1, dk_d1) = w.kem_keys(1);
-
-        let ledger_root = felt_tag(b"wallet-unshield-root");
-        let mut loaded = load_wallet(wallet_path_str).expect("wallet should reload");
-        let prepared = prepare_unshield_skip_proof(
-            &mut loaded,
-            ledger_root,
-            50,
-            0,
-            1,
-            &producer_address,
-            "bob",
-        )
-        .expect("skip-proof unshield request should build");
-        save_wallet(wallet_path_str, &loaded).expect("wallet should save before submit");
-        let req = &prepared.req;
-
-        assert_eq!(req.root, ledger_root);
-        assert_eq!(req.v_pub, 50);
-        assert_eq!(req.recipient, "bob");
-        assert_eq!(
-            req.nullifiers
-                .iter()
-                .copied()
-                .collect::<std::collections::HashSet<F>>(),
-            expected_nullifiers
-        );
-        assert!(matches!(&req.proof, Proof::TrustMeBro));
-        assert_ne!(req.cm_change, ZERO);
-
-        let enc_change = req
-            .enc_change
-            .as_ref()
-            .expect("change note should be present");
-        assert!(detect(enc_change, &dk_d1));
-        let (change_value, change_rseed, change_memo) =
-            decrypt_memo(enc_change, &dk_v1).expect("change note should decrypt");
-        assert_eq!(change_value, 14);
-        assert_eq!(change_memo[0], 0xF6);
-        let change_otag = owner_tag(
-            &change_addr.auth_root,
-            &change_addr.auth_pub_seed,
-            &change_addr.nk_tag,
-        );
-        assert_eq!(
-            commit(
-                &change_addr.d_j,
-                change_value,
-                &ASSET_TEZ,
-                &derive_rcm(&change_rseed),
-                &change_otag
-            ),
-            req.cm_change
-        );
-
-        assert!(detect(&req.enc_fee, &dk_d0));
-        let (producer_value, producer_rseed, producer_memo) =
-            decrypt_memo(&req.enc_fee, &dk_v0).expect("producer note should decrypt");
-        assert_eq!(producer_value, 1);
-        assert_eq!(&producer_memo[..3], b"dal");
-        let producer_otag = owner_tag(
-            &producer_address.auth_root,
-            &producer_address.auth_pub_seed,
-            &producer_address.nk_tag,
-        );
-        assert_eq!(
-            commit(
-                &producer_address.d_j,
-                producer_value,
-                &ASSET_TEZ,
-                &derive_rcm(&producer_rseed),
-                &producer_otag
-            ),
-            req.cm_fee
-        );
-
-        finalize_successful_spend(wallet_path_str, &mut loaded, &prepared.selected)
-            .expect("wallet should finalize");
-
-        let finalized = load_wallet(wallet_path_str).expect("wallet should reload");
-        assert!(finalized.notes.is_empty(), "spent notes should be removed");
-        assert_eq!(finalized.addr_counter, 2);
-        assert_eq!(finalized.addresses.len(), 2);
-    }
-
-    #[test]
     fn test_transfer_persists_ots_state_before_proving() {
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
@@ -7647,9 +6882,7 @@ mod tests {
         let args = vec![felt_u64_to_hex(0)];
 
         let pc = ProveConfig {
-            skip_proof: false,
             reprove_bin: "/definitely/missing/reprove".into(),
-            executables_dir: "cairo/target/dev".into(),
             proving_service_url: None,
         };
         let err =
@@ -7689,9 +6922,7 @@ mod tests {
         let args = vec![felt_u64_to_hex(0)];
 
         let pc = ProveConfig {
-            skip_proof: false,
             reprove_bin: "/definitely/missing/reprove".into(),
-            executables_dir: "cairo/target/dev".into(),
             proving_service_url: None,
         };
         let err =
@@ -7715,75 +6946,6 @@ mod tests {
         );
         assert_eq!(loaded.notes[0].cm, cm);
     }
-}
-
-fn cmd_balance(path: &str) -> Result<(), String> {
-    let w = load_wallet(path)?;
-    let pending = w.pending_nullifier_set();
-
-    // Per-asset breakdown. Tez first, then any FA2 assets in the
-    // wallet's note set. The single-line "Private balance: <n>"
-    // summary is kept for backward-compat with consumers (scripts,
-    // downstream wallets) that grep for it — it remains the tez
-    // total when the wallet only holds tez.
-    let totals = w.balance_by_asset();
-    let available = w.available_balance_by_asset();
-    let avail_map: std::collections::HashMap<F, u128> = available.iter().cloned().collect();
-
-    let tez_total = totals
-        .iter()
-        .find(|(asset, _)| *asset == ASSET_TEZ)
-        .map(|(_, v)| *v)
-        .unwrap_or(0);
-    let tez_available = avail_map.get(&ASSET_TEZ).copied().unwrap_or(0);
-
-    println!("Private balance: {}", tez_total);
-    if !w.pending_spends.is_empty() {
-        println!("Private available: {}", tez_available);
-        println!("Pending outgoing: {}", w.tez_pending_outgoing_balance());
-        println!("Pending operations: {}", w.pending_spends.len());
-    }
-
-    let has_fa2 = totals.iter().any(|(asset, _)| *asset != ASSET_TEZ);
-    if has_fa2 {
-        println!("Per-asset balance:");
-        for (asset, total) in &totals {
-            let avail = avail_map.get(asset).copied().unwrap_or(0);
-            let label = if *asset == ASSET_TEZ {
-                "tez".to_string()
-            } else {
-                hex::encode(asset)
-            };
-            if !w.pending_spends.is_empty() && avail != *total {
-                println!("  {}: {} (available: {})", label, total, avail);
-            } else {
-                println!("  {}: {}", label, total);
-            }
-        }
-    }
-
-    println!("Notes: {}", w.notes.len());
-    for (i, n) in w.notes.iter().enumerate() {
-        let asset_tag = if n.asset_id == ASSET_TEZ {
-            "tez".to_string()
-        } else {
-            format!("asset {}", short(&n.asset_id))
-        };
-        println!(
-            "  [{}] v={} {} cm={} index={}{}",
-            i,
-            n.v,
-            asset_tag,
-            short(&n.cm),
-            n.index,
-            if pending.contains(&note_nullifier(n)) {
-                " pending"
-            } else {
-                ""
-            }
-        );
-    }
-    Ok(())
 }
 
 fn cmd_user_balance(path: &str) -> Result<(), String> {
@@ -8541,605 +7703,6 @@ fn cmd_recover_deposits(
             "No funded pools found in the scan window. Bump --max-address-index or \
              --max-deposit-nonce if you suspect deposits beyond these bounds."
         );
-    }
-    Ok(())
-}
-
-fn cmd_transfer(
-    path: &str,
-    ledger: &str,
-    to_path: &str,
-    amount: u64,
-    fee: Option<u64>,
-    dal_fee: u64,
-    dal_fee_address_path: &str,
-    memo: Option<String>,
-    pc: &ProveConfig,
-) -> Result<(), String> {
-    let cfg: ConfigResp = get_json(&format!("{}/config", ledger))?;
-    let fee = resolve_requested_tx_fee(fee, cfg.required_tx_fee)?;
-    ensure_positive_dal_fee(dal_fee)?;
-    let mut w = load_wallet(path)?;
-    let outgoing_seed = w.account().outgoing_seed;
-    let recipient = load_address(to_path)?;
-    let producer_address = load_address(dal_fee_address_path)?;
-
-    // Get current root
-    let tree_info: TreeInfoResp = get_json(&format!("{}/tree", ledger))?;
-    let root = tree_info.root;
-
-    if pc.skip_proof {
-        let prepared = prepare_transfer_skip_proof(
-            &mut w,
-            root,
-            &recipient,
-            amount,
-            fee,
-            dal_fee,
-            &producer_address,
-            memo.as_deref(),
-        )?;
-        save_wallet(path, &w)?;
-        let resp: TransferResp = post_json(&format!("{}/transfer", ledger), &prepared.req)?;
-        finalize_successful_spend(path, &mut w, &prepared.selected)?;
-        println!(
-            "Transferred {} to recipient, fee={}, dal fee={}, change={} (idx={},{},{})",
-            amount, fee, dal_fee, prepared.change, resp.index_1, resp.index_2, resp.index_3
-        );
-        println!("Run 'scan' to pick up change note.");
-        return Ok(());
-    }
-
-    // Select notes
-    let total_spend = amount
-        .checked_add(fee)
-        .and_then(|value| value.checked_add(dal_fee))
-        .ok_or_else(|| "transfer total spend overflow".to_string())?;
-    let selected = w.select_notes(total_spend)?;
-    let sum_in: u128 = selected.iter().map(|&i| w.notes[i].v as u128).sum();
-    let change = (sum_in - amount as u128 - fee as u128 - dal_fee as u128) as u64;
-
-    // Compute nullifiers
-    let nullifiers: Vec<F> = selected
-        .iter()
-        .map(|&i| {
-            let n = &w.notes[i];
-            nullifier(&n.nk_spend, &n.cm, n.index as u64)
-        })
-        .collect();
-
-    let note_1 = build_output_note_with_outgoing(
-        &recipient,
-        amount,
-        memo.as_deref().map(str::as_bytes),
-        &outgoing_seed,
-        OutgoingNoteRole::TransferRecipient,
-    )?;
-
-    // Build output 2: change to self (per-address KEM keys)
-    let (change_state, _change_addr) = w.next_address()?;
-    let (ek_v_c, _, ek_d_c, _) = w.kem_keys(change_state.index);
-    let change_address = change_state.payment_address(&ek_v_c, &ek_d_c);
-    let note_2 = build_output_note_with_outgoing(
-        &change_address,
-        change,
-        None,
-        &outgoing_seed,
-        OutgoingNoteRole::TransferChange,
-    )?;
-    // Phase C: cm_3 = zero-value tez change_2 placeholder (wallet keeps
-    // the slot for future non-tez transfers that need tez change paid
-    // alongside a primary asset change).
-    let note_3 = build_output_note_with_outgoing(
-        &change_address,
-        0,
-        None,
-        &outgoing_seed,
-        OutgoingNoteRole::TransferChange,
-    )?;
-    let note_4 = build_output_note_with_outgoing(
-        &producer_address,
-        dal_fee,
-        Some(b"dal"),
-        &outgoing_seed,
-        OutgoingNoteRole::ProducerFee,
-    )?;
-
-    let proof = if !pc.skip_proof {
-        let auth_domain = cfg.auth_domain;
-
-        // Build witness for run_transfer with LM-OTS w=4 inside the STARK.
-        // Phase B/C layout adds per-input asset tags and a 4th output
-        // block (change_2 placeholder) + primary_non_tez_asset.
-        let n = selected.len();
-        let mut args: Vec<String> = vec![];
-        let mut cm_paths: Vec<Vec<F>> = vec![];
-        let mut auth_paths: Vec<Vec<F>> = vec![];
-        let mut auth_sigs: Vec<Vec<F>> = vec![];
-
-        // Compute sighash matching the Cairo circuit's computation
-        let nfs_for_sh: Vec<F> = selected
-            .iter()
-            .map(|&i| {
-                let n = &w.notes[i];
-                nullifier(&n.nk_spend, &n.cm, n.index as u64)
-            })
-            .collect();
-        let sighash = transfer_sighash(
-            &auth_domain,
-            &root,
-            &nfs_for_sh,
-            fee,
-            &note_1.cm,
-            &note_2.cm,
-            &note_3.cm,
-            &note_4.cm,
-            &note_1.mh,
-            &note_2.mh,
-            &note_3.mh,
-            &note_4.mh,
-        );
-
-        let mut ots_key_indices: Vec<u32> = vec![];
-        let mut auth_pub_seeds: Vec<F> = vec![];
-        // Clone note data to avoid borrow conflict with next_ots_key
-        let selected_notes: Vec<(usize, u32, F)> = selected
-            .iter()
-            .map(|&i| {
-                (
-                    w.notes[i].index,
-                    w.notes[i].addr_index,
-                    w.notes[i].auth_root,
-                )
-            })
-            .collect();
-        for &(tree_idx, addr_idx, stored_auth_root) in &selected_notes {
-            let path_resp: MerklePathResp =
-                get_json(&format!("{}/tree/path/{}", ledger, tree_idx))?;
-            ensure_path_matches_root(&path_resp.root, &root, tree_idx)?;
-            cm_paths.push(path_resp.siblings);
-            let ask_j = derive_ask(&w.account().ask_base, addr_idx);
-            let (key_idx, auth_root, auth_pub_seed, path) = w.reserve_next_auth(addr_idx)?;
-            if auth_root != stored_auth_root {
-                return Err(format!(
-                    "auth_root mismatch for note at tree index {}",
-                    tree_idx
-                ));
-            }
-            auth_paths.push(path);
-            auth_pub_seeds.push(auth_pub_seed);
-            let sig = auth_sign(&ask_j, key_idx, &sighash);
-            auth_sigs.push(sig);
-            ots_key_indices.push(key_idx);
-        }
-
-        // Phase C: per-input asset + 4 outputs × (8 fields + asset)
-        // + primary_non_tez_asset. For pure-tez transfers (the v1 use
-        // case) all asset tags are ASSET_TEZ and primary_non_tez_asset
-        // is irrelevant (the constraint is vacuously satisfied).
-        let total_fields = 4
-            + 9 * n
-            + n * DEPTH
-            + n * AUTH_DEPTH
-            + n * AUTH_SIG_FELTS
-            + n          // per-input asset tags
-            + 9 * 4      // 4 output blocks (cm + d_j + v + rseed + auth_root +
-                          //  auth_pub_seed + nk_tag + mh + asset)
-            + 1; // primary_non_tez_asset
-        args.push(felt_u64_to_hex(total_fields as u64));
-        args.push(felt_u64_to_hex(n as u64));
-        args.push(felt_to_hex(&auth_domain));
-        args.push(felt_to_hex(&root));
-        args.push(felt_u64_to_hex(fee));
-
-        // Per-input scalar fields (9 per input)
-        for (idx, &si) in selected.iter().enumerate() {
-            let note = &w.notes[si];
-            let nf = nullifier(&note.nk_spend, &note.cm, note.index as u64);
-            args.push(felt_to_hex(&nf));
-            args.push(felt_to_hex(&note.nk_spend));
-            args.push(felt_to_hex(&note.auth_root));
-            args.push(felt_to_hex(&auth_pub_seeds[idx]));
-            args.push(felt_u64_to_hex(ots_key_indices[idx] as u64));
-            args.push(felt_to_hex(&note.d_j));
-            args.push(felt_u64_to_hex(note.v));
-            args.push(felt_to_hex(&note.rseed));
-            args.push(felt_u64_to_hex(note.index as u64));
-        }
-
-        for path in &cm_paths {
-            for sib in path {
-                args.push(felt_to_hex(sib));
-            }
-        }
-        for path in &auth_paths {
-            for sib in path {
-                args.push(felt_to_hex(sib));
-            }
-        }
-        for sig in &auth_sigs {
-            for s in sig {
-                args.push(felt_to_hex(s));
-            }
-        }
-
-        // Phase B: per-input asset tags (pure-tez transfer).
-        for _ in 0..n {
-            args.push(felt_to_hex(&ASSET_TEZ));
-        }
-
-        // Output 1: recipient
-        args.push(felt_to_hex(&note_1.cm));
-        args.push(felt_to_hex(&recipient.d_j));
-        args.push(felt_u64_to_hex(amount));
-        args.push(felt_to_hex(&note_1.rseed));
-        args.push(felt_to_hex(&recipient.auth_root));
-        args.push(felt_to_hex(&recipient.auth_pub_seed));
-        args.push(felt_to_hex(&recipient.nk_tag));
-        args.push(felt_to_hex(&note_1.mh));
-        args.push(felt_to_hex(&ASSET_TEZ));
-
-        // Output 2: change_1
-        args.push(felt_to_hex(&note_2.cm));
-        args.push(felt_to_hex(&change_state.d_j));
-        args.push(felt_u64_to_hex(change));
-        args.push(felt_to_hex(&note_2.rseed));
-        args.push(felt_to_hex(&change_state.auth_root));
-        args.push(felt_to_hex(&change_state.auth_pub_seed));
-        args.push(felt_to_hex(&change_state.nk_tag));
-        args.push(felt_to_hex(&note_2.mh));
-        args.push(felt_to_hex(&ASSET_TEZ));
-
-        // Output 3: change_2 (zero-value tez placeholder).
-        args.push(felt_to_hex(&note_3.cm));
-        args.push(felt_to_hex(&change_state.d_j));
-        args.push(felt_u64_to_hex(0));
-        args.push(felt_to_hex(&note_3.rseed));
-        args.push(felt_to_hex(&change_state.auth_root));
-        args.push(felt_to_hex(&change_state.auth_pub_seed));
-        args.push(felt_to_hex(&change_state.nk_tag));
-        args.push(felt_to_hex(&note_3.mh));
-        args.push(felt_to_hex(&ASSET_TEZ));
-
-        // Output 4: producer fee
-        args.push(felt_to_hex(&note_4.cm));
-        args.push(felt_to_hex(&producer_address.d_j));
-        args.push(felt_u64_to_hex(dal_fee));
-        args.push(felt_to_hex(&note_4.rseed));
-        args.push(felt_to_hex(&producer_address.auth_root));
-        args.push(felt_to_hex(&producer_address.auth_pub_seed));
-        args.push(felt_to_hex(&producer_address.nk_tag));
-        args.push(felt_to_hex(&note_4.mh));
-        args.push(felt_to_hex(&ASSET_TEZ));
-
-        // primary_non_tez_asset (unused in pure-tez transfers)
-        args.push(felt_to_hex(&ASSET_TEZ));
-
-        // Persist consumed LM-OTS leaf reservations before handing witness material
-        // to the prover. If proving fails, the keys stay burned instead of being
-        // silently reused on retry.
-        persist_wallet_and_make_proof(path, &w, pc, "run_transfer", &args)?
-    } else {
-        Proof::TrustMeBro
-    };
-
-    // Save wallet BEFORE submitting — persists consumed LM-OTS key indices.
-    // If submission fails, the key is "burned" but never reused. Safe for one-time sigs.
-    save_wallet(path, &w)?;
-
-    let req = TransferReq {
-        root,
-        nullifiers,
-        fee,
-        cm_1: note_1.cm,
-        cm_2: note_2.cm,
-        cm_3: note_3.cm,
-        cm_4: note_4.cm,
-        enc_1: note_1.enc,
-        enc_2: note_2.enc,
-        enc_3: note_3.enc,
-        enc_4: note_4.enc,
-        proof,
-    };
-    let resp: TransferResp = post_json(&format!("{}/transfer", ledger), &req)?;
-
-    finalize_successful_spend(path, &mut w, &selected)?;
-
-    println!(
-        "Transferred {} to recipient, fee={}, dal fee={}, change={} (idx={},{},{},{})",
-        amount, fee, dal_fee, change, resp.index_1, resp.index_2, resp.index_3, resp.index_4,
-    );
-    println!("Run 'scan' to pick up change note.");
-    Ok(())
-}
-
-fn cmd_unshield(
-    path: &str,
-    ledger: &str,
-    amount: u64,
-    fee: Option<u64>,
-    dal_fee: u64,
-    dal_fee_address_path: &str,
-    recipient: &str,
-    pc: &ProveConfig,
-) -> Result<(), String> {
-    if amount == 0 {
-        return Err("unshield requires non-zero amount (v_pub > 0)".into());
-    }
-    let recipient = validate_l1_withdrawal_recipient(recipient)?;
-    let cfg: ConfigResp = get_json(&format!("{}/config", ledger))?;
-    let fee = resolve_requested_tx_fee(fee, cfg.required_tx_fee)?;
-    ensure_positive_dal_fee(dal_fee)?;
-    let mut w = load_wallet(path)?;
-    let outgoing_seed = w.account().outgoing_seed;
-    let producer_address = load_address(dal_fee_address_path)?;
-
-    let tree_info: TreeInfoResp = get_json(&format!("{}/tree", ledger))?;
-    let root = tree_info.root;
-
-    if pc.skip_proof {
-        let prepared = prepare_unshield_skip_proof(
-            &mut w,
-            root,
-            amount,
-            fee,
-            dal_fee,
-            &producer_address,
-            &recipient,
-        )?;
-        save_wallet(path, &w)?;
-        let resp: UnshieldResp = post_json(&format!("{}/unshield", ledger), &prepared.req)?;
-        finalize_successful_spend(path, &mut w, &prepared.selected)?;
-        println!(
-            "Unshielded {} to {}, fee={}, dal fee={}, change={} (change_idx={:?}, producer_idx={})",
-            amount,
-            recipient,
-            fee,
-            dal_fee,
-            prepared.change,
-            resp.change_index,
-            resp.producer_index
-        );
-        if prepared.change > 0 {
-            println!("Run 'scan' to pick up change note.");
-        }
-        return Ok(());
-    }
-
-    let total_spend = amount
-        .checked_add(fee)
-        .and_then(|value| value.checked_add(dal_fee))
-        .ok_or_else(|| "unshield total spend overflow".to_string())?;
-    let selected = w.select_notes(total_spend)?;
-    let sum_in: u128 = selected.iter().map(|&i| w.notes[i].v as u128).sum();
-    let change = (sum_in - amount as u128 - fee as u128 - dal_fee as u128) as u64;
-
-    let nullifiers: Vec<F> = selected
-        .iter()
-        .map(|&i| {
-            let n = &w.notes[i];
-            nullifier(&n.nk_spend, &n.cm, n.index as u64)
-        })
-        .collect();
-
-    let (cm_change, enc_change, change_data) = if change > 0 {
-        let (change_state, _change_addr) = w.next_address()?;
-        let (ek_v_c, _, ek_d_c, _) = w.kem_keys(change_state.index);
-        let change_address = change_state.payment_address(&ek_v_c, &ek_d_c);
-        let note = build_output_note_with_outgoing(
-            &change_address,
-            change,
-            None,
-            &outgoing_seed,
-            OutgoingNoteRole::UnshieldChange,
-        )?;
-        let cd = ChangeData {
-            d_j: change_state.d_j,
-            rseed: note.rseed,
-            auth_root: change_state.auth_root,
-            auth_pub_seed: change_state.auth_pub_seed,
-            nk_tag: change_state.nk_tag,
-            mh: note.mh,
-        };
-        (note.cm, Some(note.enc), Some(cd))
-    } else {
-        (ZERO, None, None)
-    };
-    let producer_note = build_output_note_with_outgoing(
-        &producer_address,
-        dal_fee,
-        Some(b"dal"),
-        &outgoing_seed,
-        OutgoingNoteRole::ProducerFee,
-    )?;
-
-    let proof = if !pc.skip_proof {
-        let auth_domain = cfg.auth_domain;
-
-        let n = selected.len();
-        let mut args: Vec<String> = vec![];
-        let mut cm_paths: Vec<Vec<F>> = vec![];
-        let mut auth_paths: Vec<Vec<F>> = vec![];
-        let mut auth_sigs: Vec<Vec<F>> = vec![];
-        let mut auth_pub_seeds: Vec<F> = vec![];
-
-        let has_change_val: u64 = if change > 0 { 1 } else { 0 };
-        let recipient_f = hash(recipient.as_bytes());
-        let mh_change_f = change_data.as_ref().map(|cd| cd.mh).unwrap_or(ZERO);
-
-        // Compute sighash matching Cairo circuit
-        let nfs_for_sh: Vec<F> = selected
-            .iter()
-            .map(|&i| {
-                let n = &w.notes[i];
-                nullifier(&n.nk_spend, &n.cm, n.index as u64)
-            })
-            .collect();
-        let sighash = unshield_sighash(
-            &auth_domain,
-            &root,
-            &nfs_for_sh,
-            amount,
-            &ASSET_TEZ,
-            fee,
-            &recipient_f,
-            &cm_change,
-            &mh_change_f,
-            &ZERO,
-            &ZERO,
-            &producer_note.cm,
-            &producer_note.mh,
-        );
-
-        let mut ots_key_indices: Vec<u32> = vec![];
-        let selected_notes: Vec<(usize, u32, F)> = selected
-            .iter()
-            .map(|&i| {
-                (
-                    w.notes[i].index,
-                    w.notes[i].addr_index,
-                    w.notes[i].auth_root,
-                )
-            })
-            .collect();
-        for &(tree_idx, addr_idx, stored_auth_root) in &selected_notes {
-            let path_resp: MerklePathResp =
-                get_json(&format!("{}/tree/path/{}", ledger, tree_idx))?;
-            ensure_path_matches_root(&path_resp.root, &root, tree_idx)?;
-            cm_paths.push(path_resp.siblings);
-            let ask_j = derive_ask(&w.account().ask_base, addr_idx);
-            let (key_idx, auth_root, auth_pub_seed, path) = w.reserve_next_auth(addr_idx)?;
-            if auth_root != stored_auth_root {
-                return Err(format!(
-                    "auth_root mismatch for note at tree index {}",
-                    tree_idx
-                ));
-            }
-            auth_paths.push(path);
-            auth_pub_seeds.push(auth_pub_seed);
-            let sig = auth_sign(&ask_j, key_idx, &sighash);
-            auth_sigs.push(sig);
-            ots_key_indices.push(key_idx);
-        }
-
-        // Phase B+C unshield layout:
-        //   N input asset tags + change_1 block (8+1) + change_2 block
-        //   (8+1) + fee block (7+1) + asset_pub + primary_non_tez_asset
-        //   = N + 9 + 9 + 8 + 1 + 1 = N + 28 (was 15 pre-Phase-B).
-        let total = 6 + 9 * n + n * DEPTH + n * AUTH_DEPTH + n * AUTH_SIG_FELTS + n + 28;
-        args.push(felt_u64_to_hex(total as u64));
-        args.push(felt_u64_to_hex(n as u64));
-        args.push(felt_to_hex(&auth_domain));
-        args.push(felt_to_hex(&root));
-        args.push(felt_u64_to_hex(amount));
-        args.push(felt_u64_to_hex(fee));
-        args.push(felt_to_hex(&recipient_f));
-
-        for (idx, &si) in selected.iter().enumerate() {
-            let note = &w.notes[si];
-            let nf = nullifier(&note.nk_spend, &note.cm, note.index as u64);
-            args.push(felt_to_hex(&nf));
-            args.push(felt_to_hex(&note.nk_spend));
-            args.push(felt_to_hex(&note.auth_root));
-            args.push(felt_to_hex(&auth_pub_seeds[idx]));
-            args.push(felt_u64_to_hex(ots_key_indices[idx] as u64));
-            args.push(felt_to_hex(&note.d_j));
-            args.push(felt_u64_to_hex(note.v));
-            args.push(felt_to_hex(&note.rseed));
-            args.push(felt_u64_to_hex(note.index as u64));
-        }
-
-        for path in &cm_paths {
-            for sib in path {
-                args.push(felt_to_hex(sib));
-            }
-        }
-        for path in &auth_paths {
-            for sib in path {
-                args.push(felt_to_hex(sib));
-            }
-        }
-        for sig in &auth_sigs {
-            for s in sig {
-                args.push(felt_to_hex(s));
-            }
-        }
-
-        // Phase B: per-input asset tags.
-        for _ in 0..n {
-            args.push(felt_to_hex(&ASSET_TEZ));
-        }
-
-        // Change_1 block + asset_change.
-        args.push(felt_u64_to_hex(has_change_val));
-        if let Some(cd) = &change_data {
-            args.push(felt_to_hex(&cd.d_j));
-            args.push(felt_u64_to_hex(change));
-            args.push(felt_to_hex(&cd.rseed));
-            args.push(felt_to_hex(&cd.auth_root));
-            args.push(felt_to_hex(&cd.auth_pub_seed));
-            args.push(felt_to_hex(&cd.nk_tag));
-            args.push(felt_to_hex(&cd.mh));
-        } else {
-            for _ in 0..7 {
-                args.push("0x0".to_string());
-            }
-        }
-        args.push(felt_to_hex(&ASSET_TEZ));
-
-        // Change_2 block (all zero — no second change in v1 wallet) +
-        // asset_change_2 (zero satisfies the in-set check since ASSET_TEZ = 0).
-        for _ in 0..9 {
-            args.push("0x0".to_string());
-        }
-
-        args.push(felt_to_hex(&producer_address.d_j));
-        args.push(felt_u64_to_hex(dal_fee));
-        args.push(felt_to_hex(&producer_note.rseed));
-        args.push(felt_to_hex(&producer_address.auth_root));
-        args.push(felt_to_hex(&producer_address.auth_pub_seed));
-        args.push(felt_to_hex(&producer_address.nk_tag));
-        args.push(felt_to_hex(&producer_note.mh));
-        args.push(felt_to_hex(&ASSET_TEZ));
-
-        args.push(felt_to_hex(&ASSET_TEZ));
-        args.push(felt_to_hex(&ASSET_TEZ));
-
-        // Persist consumed LM-OTS leaf reservations before handing witness material
-        // to the prover. If proving fails, the keys stay burned instead of being
-        // silently reused on retry.
-        persist_wallet_and_make_proof(path, &w, pc, "run_unshield", &args)?
-    } else {
-        Proof::TrustMeBro
-    };
-
-    // Save wallet BEFORE submitting — persists consumed LM-OTS key indices.
-    save_wallet(path, &w)?;
-
-    let req = UnshieldReq {
-        root,
-        nullifiers,
-        v_pub: amount,
-        fee,
-        recipient: recipient.clone(),
-        cm_change,
-        enc_change,
-        cm_change_2: ZERO,
-        enc_change_2: None,
-        cm_fee: producer_note.cm,
-        enc_fee: producer_note.enc,
-        proof,
-    };
-    let resp: UnshieldResp = post_json(&format!("{}/unshield", ledger), &req)?;
-
-    finalize_successful_spend(path, &mut w, &selected)?;
-
-    println!(
-        "Unshielded {} to {}, fee={}, dal fee={}, change={} (change_idx={:?}, producer_idx={})",
-        amount, recipient, fee, dal_fee, change, resp.change_index, resp.producer_index
-    );
-    if change > 0 {
-        println!("Run 'scan' to pick up change note.");
     }
     Ok(())
 }
@@ -10261,12 +8824,6 @@ fn cmd_unshield_zone(
     Ok(())
 }
 
-struct PreparedTransferSubmit {
-    selected: Vec<usize>,
-    change: u64,
-    req: TransferReq,
-}
-
 struct ChangeData {
     d_j: F,
     rseed: F,
@@ -10274,181 +8831,6 @@ struct ChangeData {
     auth_pub_seed: F,
     nk_tag: F,
     mh: F,
-}
-
-struct PreparedUnshieldSubmit {
-    selected: Vec<usize>,
-    change: u64,
-    req: UnshieldReq,
-}
-
-fn prepare_transfer_skip_proof(
-    w: &mut WalletFile,
-    root: F,
-    recipient: &PaymentAddress,
-    amount: u64,
-    fee: u64,
-    dal_fee: u64,
-    producer_address: &PaymentAddress,
-    memo: Option<&str>,
-) -> Result<PreparedTransferSubmit, String> {
-    let total_spend = amount
-        .checked_add(fee)
-        .and_then(|value| value.checked_add(dal_fee))
-        .ok_or_else(|| "transfer total spend overflow".to_string())?;
-    let selected = w.select_notes(total_spend)?;
-    let sum_in: u128 = selected.iter().map(|&i| w.notes[i].v as u128).sum();
-    let change = (sum_in - amount as u128 - fee as u128 - dal_fee as u128) as u64;
-    let nullifiers: Vec<F> = selected
-        .iter()
-        .map(|&i| {
-            let n = &w.notes[i];
-            nullifier(&n.nk_spend, &n.cm, n.index as u64)
-        })
-        .collect();
-    let outgoing_seed = w.account().outgoing_seed;
-
-    let note_1 = build_output_note_with_outgoing(
-        recipient,
-        amount,
-        memo.map(str::as_bytes),
-        &outgoing_seed,
-        OutgoingNoteRole::TransferRecipient,
-    )?;
-
-    let (change_state, _change_addr) = w.next_address()?;
-    let (ek_v_c, _, ek_d_c, _) = w.kem_keys(change_state.index);
-    let change_address = change_state.payment_address(&ek_v_c, &ek_d_c);
-    let note_2 = build_output_note_with_outgoing(
-        &change_address,
-        change,
-        None,
-        &outgoing_seed,
-        OutgoingNoteRole::TransferChange,
-    )?;
-    // Phase C: cm_3 = zero-value tez change_2 placeholder.
-    let note_3 = build_output_note_with_outgoing(
-        &change_address,
-        0,
-        None,
-        &outgoing_seed,
-        OutgoingNoteRole::TransferChange,
-    )?;
-    let note_4 = build_output_note_with_outgoing(
-        producer_address,
-        dal_fee,
-        Some(b"dal"),
-        &outgoing_seed,
-        OutgoingNoteRole::ProducerFee,
-    )?;
-
-    Ok(PreparedTransferSubmit {
-        selected,
-        change,
-        req: TransferReq {
-            root,
-            nullifiers,
-            fee,
-            cm_1: note_1.cm,
-            cm_2: note_2.cm,
-            cm_3: note_3.cm,
-            cm_4: note_4.cm,
-            enc_1: note_1.enc,
-            enc_2: note_2.enc,
-            enc_3: note_3.enc,
-            enc_4: note_4.enc,
-            proof: Proof::TrustMeBro,
-        },
-    })
-}
-
-fn prepare_unshield_skip_proof(
-    w: &mut WalletFile,
-    root: F,
-    amount: u64,
-    fee: u64,
-    dal_fee: u64,
-    producer_address: &PaymentAddress,
-    recipient: &str,
-) -> Result<PreparedUnshieldSubmit, String> {
-    let total_spend = amount
-        .checked_add(fee)
-        .and_then(|value| value.checked_add(dal_fee))
-        .ok_or_else(|| "unshield total spend overflow".to_string())?;
-    let selected = w.select_notes(total_spend)?;
-    let sum_in: u128 = selected.iter().map(|&i| w.notes[i].v as u128).sum();
-    let change = (sum_in - amount as u128 - fee as u128 - dal_fee as u128) as u64;
-    let nullifiers: Vec<F> = selected
-        .iter()
-        .map(|&i| {
-            let n = &w.notes[i];
-            nullifier(&n.nk_spend, &n.cm, n.index as u64)
-        })
-        .collect();
-    let outgoing_seed = w.account().outgoing_seed;
-
-    let (cm_change, enc_change, _change_data) = if change > 0 {
-        let (change_state, _change_addr) = w.next_address()?;
-        let (ek_v_c, _, ek_d_c, _) = w.kem_keys(change_state.index);
-        let change_address = change_state.payment_address(&ek_v_c, &ek_d_c);
-        let note = build_output_note_with_outgoing(
-            &change_address,
-            change,
-            None,
-            &outgoing_seed,
-            OutgoingNoteRole::UnshieldChange,
-        )?;
-        let cd = ChangeData {
-            d_j: change_state.d_j,
-            rseed: note.rseed,
-            auth_root: change_state.auth_root,
-            auth_pub_seed: change_state.auth_pub_seed,
-            nk_tag: change_state.nk_tag,
-            mh: note.mh,
-        };
-        (note.cm, Some(note.enc), Some(cd))
-    } else {
-        (ZERO, None, None)
-    };
-    let producer_note = build_output_note_with_outgoing(
-        producer_address,
-        dal_fee,
-        Some(b"dal"),
-        &outgoing_seed,
-        OutgoingNoteRole::ProducerFee,
-    )?;
-
-    Ok(PreparedUnshieldSubmit {
-        selected,
-        change,
-        req: UnshieldReq {
-            root,
-            nullifiers,
-            v_pub: amount,
-            fee,
-            recipient: recipient.into(),
-            cm_change,
-            enc_change,
-            cm_change_2: ZERO,
-            enc_change_2: None,
-            cm_fee: producer_note.cm,
-            enc_fee: producer_note.enc,
-            proof: Proof::TrustMeBro,
-        },
-    })
-}
-
-fn finalize_successful_spend(
-    path: &str,
-    w: &mut WalletFile,
-    selected: &[usize],
-) -> Result<(), String> {
-    let mut to_remove = selected.to_vec();
-    to_remove.sort_unstable();
-    for &i in to_remove.iter().rev() {
-        w.notes.remove(i);
-    }
-    save_wallet(path, w)
 }
 
 #[cfg(test)]
@@ -11808,52 +10190,8 @@ mod network_profile_tests {
 }
 
 #[cfg(test)]
-mod http_and_path_tests {
+mod path_tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    /// What the server does with one connection: close it after reading the
-    /// request, as a restarting node or a proxy does, or answer with a status.
-    #[derive(Clone, Copy)]
-    enum Reply {
-        Drop,
-        Status(u16),
-    }
-
-    /// Serves one scripted reply per connection, then the last one forever.
-    /// Returns the base URL and the number of connections accepted.
-    fn scripted_server(script: Vec<Reply>, body: &'static str) -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let count = Arc::new(AtomicUsize::new(0));
-        let seen = count.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let n = seen.fetch_add(1, Ordering::SeqCst);
-                let reply = script[n.min(script.len() - 1)];
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                match reply {
-                    Reply::Drop => drop(stream),
-                    Reply::Status(code) => {
-                        let body = if code == 200 { body } else { "" };
-                        let _ = stream.write_all(
-                            format!(
-                                "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        );
-                    }
-                }
-            }
-        });
-        (format!("http://{addr}"), count)
-    }
 
     #[test]
     fn a_bare_file_name_lives_in_the_current_directory() {
@@ -11868,68 +10206,4 @@ mod http_and_path_tests {
         sync_parent_dir(Path::new("alice.wallet")).expect("cwd is openable");
     }
 
-    fn get_text(url: &str) -> Result<String, String> {
-        let resp =
-            http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
-        resp.into_body()
-            .read_to_string()
-            .map_err(|e| format!("read response: {e}"))
-    }
-
-    fn get_text_allow_404(url: &str) -> Result<Option<String>, String> {
-        match http_get_retrying(url, None) {
-            Ok(resp) => resp
-                .into_body()
-                .read_to_string()
-                .map(Some)
-                .map_err(|e| format!("read response: {e}")),
-            Err(ureq::Error::StatusCode(404)) => Ok(None),
-            Err(e) => Err(http_get_error(&e, HTTP_GET_ATTEMPTS)),
-        }
-    }
-
-    #[test]
-    fn a_dropped_connection_is_retried() {
-        let (url, count) = scripted_server(vec![Reply::Drop, Reply::Status(200)], "\"07\"");
-        assert_eq!(get_text(&format!("{url}/v")).unwrap(), "\"07\"");
-        assert_eq!(count.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn a_gateway_error_is_retried_and_a_404_is_an_answer() {
-        let (url, count) = scripted_server(
-            vec![Reply::Status(502), Reply::Status(503), Reply::Status(404)],
-            "",
-        );
-        assert_eq!(get_text_allow_404(&format!("{url}/v")).unwrap(), None);
-        assert_eq!(count.load(Ordering::SeqCst), 3);
-    }
-
-    #[test]
-    fn a_server_error_is_not_retried() {
-        let (url, count) = scripted_server(vec![Reply::Status(500), Reply::Status(200)], "x");
-        let err = get_text(&format!("{url}/v")).unwrap_err();
-        assert!(!err.contains("unreachable"), "{err}");
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn an_unreachable_node_says_so_after_the_last_attempt() {
-        let (url, count) = scripted_server(vec![Reply::Drop], "");
-        let err = get_text(&format!("{url}/v")).unwrap_err();
-        assert!(err.contains("node unreachable"), "{err}");
-        assert_eq!(count.load(Ordering::SeqCst), HTTP_GET_ATTEMPTS);
-    }
-
-    #[test]
-    fn a_refused_connection_says_the_node_is_unreachable() {
-        // Bind then drop, so nothing listens on the port.
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let err = get_text(&format!("http://127.0.0.1:{port}/v")).unwrap_err();
-        assert!(err.contains("node unreachable"), "{err}");
-    }
 }
