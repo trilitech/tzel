@@ -14,6 +14,8 @@ hex = "0.4"
 # Upstream leanVM's portable verifier: std only, no SIMD, no unsafe (wasm32 builds it).
 lean-verifier.workspace = true
 serde = { version = "1", features = ["derive"] }
+# Keccak-256, the hash of the batch tree's statements (leanVM's `keccak_hash` is not exported).
+sha3 = "0.11"
 tzel-core = { path = "../core" }
 # No `legacy`: pre-1.0 frames ignore the window limit.
 zstd = { version = "0.13", default-features = false }
@@ -21,6 +23,8 @@ zstd = { version = "0.13", default-features = false }
 [build-dependencies]
 # The guest is compiled into the program table at build time, on the host.
 isa.workspace = true
+# The batch tree's guests, compiled on the host only: the prover crates it pulls in never reach the verifier's build.
+lean-aggregation.workspace = true
 tzel-core = { path = "../core" }
 zkdsl_compiler.workspace = true
 zstd = { version = "0.13", default-features = false }

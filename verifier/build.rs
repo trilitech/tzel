@@ -74,4 +74,55 @@ fn main() {
         );
     }
     std::fs::write(out.join("programs.rs"), table).expect("write programs.rs");
+    batch_guests(&out);
+}
+
+/// The aggregation guests a batch root may be of (`batch.rs`): leanVM's zk tree leaf and node for TzEL's children
+/// (`aggregation::tree::zk_guests` over `ZkShapes::TZEL`), one pair per bytecode size the programs have, in prepared
+/// form and zstd-compressed, checked against the pinned `tzel_core::batch_wire::BATCH_GUEST_PINS`.
+fn batch_guests(out: &std::path::Path) {
+    use tzel_core::batch_wire::BATCH_GUEST_PINS;
+    let mut table = String::from(
+        "/// The batch tree's guests: (kbc, leaf IV, node IV, zstd prepared leaf, zstd prepared node).\n",
+    );
+    writeln!(
+        table,
+        "pub(crate) static GUESTS: [(usize, [u8; 32], [u8; 32], &[u8], &[u8]); {}] = [",
+        BATCH_GUEST_PINS.len()
+    )
+    .unwrap();
+    for pin in BATCH_GUEST_PINS {
+        let guests =
+            lean_aggregation::tree::zk_guests(pin.kbc, &lean_aggregation::zk_child::ZkShapes::TZEL);
+        let mut entry = format!("    ({}, ", pin.kbc);
+        for (name, program, pinned) in [
+            ("leaf", &guests.leaf, pin.leaf_iv),
+            ("node", &guests.node, pin.node_iv),
+        ] {
+            let bytecode = program.bytecode();
+            let iv = bytecode.fiat_shamir_iv();
+            assert!(
+                iv == pinned,
+                "the compiled batch {name} guest for 2^{} programs has IV {iv:02x?}, not the pinned \
+                 BATCH_GUEST_PINS; update the pin if leanVM's aggregation guests changed on purpose",
+                pin.kbc
+            );
+            write!(entry, "{iv:?}, ").unwrap();
+        }
+        for (name, program) in [("leaf", &guests.leaf), ("node", &guests.node)] {
+            let file = format!("batch_{name}_{}.zst", pin.kbc);
+            let compressed =
+                zstd::encode_all(&program.bytecode().to_prepared()[..], 19).expect("zstd");
+            std::fs::write(out.join(&file), compressed).expect("write guest");
+            write!(
+                entry,
+                "include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\")), "
+            )
+            .unwrap();
+        }
+        entry.push_str("),\n");
+        table.push_str(&entry);
+    }
+    table.push_str("];\n");
+    std::fs::write(out.join("batch_guests.rs"), table).expect("write batch_guests.rs");
 }

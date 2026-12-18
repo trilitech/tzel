@@ -1,4 +1,5 @@
 pub mod aggregate;
+pub mod batch;
 mod bundle;
 pub mod programs;
 
@@ -84,6 +85,42 @@ impl DirectProofVerifier {
         let preimages = self.validate_batch_statements(batch)?;
         aggregate::verify_batch(&batch.shape, &batch.root, &preimages, batch.padding)
             .map_err(stringify_bundle_verify_error)
+    }
+
+    /// Check an aggregate batch (`batch::verify_aggregate_batch`) whose members are for `circuits`, in order: each
+    /// member's output preimage names its circuit's program (as [`Self::validate`] checks a single proof's), and
+    /// the batch's roots prove every member. Returns each member's statement, in order.
+    ///
+    /// Verified mode only: a batch has no trust-me-bro form.
+    pub fn validate_aggregate_batch(
+        &self,
+        circuits: &[CircuitKind],
+        batch: &tzel_core::batch_wire::AggregateBatch,
+    ) -> Result<Vec<Statement>, String> {
+        let cfg = self
+            .verified_mode
+            .as_ref()
+            .ok_or_else(|| "batches require a verified proof verifier".to_string())?;
+        if circuits.len() != batch.members.len() {
+            return Err(format!(
+                "{} circuits for a batch of {} members",
+                circuits.len(),
+                batch.members.len()
+            ));
+        }
+        for (preimage, circuit) in batch.members.iter().zip(circuits) {
+            validate_single_task_program_hash(
+                preimage,
+                circuit.expected_program_hash(&cfg.program_hashes),
+            )
+            .map_err(|e| {
+                format!(
+                    "invalid output_preimage for {} circuit: {e}",
+                    circuit.name()
+                )
+            })?;
+        }
+        batch::verify_aggregate_batch(batch).map_err(stringify_bundle_verify_error)
     }
 
     /// Everything `validate_batch` checks except the root itself: each

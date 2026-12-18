@@ -46,6 +46,12 @@ fn index(kind: u8, n_inputs: usize) -> Result<usize, String> {
         .ok_or_else(|| format!("no TzEL program for kind {kind} with {n_inputs} inputs"))
 }
 
+/// The programs, (kind, input count), in the table's order: transfers of 1 to 5 inputs, unshields of 1 to 5, the
+/// shield. A batch's roots follow this order (`batch`).
+pub fn program_table() -> impl Iterator<Item = (u8, usize)> {
+    PROGRAMS.iter().map(|&(kind, n, _, _)| (kind, n))
+}
+
 /// The Fiat-Shamir IV of program (`kind`, `n_inputs`).
 pub fn fiat_shamir_iv(kind: u8, n_inputs: usize) -> Result<[u8; 32], String> {
     Ok(PROGRAMS[index(kind, n_inputs)?].2)

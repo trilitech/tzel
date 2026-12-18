@@ -74,6 +74,15 @@ opt-level = 3
 [profile.dev.package.tzel-core]
 opt-level = 3
 
+# tzel-verifier's build script compiles the TzEL guest and leanVM's batch tree guests (`2^19` instructions each,
+# compiled to a fixed point): minutes unoptimized, seconds optimized. Build scripts and their dependencies are
+# unoptimized by default in every profile.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3
+
 # leanVM in zk mode with the aggregation of zk proofs, at F192 (upstream #1160: E = K[y]/(y^3 + y + 1) over
 # K = GF(2^64), plain WHIR, the WHIR query grind alone): the fork's branch `zk-agg` at 98654f9565,
 # on zk-mode b8f65f06de with the prepared-bytecode commit, the aggregation trees and the zk child verifier. Every
