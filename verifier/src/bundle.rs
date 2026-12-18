@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use tzel_core::batch_wire::BATCH_USER_LOG_INV_RATE;
 use tzel_core::F as RawF;
 
 use crate::programs::{self, Statement};
@@ -18,14 +19,18 @@ pub struct ProofBundle {
 pub const LEANVM_PROOF_MAGIC: &[u8; 4] = b"LVZ1";
 
 /// Maximum allowed decompressed STARK proof size (2 MiB; valid proofs are
-/// about 175-200 KiB at rate 1/2).
+/// about 140-162 KiB at rate 1/16).
 pub const MAX_DECOMPRESSED_PROOF_BYTES: usize = 2 * 1024 * 1024;
 
 /// Whether a transaction's proof must be zero-knowledge: it is verified with
 /// leanVM's zk-mode verifier (`verify_execution_zk`), which refuses a plain
-/// proof. This covers the per-transaction prover and verifier only. A batch
-/// root (`aggregate`) and any recursion over transaction proofs stay plain:
-/// their witness is the transaction proofs, which are public already.
+/// proof. This covers the per-transaction prover and verifier only. A batch's
+/// roots (`batch`) stay plain: their witness is the transaction proofs, which
+/// are public already.
+///
+/// A transaction's proof must also be at rate `2^-BATCH_USER_LOG_INV_RATE`
+/// (1/16), the only rate a batch's leaf admits; [`ProofBundle::verify`]
+/// refuses any other.
 pub const ZERO_KNOWLEDGE: bool = true;
 
 /// Magic number of a standard (zstd 1.x) frame.
@@ -71,8 +76,16 @@ impl ProofBundle {
         let statement = self.statement()?;
         let bytecode = programs::bytecode(statement.kind, statement.n_inputs)
             .map_err(|e| anyhow!("circuit verification FAILED: {e}"))?;
-        lean_verifier::verify_execution_zk(bytecode, &statement.sighash, raw_leanvm_proof)
-            .map_err(|e| anyhow!("circuit verification FAILED: {e:?}"))?;
+        let summary =
+            lean_verifier::verify_execution_zk(bytecode, &statement.sighash, raw_leanvm_proof)
+                .map_err(|e| anyhow!("circuit verification FAILED: {e:?}"))?;
+        // One rate only, the one a batch's leaf admits: a proof accepted alone can always be aggregated.
+        if summary.log_inv_rate != BATCH_USER_LOG_INV_RATE {
+            return Err(anyhow!(
+                "circuit verification FAILED: proof at rate 2^-{}, not 2^-{BATCH_USER_LOG_INV_RATE}",
+                summary.log_inv_rate
+            ));
+        }
         Ok(())
     }
 

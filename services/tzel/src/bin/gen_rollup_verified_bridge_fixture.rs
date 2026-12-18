@@ -20,8 +20,9 @@
 //! Run with:
 //!     cargo run --release --bin gen_rollup_verified_bridge_fixture
 //!
-//! The binary builds the `reprove` prover via the `apps/prover` workspace if
-//! it isn't already present, then writes the fixture JSON in place.
+//! The binary builds the `reprove` prover (`apps/prover`, a no-op when it is
+//! up to date), then writes the fixture JSON in place. Proofs are zk-mode at
+//! the protocol's rate, 1/16 (`tzel_circuit::LOG_INV_RATE`).
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -788,11 +789,8 @@ fn generate_stark_bundle(
 }
 
 fn build_reprove_bin() -> PathBuf {
+    // Always built (a no-op when up to date): a stale `reprove` would prove at another rate or with another guest.
     let path = workspace_root().join("target/release/reprove");
-    if path.exists() {
-        return path;
-    }
-
     let output = Command::new("cargo")
         .current_dir(workspace_root())
         .args([

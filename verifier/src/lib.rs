@@ -627,6 +627,33 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("circuit verification FAILED"), "{err}");
 
+        // A zk proof of a valid witness at a rate other than the protocol's: rejected, as a batch's leaf would
+        // refuse it.
+        assert_eq!(
+            tzel_circuit::LOG_INV_RATE,
+            tzel_core::batch_wire::BATCH_USER_LOG_INV_RATE
+        );
+        let (other_rate, _) = tzel_circuit::prove_zk(
+            &tzel_circuit::program(public.kind, public.n_inputs),
+            &witness.streams(),
+            public.public_input(),
+            1,
+        )
+        .unwrap();
+        let err = verifier
+            .validate(
+                &Proof::Stark {
+                    proof_bytes: ProofBundle::encode_leanvm_proof_bytes(&other_rate).unwrap(),
+                    output_preimage: output_preimage.clone(),
+                },
+                CircuitKind::Transfer,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("circuit verification FAILED: proof at rate 2^-1, not 2^-4"),
+            "{err}"
+        );
+
         // Any changed public output changes the sighash: rejected.
         let Proof::Stark {
             proof_bytes,

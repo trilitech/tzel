@@ -233,10 +233,14 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+// The prover makes proofs at the one rate the verifier accepts.
+const _: () = assert!(tzel_circuit::LOG_INV_RATE == tzel_core::batch_wire::BATCH_USER_LOG_INV_RATE);
+
 /// Prove `witness` and package the proof with its output preimage, then
 /// verify the bundle as a verifier would.
 ///
-/// Proved in zk mode (`tzel_circuit::prove_zk`), with a fresh OS-seeded stream.
+/// Proved in zk mode (`tzel_circuit::prove_zk`), with a fresh OS-seeded stream, at the protocol's rate
+/// (`tzel_circuit::LOG_INV_RATE`, 1/16), the only one the verifier accepts.
 fn prove_and_package(
     witness: &Witness,
     output_preimage: Vec<F>,
