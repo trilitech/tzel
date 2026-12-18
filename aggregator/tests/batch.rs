@@ -11,14 +11,14 @@ use lean_aggregation::tree::mixed::{Member, MixedChild, ProgramTable};
 use lean_aggregation::zk_child::ZkShapes;
 use lean_primitives::field::F192;
 use tzel_aggregator::{
-    Report, Shape, Transaction, aggregate, aggregate_with_shape, batch_root, children,
+    Batch, Report, Shape, Transaction, aggregate, aggregate_with_shape, batch_root, children,
     program_table, programs, prove_transaction, prove_tree,
 };
 use tzel_circuit::sample::{self, Seeded};
 use tzel_core::CircuitKind;
 use tzel_core::batch_wire::{
-    AggregateBatch, BATCH_ROOT_LOG_INV_RATE, BATCH_TABLE_SLOTS, MAX_BATCH_MEMBERS,
-    decode_aggregate_batch, encode_aggregate_batch,
+    BATCH_ROOT_LOG_INV_RATE, BATCH_TABLE_SLOTS, MAX_BATCH_MEMBERS, decode_aggregate_batch,
+    decode_member_list, encode_aggregate_batch,
 };
 use tzel_verifier::batch::{verify_aggregate_batch, verify_aggregate_batch_bytes, verify_root};
 use tzel_verifier::programs::{N_PROGRAMS, slot};
@@ -93,8 +93,8 @@ fn mixed() -> Vec<Transaction> {
     members
 }
 
-fn mixed_batch() -> &'static AggregateBatch {
-    static BATCH: OnceLock<AggregateBatch> = OnceLock::new();
+fn mixed_batch() -> &'static Batch {
+    static BATCH: OnceLock<Batch> = OnceLock::new();
     BATCH.get_or_init(|| {
         let (batch, report) = aggregate(&mixed()).expect("aggregate");
         eprintln!("mixed batch of 20:");
@@ -114,8 +114,8 @@ fn small() -> Vec<Transaction> {
     ]
 }
 
-fn small_batch() -> &'static AggregateBatch {
-    static BATCH: OnceLock<AggregateBatch> = OnceLock::new();
+fn small_batch() -> &'static Batch {
+    static BATCH: OnceLock<Batch> = OnceLock::new();
     BATCH.get_or_init(|| {
         let (batch, report) = aggregate(&small()).expect("aggregate");
         eprintln!("mixed batch of 4:");
@@ -124,14 +124,14 @@ fn small_batch() -> &'static AggregateBatch {
     })
 }
 
-fn refused(batch: &AggregateBatch, what: &str) -> String {
-    let err = verify_aggregate_batch(batch).expect_err(what);
+fn refused(batch: &Batch, what: &str) -> String {
+    let err = verify_aggregate_batch(&batch.members, &batch.root).expect_err(what);
     eprintln!("{what}: {err}");
     err.to_string()
 }
 
 /// A batch's members as the verifier's root check takes them: each its slot and its sighash.
-fn sighashes(batch: &AggregateBatch) -> Vec<(usize, [u8; 32])> {
+fn sighashes(batch: &Batch) -> Vec<(usize, [u8; 32])> {
     (batch.members.iter())
         .map(|m| {
             let s = statement_of_preimage(m).unwrap();
@@ -156,10 +156,18 @@ fn a_mixed_batch_round_trips() {
         (small(), small_batch(), true),
     ] {
         assert_eq!(batch.root.claims.len(), if leaf { 1 } else { 3 });
-        let bytes = encode_aggregate_batch(batch).unwrap();
-        let (decoded, statements) =
-            verify_aggregate_batch_bytes(&bytes).expect("the batch verifies");
-        assert_eq!(&decoded, batch);
+        let bytes = batch.to_wire().unwrap();
+        let statements =
+            verify_aggregate_batch_bytes(&batch.members, &bytes).expect("the batch verifies");
+        // The message is the member count and the root, nothing else.
+        assert_eq!(
+            decode_aggregate_batch(&bytes).unwrap(),
+            (members.len(), batch.root.clone())
+        );
+        assert_eq!(
+            decode_member_list(&batch.members_to_wire().unwrap()).unwrap(),
+            batch.members
+        );
         // Each member's statement is the single-proof path's, in order.
         for (tx, statement) in members.iter().zip(&statements) {
             assert_eq!(
@@ -170,7 +178,9 @@ fn a_mixed_batch_round_trips() {
         let circuits: Vec<_> = members.iter().map(circuit).collect();
         let verifier = DirectProofVerifier::verified_leanvm(false);
         assert_eq!(
-            verifier.validate_aggregate_batch(&circuits, batch).unwrap(),
+            verifier
+                .validate_aggregate_batch(&batch.members, &circuits, &batch.root)
+                .unwrap(),
             statements
         );
         // A member checked against the wrong circuit, as a single proof would be.
@@ -178,18 +188,18 @@ fn a_mixed_batch_round_trips() {
         wrong[0] = CircuitKind::Unshield;
         assert!(
             verifier
-                .validate_aggregate_batch(&wrong, batch)
+                .validate_aggregate_batch(&batch.members, &wrong, &batch.root)
                 .unwrap_err()
                 .contains("circuit")
         );
         assert!(
             verifier
-                .validate_aggregate_batch(&circuits[1..], batch)
+                .validate_aggregate_batch(&batch.members, &circuits[1..], &batch.root)
                 .is_err()
         );
         assert!(
             DirectProofVerifier::trust_me_bro_only()
-                .validate_aggregate_batch(&circuits, batch)
+                .validate_aggregate_batch(&batch.members, &circuits, &batch.root)
                 .is_err()
         );
         eprintln!(
@@ -249,6 +259,40 @@ fn an_altered_statement_is_refused() {
         let mut altered = batch.clone();
         altered.members[member][at][0] ^= 1;
         refused(&altered, &format!("member {member} output {at} altered"));
+    }
+}
+
+/// The root is valid, but the members the caller expects (the statements it rebuilt from the operations it applies)
+/// differ from those the root was proved over in one field: refused, whichever field, through the zone's entry point
+/// and through the message's.
+#[test]
+fn a_valid_root_over_other_expected_members_is_refused() {
+    let verifier = DirectProofVerifier::verified_leanvm(false);
+    for (members, batch) in [(small(), small_batch()), (mixed(), mixed_batch())] {
+        let circuits: Vec<_> = members.iter().map(circuit).collect();
+        verifier
+            .validate_aggregate_batch(&batch.members, &circuits, &batch.root)
+            .expect("the members the root was proved over");
+        let bytes = batch.to_wire().unwrap();
+        // Every public output of the first member, one at a time (the framing felts 0 to 3 are the program's).
+        for at in 4..batch.members[0].len() {
+            let mut expected = batch.members.clone();
+            expected[0][at][0] ^= 1;
+            let err = verifier
+                .validate_aggregate_batch(&expected, &circuits, &batch.root)
+                .unwrap_err();
+            assert!(err.contains("does not verify"), "output {at}: {err}");
+            assert!(verify_aggregate_batch_bytes(&expected, &bytes).is_err());
+        }
+        // The last member's last output, a high byte.
+        let mut expected = batch.members.clone();
+        let last = expected.last_mut().unwrap().last_mut().unwrap();
+        last[31] ^= 0x80;
+        assert!(
+            verifier
+                .validate_aggregate_batch(&expected, &circuits, &batch.root)
+                .is_err()
+        );
     }
 }
 
@@ -324,11 +368,11 @@ fn a_wrong_claim_or_a_tampered_root_is_refused() {
 /// The small batch's tree proved again under `shape` and `table`, its children `children`: leanVM's own verifier
 /// accepts it; the root, in `batch`.
 fn reprove(
-    batch: &AggregateBatch,
+    batch: &Batch,
     table: &ProgramTable,
     children: &[MixedChild],
     shape: Shape,
-) -> (TreeProof, AggregateBatch) {
+) -> (TreeProof, Batch) {
     let mut report = Report::default();
     let root = prove_tree(table, children, shape, &mut report).expect("a tree");
     print(&report);
@@ -396,7 +440,7 @@ fn a_root_of_another_shape_rate_or_table_is_refused() {
     refused(&other, "a root under a table of ten programs");
     // The canonical tree, proved again, is accepted.
     let (_, same) = reprove(batch, &table, &children, Shape::CANONICAL);
-    verify_aggregate_batch(&same).expect("the canonical tree");
+    verify_aggregate_batch(&same.members, &same.root).expect("the canonical tree");
 }
 
 #[test]
@@ -451,26 +495,33 @@ fn this_verifier_agrees_with_leanvms_mixed_verifier() {
 #[test]
 fn trailing_bytes_and_too_many_members_are_refused() {
     let batch = small_batch();
-    let mut bytes = encode_aggregate_batch(batch).unwrap();
+    let mut bytes = batch.to_wire().unwrap();
     bytes.push(0);
     assert!(
-        verify_aggregate_batch_bytes(&bytes)
+        verify_aggregate_batch_bytes(&batch.members, &bytes)
             .unwrap_err()
             .to_string()
             .contains("trailing")
     );
     bytes.pop();
-    verify_aggregate_batch_bytes(&bytes).expect("without the trailing byte");
+    verify_aggregate_batch_bytes(&batch.members, &bytes).expect("without the trailing byte");
+    // A message over another number of members than expected.
+    assert!(
+        verify_aggregate_batch_bytes(&batch.members[1..], &bytes)
+            .unwrap_err()
+            .to_string()
+            .contains("expected members")
+    );
 
     let mut many = mixed_batch().clone();
     many.members = (0..=MAX_BATCH_MEMBERS)
         .map(|i| batch.members[i % batch.members.len()].clone())
         .collect();
     assert!(refused(&many, "too many members").contains("members"));
-    assert!(encode_aggregate_batch(&many).is_err());
+    assert!(encode_aggregate_batch(many.members.len(), &many.root).is_err());
     let many_pis = vec![(0, [0; 32]); MAX_BATCH_MEMBERS + 1];
     assert!(verify_root(&members_ref(&many_pis), &batch.root).is_err());
-    let mut wire = encode_aggregate_batch(batch).unwrap();
+    let mut wire = batch.to_wire().unwrap();
     wire[5..7].copy_from_slice(&((MAX_BATCH_MEMBERS + 1) as u16).to_le_bytes());
     assert!(decode_aggregate_batch(&wire).is_err());
     let mut none = batch.clone();

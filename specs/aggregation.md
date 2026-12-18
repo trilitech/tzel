@@ -10,9 +10,10 @@ batches yet: its TzEL runtime verifies each transaction's proof alone
 Users prove their transactions in leanVM's zk mode, as for the single-proof
 path. An aggregator collects such transactions and proves one leanVM mixed
 aggregation tree over their proofs, whatever their programs. It publishes a
-batch: the transactions' statements and the tree's root. A verifier checks the
-root once for the whole batch, instead of one zk proof per transaction, then
-applies each member as it applies a proved transaction alone.
+batch: the transactions' operations and the tree's root. A verifier rebuilds
+each transaction's statement from its operation, checks the root once against
+all of them, instead of one zk proof per transaction, then applies each member
+as it applies a proved transaction alone.
 
 The root is a plain leanVM proof, not zk: their witness is the users' proofs,
 which are public already, and every hint a tree takes is a function of them.
@@ -130,41 +131,59 @@ forgeable.
 
 ## Wire format
 
-`batch_wire` (magic `TZAB`, version 2), little-endian, every length bounded,
+`batch_wire` (magic `TZAB`, version 3), little-endian, every length bounded,
 no trailing bytes:
 
 ```text
-batch   = magic "TZAB" ‖ version u8 (= 2) ‖ n_members u16 ‖ member{n_members} ‖ root
-member  = n_felts u8 ‖ felt{n_felts}                       felt = 32 bytes
+batch   = magic "TZAB" ‖ version u8 (= 3) ‖ n_members u16 ‖ root
 root    = claim{n_claims} ‖ proof_len u32 ‖ proof bytes
 claim   = n_vars u8 ‖ word{n_vars} (the point) ‖ word (the value)
 word    = c0 u64 ‖ c1 u64 ‖ c2 u64                         an element of leanVM's field E
 ```
 
-A member is a transaction's bootloader-framed output preimage, the statement
-the single-proof path parses: `[1, 3 + k, program_hash, k, outputs…]`. It
-carries no proof bytes and no slot: its program is the one its preimage names.
+The message carries the root and the number of members, nothing else. The
+members' statements (each a transaction's bootloader-framed output preimage,
+`[1, 3 + k, program_hash, k, outputs…]`) are not on the wire: the verifier's
+caller rebuilds each one from the public values of the operation it is about to
+apply, as the single-proof path does, and the root is checked against those.
+A zone payload carries the `root` section alone (`encode_batch_root`,
+`decode_batch_root`) beside its members' operations, which give `n_members`.
 `n_claims` is not on the wire: the tree's shape fixes it, 1 (a leaf root) if
 `n_members <= 16` and 3 (a node root) otherwise. The bounds: at most 256
-members (`MAX_BATCH_MEMBERS`), 21 felts per member, 32 variables per claim and
-1 MiB for the root proof. Each value has one encoding. The decoder checks the
-format alone; what the values mean is the verifier's business.
+members (`MAX_BATCH_MEMBERS`), 32 variables per claim and 1 MiB for the root
+proof. Each value has one encoding. The decoder checks the format alone; what
+the values mean is the verifier's business.
 
 Version 1 carried one root per program, each prefixed by its program
-(`kind ‖ n_inputs`) and its claim count, after an `n_roots` byte.
+(`kind ‖ n_inputs`) and its claim count, after an `n_roots` byte. Version 2
+carried the members' output preimages (`n_felts u8 ‖ felt{n_felts}` each)
+before the root, and the verifier checked the root against those: nothing tied
+them to the operations the zone applied, so a caller that did not rebuild them
+itself could apply operations other than the ones the root proves. Version 3
+drops them, and the verifier only takes them from its caller. Rebuilding them
+is cheap (the operation carries every public value) and keeping them on the
+wire beside the operations would have carried each statement twice and still
+required an equality check against the operations.
+
+An aggregator also hands out the member list it proved, in order
+(`encode_member_list`: `n_members u16 ‖ (n_felts u8 ‖ felt{n_felts})*`, at
+most 21 felts per member), so its caller can check the batch is the one it
+asked for. A member list is never consensus data.
 
 ## Verification
 
-`batch::verify_aggregate_batch`:
+`batch::verify_aggregate_batch(expected, root)`, `expected` the members'
+output preimages as the caller built them from the operations, in batch order:
 
-1. The batch has 1 to 256 members, and each member's preimage parses to a
+1. The batch has 1 to 256 members, and each expected preimage parses to a
    statement (program and sighash), as in the single-proof path. Each member's
    slot is its program's place in the table.
 2. The root must have 1 claim if the batch has at most 16 members and 3
    otherwise.
 3. The root's header must announce rate 1/4 (checked before the guests are
    loaded); the root must verify (`verify_execution`, plain) against the leaf
-   or node guest on the statement above, and its summary's rate be 1/4.
+   or node guest on the statement above, `h_out` computed from the expected
+   statements, and its summary's rate be 1/4.
 4. Then the deferred claims: `F` must have 23 variables, the slot's 4 bits `b`
    then `x`, and its value must be `Σ_j eq(b, j)·B_j(x)` over the 11 programs
    (`Bytecode::evaluate_many`, every program at `x` at once; `eq(b, j) =
@@ -172,9 +191,13 @@ Version 1 carried one root per program, each prefixed by its program
    guests' bytecodes.
 5. It returns each member's statement, in batch order.
 
-`DirectProofVerifier::validate_aggregate_batch` adds the per-member check the
-single-proof path makes: each member's preimage names the program hash of
-the circuit its operation is for. Batches have no trust-me-bro form.
+`batch::verify_aggregate_batch_bytes(expected, message)` decodes a message
+and requires its member count to be `expected.len()`.
+
+`DirectProofVerifier::validate_aggregate_batch(expected, circuits, root)` is
+the zone's entry point. It adds the per-member check the single-proof path
+makes: each expected preimage names the program hash of the circuit its
+operation is for. Batches have no unverified form.
 
 The guests are compiled at build time (`verifier/build.rs`, through leanVM's
 `aggregation::tree::mixed::mixed_guests`), checked against the pinned IVs, and
@@ -192,11 +215,14 @@ and `sha3` only, so a wasm32 build pulls in no prover crate.
   and checks it as the zone checks a single proof, rate included.
 - `aggregate` proves one mixed tree over the transactions in batch order
   (`program_table`, then `prove_leaf_mixed` with each child's slot,
-  `prove_node_mixed`) in the canonical shape;
-  `aggregate_to_wire` also encodes the batch.
-- `tzel-aggregate aggregate <dir> <out>` aggregates a directory of bundles,
-  and `tzel-aggregate verify <batch>` verifies a batch message as the zone
-  would.
+  `prove_node_mixed`) in the canonical shape, and returns a `Batch`: the root
+  and, separately, the members' output preimages it was proved over;
+  `aggregate_to_wire` also encodes the message (`Batch::to_wire`, the root
+  alone) and the member list (`Batch::members_to_wire`).
+- `tzel-aggregate aggregate <dir> <out>` aggregates a directory of bundles
+  into `<out>` (the message) and `<out>.members` (the member list), and
+  `tzel-aggregate verify <batch> <members>` verifies a message's root against
+  a member list, as the zone verifies it against the operations.
 - `examples/prove_samples` writes sample bundles. `examples/batch_bench`
   measures prove time, sizes and native verification of batches against
   their members' single proofs, and writes the messages that
@@ -225,13 +251,16 @@ These design points carry over from the single-proof path:
 programs, interleaved (16 two-input transfers, two unshields, a shield, a
 one-input transfer: a node root over two leaves), and one of 4 (a leaf root),
 round-trip through the wire and `validate_aggregate_batch`. These are refused:
+a valid root checked against expected members that differ from the proved ones
+in any one public output,
 members of one program or of two swapped, dropped or added members, altered
 statements, each member relabelled to every other slot (used, unused and past
 the table), a member of another program, each claim's value and coordinates
 (the slot bits included) and length, tampered or resized root proofs, a leaf's
 claims on a node root and a node's on a leaf, a root over a prefix of its
 members, roots of another shape, rate or table (the programs reordered; ten
-programs only), trailing bytes, and too many or no members. The verifier is
+programs only), trailing bytes, a message over another number of members than
+expected, and too many or no members. The verifier is
 checked against leanVM's `TreeProof::verify_mixed`, table digest and slot IVs
 included. `verifier/src/batch.rs` checks the table, the slots' bytecodes
 against the compiled programs and claims of any length;
@@ -240,9 +269,12 @@ cut.
 
 ## Open points
 
-- **The zone does not take batches.** The TzEL runtime has no batch
-  operation yet. It needs a message kind, a fee rule for a batch's members,
-  and a publisher role (or a sequencer that aggregates).
+- **The zone's batch operation is in progress.** The Tezos X runtime
+  (`tezosx-tzel-runtime`) is being extended with a batch operation whose
+  payload carries the root section and each member's notes. It rebuilds each
+  member's statement from the member's operation and calls
+  `validate_aggregate_batch` with those; it still needs a fee rule for a
+  batch's members and a publisher role (or a sequencer that aggregates).
 - **The table is fixed.** Adding a program, or changing one, changes the
   table's digest, the pinned program hashes and the batch format's meaning: a
   version bump. The table has 5 free slots.

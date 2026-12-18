@@ -72,28 +72,32 @@ impl DirectProofVerifier {
         self.validate(&host_proof, circuit)
     }
 
-    /// Check an aggregate batch (`batch::verify_aggregate_batch`) whose members are for `circuits`, in order: each
-    /// member's output preimage names its circuit's program (as [`Self::validate`] checks a single proof's), and
-    /// the batch's roots prove every member. Returns each member's statement, in order.
+    /// Check an aggregate batch's root against the members the caller is about to apply: `expected` holds each
+    /// member's output preimage, in batch order, built by the caller from the member's operation (as the
+    /// single-proof path's statement is), and `circuits` each member's circuit. Each preimage must name its
+    /// circuit's program (as [`Self::validate`] checks a single proof's), and the root must prove every member
+    /// (`batch::verify_aggregate_batch`). Returns each member's statement, in order.
     ///
-    /// Verified mode only: a batch has no trust-me-bro form.
+    /// Nothing about the members is taken from the batch: a root over other statements, or the same in another
+    /// order, is refused. Verified mode only: a batch has no unverified form.
     pub fn validate_aggregate_batch(
         &self,
+        expected: &[Vec<tzel_core::F>],
         circuits: &[CircuitKind],
-        batch: &tzel_core::batch_wire::AggregateBatch,
+        root: &tzel_core::batch_wire::BatchRoot,
     ) -> Result<Vec<Statement>, String> {
         let cfg = self
             .verified_mode
             .as_ref()
             .ok_or_else(|| "batches require a verified proof verifier".to_string())?;
-        if circuits.len() != batch.members.len() {
+        if circuits.len() != expected.len() {
             return Err(format!(
                 "{} circuits for a batch of {} members",
                 circuits.len(),
-                batch.members.len()
+                expected.len()
             ));
         }
-        for (preimage, circuit) in batch.members.iter().zip(circuits) {
+        for (preimage, circuit) in expected.iter().zip(circuits) {
             validate_single_task_program_hash(
                 preimage,
                 circuit.expected_program_hash(&cfg.program_hashes),
@@ -105,7 +109,7 @@ impl DirectProofVerifier {
                 )
             })?;
         }
-        batch::verify_aggregate_batch(batch).map_err(stringify_bundle_verify_error)
+        batch::verify_aggregate_batch(expected, root).map_err(stringify_bundle_verify_error)
     }
 }
 

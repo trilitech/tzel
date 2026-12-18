@@ -26,9 +26,14 @@
 //!
 //! The guests' checks give: every leaf verified each of its children, a zk proof of the program in the slot the
 //! child's bits name, under that slot's IV, on the public input it chains with that IV; every node verified its
-//! children, leaves or nodes of the same guests under the same table, chaining them end to end. A member's slot is
-//! taken from its preimage, never from the aggregator, so the chain the root must match binds each member to the
-//! program its statement names. What no guest checks is the value of a deferred claim, so this verifier evaluates
+//! children, leaves or nodes of the same guests under the same table, chaining them end to end.
+//!
+//! The members' statements are never read from the batch message (which no longer carries them,
+//! `batch_wire` version 3): the caller passes the output preimages it built itself from the operations it is about
+//! to apply, and `h_out` is computed from those. A member's slot is taken from that preimage, never from the
+//! aggregator, so the chain the root must match binds each applied operation, in order, to the program its
+//! statement names and to its sighash: a root over any other operations, or the same in another order, does not
+//! verify. What no guest checks is the value of a deferred claim, so this verifier evaluates
 //! the root's claims; a root is accepted only with all of them evaluated (leanVM's `doc/zk-aggregation.md`, sections
 //! 2 and 2.1, the invariant).
 //!
@@ -43,9 +48,10 @@ use anyhow::{anyhow, ensure, Result};
 use lean_verifier::{Bytecode, E};
 use sha3::{Digest as _, Keccak256};
 use tzel_core::batch_wire::{
-    root_claims, AggregateBatch, BatchClaim, BatchRoot, BATCH_ROOT_LOG_INV_RATE, BATCH_TABLE_SLOTS,
+    root_claims, BatchClaim, BatchRoot, BATCH_ROOT_LOG_INV_RATE, BATCH_TABLE_SLOTS,
     BATCH_TABLE_SLOT_BITS, MAX_BATCH_MEMBERS,
 };
+use tzel_core::F;
 
 use crate::programs::{self, Statement, N_PROGRAMS, PROGRAMS};
 
@@ -273,20 +279,22 @@ pub fn verify_root(members: &[(usize, &[u8; 32])], root: &BatchRoot) -> Result<(
     Ok(())
 }
 
-/// Verify an aggregate batch: each member's output preimage names a TzEL program and its sighash, and the batch's
-/// root proves that each member, in batch order, has a valid zk proof of that program on that sighash.
+/// Verify an aggregate batch's root against `expected`: the output preimages of the batch's members, in batch order,
+/// as the caller built them from the operations it applies (never as an aggregator or a message gives them). Each
+/// preimage must name a TzEL program and its sighash, and the root must prove that each member, in that order, has a
+/// valid zk proof of that program on that sighash.
 ///
 /// Returns each member's [`Statement`], in batch order: what the single-proof path reads out of a member's preimage
 /// (`ProofBundle::statement`). The caller still checks each member's circuit against the operation it carries
 /// ([`crate::DirectProofVerifier::validate_aggregate_batch`] does), then applies the members as it applies a proved
 /// operation.
-pub fn verify_aggregate_batch(batch: &AggregateBatch) -> Result<Vec<Statement>> {
-    let n = batch.members.len();
+pub fn verify_aggregate_batch(expected: &[Vec<F>], root: &BatchRoot) -> Result<Vec<Statement>> {
+    let n = expected.len();
     ensure!(
         (1..=MAX_BATCH_MEMBERS).contains(&n),
         "a batch has 1 to {MAX_BATCH_MEMBERS} members, not {n}"
     );
-    let statements = (batch.members.iter())
+    let statements = (expected.iter())
         .map(|preimage| programs::statement_of_preimage(preimage))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| anyhow!("batch member: {e}"))?;
@@ -295,15 +303,20 @@ pub fn verify_aggregate_batch(batch: &AggregateBatch) -> Result<Vec<Statement>> 
         .map(|s| Ok((programs::slot(s.kind, s.n_inputs)?, &s.sighash)))
         .collect::<Result<Vec<_>, String>>()
         .map_err(|e| anyhow!("batch member: {e}"))?;
-    verify_root(&members, &batch.root)?;
+    verify_root(&members, root)?;
     Ok(statements)
 }
 
-/// Decode a batch message (`batch_wire`) and verify it ([`verify_aggregate_batch`]).
-pub fn verify_aggregate_batch_bytes(bytes: &[u8]) -> Result<(AggregateBatch, Vec<Statement>)> {
-    let batch = tzel_core::batch_wire::decode_aggregate_batch(bytes).map_err(|e| anyhow!(e))?;
-    let statements = verify_aggregate_batch(&batch)?;
-    Ok((batch, statements))
+/// Decode a batch message (`batch_wire`) and verify its root against `expected` ([`verify_aggregate_batch`]): the
+/// message must be over exactly `expected.len()` members.
+pub fn verify_aggregate_batch_bytes(expected: &[Vec<F>], bytes: &[u8]) -> Result<Vec<Statement>> {
+    let (n, root) = tzel_core::batch_wire::decode_aggregate_batch(bytes).map_err(|e| anyhow!(e))?;
+    ensure!(
+        n == expected.len(),
+        "a batch message over {n} members for {} expected members",
+        expected.len()
+    );
+    verify_aggregate_batch(expected, &root)
 }
 
 /// The batch tree's guests' IVs: (leaf, node). For the aggregator and tests.

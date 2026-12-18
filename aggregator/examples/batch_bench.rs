@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use tzel_aggregator::{Transaction, aggregate, prove_transaction};
 use tzel_circuit::sample::{self, Seeded};
-use tzel_core::batch_wire::encode_aggregate_batch;
 use tzel_verifier::ProofBundle;
 
 fn env(var: &str, default: &str) -> String {
@@ -104,12 +103,18 @@ fn main() -> anyhow::Result<()> {
                 })
                 .collect();
             let (batch, report) = aggregate(&members)?;
-            let bytes = encode_aggregate_batch(&batch).map_err(anyhow::Error::msg)?;
+            let bytes = batch.to_wire()?;
             std::fs::write(out.join(format!("{composition}_{n}.batch")), &bytes)?;
+            // The member list's length, the member list, then the message: what the WASM guest's `verify_batch` reads.
+            let list = batch.members_to_wire()?;
+            std::fs::write(
+                out.join(format!("{composition}_{n}.members-batch")),
+                [&(list.len() as u32).to_le_bytes()[..], &list, &bytes].concat(),
+            )?;
             // The root: the last proof.
             let root_bytes = report.proofs.last().map_or(0, |p| p.bytes);
             let (warm, cold) = timed(4, || {
-                tzel_verifier::batch::verify_aggregate_batch_bytes(&bytes).unwrap();
+                tzel_verifier::batch::verify_aggregate_batch_bytes(&batch.members, &bytes).unwrap();
             });
             // The members verified one by one, at the per-program single times.
             let singles: Duration = members

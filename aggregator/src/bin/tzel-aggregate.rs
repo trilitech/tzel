@@ -2,8 +2,12 @@
 //!
 //! ```text
 //! tzel-aggregate aggregate <dir> <batch-out>   # every *.json proof bundle in <dir>, in file-name order
-//! tzel-aggregate verify <batch>                # verify a batch message as the zone does, print its members
+//! tzel-aggregate verify <batch> <members>      # verify a batch message's root against a member list
 //! ```
+//!
+//! `aggregate` writes the batch message (the root alone) to `<batch-out>` and the member list it was proved over
+//! (`batch_wire::encode_member_list`) to `<batch-out>.members`. `verify` checks the root against the given member
+//! list, as the zone checks it against the statements it rebuilds from the operations it applies.
 //!
 //! A bundle is the prover app's JSON (`tzel_verifier::ProofBundle`), its proof zk-mode at rate 1/16
 //! (`batch_wire::BATCH_USER_LOG_INV_RATE`). `cargo run --release -p tzel-aggregator --example prove_samples` writes
@@ -39,7 +43,7 @@ fn main() -> Result<()> {
         ["aggregate", dir, out] => {
             let txs = read_bundles(Path::new(dir))?;
             eprintln!("{} transactions", txs.len());
-            let (bytes, report) = aggregate_to_wire(&txs)?;
+            let (bytes, members, report) = aggregate_to_wire(&txs)?;
             for p in &report.proofs {
                 eprintln!(
                     "level {} over {}: {} cycles, {:.2?}, {} B",
@@ -47,6 +51,7 @@ fn main() -> Result<()> {
                 );
             }
             std::fs::write(out, &bytes)?;
+            std::fs::write(format!("{out}.members"), &members)?;
             eprintln!(
                 "batch of {} transactions: {} bytes, proved in {:.2?} ({:.3} s per transaction)",
                 txs.len(),
@@ -55,10 +60,12 @@ fn main() -> Result<()> {
                 report.total.as_secs_f64() / txs.len() as f64
             );
         }
-        ["verify", batch] => {
+        ["verify", batch, members] => {
             let bytes = std::fs::read(batch)?;
+            let members = tzel_core::batch_wire::decode_member_list(&std::fs::read(members)?)
+                .map_err(anyhow::Error::msg)?;
             let start = Instant::now();
-            let (_, statements) = tzel_verifier::batch::verify_aggregate_batch_bytes(&bytes)?;
+            let statements = tzel_verifier::batch::verify_aggregate_batch_bytes(&members, &bytes)?;
             eprintln!("batch verified in {:.2?}", start.elapsed());
             for (i, s) in statements.iter().enumerate() {
                 println!(
@@ -69,7 +76,7 @@ fn main() -> Result<()> {
                 );
             }
         }
-        _ => bail!("usage: tzel-aggregate aggregate <dir> <batch-out> | verify <batch>"),
+        _ => bail!("usage: tzel-aggregate aggregate <dir> <batch-out> | verify <batch> <members>"),
     }
     Ok(())
 }

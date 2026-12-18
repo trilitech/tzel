@@ -4,8 +4,10 @@
 //! batch order and whatever their programs, are proved as one leanVM mixed aggregation tree of the batch's fixed
 //! shape (`batch_wire::BATCH_*`) over TzEL's program table (`aggregation::tree::mixed::ProgramTable`, the verifier's
 //! programs in its order): mixed leaves over the transactions' proofs (`prove_leaf_mixed`, each child its program's
-//! slot), internal nodes over them (`prove_node_mixed`), the root at the root's rate. The batch carries the members'
-//! output preimages and the root; `tzel_verifier::batch::verify_aggregate_batch` checks it.
+//! slot), internal nodes over them (`prove_node_mixed`), the root at the root's rate. The batch message carries the
+//! root alone ([`Batch::root`]); the members' output preimages are handed out beside it ([`Batch::members`]), for the
+//! caller to check the batch is the one it asked for. A verifier rebuilds them from the operations it applies and
+//! checks the root against those (`tzel_verifier::batch::verify_aggregate_batch`).
 //!
 //! Every hint the trees take is a function of the transactions' proofs, which are public, so the roots reveal nothing
 //! the proofs do not. The members' proofs must be at `BATCH_USER_LOG_INV_RATE` (1/16), the only rate the leaf admits.
@@ -22,9 +24,9 @@ use lean_primitives::field::F192;
 use lean_vm_core::StableProver;
 use tzel_core::F;
 use tzel_core::batch_wire::{
-    AggregateBatch, BATCH_LEAF_ARITY, BATCH_NODE_ARITY, BATCH_NODE_LOG_INV_RATE,
-    BATCH_ROOT_LOG_INV_RATE, BatchClaim, BatchRoot, MAX_BATCH_MEMBERS, balanced_chunks,
-    encode_aggregate_batch,
+    BATCH_LEAF_ARITY, BATCH_NODE_ARITY, BATCH_NODE_LOG_INV_RATE, BATCH_ROOT_LOG_INV_RATE,
+    BatchClaim, BatchRoot, MAX_BATCH_MEMBERS, balanced_chunks, encode_aggregate_batch,
+    encode_member_list,
 };
 use tzel_verifier::{ProofBundle, Statement};
 
@@ -236,11 +238,30 @@ pub fn children(transactions: &[Transaction]) -> Result<Vec<MixedChild>> {
         .collect()
 }
 
+/// An aggregated batch: the root, which is all the batch message carries, and the members it was proved over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Batch {
+    /// The members' output preimages, in batch order: what the root proves, as the aggregator read it from the
+    /// transactions. Not part of the message: a verifier rebuilds them from the operations it applies.
+    pub members: Vec<Vec<F>>,
+    /// The root over the members.
+    pub root: BatchRoot,
+}
+
+impl Batch {
+    /// The batch message (`batch_wire`): the member count and the root.
+    pub fn to_wire(&self) -> Result<Vec<u8>> {
+        encode_aggregate_batch(self.members.len(), &self.root).map_err(|e| anyhow!(e))
+    }
+
+    /// The member list (`batch_wire::encode_member_list`), off-chain beside the message.
+    pub fn members_to_wire(&self) -> Result<Vec<u8>> {
+        encode_member_list(&self.members).map_err(|e| anyhow!(e))
+    }
+}
+
 /// The batch of `transactions`, in order, under `shape`: one mixed tree over all of them.
-pub fn aggregate_with_shape(
-    transactions: &[Transaction],
-    shape: Shape,
-) -> Result<(AggregateBatch, Report)> {
+pub fn aggregate_with_shape(transactions: &[Transaction], shape: Shape) -> Result<(Batch, Report)> {
     ensure!(
         (1..=MAX_BATCH_MEMBERS).contains(&transactions.len()),
         "a batch has 1 to {MAX_BATCH_MEMBERS} transactions, not {}",
@@ -253,7 +274,7 @@ pub fn aggregate_with_shape(
     let mut report = Report::default();
     let root = prove_tree(&table, &children, shape, &mut report)?;
     report.total = start.elapsed();
-    let batch = AggregateBatch {
+    let batch = Batch {
         members: transactions
             .iter()
             .map(|tx| tx.output_preimage.clone())
@@ -264,17 +285,15 @@ pub fn aggregate_with_shape(
 }
 
 /// The batch of `transactions`, in order, under the canonical shape.
-pub fn aggregate(transactions: &[Transaction]) -> Result<(AggregateBatch, Report)> {
+pub fn aggregate(transactions: &[Transaction]) -> Result<(Batch, Report)> {
     aggregate_with_shape(transactions, Shape::CANONICAL)
 }
 
-/// [`aggregate`], then the batch's wire message.
-pub fn aggregate_to_wire(transactions: &[Transaction]) -> Result<(Vec<u8>, Report)> {
+/// [`aggregate`], then the batch's wire message and its member list ([`Batch::to_wire`],
+/// [`Batch::members_to_wire`]).
+pub fn aggregate_to_wire(transactions: &[Transaction]) -> Result<(Vec<u8>, Vec<u8>, Report)> {
     let (batch, report) = aggregate(transactions)?;
-    Ok((
-        encode_aggregate_batch(&batch).map_err(|e| anyhow!(e))?,
-        report,
-    ))
+    Ok((batch.to_wire()?, batch.members_to_wire()?, report))
 }
 
 // The prover app's rate is the one the leaf admits.
