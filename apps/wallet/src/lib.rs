@@ -2,20 +2,10 @@ use clap::{Parser, Subcommand};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tezos_data_encoding_05::enc::BinWriter as _;
-use tezos_smart_rollup_encoding::{
-    contract::Contract as TezosContract, inbox::ExternalMessageFrame,
-    smart_rollup::SmartRollupAddress,
-};
-use tzel_services::kernel_wire::{
-    encode_kernel_inbox_message, KernelInboxMessage, KernelShieldReq, KernelStarkProof,
-    KernelTransferReq, KernelUnshieldReq,
-};
-use tzel_services::operator_api::{
-    RollupSubmission, RollupSubmissionKind, RollupSubmissionStatus, RollupSubmissionTransport,
-    SubmitRollupMessageReq, SubmitRollupMessageResp,
-};
 use tzel_services::*;
+use zone::{ZoneProfile, ZoneState as _, ZoneSubmission};
+
+mod zone;
 use tzel_verifier::ProofBundle as VerifyProofBundle;
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -829,17 +819,10 @@ impl WalletFile {
         // Multiasset: the encrypted note payload doesn't include the
         // asset_id (that would force a wire-format bump and a Cairo
         // change that re-bound mh to asset). Instead we re-derive cm
-        // against each registered asset and pick whichever matches.
-        // The cost is O(|registry|) hashes per candidate decrypt;
-        // for a single-digit registry this is negligible. The list
-        // tried is: ASSET_TEZ first (almost every note is tez), then
-        // each compile-time FA2 entry in declaration order.
-        let mut candidates: Vec<F> = Vec::with_capacity(1 + COMPILE_TIME_FA2_BRIDGES.len());
-        candidates.push(ASSET_TEZ);
-        for ticketer in COMPILE_TIME_FA2_BRIDGES {
-            candidates.push(derive_asset_id(ticketer));
-        }
-        let asset_id = candidates
+        // against each known asset and pick whichever matches.
+        // The cost is O(|assets|) hashes per candidate decrypt;
+        // for a single-digit list this is negligible.
+        let asset_id = asset_candidates()
             .into_iter()
             .find(|asset| commit(&addr.d_j, v, asset, &rcm, &otag) == cm)?;
         Some(Note {
@@ -922,6 +905,7 @@ impl WalletFile {
         Ok((key_idx, auth_root, auth_pub_seed, path))
     }
 
+    #[cfg(test)]
     fn balance(&self) -> u128 {
         self.notes.iter().map(|n| n.v as u128).sum()
     }
@@ -958,6 +942,7 @@ impl WalletFile {
             .unwrap_or(0)
     }
 
+    #[cfg(test)]
     fn pending_outgoing_balance(&self) -> u128 {
         let pending = self.pending_nullifier_set();
         self.notes
@@ -1232,19 +1217,29 @@ fn detect_record_for_note(
     None
 }
 
-/// Candidate-asset list for watcher-mode commitment matching. Order
-/// is ASSET_TEZ first (the overwhelmingly common case), then each
-/// compile-time FA2 entry. Mirrors `recover_note_for_address` so the
-/// view/outgoing watch paths recover FA2 notes the same way the full
-/// wallet does. Without this, a watch wallet would silently lose
-/// visibility of every FA2 receipt because the on-chain `cm`
-/// commits to the FA2 asset_id, not tez.
-fn watcher_asset_candidates() -> Vec<F> {
-    let mut candidates: Vec<F> = Vec::with_capacity(1 + COMPILE_TIME_FA2_BRIDGES.len());
-    candidates.push(ASSET_TEZ);
-    for ticketer in COMPILE_TIME_FA2_BRIDGES {
-        candidates.push(derive_asset_id(ticketer));
+/// Non-tez assets a note may carry, as the zone registers them
+/// (`/tzel/state/asset/<id>`). A sync sets them before it scans.
+static KNOWN_ASSETS: std::sync::RwLock<Vec<F>> = std::sync::RwLock::new(Vec::new());
+
+fn set_known_assets(assets: &[F]) {
+    let mut known = KNOWN_ASSETS.write().unwrap_or_else(|e| e.into_inner());
+    for asset in assets {
+        if *asset != ASSET_TEZ && !known.contains(asset) {
+            known.push(*asset);
+        }
     }
+}
+
+/// The assets tried, in order, when matching a note's commitment: the
+/// note does not name its asset. ASSET_TEZ first (the overwhelmingly
+/// common case), then each known asset. The full wallet
+/// (`recover_note_for_address`) and the view/outgoing watch paths use
+/// the same list, so a watch wallet sees the same notes.
+fn asset_candidates() -> Vec<F> {
+    let known = KNOWN_ASSETS.read().unwrap_or_else(|e| e.into_inner());
+    let mut candidates = Vec::with_capacity(1 + known.len());
+    candidates.push(ASSET_TEZ);
+    candidates.extend(known.iter().copied());
     candidates
 }
 
@@ -1253,7 +1248,7 @@ fn view_record_for_note(
     addresses: &[WatchAddressRecord],
     nm: &NoteMemo,
 ) -> Option<ViewedNoteRecord> {
-    let candidates = watcher_asset_candidates();
+    let candidates = asset_candidates();
     for addr in addresses {
         let (_, dk_v, _, dk_d) = derive_kem_keys(incoming_seed, addr.index);
         if !detect(&nm.enc, &dk_d) {
@@ -1291,7 +1286,7 @@ fn outgoing_record_for_note(outgoing_seed: &F, nm: &NoteMemo) -> Option<Outgoing
     // wire format would break every pre-multiasset outgoing-recovery
     // ciphertext on chain), so iterate candidates and pick the asset
     // whose commitment recomputes to the on-chain `cm`.
-    let asset_id = watcher_asset_candidates()
+    let asset_id = asset_candidates()
         .into_iter()
         .find(|asset| recovery.commitment_for_asset(asset) == nm.cm)?;
     Some(OutgoingNoteRecord {
@@ -1430,7 +1425,7 @@ fn wallet_auth_floor_path(path: &str) -> PathBuf {
     PathBuf::from(format!("{}.xmss-floor", wallet_sidecar_base(path)))
 }
 
-/// Cooperative-yield sentinel for `cmd_rollup_sync`. The daemon (or any other
+/// Cooperative-yield sentinel for `cmd_sync`. The daemon (or any other
 /// concurrent caller that wants to take the wallet lock for a slow op) can
 /// `touch` this file to ask an in-flight sync to stop at its next checkpoint
 /// boundary. Removed by the caller once its slow op completes.
@@ -1822,50 +1817,6 @@ fn post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
         .map_err(|e| format!("parse response: {}", e))
 }
 
-fn post_json_with_bearer<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
-    url: &str,
-    body: &Req,
-    bearer_token: Option<&str>,
-) -> Result<Resp, String> {
-    let mut req = ureq::post(url);
-    if let Some(token) = bearer_token {
-        req = req.header("Authorization", &format!("Bearer {}", token));
-    }
-    // Don't let ureq's default `error_on_status_codes` swallow the 4xx/5xx
-    // response body — surface the server-provided error to the caller so
-    // the daemon's runner.rs can stream it up to the UI's
-    // friendlyError-mapped technical-details panel. Without this, an
-    // operator 502 looked like "HTTP error: http status: 502" with no
-    // way to know what actually failed (kernel decode? auth? upstream?).
-    // Generous global limit: the operator publishes small payloads before
-    // answering, one block per DAL chunk. Without one, a stalled operator
-    // hung the wallet (holding its lock) forever. The POST is not retried.
-    let resp = req
-        .config()
-        .http_status_as_error(false)
-        .timeout_connect(Some(HTTP_GET_CONNECT_TIMEOUT))
-        .timeout_global(Some(OPERATOR_POST_TIMEOUT))
-        .build()
-        .send_json(serde_json::to_value(body).unwrap())
-        .map_err(|e| {
-            if post_outcome_unknown(&e) {
-                format!("{}{}", POST_OUTCOME_UNKNOWN, e)
-            } else {
-                format!("HTTP error: {}", e)
-            }
-        })?;
-    let status = resp.status();
-    if status != 200 {
-        let body = resp.into_body().read_to_string().unwrap_or_default();
-        return Err(format!("HTTP {}: {}", status, body));
-    }
-    let mut body = resp.into_body();
-    body.with_config()
-        .limit(HTTP_JSON_MAX_BYTES)
-        .read_json()
-        .map_err(|e| format!("parse response: {}", e))
-}
-
 /// Maximum bytes the wallet will read from any HTTP JSON response.
 /// Bounds memory usage when fetching from an untrusted operator /
 /// rollup node — without this cap, a malicious endpoint could return
@@ -1885,30 +1836,6 @@ const HTTP_JSON_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const HTTP_GET_ATTEMPTS: usize = 3;
 const HTTP_GET_RETRY_DELAYS_MS: [u64; HTTP_GET_ATTEMPTS - 1] = [250, 1000];
 const HTTP_GET_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const OPERATOR_POST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
-
-/// Prefix of a POST error after which the request may have been acted on:
-/// the operator may still publish the transaction.
-const POST_OUTCOME_UNKNOWN: &str = "no answer from the operator (outcome unknown): ";
-
-/// Whether a POST failed after the request could have reached the server:
-/// a timeout past connecting, or a connection dropped mid-exchange.
-fn post_outcome_unknown(err: &ureq::Error) -> bool {
-    match err {
-        ureq::Error::Timeout(kind) => {
-            !matches!(kind, ureq::Timeout::Resolve | ureq::Timeout::Connect)
-        }
-        // A refused or unreachable connection never carried the request.
-        ureq::Error::Io(e) => !matches!(
-            e.kind(),
-            std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::AddrNotAvailable
-                | std::io::ErrorKind::NetworkUnreachable
-                | std::io::ErrorKind::HostUnreachable
-        ),
-        _ => false,
-    }
-}
 /// Generous: `get_json` also fetches feed pages of up to `HTTP_JSON_MAX_BYTES`.
 const HTTP_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -1975,38 +1902,6 @@ fn get_json<Resp: for<'de> Deserialize<'de>>(url: &str) -> Result<Resp, String> 
         .map_err(|e| format!("parse response: {}", e))
 }
 
-fn get_json_with_bearer<Resp: for<'de> Deserialize<'de>>(
-    url: &str,
-    bearer_token: Option<&str>,
-) -> Result<Resp, String> {
-    let resp =
-        http_get_retrying(url, bearer_token).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
-    let mut body = resp.into_body();
-    body.with_config()
-        .limit(HTTP_JSON_MAX_BYTES)
-        .read_json()
-        .map_err(|e| format!("parse response: {}", e))
-}
-
-fn get_text(url: &str) -> Result<String, String> {
-    let resp = http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
-    resp.into_body()
-        .read_to_string()
-        .map_err(|e| format!("read response: {e}"))
-}
-
-fn get_text_allow_404(url: &str) -> Result<Option<String>, String> {
-    match http_get_retrying(url, None) {
-        Ok(resp) => resp
-            .into_body()
-            .read_to_string()
-            .map(Some)
-            .map_err(|e| format!("read response: {e}")),
-        Err(ureq::Error::StatusCode(404)) => Ok(None),
-        Err(e) => Err(http_get_error(&e, HTTP_GET_ATTEMPTS)),
-    }
-}
-
 fn ensure_path_matches_root(
     path_root: &F,
     expected_root: &F,
@@ -2023,123 +1918,21 @@ fn ensure_path_matches_root(
     Ok(())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct WalletNetworkProfile {
-    network: String,
-    rollup_node_url: String,
-    rollup_address: String,
-    bridge_ticketer: String,
-    dal_fee: u64,
-    dal_fee_address: PaymentAddress,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    operator_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    operator_bearer_token: Option<String>,
-    source_alias: String,
-    public_account: String,
-    #[serde(default = "default_octez_client_bin")]
-    octez_client_bin: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    octez_client_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    octez_node_endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    octez_protocol: Option<String>,
-    #[serde(default = "default_octez_burn_cap")]
-    burn_cap: String,
-}
-
 fn default_network_profile_path(wallet_path: &str) -> PathBuf {
     PathBuf::from(format!("{}.network.json", wallet_path))
 }
 
-fn default_octez_client_bin() -> String {
-    "octez-client".into()
-}
-
-fn default_shadownet_octez_protocol() -> &'static str {
-    "PtTALLiN"
-}
-
-fn default_octez_burn_cap() -> String {
-    "1".into()
-}
-
-fn shadownet_profile(
-    rollup_node_url: String,
-    rollup_address: String,
-    bridge_ticketer: String,
-    dal_fee: u64,
-    dal_fee_address: PaymentAddress,
-    operator_url: Option<String>,
-    operator_bearer_token: Option<String>,
-    source_alias: String,
-    public_account: Option<String>,
-    octez_client_dir: Option<String>,
-    octez_node_endpoint: Option<String>,
-    octez_protocol: Option<String>,
-    octez_client_bin: Option<String>,
-    burn_cap: Option<String>,
-) -> WalletNetworkProfile {
-    WalletNetworkProfile {
-        network: "shadownet".into(),
-        rollup_node_url,
-        rollup_address,
-        bridge_ticketer,
-        dal_fee,
-        dal_fee_address,
-        operator_url,
-        operator_bearer_token,
-        public_account: public_account.unwrap_or_else(|| source_alias.clone()),
-        source_alias,
-        octez_client_bin: octez_client_bin.unwrap_or_else(default_octez_client_bin),
-        octez_client_dir,
-        octez_node_endpoint,
-        octez_protocol,
-        burn_cap: burn_cap.unwrap_or_else(default_octez_burn_cap),
-    }
-}
-
-fn load_network_profile(path: &Path) -> Result<WalletNetworkProfile, String> {
+fn load_network_profile(path: &Path) -> Result<ZoneProfile, String> {
     let data = std::fs::read_to_string(path).map_err(|e| format!("read network profile: {}", e))?;
     serde_json::from_str(&data).map_err(|e| format!("parse network profile: {}", e))
 }
 
-fn validate_network_profile(profile: &WalletNetworkProfile) -> Result<(), String> {
-    if profile.dal_fee == 0 {
-        return Err("dal_fee must be greater than zero".into());
-    }
-    let has_operator_url = profile.operator_url.is_some();
-    let has_operator_token = profile
-        .operator_bearer_token
-        .as_ref()
-        .map(|token| !token.trim().is_empty())
-        .unwrap_or(false);
-    match (has_operator_url, has_operator_token) {
-        (true, false) => {
-            Err("operator_url requires operator_bearer_token; pass both or neither".into())
-        }
-        (false, true) => {
-            Err("operator_bearer_token requires operator_url; pass both or neither".into())
-        }
-        _ => Ok(()),
-    }
+fn display_network_profile_json(profile: &ZoneProfile) -> String {
+    serde_json::to_string_pretty(profile).unwrap()
 }
 
-fn redacted_network_profile(profile: &WalletNetworkProfile) -> WalletNetworkProfile {
-    let mut redacted = profile.clone();
-    if redacted.operator_bearer_token.is_some() {
-        redacted.operator_bearer_token = Some("<redacted>".into());
-    }
-    redacted
-}
-
-fn display_network_profile_json(profile: &WalletNetworkProfile) -> String {
-    serde_json::to_string_pretty(&redacted_network_profile(profile)).unwrap()
-}
-
-fn save_network_profile(path: &Path, profile: &WalletNetworkProfile) -> Result<(), String> {
-    validate_network_profile(profile)?;
+fn save_network_profile(path: &Path, profile: &ZoneProfile) -> Result<(), String> {
+    profile.validate()?;
     let data =
         serde_json::to_string_pretty(profile).map_err(|e| format!("serialize profile: {}", e))?;
     let (tmp, mut file) = create_private_temp_file(path, "network profile")?;
@@ -2152,1660 +1945,26 @@ fn save_network_profile(path: &Path, profile: &WalletNetworkProfile) -> Result<(
     sync_parent_dir(path)
 }
 
-fn load_required_network_profile(wallet_path: &str) -> Result<WalletNetworkProfile, String> {
+fn load_required_network_profile(wallet_path: &str) -> Result<ZoneProfile, String> {
     let profile_path = default_network_profile_path(wallet_path);
     let profile = load_network_profile(&profile_path).map_err(|e| {
         format!(
-            "network profile is not configured: {}. Run `tzel-wallet profile init-shadownet --rollup-node-url ... --rollup-address ... --bridge-ticketer ... --dal-fee ... --dal-fee-address ... --source-alias ...`",
+            "network profile is not configured: {}. Run `tzel-wallet profile init --rpc-url ... --producer-fee ... --producer-address ...`",
             e
         )
     })?;
-    if profile.network != "shadownet" {
-        return Err(format!(
-            "unsupported wallet network profile '{}'",
-            profile.network
-        ));
-    }
-    validate_network_profile(&profile)?;
+    profile.validate()?;
     Ok(profile)
 }
 
-const DURABLE_AUTH_DOMAIN: &str = "/tzel/v1/state/auth_domain";
-const DURABLE_LAST_INPUT_LEVEL: &str = "/tzel/v1/state/last_input_level";
-const DURABLE_PRIVATE_TX_FEE_LEVEL: &str = "/tzel/v1/state/fees/private_tx_level";
-const DURABLE_PRIVATE_TX_COUNT_IN_LEVEL: &str = "/tzel/v1/state/fees/private_tx_count_in_level";
-const DURABLE_TREE_SIZE: &str = "/tzel/v1/state/tree/size";
-const DURABLE_TREE_ROOT: &str = "/tzel/v1/state/tree/root";
-const DURABLE_NOTE_PREFIX: &str = "/tzel/v1/state/notes/";
-const DURABLE_NOTE_LEN_SUFFIX: &str = "/len";
-const DURABLE_NOTE_CHUNK_PREFIX: &str = "/chunk/";
-const DURABLE_NOTE_CHUNK_BYTES: usize = 1024;
-const MAX_PUBLISHED_NOTE_BYTES: usize = 4 * 1024 * 1024;
-const DURABLE_NULLIFIER_COUNT: &str = "/tzel/v1/state/nullifiers/count";
-const DURABLE_NULLIFIER_INDEX_PREFIX: &str = "/tzel/v1/state/nullifiers/index/";
-const DURABLE_DEPOSIT_BALANCE_PREFIX: &str = "/tzel/v1/state/deposits/balance/";
-const DURABLE_VERIFIER_CONFIG: &str = "/tzel/v1/state/verifier_config.bin";
-const DURABLE_BRIDGE_TICKETER: &str = "/tzel/v1/state/bridge/ticketer";
-
-#[derive(Debug, Clone)]
-struct RollupSubmissionReceipt {
-    output: String,
-    operation_hash: Option<String>,
-    submission_id: Option<String>,
-    /// True when the submission is still progressing through the DAL
-    /// pipeline (PendingDal | CommitmentIncluded | Attested) at the
-    /// moment we read it. False when SubmittedToL1 (final) or when the
-    /// transport bypassed DAL entirely (DirectInbox). The name is
-    /// retained for the printed sync hint; it does NOT mean attested.
-    pending_dal: bool,
-    /// Real transport observed on the operator side. Surfaced to phase
-    /// events so the wallet/UI no longer infers DAL vs DirectInbox from
-    /// the presence of a submission_id.
-    transport: Option<RollupSubmissionTransport>,
-    /// Final operator status the wallet observed before returning. This
-    /// is the source of truth for "did the L1 pointer op land": only
-    /// `SubmittedToL1` means the operator successfully injected. The
-    /// wallet polls until this is reached or `Failed`.
-    final_status: Option<RollupSubmissionStatus>,
-    /// DAL pointer fields, populated when transport=Dal. Useful as a
-    /// debugging pointer so the user / next tooling can correlate the
-    /// submission with the L1 op + DAL slot.
-    slot_index: Option<u16>,
-    published_level: Option<i32>,
-}
-
-struct OctezAddressInfo {
-    hash: String,
-}
-
-fn is_implicit_tezos_account_id(value: &str) -> bool {
-    matches!(
-        TezosContract::from_b58check(value),
-        Ok(TezosContract::Implicit(_))
-    )
-}
-
-fn canonicalize_public_balance_key(source_hash: &str, value: &str) -> Result<String, String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Err("public rollup account must not be empty".into());
-    }
-    if is_implicit_tezos_account_id(value) {
-        return Ok(value.to_string());
-    }
-    if parse_public_balance_key(value).is_some() {
-        let _ = withdraw_owner_from_public_balance_key(value)?;
-        return Ok(value.to_string());
-    }
-    public_balance_key(source_hash, value)
-}
-
-fn withdraw_owner_from_public_balance_key<'a>(value: &'a str) -> Result<&'a str, String> {
-    if is_implicit_tezos_account_id(value) {
-        return Ok(value);
-    }
-    if let Some((owner, _label)) = parse_public_balance_key(value) {
-        if is_implicit_tezos_account_id(owner) {
-            return Ok(owner);
-        }
-        return Err(format!(
-            "public rollup account {} has non-implicit owner {}",
-            value, owner
-        ));
-    }
-    Err(format!(
-        "public rollup account {} must be a tz1/tz2/tz3 address or public:<tz-address>:<label>",
-        value
-    ))
-}
-
-fn resolve_rollup_unshield_recipient(
-    rollup: &RollupRpc,
-    recipient: Option<&str>,
-) -> Result<String, String> {
-    match recipient {
-        Some(value) => validate_l1_withdrawal_recipient(value),
-        None => Ok(rollup.source_address_info()?.hash),
-    }
-}
-
-fn effective_octez_protocol(profile: &WalletNetworkProfile) -> Option<&str> {
-    match profile.octez_protocol.as_deref().map(str::trim) {
-        Some(value)
-            if value.is_empty()
-                || value.eq_ignore_ascii_case("auto")
-                || value.eq_ignore_ascii_case("none") =>
-        {
-            None
-        }
-        Some(value) => Some(value),
-        None if profile.network == "shadownet" => Some(default_shadownet_octez_protocol()),
-        None => None,
-    }
-}
-
-#[derive(Clone)]
-struct RollupStateSnapshot {
-    auth_domain: F,
-    required_tx_fee: u64,
-    tree: MerkleTree,
-    notes: Vec<NoteMemo>,
-}
-
-impl RollupStateSnapshot {
-    fn current_root(&self) -> F {
-        self.tree.root()
-    }
-
-    fn merkle_path(&self, index: usize) -> Result<MerklePathResp, String> {
-        if index >= self.notes.len() {
-            return Err(format!("note index {} is outside current tree", index));
-        }
-        let (siblings, root) = self.tree.auth_path(index);
-        Ok(MerklePathResp { siblings, root })
-    }
-}
-
-struct RollupRpc<'a> {
-    profile: &'a WalletNetworkProfile,
-}
-
-impl<'a> RollupRpc<'a> {
-    fn new(profile: &'a WalletNetworkProfile) -> Self {
-        Self { profile }
-    }
-
-    fn block_durable_value_url(&self, block_ref: &str, key: &str) -> String {
-        format!(
-            "{}/global/block/{}/durable/wasm_2_0_0/value?key={}",
-            self.profile.rollup_node_url.trim_end_matches('/'),
-            block_ref,
-            key
-        )
-    }
-
-    fn block_durable_length_url(&self, block_ref: &str, key: &str) -> String {
-        format!(
-            "{}/global/block/{}/durable/wasm_2_0_0/length?key={}",
-            self.profile.rollup_node_url.trim_end_matches('/'),
-            block_ref,
-            key
-        )
-    }
-
-    fn head_hash_url(&self) -> String {
-        format!(
-            "{}/global/block/head/hash",
-            self.profile.rollup_node_url.trim_end_matches('/')
-        )
-    }
-
-    fn smart_rollup_address_url(&self) -> String {
-        format!(
-            "{}/global/smart_rollup_address",
-            self.profile.rollup_node_url.trim_end_matches('/')
-        )
-    }
-
-    fn block_level_url(&self, block_ref: &str) -> String {
-        format!(
-            "{}/global/block/{}/level",
-            self.profile.rollup_node_url.trim_end_matches('/'),
-            block_ref
-        )
-    }
-
-    fn read_durable_text_at_block(&self, block_ref: &str, key: &str) -> Result<String, String> {
-        let url = self.block_durable_value_url(block_ref, key);
-        get_text(&url).map_err(|e| format!("rollup RPC {} failed: {}", url, e))
-    }
-
-    fn read_durable_length_at_block(
-        &self,
-        block_ref: &str,
-        key: &str,
-    ) -> Result<Option<usize>, String> {
-        let url = self.block_durable_length_url(block_ref, key);
-        let Some(raw) =
-            get_text_allow_404(&url).map_err(|e| format!("rollup RPC {} failed: {}", url, e))?
-        else {
-            return Ok(None);
-        };
-        Self::parse_durable_length(key, &raw)
-    }
-
-    fn parse_durable_length(key: &str, raw: &str) -> Result<Option<usize>, String> {
-        let value: Option<serde_json::Value> =
-            serde_json::from_str(&raw).map_err(|e| format!("parse durable length: {}", e))?;
-        match value {
-            None => Ok(None),
-            Some(serde_json::Value::String(text)) => {
-                let parsed = text
-                    .parse::<u64>()
-                    .map_err(|e| format!("parse durable length integer: {}", e))?;
-                usize::try_from(parsed)
-                    .map(Some)
-                    .map_err(|_| format!("durable length at {} does not fit in usize", key))
-            }
-            Some(serde_json::Value::Number(number)) => {
-                let parsed = number
-                    .as_u64()
-                    .ok_or_else(|| format!("durable length at {} must be non-negative", key))?;
-                usize::try_from(parsed)
-                    .map(Some)
-                    .map_err(|_| format!("durable length at {} does not fit in usize", key))
-            }
-            Some(other) => Err(format!(
-                "durable length at {} has unexpected JSON form {}",
-                key, other
-            )),
-        }
-    }
-
-    fn read_durable_bytes_at_block(&self, block_ref: &str, key: &str) -> Result<Vec<u8>, String> {
-        let raw = self.read_durable_text_at_block(block_ref, key)?;
-        parse_rollup_rpc_bytes(&raw).map_err(|e| format!("decode durable value at {}: {}", key, e))
-    }
-
-    fn read_u64_at_block(&self, block_ref: &str, key: &str) -> Result<u64, String> {
-        let bytes = self.read_durable_bytes_at_block(block_ref, key)?;
-        Self::parse_u64(key, &bytes)
-    }
-
-    fn parse_u64(key: &str, bytes: &[u8]) -> Result<u64, String> {
-        if bytes.len() != 8 {
-            return Err(format!(
-                "durable u64 at {} has {} bytes, expected 8",
-                key,
-                bytes.len()
-            ));
-        }
-        let mut out = [0u8; 8];
-        out.copy_from_slice(&bytes);
-        Ok(u64::from_le_bytes(out))
-    }
-
-    fn read_optional_u64_at_block(
-        &self,
-        block_ref: &str,
-        key: &str,
-    ) -> Result<Option<u64>, String> {
-        if self.read_durable_length_at_block(block_ref, key)?.is_none() {
-            return Ok(None);
-        }
-        let bytes = self.read_durable_bytes_at_block(block_ref, key)?;
-        Self::parse_u64(key, &bytes).map(Some)
-    }
-
-    fn read_optional_i32_at_block(
-        &self,
-        block_ref: &str,
-        key: &str,
-    ) -> Result<Option<i32>, String> {
-        if self.read_durable_length_at_block(block_ref, key)?.is_none() {
-            return Ok(None);
-        }
-        let bytes = self.read_durable_bytes_at_block(block_ref, key)?;
-        Self::parse_i32(key, &bytes).map(Some)
-    }
-
-    fn parse_i32(key: &str, bytes: &[u8]) -> Result<i32, String> {
-        if bytes.len() != 4 {
-            return Err(format!(
-                "durable i32 at {} has {} bytes, expected 4",
-                key,
-                bytes.len()
-            ));
-        }
-        let mut out = [0u8; 4];
-        out.copy_from_slice(&bytes);
-        Ok(i32::from_le_bytes(out))
-    }
-
-    fn read_felt_at_block(&self, block_ref: &str, key: &str) -> Result<F, String> {
-        let bytes = self.read_durable_bytes_at_block(block_ref, key)?;
-        Self::parse_felt(key, &bytes)
-    }
-
-    fn parse_felt(key: &str, bytes: &[u8]) -> Result<F, String> {
-        if bytes.len() != 32 {
-            return Err(format!(
-                "durable felt at {} has {} bytes, expected 32",
-                key,
-                bytes.len()
-            ));
-        }
-        let mut out = ZERO;
-        out.copy_from_slice(&bytes);
-        Ok(out)
-    }
-
-    fn block_level(&self, block_ref: &str) -> Result<i32, String> {
-        let raw = get_text(&self.block_level_url(block_ref))?;
-        if let Ok(level) = serde_json::from_str::<i32>(&raw) {
-            return Ok(level);
-        }
-        if let Ok(text) = serde_json::from_str::<String>(&raw) {
-            return text
-                .parse::<i32>()
-                .map_err(|e| format!("parse head level integer: {}", e));
-        }
-        raw.trim()
-            .parse::<i32>()
-            .map_err(|e| format!("parse head level integer: {}", e))
-    }
-
-    #[cfg(test)]
-    fn current_required_tx_fee(&self) -> Result<u64, String> {
-        let head_hash = self.head_hash()?;
-        self.current_required_tx_fee_at_block(&head_hash)
-    }
-
-    fn current_required_tx_fee_at_block(&self, block_ref: &str) -> Result<u64, String> {
-        let head_level = self.block_level(block_ref)?;
-        let next_inbox_level = head_level.saturating_add(1);
-        let last_input_level =
-            self.read_optional_i32_at_block(block_ref, DURABLE_LAST_INPUT_LEVEL)?;
-        let fee_level = self.read_optional_i32_at_block(block_ref, DURABLE_PRIVATE_TX_FEE_LEVEL)?;
-        let private_tx_count_in_level =
-            if last_input_level == Some(next_inbox_level) && fee_level == Some(next_inbox_level) {
-                self.read_optional_u64_at_block(block_ref, DURABLE_PRIVATE_TX_COUNT_IN_LEVEL)?
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-        Ok(required_tx_fee_for_private_tx_count(
-            private_tx_count_in_level,
-        ))
-    }
-
-    fn load_notes_since(&self, cursor: usize) -> Result<NotesFeedResp, String> {
-        self.load_notes_since_at_block("head", cursor)
-    }
-
-    // Note: the previous synchronous `read_published_note_bytes_at_block`
-    // helper has been replaced by the concurrent
-    // `fetch_one_published_note` free function (used inside the
-    // worker-thread tokio runtime in `load_notes_since_at_block`). The
-    // sequential-loop version is no longer reachable from the hot path
-    // and would only diverge from the concurrent path under future edits.
-
-    fn load_notes_since_at_block(
-        &self,
-        block_ref: &str,
-        cursor: usize,
-    ) -> Result<NotesFeedResp, String> {
-        let count: usize = self
-            .read_u64_at_block(block_ref, DURABLE_TREE_SIZE)?
-            .try_into()
-            .map_err(|_| "tree size does not fit in usize".to_string())?;
-        if cursor > count {
-            return Err(format!(
-                "wallet cursor {} is ahead of rollup tree size {}",
-                cursor, count
-            ));
-        }
-        if cursor == count {
-            return Ok(NotesFeedResp {
-                notes: Vec::new(),
-                next_cursor: count,
-            });
-        }
-
-        // Hot path: 67k commits × ~40 ms per sequential round trip is the
-        // dominant sync cost. Hand the per-index fetches off to a concurrent
-        // reqwest pool; ordering is reassembled by `index` after the
-        // out-of-order completes.
-        //
-        // This `load_notes_since_at_block` path is the one-shot caller
-        // (proving snapshots, full-state loads). It builds its own
-        // short-lived client; the `cmd_rollup_sync` per-batch hot path
-        // uses `SyncFetcher` instead so the client survives across batches
-        // (see B3 in PR #25's review thread).
-        let concurrency = sync_concurrency()?;
-        let base_url = self
-            .profile
-            .rollup_node_url
-            .trim_end_matches('/')
-            .to_string();
-        let block_ref_owned = block_ref.to_string();
-        let indices: Vec<u64> = (cursor..count).map(|i| i as u64).collect();
-        let payloads = run_async_isolated(async move {
-            let client = build_concurrent_http_client(concurrency)?;
-            fetch_published_notes_concurrent(
-                &client,
-                &base_url,
-                &block_ref_owned,
-                &indices,
-                concurrency,
-            )
-            .await
-        })?;
-
-        debug_assert_eq!(payloads.len(), count - cursor);
-        let mut notes = Vec::with_capacity(count - cursor);
-        for (offset, bytes) in payloads.into_iter().enumerate() {
-            let i = cursor + offset;
-            let Some(bytes) = bytes else {
-                let key = indexed_durable_key(DURABLE_NOTE_PREFIX, i as u64);
-                return Err(format!(
-                    "rollup durable state is missing note {} at {} while tree size is {}. This usually means the deployed rollup kernel does not persist published note payloads, or the rollup node is not serving the expected durable state.",
-                    i, key, count
-                ));
-            };
-            let (cm, enc) = canonical_wire::decode_published_note(&bytes)?;
-            notes.push(NoteMemo { index: i, cm, enc });
-        }
-        Ok(NotesFeedResp {
-            notes,
-            next_cursor: count,
-        })
-    }
-
-    fn load_nullifiers_at_block(&self, block_ref: &str) -> Result<Vec<F>, String> {
-        let count: usize = self
-            .read_u64_at_block(block_ref, DURABLE_NULLIFIER_COUNT)?
-            .try_into()
-            .map_err(|_| "nullifier count does not fit in usize".to_string())?;
-        let mut nullifiers = Vec::with_capacity(count);
-        for i in 0..count {
-            nullifiers.push(self.read_felt_at_block(
-                block_ref,
-                &indexed_durable_key(DURABLE_NULLIFIER_INDEX_PREFIX, i as u64),
-            )?);
-        }
-        Ok(nullifiers)
-    }
-
-    /// For each pending deposit pool, fetch the kernel-side current balance
-    /// at the **current rollup head**. Convenience wrapper for single-shot
-    /// callers that have no other rollup reads to consistency-pin against
-    /// — e.g. `cmd_wallet_show`'s end-of-banner pool summary.
-    ///
-    /// Callers performing **multiple** rollup reads (note slice, nullifiers,
-    /// pool balances) within one logical step MUST resolve `head_hash` once
-    /// at the top and call `load_pool_balances_at_block(&head, …)` so all
-    /// reads observe the same kernel state. The naming asymmetry
-    /// (`_at_head` vs `_at_block`) is deliberate so that re-introducing the
-    /// consistency bug (PR #24 audit, 2026-05) is loud at code review.
-    ///
-    /// The map is keyed by `(asset_id, pubkey_hash)` because the same
-    /// pubkey_hash may have separate FA2 + tez balances; the caller must
-    /// decide which it wants. `None` (absent from the map) means the pool
-    /// has never been credited (or has been fully drained — kernel
-    /// garbage-collects empty entries).
-    fn load_pool_balances_at_head(
-        &self,
-        pending: &[PendingDeposit],
-    ) -> Result<std::collections::HashMap<(F, F), u64>, String> {
-        let head = self.head_hash()?;
-        self.load_pool_balances_at_block(&head, pending)
-    }
-
-    /// Pinned-block variant of `load_pool_balances_at_head`. Use this from
-    /// `cmd_rollup_sync` where the same `head_hash` is reused across the
-    /// note slice, the nullifier set, and the pool balances — re-resolving
-    /// `head` between the three reads would let a concurrent slow-lane
-    /// drain a pool between the note scan and the finalize, causing
-    /// `apply_scan_feed_finalize` to evict a `pending_deposit` whose
-    /// `shielded_cm` was never observed in the same run's `seen_cms`.
-    fn load_pool_balances_at_block(
-        &self,
-        block_ref: &str,
-        pending: &[PendingDeposit],
-    ) -> Result<std::collections::HashMap<(F, F), u64>, String> {
-        let mut map: std::collections::HashMap<(F, F), u64> = std::collections::HashMap::new();
-        let mut seen: std::collections::HashSet<(F, F)> = std::collections::HashSet::new();
-        for p in pending {
-            let key = (p.asset_id, p.pubkey_hash);
-            if !seen.insert(key) {
-                continue;
-            }
-            if let Some(balance) =
-                self.try_read_deposit_balance(block_ref, &p.asset_id, &p.pubkey_hash)?
-            {
-                map.insert(key, balance);
-            }
-        }
-        Ok(map)
-    }
-
-    /// Read a deposit pool's current balance from durable storage, returning
-    /// `None` when the pool has never been credited or has been fully drained
-    /// (kernel writes an empty value to bound storage).
-    fn try_read_deposit_balance(
-        &self,
-        block_ref: &str,
-        asset_id: &F,
-        pubkey_hash: &F,
-    ) -> Result<Option<u64>, String> {
-        let key = format!(
-            "{}{}/{}",
-            DURABLE_DEPOSIT_BALANCE_PREFIX,
-            hex::encode(asset_id),
-            hex::encode(pubkey_hash),
-        );
-        match self.read_durable_length_at_block(block_ref, &key)? {
-            None => Ok(None),
-            Some(0) => Ok(None),
-            Some(_) => {
-                let bytes = self.read_durable_bytes_at_block(block_ref, &key)?;
-                if bytes.is_empty() {
-                    return Ok(None);
-                }
-                if bytes.len() != 8 {
-                    return Err(format!(
-                        "deposit balance for pool {} has unexpected length {}",
-                        hex::encode(pubkey_hash),
-                        bytes.len()
-                    ));
-                }
-                Ok(Some(u64::from_le_bytes(bytes.try_into().unwrap())))
-            }
-        }
-    }
-
-    /// Probe the rollup's durable storage for an installed verifier config.
-    /// Returns Ok(()) if the config key exists; Err otherwise. Used by
-    /// `cmd_bridge_deposit` to refuse pre-config L1 tickets — the kernel
-    /// would reject them and the funds would never be slotted.
-    fn ensure_verifier_configured(&self, block_ref: &str) -> Result<(), String> {
-        match self.read_durable_length_at_block(block_ref, DURABLE_VERIFIER_CONFIG)? {
-            Some(_) => Ok(()),
-            None => Err(
-                "rollup verifier is not configured yet — refusing to send a bridge deposit. \
-                 The kernel rejects deposits before verifier configuration. Wait for the \
-                 admin to install the verifier config and retry."
-                    .into(),
-            ),
-        }
-    }
-
-    /// Confirm the rollup node `rollup_node_url` actually serves the
-    /// rollup at `profile.rollup_address`. Without this cross-check, a
-    /// stale or malicious profile that points the two at different
-    /// rollups could pass the verifier / ticketer preflight (both of
-    /// which read state from `rollup_node_url`) while the L1 mint
-    /// targets `rollup_address` — sending real mutez to a rollup the
-    /// wallet has never inspected.
-    fn ensure_rollup_address_matches(&self) -> Result<(), String> {
-        let url = self.smart_rollup_address_url();
-        let raw = get_text(&url).map_err(|e| format!("rollup RPC {} failed: {}", url, e))?;
-        let served = serde_json::from_str::<String>(&raw)
-            .unwrap_or_else(|_| raw.trim().trim_matches('"').to_string());
-        if served != self.profile.rollup_address {
-            return Err(format!(
-                "rollup-node served address ({}) does not match wallet profile.rollup_address ({}); \
-                 refusing to send a bridge deposit. Update the wallet profile or point \
-                 rollup_node_url at the right rollup.",
-                served, self.profile.rollup_address,
-            ));
-        }
-        Ok(())
-    }
-
-    /// Confirm the rollup's configured bridge ticketer matches the
-    /// wallet's profile-supplied `bridge_ticketer`. The kernel rejects
-    /// deposits whose `transfer.sender` doesn't match its configured
-    /// ticketer, so submitting an L1 ticket against a different bridge
-    /// would burn real mutez to a slot that never appears.
-    fn ensure_bridge_ticketer_matches(
-        &self,
-        block_ref: &str,
-        expected_ticketer: &str,
-    ) -> Result<(), String> {
-        let bytes = match self.read_durable_length_at_block(block_ref, DURABLE_BRIDGE_TICKETER)? {
-            Some(_) => self.read_durable_bytes_at_block(block_ref, DURABLE_BRIDGE_TICKETER)?,
-            None => {
-                return Err(
-                    "rollup bridge ticketer is not configured yet — refusing to send a bridge \
-                     deposit. The kernel rejects deposits before bridge configuration."
-                        .into(),
-                )
-            }
-        };
-        let configured =
-            String::from_utf8(bytes).map_err(|_| "stored bridge ticketer is not UTF-8")?;
-        if configured != expected_ticketer {
-            return Err(format!(
-                "wallet profile's bridge_ticketer {} does not match the rollup's configured \
-                 ticketer {}; refusing to send a bridge deposit that the kernel would reject.",
-                expected_ticketer, configured
-            ));
-        }
-        Ok(())
-    }
-
-    /// Read the rollup state snapshot at the **current head**. Wrapper for
-    /// single-shot callers (proof-build paths). See
-    /// [`load_pool_balances_at_head`] for the rationale on the
-    /// `_at_head` / `_at_block` naming split.
-    fn load_state_snapshot_at_head(&self) -> Result<RollupStateSnapshot, String> {
-        let head_hash = self.head_hash()?;
-        self.load_state_snapshot_at_block(&head_hash)
-    }
-
-    fn load_state_snapshot_at_block(&self, block_ref: &str) -> Result<RollupStateSnapshot, String> {
-        let auth_domain = self.read_felt_at_block(block_ref, DURABLE_AUTH_DOMAIN)?;
-        let notes = self.load_notes_since_at_block(block_ref, 0)?.notes;
-        let persisted_root = self.read_felt_at_block(block_ref, DURABLE_TREE_ROOT)?;
-        let tree = MerkleTree::from_leaves(notes.iter().map(|note| note.cm).collect());
-        let recomputed_root = tree.root();
-        if recomputed_root != persisted_root {
-            return Err(format!(
-                "rollup tree root mismatch: durable {} != recomputed {}",
-                short(&persisted_root),
-                short(&recomputed_root)
-            ));
-        }
-        Ok(RollupStateSnapshot {
-            auth_domain,
-            required_tx_fee: self.current_required_tx_fee_at_block(block_ref)?,
-            tree,
-            notes,
-        })
-    }
-
-    fn head_hash(&self) -> Result<String, String> {
-        let raw = get_text(&self.head_hash_url())?;
-        serde_json::from_str::<String>(&raw).or_else(|_| Ok(raw.trim().to_string()))
-    }
-
-    fn submit_kernel_message(
-        &self,
-        message: &KernelInboxMessage,
-    ) -> Result<RollupSubmissionReceipt, String> {
-        let payload = encode_kernel_inbox_message(message)?;
-        if let Some(operator_url) = &self.profile.operator_url {
-            return submit_kernel_message_via_operator(
-                operator_url,
-                self.profile.operator_bearer_token.as_deref(),
-                &self.profile.rollup_address,
-                kernel_message_kind(message),
-                payload,
-            );
-        }
-        let encoded = encode_targeted_rollup_message(&self.profile.rollup_address, &payload)?;
-        let payload_file = write_temp_rollup_message_file(&encoded)?;
-        let payload = format!("bin:{}", payload_file.display());
-        let mut args = vec![
-            "send".to_string(),
-            "smart".to_string(),
-            "rollup".to_string(),
-            "message".to_string(),
-            payload,
-            "from".to_string(),
-            self.profile.source_alias.clone(),
-        ];
-        let result = self.run_octez_client(&mut args);
-        let _ = std::fs::remove_file(&payload_file);
-        result
-    }
-
-    fn deposit_to_bridge(
-        &self,
-        pubkey_hash: &F,
-        amount_mutez: u64,
-    ) -> Result<RollupSubmissionReceipt, String> {
-        let tez_amount = mutez_to_tez_string(amount_mutez);
-        let recipient = deposit_recipient_string(pubkey_hash);
-        let mint_arg = format!(
-            "Pair 0x{} \"{}\"",
-            hex::encode(recipient.as_bytes()),
-            self.profile.rollup_address
-        );
-        let mut args = vec![
-            "transfer".to_string(),
-            tez_amount,
-            "from".to_string(),
-            self.profile.source_alias.clone(),
-            "to".to_string(),
-            self.profile.bridge_ticketer.clone(),
-            "--entrypoint".to_string(),
-            "mint".to_string(),
-            "--arg".to_string(),
-            mint_arg,
-            "--burn-cap".to_string(),
-            self.profile.burn_cap.clone(),
-        ];
-        self.run_octez_client(&mut args)
-    }
-
-    fn source_address_info(&self) -> Result<OctezAddressInfo, String> {
-        let mut args = vec![
-            "show".to_string(),
-            "address".to_string(),
-            self.profile.source_alias.clone(),
-        ];
-        let output = self.run_octez_client_output(&mut args)?;
-        parse_octez_address_info(&output)
-    }
-
-    fn run_octez_client(&self, args: &mut Vec<String>) -> Result<RollupSubmissionReceipt, String> {
-        let combined = self.run_octez_client_output(args)?;
-        Ok(RollupSubmissionReceipt {
-            output: combined.clone(),
-            operation_hash: extract_operation_hash(&combined),
-            submission_id: None,
-            pending_dal: false,
-            // octez-client fallback path bypasses the operator entirely
-            // (the wallet drives `transfer ... --arg ...` directly), so
-            // there is no operator submission to query — we know it
-            // hits the L1 inbox directly with no DAL transport.
-            transport: Some(RollupSubmissionTransport::DirectInbox),
-            final_status: Some(RollupSubmissionStatus::SubmittedToL1),
-            slot_index: None,
-            published_level: None,
-        })
-    }
-
-    fn run_octez_client_output(&self, args: &mut Vec<String>) -> Result<String, String> {
-        let mut command = std::process::Command::new(&self.profile.octez_client_bin);
-        if let Some(dir) = &self.profile.octez_client_dir {
-            command.arg("-d").arg(dir);
-        }
-        if let Some(endpoint) = &self.profile.octez_node_endpoint {
-            command.arg("-E").arg(endpoint);
-        }
-        if let Some(protocol) = effective_octez_protocol(self.profile) {
-            command.arg("-p").arg(protocol);
-        }
-        command.arg("-w").arg("none");
-        command.args(args);
-
-        let output = command
-            .output()
-            .map_err(|e| format!("failed to start {}: {}", self.profile.octez_client_bin, e))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let combined = match (stdout.is_empty(), stderr.is_empty()) {
-            (true, true) => String::new(),
-            (false, true) => stdout.clone(),
-            (true, false) => stderr.clone(),
-            (false, false) => format!("{}\n{}", stdout, stderr),
-        };
-
-        if !output.status.success() {
-            return Err(if combined.is_empty() {
-                format!(
-                    "{} exited with status {}",
-                    self.profile.octez_client_bin, output.status
-                )
-            } else {
-                combined
-            });
-        }
-
-        Ok(combined)
-    }
-}
-
-fn encode_targeted_rollup_message(rollup_address: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    let address = SmartRollupAddress::from_b58check(rollup_address)
-        .map_err(|_| format!("invalid rollup address: {}", rollup_address))?;
-    let frame = ExternalMessageFrame::Targetted {
-        address,
-        contents: payload,
-    };
-    let mut output = Vec::new();
-    frame
-        .bin_write(&mut output)
-        .map_err(|e| format!("failed to encode targeted rollup message: {}", e))?;
-    Ok(output)
-}
-
-fn write_temp_rollup_message_file(bytes: &[u8]) -> Result<std::path::PathBuf, String> {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "tzel-rollup-message-{}-{}.bin",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| format!("system clock error: {}", e))?
-            .as_nanos()
-    ));
-    // Create it fresh: in a shared temp dir, an existing file or symlink at
-    // this name is someone else's, not ours to write through.
-    let mut file =
-        create_private_file(&path).map_err(|e| format!("create rollup message file: {}", e))?;
-    std::io::Write::write_all(&mut file, bytes)
-        .map_err(|e| format!("write rollup message file: {}", e))?;
-    Ok(path)
-}
-
-fn kernel_message_kind(message: &KernelInboxMessage) -> RollupSubmissionKind {
-    match message {
-        KernelInboxMessage::Shield(_) => RollupSubmissionKind::Shield,
-        KernelInboxMessage::Transfer(_) => RollupSubmissionKind::Transfer,
-        KernelInboxMessage::Unshield(_) => RollupSubmissionKind::Unshield,
-        KernelInboxMessage::ConfigureVerifier(_) => RollupSubmissionKind::ConfigureVerifier,
-        KernelInboxMessage::ConfigureBridge(_) => RollupSubmissionKind::ConfigureBridge,
-        KernelInboxMessage::DalPointer(_) => {
-            unreachable!("wallet should not submit raw DAL pointer messages")
-        }
-        KernelInboxMessage::Batch(_) => {
-            unreachable!("wallet should not submit batches; the operator forms them")
-        }
-    }
-}
-
-/// Cap on how long the wallet polls the operator's submission endpoint
-/// before giving up. Shadownet's protocol floor for DAL is
-/// `attestation_lag (8) * block_time (6 s) = 48 s`; we round up to 180 s
-/// so a slow reconciler tick + an extra block of slack still finishes
-/// within the budget. If we time out, we surface what we observed so
-/// the daemon's settlement watcher can still pick up the eventual
-/// rollup-side delta.
-const OPERATOR_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-
-/// Spacing between operator status polls. The operator's reconciler
-/// runs every 5 s by default; polling at half that gives us ~2 s of
-/// staleness in the worst case without hammering the endpoint.
-const OPERATOR_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-
-fn build_receipt(submission: &RollupSubmission) -> RollupSubmissionReceipt {
-    RollupSubmissionReceipt {
-        output: format_rollup_submission(submission),
-        operation_hash: submission.operation_hash.clone(),
-        submission_id: Some(submission.id.clone()),
-        // Retained for the printed "still in DAL pipeline" sync hint
-        // emitted by `print_rollup_sync_hint`. NOT a confirmation that
-        // the slot is attested — see RollupSubmissionReceipt docs.
-        pending_dal: matches!(
-            submission.status,
-            RollupSubmissionStatus::PendingBatch
-                | RollupSubmissionStatus::PendingDal
-                | RollupSubmissionStatus::CommitmentIncluded
-                | RollupSubmissionStatus::Attested
-        ),
-        transport: Some(submission.transport),
-        final_status: Some(submission.status),
-        slot_index: submission.slot_index,
-        published_level: submission.published_level,
-    }
-}
-
-fn submit_kernel_message_via_operator(
-    operator_url: &str,
-    operator_bearer_token: Option<&str>,
-    rollup_address: &str,
-    kind: RollupSubmissionKind,
-    payload: Vec<u8>,
-) -> Result<RollupSubmissionReceipt, String> {
-    let base = operator_url.trim_end_matches('/');
-    let resp: SubmitRollupMessageResp = match post_json_with_bearer(
-        &format!("{}/v1/rollup/submissions", base),
-        &SubmitRollupMessageReq {
-            kind,
-            rollup_address: rollup_address.to_string(),
-            payload,
-        },
-        operator_bearer_token,
-    ) {
-        Ok(resp) => resp,
-        // The operator may still publish it. Reporting a failure would let
-        // the user retry with other notes after the next sync and pay
-        // twice; reporting it pending keeps its inputs reserved until their
-        // nullifiers show up on the rollup.
-        Err(err) if err.starts_with(POST_OUTCOME_UNKNOWN) => {
-            eprintln!("warning: {err}; treating the transaction as pending");
-            return Ok(RollupSubmissionReceipt {
-                output: err,
-                operation_hash: None,
-                submission_id: None,
-                pending_dal: true,
-                transport: None,
-                final_status: None,
-                slot_index: None,
-                published_level: None,
-            });
-        }
-        Err(err) => return Err(err),
-    };
-    let mut submission = resp.submission;
-
-    // Synchronous POST returns SubmittedToL1 for the DirectInbox path
-    // (small payloads bypass DAL entirely) and CommitmentIncluded for
-    // the DAL path (chunks published, awaiting attestation). For the
-    // latter the operator's reconciler advances Attested->SubmittedToL1
-    // in a single tick, so the wallet only ever observes
-    // CommitmentIncluded -> SubmittedToL1 from the outside.
-    //
-    // Older code returned right after the POST and lied about
-    // attestation by reusing the `pending_dal` flag in a phase event
-    // labelled `dal_chunks_attested`. We now poll until the operator
-    // reports a terminal status, so the surrounding `operator_done`
-    // event reflects what actually happened on-chain.
-    // An aggregating operator answers `pending_dal` (queued for a batch, or
-    // about to be published alone); poll from there too, so a later
-    // `failed` is seen and the phase events follow what happened.
-    if matches!(
-        submission.status,
-        RollupSubmissionStatus::PendingDal | RollupSubmissionStatus::CommitmentIncluded
-    ) {
-        if submission.status == RollupSubmissionStatus::CommitmentIncluded {
-            emit_commitment_included(&submission);
-        }
-        match wait_for_operator_terminal(base, operator_bearer_token, &mut submission) {
-            Ok(()) => {}
-            Err(err) => {
-                // Polling timeout / transient HTTP error: the
-                // submission is still progressing operator-side, but
-                // we don't know its final state. Surface the issue and
-                // fall through with the last-known submission so the
-                // daemon's settlement watcher still gets a chance to
-                // observe the eventual rollup-side delta.
-                eprintln!(
-                    "operator status polling stopped before terminal state: {}",
-                    err
-                );
-            }
-        }
-    }
-    // The operator gave up on it: nothing will apply, so the caller must
-    // not hold its input notes as pending spends.
-    if submission.status == RollupSubmissionStatus::Failed {
-        return Err(format!(
-            "operator marked submission {} as failed: {}",
-            submission.id,
-            submission.detail.as_deref().unwrap_or("<no detail>")
-        ));
-    }
-
-    Ok(build_receipt(&submission))
-}
-
-fn format_transport(t: RollupSubmissionTransport) -> &'static str {
-    match t {
-        RollupSubmissionTransport::DirectInbox => "direct_inbox",
-        RollupSubmissionTransport::Dal => "dal",
-    }
-}
-
-/// Poll the operator's `/v1/rollup/submissions/{id}` endpoint until the
-/// submission reaches a terminal status (`SubmittedToL1` or `Failed`)
-/// or the wallet's `OPERATOR_POLL_TIMEOUT` elapses.
-///
-/// Emits a `dal_attested` phase event the first time a status of
-/// `Attested` is observed, even though the operator typically advances
-/// `Attested -> SubmittedToL1` atomically inside one reconciler tick
-/// and the wallet may never see it. We still keep the emission so the
-/// schema is forward-compatible if the operator ever splits the two.
-/// Tell the daemon (and the UI) we crossed into the "DAL chunks
-/// published, waiting for committee" phase. The pointer fields are the
-/// breadcrumbs an operator/dev needs to correlate the submission with an
-/// L1 block + DAL slot.
-fn emit_commitment_included(submission: &RollupSubmission) {
-    emit_phase_event(
-        "commitment_included",
-        serde_json::json!({
-            "submission_id": submission.id.clone(),
-            "transport": format_transport(submission.transport),
-            "slot_index": submission.slot_index,
-            "published_level": submission.published_level,
-            "operation_hash": submission.operation_hash.clone(),
-            "dal_chunks": submission.dal_chunks.len() as u32,
-        }),
-    );
-}
-
-/// Poll until the operator reports a terminal status, `SubmittedToL1` or
-/// `Failed` (both `Ok`), keeping `latest` at the last status seen. `Err`
-/// means polling stopped (timeout or HTTP error) with the outcome unknown;
-/// `latest` then holds the last status the operator reported.
-fn wait_for_operator_terminal(
-    base: &str,
-    bearer_token: Option<&str>,
-    latest: &mut RollupSubmission,
-) -> Result<(), String> {
-    let submission_id = latest.id.clone();
-    let submission_id = submission_id.as_str();
-    let started = std::time::Instant::now();
-    let mut emitted_included = latest.status == RollupSubmissionStatus::CommitmentIncluded;
-    let mut emitted_attested = false;
-    loop {
-        std::thread::sleep(OPERATOR_POLL_INTERVAL);
-        let resp = load_operator_submission(base, bearer_token, submission_id)?;
-        let submission = resp.submission;
-        *latest = submission.clone();
-        if !emitted_included
-            && matches!(
-                submission.status,
-                RollupSubmissionStatus::CommitmentIncluded | RollupSubmissionStatus::Attested
-            )
-        {
-            emitted_included = true;
-            emit_commitment_included(&submission);
-        }
-        match submission.status {
-            RollupSubmissionStatus::SubmittedToL1 | RollupSubmissionStatus::Failed => return Ok(()),
-            RollupSubmissionStatus::Attested if !emitted_attested => {
-                emitted_attested = true;
-                emit_phase_event(
-                    "dal_attested",
-                    serde_json::json!({
-                        "submission_id": submission.id.clone(),
-                        "slot_index": submission.slot_index,
-                        "published_level": submission.published_level,
-                    }),
-                );
-            }
-            _ => {}
-        }
-        if started.elapsed() > OPERATOR_POLL_TIMEOUT {
-            return Err(format!(
-                "timed out waiting for operator submission {} to reach SubmittedToL1 (last status: {:?})",
-                submission_id, submission.status
-            ));
-        }
-    }
-}
-
-fn load_operator_submission(
-    operator_url: &str,
-    operator_bearer_token: Option<&str>,
-    submission_id: &str,
-) -> Result<SubmitRollupMessageResp, String> {
-    let base = operator_url.trim_end_matches('/');
-    get_json_with_bearer(
-        &format!("{}/v1/rollup/submissions/{}", base, submission_id),
-        operator_bearer_token,
-    )
-}
-
-fn format_rollup_submission(submission: &RollupSubmission) -> String {
-    let transport = match submission.transport {
-        RollupSubmissionTransport::DirectInbox => "direct_inbox",
-        RollupSubmissionTransport::Dal => "dal",
-    };
-    let status = match submission.status {
-        RollupSubmissionStatus::SubmittedToL1 => "submitted_to_l1",
-        RollupSubmissionStatus::PendingBatch => "pending_batch",
-        RollupSubmissionStatus::PendingDal => "pending_dal",
-        RollupSubmissionStatus::CommitmentIncluded => "commitment_included",
-        RollupSubmissionStatus::Attested => "attested",
-        RollupSubmissionStatus::Failed => "failed",
-    };
-    let mut lines = vec![
-        format!("Operator submission id: {}", submission.id),
-        format!("Kind: {:?}", submission.kind),
-        format!("Status: {} via {}", status, transport),
-    ];
-    if let Some(op_hash) = &submission.operation_hash {
-        lines.push(format!("Operation hash: {}", op_hash));
-    }
-    if !submission.dal_chunks.is_empty() {
-        lines.push(format!("DAL chunks: {}", submission.dal_chunks.len()));
-        for (index, chunk) in submission.dal_chunks.iter().enumerate() {
-            lines.push(format!(
-                "  chunk {}: slot {} level {} bytes {} commitment {}",
-                index, chunk.slot_index, chunk.published_level, chunk.payload_len, chunk.commitment
-            ));
-        }
-    }
-    if let Some(detail) = &submission.detail {
-        lines.push(detail.clone());
-    }
-    lines.join("\n")
-}
-
-fn indexed_durable_key(prefix: &str, index: u64) -> String {
-    format!("{}{index:016x}", prefix)
-}
-
-fn indexed_durable_note_len_key(index: u64) -> String {
-    format!(
-        "{}{}",
-        indexed_durable_key(DURABLE_NOTE_PREFIX, index),
-        DURABLE_NOTE_LEN_SUFFIX
-    )
-}
-
-fn indexed_durable_note_chunk_key(index: u64, chunk_index: usize) -> String {
-    format!(
-        "{}{}{chunk_index:08x}",
-        indexed_durable_key(DURABLE_NOTE_PREFIX, index),
-        DURABLE_NOTE_CHUNK_PREFIX
-    )
-}
-
-fn parse_rollup_rpc_bytes(raw: &str) -> Result<Vec<u8>, String> {
-    let trimmed = raw.trim();
-    let unwrapped = serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| trimmed.to_string());
-    let payload = unwrapped.trim();
-    let payload = payload
-        .strip_prefix("0x")
-        .or_else(|| payload.strip_prefix("0X"))
-        .unwrap_or(payload);
-
-    if !payload.is_empty()
-        && payload.len() % 2 == 0
-        && payload.chars().all(|ch| ch.is_ascii_hexdigit())
-    {
-        return hex::decode(payload).map_err(|e| e.to_string());
-    }
-
-    Ok(payload.as_bytes().to_vec())
-}
-
-// ---------------------------------------------------------------------------
-// Sync acceleration: concurrent HTTP fetch for `cmd_rollup_sync`.
-//
-// On a 67k-commit ushuaianet scan, the sequential `ureq::get` loop in
-// `RollupRpc::load_notes_since_at_block` spent ~95 % of wallclock waiting on
-// rollup-node round trips (~40 ms each). Issuing N requests in flight against
-// a single warm connection pool collapses that wait to ~wallclock / N until
-// the rollup-node is the bottleneck.
-//
-// The default N=4 is conservative on purpose — it matches the typical CI
-// runner vCPU count and stays comfortably below any stock rollup-node's
-// connection tolerance without measurement. Higher concurrency (8, 16, 32,
-// …) is reasonable on tuned operator boxes but should be opt-in via
-// `TZEL_SYNC_CONCURRENCY` once an operator has measured their own
-// rollup-node's tail-latency curve. See `services/scan-bench/` in
-// tzel-infra for the harness that produces those numbers.
-//
-// The hard cap of 128 prevents a misconfigured operator from filling the
-// kernel TCP backlog with handshake stalls.
-//
-// Why isolate the async runtime in a worker thread? `cmd_rollup_sync` is
-// called from a synchronous CLI dispatch *and* (transitively, via
-// `sync_watch_wallet_once`) from inside the multi-thread tokio runtime that
-// powers `tzel-detect`'s axum server. Calling `Runtime::block_on` from a
-// runtime context panics; spinning a dedicated worker thread sidesteps that
-// without forcing every caller to be async.
-// ---------------------------------------------------------------------------
-
-const SYNC_CONCURRENCY_ENV: &str = "TZEL_SYNC_CONCURRENCY";
-/// Default concurrency for the per-batch HTTP fan-out. Set conservatively
-/// at 4 (matches typical CI vCPU count) with no cross-operator measurement
-/// behind that choice — the goal is "ship-safe across every rollup-node we
-/// know about" rather than "maximise throughput". Bumping above 4 should be
-/// opt-in via `TZEL_SYNC_CONCURRENCY` once an operator has run
-/// `services/scan-bench/` in tzel-infra and confirmed their rollup node's
-/// tail-latency tolerance.
-const SYNC_CONCURRENCY_DEFAULT: usize = 4;
-const SYNC_CONCURRENCY_HARD_CAP: usize = 128;
-
-/// Read the desired HTTP fetch concurrency from `TZEL_SYNC_CONCURRENCY`.
-/// Defaults to 4; rejects values > 128 with a clear error so a misconfigured
-/// operator doesn't accidentally DoS the rollup node.
-fn sync_concurrency() -> Result<usize, String> {
-    let raw = match std::env::var(SYNC_CONCURRENCY_ENV) {
-        Ok(s) => s,
-        Err(_) => return Ok(SYNC_CONCURRENCY_DEFAULT),
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(SYNC_CONCURRENCY_DEFAULT);
-    }
-    let parsed: usize = trimmed
-        .parse()
-        .map_err(|_| format!("{SYNC_CONCURRENCY_ENV} must be a positive integer (got {raw:?})"))?;
-    if parsed == 0 {
-        return Err(format!("{SYNC_CONCURRENCY_ENV} must be >= 1 (got 0)"));
-    }
-    if parsed > SYNC_CONCURRENCY_HARD_CAP {
-        return Err(format!(
-            "{SYNC_CONCURRENCY_ENV} = {parsed} exceeds hard cap of {SYNC_CONCURRENCY_HARD_CAP} — bump the cap intentionally if you really need it"
-        ));
-    }
-    Ok(parsed)
-}
-
-/// Build a reqwest client tuned for the concurrent-fetch hot path. The pool
-/// is sized at `concurrency * 2` so re-using N in-flight connections plus a
-/// small idle reserve doesn't trigger TCP handshakes mid-batch.
-fn build_concurrent_http_client(concurrency: usize) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .pool_max_idle_per_host(concurrency.saturating_mul(2))
-        .connect_timeout(HTTP_GET_CONNECT_TIMEOUT)
-        // The rollup node has occasionally been observed to take >5 s on a
-        // single durable read under load; 30 s matches the ureq default
-        // and keeps the failure mode "loud error" rather than "silent retry
-        // storm".
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("reqwest client build failed: {e}"))
-}
-
-/// Map a reqwest error to the same `String` shape `ureq`-driven helpers
-/// produce, so callers' substring-matching error handling keeps working.
-fn fmt_reqwest_err(e: &reqwest::Error) -> String {
-    if e.is_timeout() {
-        format!("HTTP error: timeout: {e}")
-    } else if e.is_connect() {
-        format!("HTTP error: connect: {e}")
-    } else {
-        format!("HTTP error: {e}")
-    }
-}
-
-/// Send a GET, retrying transient failures like `http_get_retrying`:
-/// refused or dropped connections and gateway statuses, not timeouts.
-async fn send_get_retrying(
-    client: &reqwest::Client,
-    url: &str,
-) -> Result<reqwest::Response, String> {
-    let mut attempt = 0;
-    loop {
-        match client.get(url).send().await {
-            Ok(resp) if matches!(resp.status().as_u16(), 502 | 503 | 504) => {
-                if attempt + 1 >= HTTP_GET_ATTEMPTS {
-                    return Ok(resp);
-                }
-            }
-            Ok(resp) => return Ok(resp),
-            Err(e) if !e.is_timeout() && (e.is_connect() || e.is_request()) => {
-                if attempt + 1 >= HTTP_GET_ATTEMPTS {
-                    return Err(format!(
-                        "{} (node unreachable or restarting; tried {} times, try again later)",
-                        fmt_reqwest_err(&e),
-                        HTTP_GET_ATTEMPTS
-                    ));
-                }
-            }
-            Err(e) => return Err(fmt_reqwest_err(&e)),
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(
-            HTTP_GET_RETRY_DELAYS_MS[attempt],
-        ))
-        .await;
-        attempt += 1;
-    }
-}
-
-/// Fetch a single durable-state value as raw text via reqwest.
-async fn fetch_text_async(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    let resp = send_get_retrying(client, url).await?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("HTTP error: status code {}", status.as_u16()));
-    }
-    resp.text().await.map_err(|e| format!("read response: {e}"))
-}
-
-/// 404-tolerant variant. Mirrors `get_text_allow_404`.
-async fn fetch_text_allow_404_async(
-    client: &reqwest::Client,
-    url: &str,
-) -> Result<Option<String>, String> {
-    let resp = send_get_retrying(client, url).await?;
-    let status = resp.status();
-    if status.as_u16() == 404 {
-        return Ok(None);
-    }
-    if !status.is_success() {
-        return Err(format!("HTTP error: status code {}", status.as_u16()));
-    }
-    resp.text()
-        .await
-        .map(Some)
-        .map_err(|e| format!("read response: {e}"))
-}
-
-/// Run an async future on a dedicated worker thread that owns its own
-/// current-thread tokio runtime. Insulates the caller from "already inside
-/// a tokio runtime" panics (`tzel-detect`'s axum handler path) and from
-/// "no runtime at all" (the synchronous CLI path).
-fn run_async_isolated<F, T>(f: F) -> Result<T, String>
-where
-    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
-    T: Send + 'static,
-{
-    let (tx, rx) = std::sync::mpsc::channel::<Result<T, String>>();
-    let handle = std::thread::Builder::new()
-        .name("tzel-sync-fetch".into())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    let _ = tx.send(Err(format!("tokio runtime build failed: {e}")));
-                    return;
-                }
-            };
-            let result = runtime.block_on(f);
-            let _ = tx.send(result);
-        })
-        .map_err(|e| format!("spawn fetch worker: {e}"))?;
-    let result = rx
-        .recv()
-        .map_err(|e| format!("fetch worker dropped: {e}"))?;
-    let _ = handle.join();
-    result
-}
-
-/// Long-lived concurrent-fetch context for `cmd_rollup_sync`.
-///
-/// Pre-#25-fix B3: `fetch_published_notes_concurrent` was called per-batch
-/// from the K-commit scan loop and rebuilt the `reqwest::Client` (and a
-/// fresh tokio runtime + thread) every time. At K=50 across a 67k-commit
-/// sync that's ~1340 client builds and ~1340 thread spawns, each warming
-/// a fresh connection pool from cold. The "amortised TCP+TLS handshake"
-/// claim from the design doc was false in that shape.
-///
-/// `SyncFetcher` owns:
-///
-/// * a dedicated worker OS thread (named `tzel-sync-fetch-pool`),
-/// * a current-thread tokio runtime hosted on that worker thread,
-/// * a single `reqwest::Client` whose connection pool warms once and
-///   then services every per-batch fetch issued during this
-///   `cmd_rollup_sync` call.
-///
-/// The runtime + client survive the whole `cmd_rollup_sync` invocation
-/// (and only that invocation — `--watch` re-enters `cmd_rollup_sync` per
-/// poll, so the pool is rebuilt across watch iterations; that's
-/// tolerable: the per-iteration scan is small once the wallet is caught
-/// up). The worker thread is shut down via `Drop`.
-struct SyncFetcher {
-    worker: Option<std::thread::JoinHandle<()>>,
-    cmd_tx: Option<std::sync::mpsc::Sender<SyncFetchCmd>>,
-}
-
-enum SyncFetchCmd {
-    Fetch {
-        base_url: String,
-        block_ref: String,
-        indices: Vec<u64>,
-        concurrency: usize,
-        reply: std::sync::mpsc::Sender<Result<Vec<Option<Vec<u8>>>, String>>,
-    },
-    Shutdown,
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Test-only counter incremented once per `SyncFetcher::new` call.
-    /// Used by `sync_fetcher_amortises_client_across_batches` to assert
-    /// the production amortisation contract: a regression that rebuilds
-    /// the fetcher per batch would bump this counter once per call,
-    /// surfacing the per-batch TLS / runtime / worker-thread storm
-    /// described in PR-#25 review B3. Per thread, so tests running in
-    /// parallel (any `cmd_rollup_sync` builds a fetcher) don't change it.
-    static SYNC_FETCHER_NEW_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-impl SyncFetcher {
-    fn new(concurrency: usize) -> Result<Self, String> {
-        #[cfg(test)]
-        SYNC_FETCHER_NEW_COUNT.with(|count| count.set(count.get() + 1));
-
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SyncFetchCmd>();
-        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let worker = std::thread::Builder::new()
-            .name("tzel-sync-fetch-pool".into())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(format!("tokio runtime build failed: {e}")));
-                        return;
-                    }
-                };
-                let client = match build_concurrent_http_client(concurrency) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let _ = init_tx.send(Ok(()));
-
-                // Drive the request stream on the runtime. Each `Fetch`
-                // command runs to completion before we wait for the next;
-                // intra-batch parallelism comes from
-                // `fetch_published_notes_concurrent`'s `FuturesUnordered`,
-                // not from concurrent batch dispatch.
-                runtime.block_on(async {
-                    while let Ok(cmd) = cmd_rx.recv() {
-                        match cmd {
-                            SyncFetchCmd::Shutdown => break,
-                            SyncFetchCmd::Fetch {
-                                base_url,
-                                block_ref,
-                                indices,
-                                concurrency,
-                                reply,
-                            } => {
-                                let result = fetch_published_notes_concurrent(
-                                    &client,
-                                    &base_url,
-                                    &block_ref,
-                                    &indices,
-                                    concurrency,
-                                )
-                                .await;
-                                let _ = reply.send(result);
-                            }
-                        }
-                    }
-                });
-            })
-            .map_err(|e| format!("spawn fetch worker pool: {e}"))?;
-        match init_rx.recv() {
-            Ok(Ok(())) => Ok(SyncFetcher {
-                worker: Some(worker),
-                cmd_tx: Some(cmd_tx),
-            }),
-            Ok(Err(e)) => Err(e),
-            Err(e) => Err(format!("fetch worker pool init dropped: {e}")),
-        }
-    }
-
-    fn fetch(
-        &self,
-        base_url: &str,
-        block_ref: &str,
-        indices: &[u64],
-        concurrency: usize,
-    ) -> Result<Vec<Option<Vec<u8>>>, String> {
-        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        let cmd = SyncFetchCmd::Fetch {
-            base_url: base_url.to_string(),
-            block_ref: block_ref.to_string(),
-            indices: indices.to_vec(),
-            concurrency,
-            reply: reply_tx,
-        };
-        self.cmd_tx
-            .as_ref()
-            .ok_or_else(|| "SyncFetcher already shut down".to_string())?
-            .send(cmd)
-            .map_err(|_| "fetch worker pool dropped before request".to_string())?;
-        reply_rx
-            .recv()
-            .map_err(|_| "fetch worker pool dropped before reply".to_string())?
-    }
-}
-
-impl Drop for SyncFetcher {
-    fn drop(&mut self) {
-        if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.send(SyncFetchCmd::Shutdown);
-            drop(tx);
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// URL builders for the concurrent fetch path. Free functions so the async
-/// closures don't borrow the `RollupRpc` instance — that lets the caller
-/// move owned strings into the worker-thread future.
-fn block_durable_value_url(base: &str, block_ref: &str, key: &str) -> String {
-    format!("{base}/global/block/{block_ref}/durable/wasm_2_0_0/value?key={key}")
-}
-
-fn block_durable_length_url(base: &str, block_ref: &str, key: &str) -> String {
-    format!("{base}/global/block/{block_ref}/durable/wasm_2_0_0/length?key={key}")
-}
-
-/// Fetch one published note's payload from durable storage. Mirrors
-/// `RollupRpc::read_published_note_bytes_at_block` — direct key first, fall
-/// back to the chunked layout. The chunks within a single note are still
-/// fetched sequentially because the chunk count is data-dependent on the
-/// `_len` value; the parallelism budget is spent across notes, not within
-/// a note (the chunked layout is rare and large notes amortise their own
-/// round-trips).
-async fn fetch_one_published_note(
-    client: reqwest::Client,
-    base_url: String,
-    block_ref: String,
-    index: u64,
-) -> Result<Option<Vec<u8>>, String> {
-    let direct_key = indexed_durable_key(DURABLE_NOTE_PREFIX, index);
-    let direct_len_url = block_durable_length_url(&base_url, &block_ref, &direct_key);
-    let direct_len_raw = fetch_text_allow_404_async(&client, &direct_len_url)
-        .await
-        .map_err(|e| format!("rollup RPC {direct_len_url} failed: {e}"))?;
-    let direct_present = match direct_len_raw {
-        None => false,
-        Some(raw) => RollupRpc::parse_durable_length(&direct_key, &raw)?.is_some(),
-    };
-    if direct_present {
-        let value_url = block_durable_value_url(&base_url, &block_ref, &direct_key);
-        let raw = fetch_text_async(&client, &value_url)
-            .await
-            .map_err(|e| format!("rollup RPC {value_url} failed: {e}"))?;
-        let bytes = parse_rollup_rpc_bytes(&raw)
-            .map_err(|e| format!("decode durable value at {direct_key}: {e}"))?;
-        if bytes.len() > MAX_PUBLISHED_NOTE_BYTES {
-            return Err(format!(
-                "durable note {index} at {direct_key} exceeds max supported size {MAX_PUBLISHED_NOTE_BYTES}"
-            ));
-        }
-        return Ok(Some(bytes));
-    }
-
-    let len_key = indexed_durable_note_len_key(index);
-    let len_len_url = block_durable_length_url(&base_url, &block_ref, &len_key);
-    let len_len_raw = fetch_text_allow_404_async(&client, &len_len_url)
-        .await
-        .map_err(|e| format!("rollup RPC {len_len_url} failed: {e}"))?;
-    let chunked_present = match len_len_raw {
-        None => false,
-        Some(raw) => RollupRpc::parse_durable_length(&len_key, &raw)?.is_some(),
-    };
-    if !chunked_present {
-        return Ok(None);
-    }
-
-    let len_value_url = block_durable_value_url(&base_url, &block_ref, &len_key);
-    let len_raw = fetch_text_async(&client, &len_value_url)
-        .await
-        .map_err(|e| format!("rollup RPC {len_value_url} failed: {e}"))?;
-    let len_bytes = parse_rollup_rpc_bytes(&len_raw)
-        .map_err(|e| format!("decode durable value at {len_key}: {e}"))?;
-    let total_len_u64 = RollupRpc::parse_u64(&len_key, &len_bytes)?;
-    let total_len = usize::try_from(total_len_u64)
-        .map_err(|_| format!("chunked durable note {index} length does not fit in usize"))?;
-    if total_len > MAX_PUBLISHED_NOTE_BYTES {
-        return Err(format!(
-            "chunked durable note {index} length {total_len} exceeds max supported size {MAX_PUBLISHED_NOTE_BYTES}"
-        ));
-    }
-    let chunk_count = total_len.div_ceil(DURABLE_NOTE_CHUNK_BYTES);
-    let mut bytes = Vec::with_capacity(total_len);
-    for chunk_index in 0..chunk_count {
-        let chunk_key = indexed_durable_note_chunk_key(index, chunk_index);
-        let chunk_url = block_durable_value_url(&base_url, &block_ref, &chunk_key);
-        let chunk_raw = fetch_text_async(&client, &chunk_url)
-            .await
-            .map_err(|e| format!("rollup RPC {chunk_url} failed: {e}"))?;
-        let mut chunk = parse_rollup_rpc_bytes(&chunk_raw)
-            .map_err(|e| format!("decode durable value at {chunk_key}: {e}"))?;
-        bytes.append(&mut chunk);
-    }
-    if bytes.len() != total_len {
-        let got = bytes.len();
-        return Err(format!(
-            "chunked durable note {index} length mismatch: expected {total_len}, got {got}"
-        ));
-    }
-    Ok(Some(bytes))
-}
-
-/// Concurrent fetch driver. Issues `concurrency` in-flight per-note requests
-/// against the rollup node, reassembles by index, and short-circuits on the
-/// first error (matches the sequential loop's abort-on-first-error contract).
-///
-/// Takes a borrowed `reqwest::Client` so callers can amortise the
-/// connection pool across multiple batches (e.g. `cmd_rollup_sync` runs many
-/// per-`checkpoint_every` batches across a 67k-commit scan and we want one
-/// warm client surviving the whole loop, not a fresh handshake-storm every
-/// batch). See `SyncFetcher` for the long-lived runtime + client wrapper.
-async fn fetch_published_notes_concurrent(
-    client: &reqwest::Client,
-    base_url: &str,
-    block_ref: &str,
-    indices: &[u64],
-    concurrency: usize,
-) -> Result<Vec<Option<Vec<u8>>>, String> {
-    use futures_util::stream::{FuturesUnordered, StreamExt};
-
-    let mut results: Vec<Option<Option<Vec<u8>>>> = (0..indices.len()).map(|_| None).collect();
-    let mut next_to_dispatch = 0usize;
-
-    // Spawn a single-typed future for each index — async blocks at distinct
-    // call-sites have distinct anonymous types, so we go through one helper
-    // (`fetch_one_published_note`) and tuple the offset alongside via a
-    // small wrapper that returns one consistent future shape.
-    type FetchFuture = std::pin::Pin<
-        Box<dyn std::future::Future<Output = (usize, Result<Option<Vec<u8>>, String>)> + Send>,
-    >;
-    let make_future =
-        |off: usize, client: reqwest::Client, base: String, block: String| -> FetchFuture {
-            let i = indices[off];
-            Box::pin(async move {
-                let r = fetch_one_published_note(client, base, block, i).await;
-                (off, r)
-            })
-        };
-
-    let mut in_flight: FuturesUnordered<FetchFuture> = FuturesUnordered::new();
-
-    // Manual flow control: keep at most `concurrency` futures in flight,
-    // drain one before queuing the next. Open-coded rather than using
-    // `buffered_unordered` so the result tuple carries its owning offset
-    // and errors propagate with the right index.
-    while next_to_dispatch < indices.len() && in_flight.len() < concurrency {
-        in_flight.push(make_future(
-            next_to_dispatch,
-            client.clone(),
-            base_url.to_string(),
-            block_ref.to_string(),
-        ));
-        next_to_dispatch += 1;
-    }
-
-    while let Some((off, res)) = in_flight.next().await {
-        match res {
-            Ok(payload) => results[off] = Some(payload),
-            Err(e) => return Err(e),
-        }
-        if next_to_dispatch < indices.len() {
-            in_flight.push(make_future(
-                next_to_dispatch,
-                client.clone(),
-                base_url.to_string(),
-                block_ref.to_string(),
-            ));
-            next_to_dispatch += 1;
-        }
-    }
-
-    Ok(results
-        .into_iter()
-        .map(|slot| slot.expect("every index slot must have been filled"))
-        .collect())
+/// The DAL publisher the profile configures, required to submit.
+fn dal_publisher(profile: &ZoneProfile) -> Result<zone::OctezDalPublisher, String> {
+    let dal = profile.dal.clone().ok_or_else(|| {
+        "this wallet profile has no DAL publisher: rerun `tzel-wallet profile init` with \
+         --dal-node-url, --dal-slot, --dal-source-alias and --octez-node-endpoint"
+            .to_string()
+    })?;
+    Ok(zone::OctezDalPublisher { profile: dal })
 }
 
 fn mutez_to_tez_string(amount_mutez: u64) -> String {
@@ -3837,13 +1996,6 @@ fn resolve_requested_tx_fee(requested_fee: Option<u64>, required_fee: u64) -> Re
     let fee = requested_fee.unwrap_or(required_fee);
     ensure_required_tx_fee(fee, required_fee)?;
     Ok(fee)
-}
-
-fn ensure_positive_dal_fee(dal_fee: u64) -> Result<(), String> {
-    if dal_fee == 0 {
-        return Err("dal_fee must be greater than zero".into());
-    }
-    Ok(())
 }
 
 struct PreparedOutputNote {
@@ -3922,101 +2074,11 @@ fn build_output_note_with_outgoing_asset(
     build_output_note_inner(address, value, asset_id, memo, Some((outgoing_seed, role)))
 }
 
-fn extract_operation_hash(output: &str) -> Option<String> {
-    output
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '(' | ')'))
-        .find_map(|token| {
-            if token.starts_with('o')
-                && token.len() >= 20
-                && token.chars().all(|ch| ch.is_ascii_alphanumeric())
-            {
-                Some(token.to_string())
-            } else {
-                None
-            }
-        })
-}
-
-fn extract_octez_prefixed_value(output: &str, prefix: &str) -> Option<String> {
-    output.lines().find_map(|line| {
-        let line = line.trim();
-        line.strip_prefix(prefix)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.to_string())
-    })
-}
-
-fn parse_octez_address_info(output: &str) -> Result<OctezAddressInfo, String> {
-    let hash = extract_octez_prefixed_value(output, "Hash:").ok_or_else(|| {
-        format!(
-            "could not parse octez-client address hash from output: {}",
-            output
-        )
-    })?;
-    Ok(OctezAddressInfo { hash })
-}
-
-fn host_stark_proof_to_kernel(proof: &Proof) -> Result<KernelStarkProof, String> {
-    match proof {
-        Proof::TrustMeBro => Err("rollup submission requires a real STARK proof".into()),
-        Proof::Stark {
-            proof_bytes,
-            output_preimage,
-        } => Ok(KernelStarkProof {
-            proof_bytes: proof_bytes.clone(),
-            output_preimage: output_preimage.clone(),
-        }),
+fn ensure_positive_dal_fee(dal_fee: u64) -> Result<(), String> {
+    if dal_fee == 0 {
+        return Err("dal_fee must be greater than zero".into());
     }
-}
-
-fn shield_req_to_kernel(req: &ShieldReq) -> Result<KernelShieldReq, String> {
-    Ok(KernelShieldReq {
-        asset_id: req.asset_id,
-        pubkey_hash: req.pubkey_hash,
-        fee: req.fee,
-        producer_fee: req.producer_fee,
-        v: req.v,
-        proof: host_stark_proof_to_kernel(&req.proof)?,
-        client_cm: req.client_cm,
-        client_enc: req.client_enc.clone(),
-        producer_cm: req.producer_cm,
-        producer_enc: req.producer_enc.clone(),
-    })
-}
-
-fn transfer_req_to_kernel(req: &TransferReq) -> Result<KernelTransferReq, String> {
-    Ok(KernelTransferReq {
-        root: req.root,
-        nullifiers: req.nullifiers.clone(),
-        fee: req.fee,
-        cm_1: req.cm_1,
-        cm_2: req.cm_2,
-        cm_3: req.cm_3,
-        cm_4: req.cm_4,
-        enc_1: req.enc_1.clone(),
-        enc_2: req.enc_2.clone(),
-        enc_3: req.enc_3.clone(),
-        enc_4: req.enc_4.clone(),
-        proof: host_stark_proof_to_kernel(&req.proof)?,
-    })
-}
-
-fn unshield_req_to_kernel(req: &UnshieldReq) -> Result<KernelUnshieldReq, String> {
-    Ok(KernelUnshieldReq {
-        root: req.root,
-        nullifiers: req.nullifiers.clone(),
-        v_pub: req.v_pub,
-        fee: req.fee,
-        recipient: req.recipient.clone(),
-        cm_change: req.cm_change,
-        enc_change: req.enc_change.clone(),
-        cm_change_2: req.cm_change_2,
-        enc_change_2: req.enc_change_2.clone(),
-        cm_fee: req.cm_fee,
-        enc_fee: req.enc_fee.clone(),
-        proof: host_stark_proof_to_kernel(&req.proof)?,
-    })
+    Ok(())
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -4213,10 +2275,7 @@ fn run(cli: Cli) -> Result<(), String> {
 // ═══════════════════════════════════════════════════════════════════════
 
 #[derive(Parser)]
-#[command(
-    name = "tzel-wallet",
-    about = "TzEL CLI wallet for rollup-backed networks such as Shadownet"
-)]
+#[command(name = "tzel-wallet", about = "TzEL CLI wallet for a Tezos X zone")]
 struct UserCli {
     #[arg(short, long, default_value = "wallet.json")]
     wallet: String,
@@ -4262,7 +2321,7 @@ struct UserCli {
 //
 // where <name> ∈
 //   op_started | witness_built | proving_started | proving_finished |
-//   submitting_to_operator | operator_done | failed.
+//   submitting | submitted | failed.
 //
 // The events are emitted unconditionally — they are not gated on
 // `--json` because they are progress signals for tooling, distinct
@@ -4332,43 +2391,6 @@ macro_rules! phase_event {
     }};
 }
 
-/// Render an `operator_done` phase event from a `RollupSubmissionReceipt`.
-/// Pulled out of the call sites because each of cmd_shield/cmd_transfer/
-/// cmd_unshield_rollup needs the same shape.
-///
-/// `operator_done` now means the operator has reported `SubmittedToL1`
-/// (or the wallet observed a non-DAL DirectInbox path that returned
-/// terminal synchronously). The previous emission's `dal_chunks_attested`
-/// flag was a misnomer: it reused `pending_dal` which is true for any
-/// non-terminal DAL state, so the flag flipped to `true` ~42 s before
-/// the slot was actually attested. We now expose `attested` as a real
-/// boolean (true iff DAL transport AND we observed the operator reach
-/// terminal status) and rely on the new `commitment_included` /
-/// `dal_attested` events for the intermediate transitions.
-fn emit_operator_done_event(receipt: &RollupSubmissionReceipt) {
-    let transport = receipt
-        .transport
-        .map(format_transport)
-        .unwrap_or("direct_inbox");
-    let reached_terminal = matches!(
-        receipt.final_status,
-        Some(RollupSubmissionStatus::SubmittedToL1)
-    );
-    // Only DAL submissions go through the attestation pipeline; direct
-    // inbox transports never enter it, so reporting `attested: false`
-    // for them is semantically correct (no attestation was needed).
-    let attested =
-        reached_terminal && matches!(receipt.transport, Some(RollupSubmissionTransport::Dal));
-    phase_event!("operator_done", {
-        "submission_id": receipt.submission_id.clone().unwrap_or_default(),
-        "l1_op_hash": receipt.operation_hash.clone(),
-        "transport": transport,
-        "attested": attested,
-        "slot_index": receipt.slot_index,
-        "published_level": receipt.published_level,
-    });
-}
-
 // ── JSON output mode (upstream patch ①) ────────────────────────────────
 //
 // The `--json` flag flips a process-global atomic. `user_out!` chooses
@@ -4436,8 +2458,8 @@ macro_rules! user_out {
 enum UserCmd {
     /// Create a new wallet file.
     Init {
-        /// Initialise `wallet.json.scanned` to this rollup commitment-tree
-        /// size instead of 0.
+        /// Initialise `wallet.json.scanned` to this note-tree size
+        /// instead of 0.
         ///
         /// **Precondition (load-bearing):** the `master_sk` written by this
         /// `cmd_init` invocation is freshly sampled — see `random_felt()`
@@ -4446,27 +2468,25 @@ enum UserCmd {
         /// exist when the corresponding commitment was published, so
         /// commits in `[0..tree_size_at_init)` are guaranteed empty for
         /// this wallet and the historical scan can be skipped. On a
-        /// long-running rollup that's 5–10 min wallclock saved on the
+        /// long-running zone that's minutes of wallclock saved on the
         /// first sync (which currently holds the wallet flock and
         /// blocks every other wallet operation through the daemon).
         ///
         /// **Do NOT pass this flag from a key-import path** (a future
         /// feature where the caller seeds `master_sk` from an existing
         /// key rather than sampling a fresh one). For an imported key
-        /// notes minted in `[0..N)` to that key DO exist on the rollup
+        /// notes minted in `[0..N)` to that key DO exist in the zone
         /// and would be silently skipped — recoverable only by re-init
         /// at `scanned = 0`. The CLI cannot enforce this precondition
         /// (`master_sk` randomness is unobservable post-write); the
         /// caller is responsible.
         ///
-        /// The CLI itself stays rollup-agnostic — it does no network
-        /// I/O. The caller (e.g. the wallet daemon) is responsible for
-        /// querying the rollup-node's
-        /// `/global/state/values/tzel/v1/state/tree/size` and threading
-        /// the value here.
+        /// The CLI itself does no network I/O here. The caller (e.g. the
+        /// wallet daemon) is responsible for reading the zone's
+        /// `/tzel/state/tree/size` and threading the value here.
         ///
         /// Omitting the flag preserves the legacy behaviour
-        /// (`scanned = 0`) — useful when rollup-rpc is unavailable at
+        /// (`scanned = 0`) — useful when the zone is unreachable at
         /// init time, or when the wallet should surface every
         /// historical note for any reason.
         #[arg(long, value_name = "N")]
@@ -4486,7 +2506,7 @@ enum UserCmd {
     ///   { addresses: [{ index, address, balance, available, notes }],
     ///     total, total_available }
     Addresses,
-    /// Sync notes and spent nullifiers directly from the rollup node durable state.
+    /// Sync notes, spent nullifiers and deposit pools from the zone's state.
     Sync {
         /// Keep polling until interrupted.
         #[arg(long)]
@@ -4539,57 +2559,32 @@ enum UserCmd {
         )]
         checkpoint_every: u64,
     },
-    /// Show local private balance plus live public bridge balance when configured.
+    /// Show local private balance plus the zone's deposit-pool balances
+    /// when a profile is configured.
     Balance,
-    /// Check whether the wallet profile, operator, and rollup node are usable.
+    /// Check whether the wallet profile and the zone's node are usable.
     Check,
-    /// Confirm the wallet's network profile points at the rollup the live
-    /// rollup node actually serves. A one-shot cross-check (no wallet-state
-    /// reads) the daemon/entrypoint can run at startup to surface a
-    /// profile/rollup mismatch up front instead of only mid-deposit.
+    /// Confirm the wallet's network profile reaches a node of a zone where
+    /// TzEL is active. A one-shot check (no wallet-state reads) the
+    /// daemon/entrypoint can run at startup.
     CheckNetwork,
-    /// Deposit tez on L1 into a fresh self-owned pool. The wallet
+    /// Prepare a deposit of tez into a fresh self-owned pool. The wallet
     /// allocates a new auth-tree address, derives a deterministic blind,
     /// computes `pubkey_hash = H(0x04, auth_domain, auth_root,
-    /// auth_pub_seed, blind)`, and instructs the bridge to credit
-    /// `deposit:<hex(pubkey_hash)>` for `amount` mutez. Recipient,
-    /// fee, and memo are decided later at shield time, not here.
+    /// auth_pub_seed, blind)`, saves the pending pool, and prints the
+    /// EVM gateway call that credits `amount` mutez to the pool. The
+    /// caller signs and sends that transaction from a public account.
+    /// Recipient, fee, and memo are decided later at shield time.
     Deposit {
-        /// L1 token amount to credit to the pool. For tez this is
-        /// mutez (1 tez = 1_000_000 mutez). For FA2 this is the
-        /// number of FA2 token units, in the FA2 contract's native
-        /// unit.
+        /// Amount in mutez (1 tez = 1_000_000 mutez). Only tez can be
+        /// deposited for now.
         #[arg(long)]
         amount: u64,
-        /// Emit the Michelson parameters for the bridge deposit call instead of
-        /// broadcasting it via octez-client. The caller is responsible for
-        /// signing + broadcasting the operation (e.g. via Temple wallet over
-        /// Beacon SDK). The pending deposit entry is still saved to wallet.json
-        /// so subsequent `--json` reads and `shield` can find it.
-        ///
-        /// Emits JSON under the `--json` envelope with fields:
-        ///   bridge_contract, entrypoint, params, pubkey_hash, amount, pending_saved.
-        /// Without `--json`, prints human-readable lines; machine callers
-        /// should always combine `--json --prepare-only`.
-        #[arg(long)]
-        prepare_only: bool,
-        /// Asset to deposit. Defaults to tez. Pass a hex asset_id
-        /// (or "tez"/"0") for non-tez. For FA2, the wallet looks up
-        /// the asset's ticketer in `compose_asset_registry`, emits
-        /// Michelson params for that ticketer's %mint(amount,
-        /// receiver, rollup) entrypoint, and saves the PendingDeposit
-        /// with `asset_id` set so the recovery scan and balance
-        /// poll target the FA2 pool. The caller must have already
-        /// approved the ticketer to pull `amount` of token_id via
-        /// the FA2 contract's %update_operators entrypoint (E.5
-        /// fa2_bridge_ticketer.tz flow).
-        #[arg(long)]
-        asset: Option<String>,
     },
     /// Reconstruct `PendingDeposit` entries from the seed alone after a
     /// wallet-file loss. For each candidate `(address_index,
     /// deposit_nonce)` pair within the bounds, derive the deterministic
-    /// blind, compute the pubkey_hash, and probe the rollup for a
+    /// blind, compute the pubkey_hash, and probe the zone for a
     /// non-zero balance. Each found pool is added to
     /// `pending_deposits` and the local `deposit_nonce` counter is
     /// bumped past the highest recovered value so a subsequent
@@ -4645,27 +2640,21 @@ enum UserCmd {
         #[arg(long)]
         asset: Option<String>,
     },
-    /// Unshield private notes directly to an L1 tz/KT1 recipient.
+    /// Unshield private notes to a public account of the zone.
     Unshield {
         #[arg(long)]
         amount: u64,
         #[arg(long)]
         fee: Option<u64>,
-        /// Override the default L1 recipient. Defaults to the source alias address.
+        /// The recipient: `tezos:<tz1|tz2|tz3|KT1>` or
+        /// `ethereum:0x<40 hex>`; a bare Tezos or `0x` address is
+        /// qualified.
         #[arg(long)]
-        recipient: Option<String>,
-        /// Asset to exit. Defaults to tez. Pass a hex asset_id (or
-        /// "tez"/"0") to exit a non-tez asset; the wallet picks FA2
-        /// notes covering `amount` plus tez notes covering fee +
-        /// producer fee. The L1 outbox dispatches the burn to the
-        /// asset's registered ticketer.
+        recipient: String,
+        /// Asset to exit. Defaults to tez, the only asset the zone pays
+        /// out for now.
         #[arg(long)]
         asset: Option<String>,
-    },
-    /// Query a submission previously accepted by the configured operator.
-    Status {
-        #[arg(long)]
-        submission_id: String,
     },
     /// Export detection material for delegated scanning.
     ExportDetect {
@@ -4698,7 +2687,7 @@ enum UserWatchCmd {
         #[arg(long)]
         force: bool,
     },
-    /// Sync a watch-only wallet directly from rollup durable state.
+    /// Sync a watch-only wallet from the zone's state.
     Sync {
         /// Keep polling until interrupted.
         #[arg(long)]
@@ -4713,36 +2702,42 @@ enum UserWatchCmd {
 
 #[derive(Subcommand)]
 enum UserProfileCmd {
-    /// Save a Shadownet profile for this wallet.
-    InitShadownet {
+    /// Save the profile of the Tezos X zone this wallet uses.
+    Init {
+        /// Public JSON-RPC endpoint of an EVM node of the zone.
         #[arg(long)]
-        rollup_node_url: String,
+        rpc_url: String,
+        /// Private JSON-RPC endpoint of a node of the zone, which serves
+        /// `stateValue`/`stateSubkeys`. Defaults to --rpc-url.
         #[arg(long)]
-        rollup_address: String,
+        state_rpc_url: Option<String>,
+        /// Fee paid to the payload's producer, in mutez (> 0).
         #[arg(long)]
-        bridge_ticketer: String,
+        producer_fee: u64,
+        /// Payment address file of the producer-fee recipient.
         #[arg(long)]
-        dal_fee: u64,
+        producer_address: String,
+        /// Burned fee offered, in percent of the current required fee.
+        #[arg(long, default_value_t = 150)]
+        fee_margin_percent: u32,
+        /// DAL node that publishes payloads. Needed to submit operations.
+        #[arg(long, requires_all = ["dal_slot", "dal_source_alias", "octez_node_endpoint"])]
+        dal_node_url: Option<String>,
+        /// DAL slot index a payload chunk is published on; repeat for
+        /// payloads larger than a slot.
+        #[arg(long = "dal-slot")]
+        dal_slot: Vec<u8>,
+        /// `octez-client` alias of the L1 key that publishes payloads.
         #[arg(long)]
-        dal_fee_address: String,
-        #[arg(long, requires = "operator_bearer_token")]
-        operator_url: Option<String>,
-        #[arg(long, requires = "operator_url")]
-        operator_bearer_token: Option<String>,
-        #[arg(long)]
-        source_alias: String,
-        #[arg(long)]
-        public_account: Option<String>,
-        #[arg(long)]
-        octez_client_dir: Option<String>,
+        dal_source_alias: Option<String>,
         #[arg(long)]
         octez_node_endpoint: Option<String>,
+        #[arg(long)]
+        octez_client_dir: Option<String>,
         #[arg(long)]
         octez_protocol: Option<String>,
         #[arg(long)]
         octez_client_bin: Option<String>,
-        #[arg(long)]
-        burn_cap: Option<String>,
         #[arg(long)]
         force: bool,
     },
@@ -4915,7 +2910,6 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         | UserCmd::Addresses
         | UserCmd::Check
         | UserCmd::CheckNetwork
-        | UserCmd::Status { .. }
         | UserCmd::ExportDetect { .. }
         | UserCmd::ExportView { .. }
         | UserCmd::ExportOutgoing { .. } => None,
@@ -4957,7 +2951,6 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         UserCmd::Shield { .. } => "shield",
         UserCmd::Send { .. } => "send",
         UserCmd::Unshield { .. } => "unshield",
-        UserCmd::Status { .. } => "status",
         UserCmd::ExportDetect { .. } => "export-detect",
         UserCmd::ExportView { .. } => "export-view",
         UserCmd::ExportOutgoing { .. } => "export-outgoing",
@@ -4976,14 +2969,14 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         } => {
             let profile = load_required_network_profile(&cli.wallet)?;
             // Cast u64 → usize: on 32-bit `as usize` would saturate, but
-            // the cmd_rollup_sync inner loop uses `std::cmp::min(..,
+            // the cmd_sync inner loop uses `std::cmp::min(..,
             // tree_size)` so a saturated value just acts as "do the
             // whole tree in one batch". Validity (>0) is checked there.
             let checkpoint_every = checkpoint_every as usize;
             if watch {
-                cmd_rollup_sync_watch(&cli.wallet, &profile, interval_secs, checkpoint_every)
+                cmd_sync_watch(&cli.wallet, &profile, interval_secs, checkpoint_every)
             } else {
-                cmd_rollup_sync(&cli.wallet, &profile, checkpoint_every)
+                cmd_sync(&cli.wallet, &profile, checkpoint_every)
             }
         }
         UserCmd::Balance => cmd_user_balance(&cli.wallet),
@@ -4995,17 +2988,9 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             let profile = load_required_network_profile(&cli.wallet)?;
             cmd_check_network(&profile)
         }
-        UserCmd::Deposit {
-            amount,
-            prepare_only,
-            asset,
-        } => {
+        UserCmd::Deposit { amount } => {
             let profile = load_required_network_profile(&cli.wallet)?;
-            let asset_id = match asset {
-                None => ASSET_TEZ,
-                Some(ref hex) => parse_asset_id_hex(hex)?,
-            };
-            cmd_bridge_deposit(&cli.wallet, &profile, amount, asset_id, prepare_only)
+            cmd_deposit(&cli.wallet, &profile, amount)
         }
         UserCmd::RecoverDeposits {
             max_address_index,
@@ -5024,7 +3009,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
                 None => ASSET_TEZ,
                 Some(ref hex) => parse_asset_id_hex(hex)?,
             };
-            cmd_shield_rollup(&cli.wallet, &profile, &pubkey_hash, amount, asset_id, &pc)
+            cmd_shield(&cli.wallet, &profile, &pubkey_hash, amount, asset_id, &pc)
         }
         UserCmd::Send {
             to,
@@ -5038,7 +3023,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
                 None => ASSET_TEZ,
                 Some(ref hex) => parse_asset_id_hex(hex)?,
             };
-            cmd_transfer_rollup(&cli.wallet, &profile, &to, amount, fee, memo, asset_id, &pc)
+            cmd_send(&cli.wallet, &profile, &to, amount, fee, memo, asset_id, &pc)
         }
         UserCmd::Unshield {
             amount,
@@ -5051,19 +3036,15 @@ fn run_user(cli: UserCli) -> Result<(), String> {
                 None => ASSET_TEZ,
                 Some(ref hex) => parse_asset_id_hex(hex)?,
             };
-            cmd_unshield_rollup(
+            cmd_unshield_zone(
                 &cli.wallet,
                 &profile,
                 amount,
                 fee,
-                recipient.as_deref(),
+                &recipient,
                 asset_id,
                 &pc,
             )
-        }
-        UserCmd::Status { submission_id } => {
-            let profile = load_required_network_profile(&cli.wallet)?;
-            cmd_operator_status(&profile, &submission_id)
         }
         UserCmd::ExportDetect { out } => cmd_export_detect(&cli.wallet, out.as_deref()),
         UserCmd::ExportView { out } => cmd_export_view(&cli.wallet, out.as_deref()),
@@ -5100,21 +3081,19 @@ fn run_user(cli: UserCli) -> Result<(), String> {
 fn run_user_profile(wallet_path: &str, cmd: UserProfileCmd) -> Result<(), String> {
     let path = default_network_profile_path(wallet_path);
     match cmd {
-        UserProfileCmd::InitShadownet {
-            rollup_node_url,
-            rollup_address,
-            bridge_ticketer,
-            dal_fee,
-            dal_fee_address,
-            operator_url,
-            operator_bearer_token,
-            source_alias,
-            public_account,
-            octez_client_dir,
+        UserProfileCmd::Init {
+            rpc_url,
+            state_rpc_url,
+            producer_fee,
+            producer_address,
+            fee_margin_percent,
+            dal_node_url,
+            dal_slot,
+            dal_source_alias,
             octez_node_endpoint,
+            octez_client_dir,
             octez_protocol,
             octez_client_bin,
-            burn_cap,
             force,
         } => {
             if path.exists() && !force {
@@ -5123,50 +3102,30 @@ fn run_user_profile(wallet_path: &str, cmd: UserProfileCmd) -> Result<(), String
                     path.display()
                 ));
             }
-            let dal_fee_address = load_address(&dal_fee_address)?;
-            let public_account = {
-                let candidate = public_account.unwrap_or_else(|| source_alias.clone());
-                if is_implicit_tezos_account_id(&candidate)
-                    || parse_public_balance_key(&candidate).is_some()
-                {
-                    Some(candidate)
-                } else {
-                    let probe_profile = shadownet_profile(
-                        rollup_node_url.clone(),
-                        rollup_address.clone(),
-                        bridge_ticketer.clone(),
-                        dal_fee,
-                        dal_fee_address.clone(),
-                        operator_url.clone(),
-                        operator_bearer_token.clone(),
-                        source_alias.clone(),
-                        Some(candidate.clone()),
-                        octez_client_dir.clone(),
-                        octez_node_endpoint.clone(),
-                        octez_protocol.clone(),
-                        octez_client_bin.clone(),
-                        burn_cap.clone(),
-                    );
-                    let source = RollupRpc::new(&probe_profile).source_address_info()?;
-                    Some(canonicalize_public_balance_key(&source.hash, &candidate)?)
-                }
+            let dal = match dal_node_url {
+                None => None,
+                Some(dal_node_url) => Some(zone::DalPublisherProfile {
+                    dal_node_url,
+                    slots: dal_slot,
+                    source_alias: dal_source_alias
+                        .ok_or("--dal-node-url needs --dal-source-alias")?,
+                    octez_client_bin: octez_client_bin
+                        .unwrap_or_else(zone::default_octez_client_bin),
+                    octez_client_dir,
+                    octez_node_endpoint: octez_node_endpoint
+                        .ok_or("--dal-node-url needs --octez-node-endpoint")?,
+                    octez_protocol,
+                }),
             };
-            let profile = shadownet_profile(
-                rollup_node_url,
-                rollup_address,
-                bridge_ticketer,
-                dal_fee,
-                dal_fee_address,
-                operator_url,
-                operator_bearer_token,
-                source_alias,
-                public_account,
-                octez_client_dir,
-                octez_node_endpoint,
-                octez_protocol,
-                octez_client_bin,
-                burn_cap,
-            );
+            let profile = ZoneProfile {
+                network: zone::ZONE_NETWORK.into(),
+                rpc_url,
+                state_rpc_url,
+                producer_fee,
+                producer_address: load_address(&producer_address)?,
+                fee_margin_percent,
+                dal,
+            };
             save_network_profile(&path, &profile)?;
             let profile_value = serde_json::to_value(&profile).unwrap_or(serde_json::Value::Null);
             user_out!(
@@ -5993,20 +3952,22 @@ fn cmd_watch_init(path: &str, material_path: &str, force: bool) -> Result<(), St
     Ok(())
 }
 
-fn sync_watch_wallet_once(
-    path: &str,
-    profile: &WalletNetworkProfile,
-) -> Result<WatchSyncSummary, String> {
+fn sync_watch_wallet_once(path: &str, profile: &ZoneProfile) -> Result<WatchSyncSummary, String> {
     let mut watch = load_watch_wallet(path)?;
     let cursor = match &watch {
         WatchWalletFile::Detect { scanned, .. }
         | WatchWalletFile::View { scanned, .. }
         | WatchWalletFile::Outgoing { scanned, .. } => *scanned,
     };
-    let rollup = RollupRpc::new(profile);
-    let feed = rollup.load_notes_since(cursor).map_err(|e| {
+    let zone = zone::zone_state(profile);
+    let feed = (|| {
+        let block = zone.head()?;
+        set_known_assets(&zone.assets(block)?);
+        zone.notes_since(block, cursor, usize::MAX)
+    })()
+    .map_err(|e| {
         format!(
-            "watch sync failed: {}. Run `tzel-wallet --wallet {} profile show` to confirm the saved rollup profile.",
+            "watch sync failed: {}. Run `tzel-wallet --wallet {} profile show` to confirm the saved zone profile.",
             e, path
         )
     })?;
@@ -6015,7 +3976,7 @@ fn sync_watch_wallet_once(
     Ok(summary)
 }
 
-fn cmd_watch_sync(path: &str, profile: &WalletNetworkProfile) -> Result<(), String> {
+fn cmd_watch_sync(path: &str, profile: &ZoneProfile) -> Result<(), String> {
     let summary = sync_watch_wallet_once(path, profile)?;
     let watch = load_watch_wallet(path)?;
     let status = watch.status();
@@ -6087,7 +4048,7 @@ fn cmd_watch_sync(path: &str, profile: &WalletNetworkProfile) -> Result<(), Stri
 
 fn cmd_watch_sync_watch(
     path: &str,
-    profile: &WalletNetworkProfile,
+    profile: &ZoneProfile,
     interval_secs: u64,
 ) -> Result<(), String> {
     loop {
@@ -6137,10 +4098,7 @@ fn detect_service_status(path: &str) -> Result<WatchWalletStatus, String> {
     Ok(load_watch_wallet(path)?.status())
 }
 
-fn detect_service_sync_once(
-    path: &str,
-    profile: &WalletNetworkProfile,
-) -> Result<WatchSyncSummary, String> {
+fn detect_service_sync_once(path: &str, profile: &ZoneProfile) -> Result<WatchSyncSummary, String> {
     let _lock = acquire_wallet_lock(path)?;
     sync_watch_wallet_once(path, profile)
 }
@@ -6173,7 +4131,7 @@ pub fn validate_detection_service_wallet(path: &str) -> Result<(), String> {
 /// /deposits/balance endpoint is tez-only by construction (it backs a
 /// single-asset toy), so non-tez pending entries silently report
 /// absent. Production callers route through `load_pool_balances` on
-/// the real rollup-node HTTP path instead.
+/// the zone instead.
 fn fetch_pool_balances_http(
     ledger: &str,
     pending: &[PendingDeposit],
@@ -6195,13 +4153,13 @@ fn fetch_pool_balances_http(
             // whose recipient cm had been observed in the feed got
             // silently pruned while still funded on-chain. Refuse
             // explicitly so the caller routes through the real
-            // rollup-node RPC (`load_pool_balances`) instead.
+            // zone (`load_pool_balances`) instead.
             return Err(format!(
                 "cmd_scan / fetch_pool_balances_http is tez-only (the demo HTTP \
                  ledger doesn't expose FA2 pool balances) but wallet has a \
                  non-tez PendingDeposit (asset_id {}, pubkey_hash {}). Use \
-                 `tzel-wallet rollup-sync` instead, which routes through the \
-                 rollup-node's asset-aware RPC.",
+                 `tzel-wallet sync` instead, which reads the zone's \
+                 asset-aware pool state.",
                 hex::encode(p.asset_id),
                 hex::encode(p.pubkey_hash),
             ));
@@ -6404,7 +4362,7 @@ fn apply_scan_feed_recover_batch(
     // in `apply_scan_feed` (the legacy `cmd_scan` entrypoint) was the only
     // parallel-decrypt site — and `cmd_scan` is dead code in the
     // cooperative-yield era. The "M=auto decrypt" banner emitted by
-    // `cmd_rollup_sync` was a lie until this `par_iter` landed.
+    // `cmd_sync` was a lie until this `par_iter` landed.
     let scanner = w.note_scanner();
     let recovered: Vec<Option<Note>> = feed
         .notes
@@ -6500,101 +4458,155 @@ mod tests {
         result
     }
 
-    /// Counted variant of [`spawn_mock_http_server`]. Returns the same
-    /// `base_url` plus an `AtomicUsize` that's incremented on every
-    /// successfully-handled request. Used by tests that need to assert on
-    /// "did the abort path actually short-circuit before all in-flight
-    /// requests were issued?" — counting the number of served requests is
-    /// the cleanest signal.
-    pub(super) fn spawn_counted_mock_http_server(
-        routes: HashMap<String, (u16, String)>,
-    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter_thread = counter.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http server");
-        let addr = listener.local_addr().expect("mock server local addr");
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = match stream {
-                    Ok(stream) => stream,
-                    Err(_) => break,
-                };
-                let mut buffer = [0u8; 8192];
-                let read = match stream.read(&mut buffer) {
-                    Ok(read) => read,
-                    Err(_) => continue,
-                };
-                if read == 0 {
-                    continue;
-                }
-                let request = String::from_utf8_lossy(&buffer[..read]);
-                let path = request
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (status, body) = routes
-                    .get(path)
-                    .cloned()
-                    .unwrap_or_else(|| (404, "null".to_string()));
-                let status_text = match status {
-                    200 => "OK",
-                    404 => "Not Found",
-                    500 => "Internal Server Error",
-                    _ => "Unknown",
-                };
-                let response = format!(
-                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    status,
-                    status_text,
-                    body.len(),
-                    body
-                );
-                if stream.write_all(response.as_bytes()).is_ok() {
-                    counter_thread.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-            }
-        });
-        (format!("http://{}", addr), counter)
+    /// A zone in memory, served over JSON-RPC by [`spawn_mock_zone`].
+    /// Note `i` lands in block `i + 1`, one operation per block.
+    #[derive(Clone, Default)]
+    pub(super) struct MockZone {
+        /// Published notes (`cm || enc`) and their commitments.
+        pub notes: Vec<Vec<u8>>,
+        pub cms: Vec<F>,
+        /// Blocks whose receipts cannot be read.
+        pub failing_blocks: std::collections::HashSet<u64>,
+        pub nullifiers: std::collections::HashSet<F>,
+        pub pools: HashMap<(F, F), u64>,
+        pub assets: Vec<F>,
+        pub auth_domain: F,
     }
 
-    pub(super) fn spawn_mock_http_server(routes: HashMap<String, (u16, String)>) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http server");
-        let addr = listener.local_addr().expect("mock server local addr");
+    impl MockZone {
+        pub(super) fn push_note(&mut self, nm: &NoteMemo) {
+            self.cms.push(nm.cm);
+            self.notes.push(
+                canonical_wire::encode_published_note(&nm.cm, &nm.enc)
+                    .expect("published note encodes"),
+            );
+        }
+
+        fn head(&self) -> u64 {
+            self.notes.len() as u64 + 1
+        }
+
+        fn value(&self, key: &str, block: u64) -> Result<Option<Vec<u8>>, String> {
+            let n = self.notes.len() as u64;
+            let size = block.min(n);
+            if key == zone::path::AUTH_DOMAIN {
+                return Ok(Some(self.auth_domain.to_vec()));
+            }
+            if key == zone::path::TREE_SIZE {
+                return Ok(Some(size.to_le_bytes().to_vec()));
+            }
+            if key == zone::path::TREE_ROOT {
+                let tree = MerkleTree::from_leaves(self.cms[..size as usize].to_vec());
+                return Ok(Some(tree.root().to_vec()));
+            }
+            if key == zone::path::RECEIPTS {
+                if self.failing_blocks.contains(&block) {
+                    return Err(format!("receipts of block {} are unavailable", block));
+                }
+                let receipts = if block >= 1 && block <= n {
+                    let i = (block - 1) as usize;
+                    vec![(block - 1, vec![self.notes[i].clone()], vec![])]
+                } else {
+                    vec![]
+                };
+                return Ok(Some(zone::encode_receipts(&receipts)));
+            }
+            for i in 0..size {
+                if key == zone::path::leaf(i) {
+                    return Ok(Some(self.cms[i as usize].to_vec()));
+                }
+            }
+            for nf in &self.nullifiers {
+                if key == zone::path::nullifier(nf) {
+                    return Ok(Some(vec![]));
+                }
+            }
+            for ((asset, pkh), balance) in &self.pools {
+                if key == zone::path::pool(asset, pkh) {
+                    return Ok(Some(u128::from(*balance).to_le_bytes().to_vec()));
+                }
+            }
+            Ok(None)
+        }
+
+        fn answer(&self, request: &serde_json::Value) -> serde_json::Value {
+            let id = request
+                .get("id")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
+            let params = request.get("params").cloned().unwrap_or_default();
+            let block = params
+                .get(1)
+                .and_then(|b| b.as_str())
+                .and_then(|b| b.strip_prefix("0x"))
+                .and_then(|b| u64::from_str_radix(b, 16).ok())
+                .unwrap_or_else(|| self.head());
+            let key = params.get(0).and_then(|k| k.as_str()).unwrap_or("");
+            let result: Result<serde_json::Value, String> = match method {
+                "eth_blockNumber" => Ok(serde_json::json!(format!("0x{:x}", self.head()))),
+                "eth_getBlockByNumber" => Ok(serde_json::json!({"baseFeePerGas": "0x3b9aca00"})),
+                "stateValue" => self.value(key, block).map(|v| match v {
+                    Some(v) => serde_json::json!(format!("0x{}", hex::encode(v))),
+                    None => serde_json::Value::Null,
+                }),
+                "stateSubkeys" if key == zone::path::ASSETS => Ok(serde_json::json!(self
+                    .assets
+                    .iter()
+                    .map(hex::encode)
+                    .collect::<Vec<_>>())),
+                "stateSubkeys" => Ok(serde_json::json!([])),
+                other => Err(format!("unknown method {}", other)),
+            };
+            match result {
+                Ok(r) => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": r}),
+                Err(e) => serde_json::json!({
+                    "jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e}
+                }),
+            }
+        }
+    }
+
+    /// Serve `zone` over JSON-RPC on a local port; the endpoint URL.
+    pub(super) fn spawn_mock_zone(zone: MockZone) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock zone");
+        let addr = listener.local_addr().expect("mock zone local addr");
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = match stream {
-                    Ok(stream) => stream,
-                    Err(_) => break,
+                let Ok(mut stream) = stream else { break };
+                let mut data = Vec::new();
+                let mut buffer = [0u8; 65536];
+                let body = loop {
+                    let read = match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(read) => read,
+                    };
+                    data.extend_from_slice(&buffer[..read]);
+                    let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if data.len() >= end + 4 + len {
+                        break Some(data[end + 4..end + 4 + len].to_vec());
+                    }
                 };
-                let mut buffer = [0u8; 8192];
-                let read = match stream.read(&mut buffer) {
-                    Ok(read) => read,
-                    Err(_) => continue,
+                let Some(body) = body else { continue };
+                let request: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                let answer = match &request {
+                    serde_json::Value::Array(batch) => {
+                        serde_json::Value::Array(batch.iter().map(|r| zone.answer(r)).collect())
+                    }
+                    single => zone.answer(single),
                 };
-                if read == 0 {
-                    continue;
-                }
-                let request = String::from_utf8_lossy(&buffer[..read]);
-                let path = request
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (status, body) = routes
-                    .get(path)
-                    .cloned()
-                    .unwrap_or_else(|| (404, "null".to_string()));
-                let status_text = match status {
-                    200 => "OK",
-                    404 => "Not Found",
-                    500 => "Internal Server Error",
-                    _ => "Unknown",
-                };
+                let body = answer.to_string();
                 let response = format!(
-                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    status,
-                    status_text,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -6604,24 +4616,16 @@ mod tests {
         format!("http://{}", addr)
     }
 
-    pub(super) fn rollup_profile_for_url(base_url: &str) -> WalletNetworkProfile {
+    pub(super) fn zone_profile_for_url(base_url: &str) -> ZoneProfile {
         let wallet = test_wallet(1);
-        WalletNetworkProfile {
-            network: "shadownet".into(),
-            rollup_node_url: base_url.into(),
-            rollup_address: "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP".into(),
-            bridge_ticketer: "KT1Jg4fj5wwnKHuW8aa9uDX6dRYBdjXhm2sJ".into(),
-            dal_fee: 1,
-            dal_fee_address: payment_address_for_wallet_address(&wallet, 0),
-            public_account: "tz1gjaF81ZRRvdzjobyfVNsAeSC6PScjfQwN".into(),
-            operator_url: None,
-            operator_bearer_token: None,
-            source_alias: "alice".into(),
-            octez_client_bin: "octez-client".into(),
-            octez_client_dir: None,
-            octez_node_endpoint: None,
-            octez_protocol: None,
-            burn_cap: "1".into(),
+        ZoneProfile {
+            network: zone::ZONE_NETWORK.into(),
+            rpc_url: base_url.into(),
+            state_rpc_url: None,
+            producer_fee: 1,
+            producer_address: payment_address_for_wallet_address(&wallet, 0),
+            fee_margin_percent: 150,
+            dal: None,
         }
     }
 
@@ -6701,33 +4705,6 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).expect("fixture read"))
                 .expect("fixture parse")
         })
-    }
-
-    #[test]
-    fn canonicalize_public_balance_key_wraps_plain_labels_with_source_owner() {
-        assert_eq!(
-            canonicalize_public_balance_key("tz1gjaF81ZRRvdzjobyfVNsAeSC6PScjfQwN", "alice")
-                .unwrap(),
-            "public:tz1gjaF81ZRRvdzjobyfVNsAeSC6PScjfQwN:alice"
-        );
-    }
-
-    #[test]
-    fn canonicalize_public_balance_key_preserves_withdrawable_keys() {
-        let implicit = "tz1gjaF81ZRRvdzjobyfVNsAeSC6PScjfQwN";
-        let owner_bound = "public:tz1gjaF81ZRRvdzjobyfVNsAeSC6PScjfQwN:alice";
-        assert_eq!(
-            canonicalize_public_balance_key(implicit, implicit).unwrap(),
-            implicit
-        );
-        assert_eq!(
-            canonicalize_public_balance_key(implicit, owner_bound).unwrap(),
-            owner_bound
-        );
-        assert_eq!(
-            withdraw_owner_from_public_balance_key(owner_bound).unwrap(),
-            implicit
-        );
     }
 
     fn small_subtree_root(ask_j: &F, pub_seed: &F, start_idx: u32, height: u32) -> F {
@@ -7311,22 +5288,13 @@ mod tests {
     /// when recomputing the commitment, so a view watcher silently
     /// dropped every FA2 receipt — the on-chain `cm` commits to the
     /// FA2 asset_id, not tez, so the comparison always failed. The
-    /// fix iterates the candidate registry (tez + COMPILE_TIME_FA2_BRIDGES)
-    /// and labels the recovered record with whichever asset matched.
+    /// fix iterates the candidate assets (tez + the zone's registered
+    /// assets) and labels the recovered record with whichever matched.
     #[test]
-    fn test_view_material_recovers_fa2_note_under_compile_time_bridge() {
-        let Some(ticketer) = COMPILE_TIME_FA2_BRIDGES.first() else {
-            // No FA2 bridge registered at compile time — the
-            // candidate registry has only tez. This branch documents
-            // that the test asserts a property that only matters when
-            // FA2 bridges exist.
-            return;
-        };
-        let fa2_asset = derive_asset_id(ticketer);
-        assert_ne!(
-            fa2_asset, ASSET_TEZ,
-            "compile-time FA2 ticketer must hash to a non-tez asset_id",
-        );
+    fn test_view_material_recovers_fa2_note_of_a_known_asset() {
+        let fa2_asset = derive_asset_id("KT1Jg4fj5wwnKHuW8aa9uDX6dRYBdjXhm2sJ");
+        assert_ne!(fa2_asset, ASSET_TEZ);
+        set_known_assets(&[fa2_asset]);
 
         let w = test_wallet(1);
         let material = WatchKeyMaterial::from_view_wallet(&w);
@@ -7414,12 +5382,10 @@ mod tests {
     /// could not bump it without invalidating every existing
     /// outgoing-recovery ciphertext on chain.
     #[test]
-    fn test_outgoing_material_recovers_fa2_note_under_compile_time_bridge() {
-        let Some(ticketer) = COMPILE_TIME_FA2_BRIDGES.first() else {
-            return;
-        };
-        let fa2_asset = derive_asset_id(ticketer);
+    fn test_outgoing_material_recovers_fa2_note_of_a_known_asset() {
+        let fa2_asset = derive_asset_id("KT1Jg4fj5wwnKHuW8aa9uDX6dRYBdjXhm2sJ");
         assert_ne!(fa2_asset, ASSET_TEZ);
+        set_known_assets(&[fa2_asset]);
 
         let w = test_wallet(1);
         let outgoing_seed = w.account().outgoing_seed;
@@ -7799,40 +5765,15 @@ mod tests {
         let w = test_wallet(1);
         let note =
             note_memo_for_wallet_address(&w, 0, 91, felt_tag(b"watch-service-view"), Some(b"hi"));
-        let encoded = canonical_wire::encode_published_note(&note.cm, &note.enc)
-            .expect("published note should encode");
-        let note_key = indexed_durable_key(DURABLE_NOTE_PREFIX, 0);
 
         save_wallet(wallet_path_str, &w).expect("save wallet");
         cmd_export_view(wallet_path_str, Some(material_path_str)).expect("export view");
         cmd_watch_init(watch_path_str, material_path_str, false).expect("init watch wallet");
 
-        let routes = HashMap::from([
-            (
-                "/global/block/head/durable/wasm_2_0_0/length?key=/tzel/v1/state/tree/size".into(),
-                (200, "8".into()),
-            ),
-            (
-                "/global/block/head/durable/wasm_2_0_0/value?key=/tzel/v1/state/tree/size".into(),
-                (200, format!("\"{}\"", hex::encode(1u64.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/length?key={}",
-                    note_key
-                ),
-                (200, encoded.len().to_string()),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/value?key={}",
-                    note_key
-                ),
-                (200, format!("\"{}\"", hex::encode(encoded))),
-            ),
-        ]);
-        let base_url = spawn_mock_http_server(routes);
-        let profile = rollup_profile_for_url(&base_url);
+        let mut zone = MockZone::default();
+        zone.push_note(&note);
+        let base_url = spawn_mock_zone(zone);
+        let profile = zone_profile_for_url(&base_url);
         let profile_path = default_network_profile_path(watch_path_str);
         save_network_profile(&profile_path, &profile).expect("save profile");
 
@@ -7863,40 +5804,15 @@ mod tests {
 
         let w = test_wallet(1);
         let note = note_memo_for_wallet_address(&w, 0, 73, felt_tag(b"watch-service-detect"), None);
-        let encoded = canonical_wire::encode_published_note(&note.cm, &note.enc)
-            .expect("published note should encode");
-        let note_key = indexed_durable_key(DURABLE_NOTE_PREFIX, 0);
 
         save_wallet(wallet_path_str, &w).expect("save wallet");
         cmd_export_detect(wallet_path_str, Some(material_path_str)).expect("export detect");
         cmd_watch_init(watch_path_str, material_path_str, false).expect("init watch wallet");
 
-        let routes = HashMap::from([
-            (
-                "/global/block/head/durable/wasm_2_0_0/length?key=/tzel/v1/state/tree/size".into(),
-                (200, "8".into()),
-            ),
-            (
-                "/global/block/head/durable/wasm_2_0_0/value?key=/tzel/v1/state/tree/size".into(),
-                (200, format!("\"{}\"", hex::encode(1u64.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/length?key={}",
-                    note_key
-                ),
-                (200, encoded.len().to_string()),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/value?key={}",
-                    note_key
-                ),
-                (200, format!("\"{}\"", hex::encode(encoded))),
-            ),
-        ]);
-        let base_url = spawn_mock_http_server(routes);
-        let profile = rollup_profile_for_url(&base_url);
+        let mut zone = MockZone::default();
+        zone.push_note(&note);
+        let base_url = spawn_mock_zone(zone);
+        let profile = zone_profile_for_url(&base_url);
         let profile_path = default_network_profile_path(watch_path_str);
         save_network_profile(&profile_path, &profile).expect("save profile");
 
@@ -9109,7 +7025,7 @@ mod tests {
             },
         ];
 
-        // This is the exact filter expression cmd_shield_rollup uses
+        // This is the exact filter expression cmd_shield uses
         // after submitting an FA2 shield to the operator.
         let asset_id = fa2_asset;
         let cm = felt_tag(b"stamp-shield-cm");
@@ -9138,7 +7054,7 @@ mod tests {
     /// drained_on_chain = true`, so an FA2 PendingDeposit whose
     /// recipient cm had been observed would be silently pruned
     /// despite being still funded on-chain. Production
-    /// `cmd_rollup_sync` is unaffected (asset-aware RPC); the fix
+    /// `cmd_sync` is unaffected (asset-aware RPC); the fix
     /// makes the demo path refuse to run when any non-tez entry is
     /// present rather than silently mis-prune.
     #[test]
@@ -9161,8 +7077,8 @@ mod tests {
         let err =
             fetch_pool_balances_http("http://invalid.example.tzel-test:0", &pending).unwrap_err();
         assert!(
-            err.contains("tez-only") && err.contains("rollup-sync"),
-            "expected the asset-mismatch error pointing at rollup-sync; got: {}",
+            err.contains("tez-only") && err.contains("tzel-wallet sync"),
+            "expected the asset-mismatch error pointing at sync; got: {}",
             err,
         );
     }
@@ -9799,39 +7715,6 @@ mod tests {
         );
         assert_eq!(loaded.notes[0].cm, cm);
     }
-
-    #[test]
-    fn test_format_rollup_submission_includes_status_and_chunks() {
-        let submission = RollupSubmission {
-            id: "sub-abc".into(),
-            kind: RollupSubmissionKind::Transfer,
-            rollup_address: "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP".into(),
-            status: RollupSubmissionStatus::CommitmentIncluded,
-            transport: RollupSubmissionTransport::Dal,
-            operation_hash: Some("ooTestHash123456789ABCDEFG".into()),
-            dal_chunks: vec![tzel_services::operator_api::RollupDalChunk {
-                slot_index: 3,
-                published_level: 101,
-                payload_len: 128,
-                commitment: "sh1chunk".into(),
-                operation_hash: Some("ooChunkHash123456789ABCDEFG".into()),
-            }],
-            commitment: Some("sh1chunk".into()),
-            published_level: Some(101),
-            slot_index: Some(3),
-            payload_hash: Some(hex::encode([0x11; 32])),
-            payload_len: 128,
-            detail: Some("Waiting for DAL attestation".into()),
-        };
-
-        let text = format_rollup_submission(&submission);
-        assert!(text.contains("Operator submission id: sub-abc"));
-        assert!(text.contains("Kind: Transfer"));
-        assert!(text.contains("Status: commitment_included via dal"));
-        assert!(text.contains("Operation hash: ooTestHash123456789ABCDEFG"));
-        assert!(text.contains("chunk 0: slot 3 level 101 bytes 128 commitment sh1chunk"));
-        assert!(text.contains("Waiting for DAL attestation"));
-    }
 }
 
 fn cmd_balance(path: &str) -> Result<(), String> {
@@ -9959,8 +7842,8 @@ fn cmd_user_balance(path: &str) -> Result<(), String> {
     let profile_path = default_network_profile_path(path);
     if profile_path.exists() {
         let profile = load_network_profile(&profile_path)?;
-        let rollup = RollupRpc::new(&profile);
-        let balances = rollup.load_pool_balances_at_head(&w.pending_deposits)?;
+        let zone = zone::zone_state(&profile);
+        let balances = load_pool_balances(&zone, zone.head()?, &w.pending_deposits)?;
         print_deposit_pool_summary(&w, &balances);
     }
     Ok(())
@@ -10029,53 +7912,42 @@ fn print_deposit_pool_summary(w: &WalletFile, balances: &std::collections::HashM
     }
 }
 
-/// Standalone preflight: confirm the wallet's network profile points at the
-/// rollup the live rollup node actually serves. Reuses the same
-/// `ensure_rollup_address_matches` cross-check the deposit/shield flows run,
-/// so the daemon/entrypoint can surface a profile/rollup mismatch at startup
-/// instead of only mid-deposit. No wallet-state reads — just the one RPC.
-fn cmd_check_network(profile: &WalletNetworkProfile) -> Result<(), String> {
-    let rollup = RollupRpc::new(profile);
-    rollup.ensure_rollup_address_matches()?;
+/// Standalone preflight: confirm the wallet's network profile reaches a
+/// node of a zone where TzEL is active. No wallet-state reads.
+fn cmd_check_network(profile: &ZoneProfile) -> Result<(), String> {
+    let zone = zone::zone_state(profile);
+    let block = zone.head()?;
+    let auth_domain = zone.auth_domain(block)?;
     user_out!(
         json: {
             "network" => &profile.network,
-            "rollup_address" => &profile.rollup_address,
+            "rpc_url" => &profile.rpc_url,
+            "block" => block,
+            "auth_domain" => short(&auth_domain),
         },
-        human: "OK: wallet profile '{}' matches rollup node at {}",
-        profile.network, profile.rollup_address
+        human: "OK: wallet profile '{}' reaches a zone with TzEL active at {} (block {})",
+        profile.network, profile.rpc_url, block
     );
     Ok(())
 }
 
-fn cmd_wallet_check(path: &str, profile: &WalletNetworkProfile) -> Result<(), String> {
+fn cmd_wallet_check(path: &str, profile: &ZoneProfile) -> Result<(), String> {
     let wallet = load_wallet(path)?;
-    let rollup = RollupRpc::new(profile);
-    // Bind the rollup the wallet inspects below to the rollup the
-    // user's profile targets for L1 mints. Without this, every other
-    // health check could pass while pointing at the wrong rollup.
-    rollup.ensure_rollup_address_matches()?;
-    let head_hash = rollup.head_hash()?;
-    let snapshot = rollup.load_state_snapshot_at_block(&head_hash)?;
-    let auth_domain = snapshot.auth_domain;
-    let tree_size = snapshot.tree.leaves.len();
-    let required_tx_fee = snapshot.required_tx_fee;
-    // Pool balances must be read at the same pinned `head_hash` as the
-    // snapshot above; otherwise a slow-lane drain landing between the
-    // two reads would mis-classify a still-funded pool as
-    // "drained pending prune" in the printed banner. Same shape as the
-    // `cmd_rollup_sync` finalize fix (f3a0755).
-    let balances = rollup.load_pool_balances_at_block(&head_hash, &wallet.pending_deposits)?;
+    let zone = zone::zone_state(profile);
+    let block = zone.head()?;
+    let auth_domain = zone.auth_domain(block)?;
+    let tree_size = zone.tree_size(block)?;
+    let base_fee = zone.base_fee_per_gas()?;
+    let offered_fee = zone::offered_fee(base_fee, profile.fee_margin_percent);
+    // Pool balances are read at the same block as the tree.
+    let balances = load_pool_balances(&zone, block, &wallet.pending_deposits)?;
 
     user_out!(json: { "wallet_file" => path }, human: "Wallet file: {}", path);
     user_out!(
         json: { "network" => &profile.network },
         human: "Network: {}", profile.network
     );
-    user_out!(
-        json: { "rollup_head" => &head_hash },
-        human: "Rollup head: {}", head_hash
-    );
+    user_out!(json: { "block" => block }, human: "Zone block: {}", block);
     user_out!(
         json: { "auth_domain" => short(&auth_domain) },
         human: "Auth domain: {}", short(&auth_domain)
@@ -10086,11 +7958,12 @@ fn cmd_wallet_check(path: &str, profile: &WalletNetworkProfile) -> Result<(), St
     );
     user_out!(
         json: {
-            "required_tx_fee_mutez" => required_tx_fee,
-            "required_tx_fee_tez" => mutez_to_tez_string(required_tx_fee),
+            "base_fee_per_gas_wei" => base_fee.to_string(),
+            "offered_tx_fee_mutez" => offered_fee,
+            "offered_tx_fee_tez" => mutez_to_tez_string(offered_fee),
         },
-        human: "Current required burn fee: {} mutez ({} tez)",
-        required_tx_fee, mutez_to_tez_string(required_tx_fee)
+        human: "Burn fee offered by default: {} mutez ({} tez)",
+        offered_fee, mutez_to_tez_string(offered_fee)
     );
     user_out!(
         json: {
@@ -10102,21 +7975,11 @@ fn cmd_wallet_check(path: &str, profile: &WalletNetworkProfile) -> Result<(), St
         wallet.notes.len(), wallet.pending_spends.len(), wallet.scanned
     );
     print_deposit_pool_summary(&wallet, &balances);
-
-    if let Some(operator_url) = &profile.operator_url {
-        let health_url = format!("{}/healthz", operator_url.trim_end_matches('/'));
-        let health = get_text(&health_url)?;
-        user_out!(
-            json: { "operator_health" => health.trim() },
-            human: "Operator health: {}", health.trim()
-        );
-    } else {
-        user_out!(
-            json: { "operator_health" => "not_configured" },
-            human: "Operator health: not configured"
-        );
-    }
-
+    user_out!(
+        json: { "dal_publisher" => profile.dal.is_some() },
+        human: "DAL publisher: {}",
+        if profile.dal.is_some() { "configured" } else { "not configured (read-only)" }
+    );
     user_out!(json: { "check_passed" => true }, human: "Check passed");
     Ok(())
 }
@@ -10204,50 +8067,37 @@ fn fire_sync_checkpoint_hook(_path: &str, _scanned: usize) {
 /// a temp file, fsyncs, atomic-renames, then fsyncs the parent dir. A kill -9
 /// between fsync and rename leaves the previous wallet.json intact — at most
 /// one batch of scan work is lost, never corrupted.
-fn cmd_rollup_sync(
-    path: &str,
-    profile: &WalletNetworkProfile,
-    checkpoint_every: usize,
-) -> Result<(), String> {
+fn cmd_sync(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Result<(), String> {
     if checkpoint_every == 0 {
         return Err(
             "--checkpoint-every must be > 0 (0 would loop forever without progress)".to_string(),
         );
     }
     let mut w = load_wallet(path)?;
-    let rollup = RollupRpc::new(profile);
-
-    // One-line stderr banner: gives the operator a clear signal when a
-    // long sync starts and what tunables are in effect. `decrypt=auto`
-    // because rayon picks the worker count from the system; we don't
-    // override unless we have a measured reason to.
-    let concurrency = sync_concurrency()?;
-    eprintln!("tzel-wallet: concurrent sync: N={concurrency} fetch, M=auto decrypt");
-
-    // Pin head once: every batch reads the same block so concurrent rollup
-    // progress does not race the cursor past the tree-size we're scanning to.
-    // Nullifier and pool-balance snapshots also read this same block, so the
-    // finalize prune sees a consistent view.
-    let head_hash = rollup.head_hash().map_err(|e| {
+    let zone = zone::zone_state(profile);
+    let diagnose = |e: String| {
         format!(
             "sync failed: {}. Run `tzel-wallet check` for a fuller diagnosis.",
             e
         )
-    })?;
-    let tree_size: usize = rollup
-        .read_u64_at_block(&head_hash, DURABLE_TREE_SIZE)
-        .map_err(|e| {
-            format!(
-                "sync failed: {}. Run `tzel-wallet check` for a fuller diagnosis.",
-                e
-            )
-        })?
+    };
+
+    // Pin one block: every batch reads it, so the zone's progress does not
+    // race the cursor past the tree size we're scanning to. Nullifier and
+    // pool-balance reads use this block too, so the finalize prune sees a
+    // consistent view.
+    let block = zone.head().map_err(diagnose)?;
+    // Notes do not name their asset: the scan tries every registered one.
+    set_known_assets(&zone.assets(block).map_err(diagnose)?);
+    let tree_size: usize = zone
+        .tree_size(block)
+        .map_err(diagnose)?
         .try_into()
         .map_err(|_| "tree size does not fit in usize".to_string())?;
 
     if w.scanned > tree_size {
         return Err(format!(
-            "wallet cursor {} is ahead of rollup tree size {}",
+            "wallet cursor {} is ahead of the zone's tree size {}",
             w.scanned, tree_size
         ));
     }
@@ -10257,61 +8107,17 @@ fn cmd_rollup_sync(
     let mut seen_cms: Vec<F> = Vec::new();
     let mut yielded = false;
 
-    // Build the long-lived fetch context ONCE for this whole sync. The
-    // worker thread, tokio runtime, and reqwest client all survive every
-    // batch — so the connection pool warms exactly once instead of once
-    // per K-commit batch (~1340 cold-start handshakes on a 67k-commit
-    // sync at K=50). See `SyncFetcher` doc comment for the rationale.
-    let fetcher = SyncFetcher::new(concurrency).map_err(|e| {
-        format!(
-            "sync failed: {}. Run `tzel-wallet check` for a fuller diagnosis.",
-            e
-        )
-    })?;
-    let base_url = profile.rollup_node_url.trim_end_matches('/').to_string();
-
     while w.scanned < tree_size {
-        // `saturating_add` defends against an adversarial
-        // `--checkpoint-every` (e.g. close to `usize::MAX`) overflowing
-        // here. The CLI flag is `u64` and clamps via `as usize` at
-        // dispatch; on 64-bit a worst-case `usize::MAX + w.scanned`
-        // would panic in debug / wrap in release. Saturating means the
-        // batch caps at `tree_size`, i.e. one final batch covers the
-        // whole remaining window — degenerate but safe.
-        let batch_end = w.scanned.saturating_add(checkpoint_every).min(tree_size);
-        // Per-batch [cursor, batch_end) sub-window. PR #25's concurrent
-        // fetch driver issues `concurrency` per-note requests in flight
-        // against the rollup node and reassembles by index, replacing the
-        // sequential `read_published_note_bytes_at_block` round-trip loop
-        // that dominated wallclock on long initial syncs (~95% of time on
-        // a 67k-commit ushuaianet scan).
-        let indices: Vec<u64> = (w.scanned..batch_end).map(|i| i as u64).collect();
-        let payloads = fetcher
-            .fetch(&base_url, &head_hash, &indices, concurrency)
-            .map_err(|e| {
-                format!(
-                    "sync failed: {}. Run `tzel-wallet check` for a fuller diagnosis.",
-                    e
-                )
-            })?;
-        debug_assert_eq!(payloads.len(), batch_end - w.scanned);
-        let mut notes = Vec::with_capacity(batch_end - w.scanned);
-        for (offset, bytes) in payloads.into_iter().enumerate() {
-            let i = w.scanned + offset;
-            let Some(bytes) = bytes else {
-                let key = indexed_durable_key(DURABLE_NOTE_PREFIX, i as u64);
-                return Err(format!(
-                    "rollup durable state is missing note {} at {} while tree size is {}. This usually means the deployed rollup kernel does not persist published note payloads, or the rollup node is not serving the expected durable state.",
-                    i, key, tree_size
-                ));
-            };
-            let (cm, enc) = canonical_wire::decode_published_note(&bytes)?;
-            notes.push(NoteMemo { index: i, cm, enc });
+        // At most `checkpoint_every` notes per batch, then a checkpoint.
+        let batch_feed = zone
+            .notes_since(block, w.scanned, checkpoint_every)
+            .map_err(diagnose)?;
+        if batch_feed.next_cursor <= w.scanned {
+            return Err(diagnose(format!(
+                "the zone returned no note at index {}",
+                w.scanned
+            )));
         }
-        let batch_feed = NotesFeedResp {
-            notes,
-            next_cursor: batch_end,
-        };
         total_found += apply_scan_feed_recover_batch(&mut w, &batch_feed, &mut seen_cms);
         save_wallet(path, &w)?;
 
@@ -10373,14 +8179,29 @@ fn cmd_rollup_sync(
     // batch) keeps the overhead sub-1% on long initial syncs. If no batches
     // were processed at all because tree_size==w.scanned, this still produces
     // a coherent ScanSummary for the printed banner.
-    let nullifiers = rollup.load_nullifiers_at_block(&head_hash)?;
+    //
+    // The zone answers nullifier lookups one by one, so ask only about the
+    // nullifiers of the wallet's notes and pending spends.
+    let mut candidates: Vec<F> = w.notes.iter().map(note_nullifier).collect();
+    candidates.extend(
+        w.pending_spends
+            .iter()
+            .flat_map(|p| p.nullifiers.iter().copied()),
+    );
+    candidates.sort();
+    candidates.dedup();
+    let spent = zone.spent(block, &candidates).map_err(diagnose)?;
+    let nullifiers: Vec<F> = candidates
+        .into_iter()
+        .zip(spent)
+        .filter_map(|(nf, spent)| spent.then_some(nf))
+        .collect();
     // Pool balances must read at the SAME pinned block as the note slice
-    // and the nullifier set; otherwise a slow-lane that drains a pool
+    // and the nullifier set; otherwise an operation that drains a pool
     // between the note scan and the finalize would silently evict a
     // `pending_deposit` whose `shielded_cm` was never observed in this
-    // run's `seen_cms`. (`load_pool_balances_at_head` re-resolves head;
-    // the `_at_block` overload is the consistent variant.)
-    let pool_balances = rollup.load_pool_balances_at_block(&head_hash, &w.pending_deposits)?;
+    // run's `seen_cms`.
+    let pool_balances = load_pool_balances(&zone, block, &w.pending_deposits).map_err(diagnose)?;
     let mut summary = apply_scan_feed_finalize(&mut w, &seen_cms, nullifiers, &pool_balances);
     summary.found = total_found;
     save_wallet(path, &w)?;
@@ -10425,9 +8246,9 @@ fn cmd_rollup_sync(
     Ok(())
 }
 
-fn cmd_rollup_sync_watch(
+fn cmd_sync_watch(
     path: &str,
-    profile: &WalletNetworkProfile,
+    profile: &ZoneProfile,
     interval_secs: u64,
     checkpoint_every: usize,
 ) -> Result<(), String> {
@@ -10436,17 +8257,17 @@ fn cmd_rollup_sync_watch(
     // --json is set so automation callers see only per-iteration output.
     if json_mode() {
         eprintln!(
-            "Watching rollup state every {}s. Press Ctrl-C to stop.",
+            "Watching the zone every {}s. Press Ctrl-C to stop.",
             interval.as_secs()
         );
     } else {
         println!(
-            "Watching rollup state every {}s. Press Ctrl-C to stop.",
+            "Watching the zone every {}s. Press Ctrl-C to stop.",
             interval.as_secs()
         );
     }
     loop {
-        cmd_rollup_sync(path, profile, checkpoint_every)?;
+        cmd_sync(path, profile, checkpoint_every)?;
         std::thread::sleep(interval);
     }
 }
@@ -10478,56 +8299,6 @@ fn select_pending_deposit_by_asset_and_pubkey_hash<'a>(
         })
 }
 
-/// Build the Michelson micheline-JSON argument for the bridge ticketer's
-/// `mint` entrypoint. Matches `RollupRpc::deposit_to_bridge` which passes
-/// the equivalent textual expression:
-///     `Pair 0x<recipient_hex> "<rollup_address>"`
-///
-/// The recipient is the ASCII-encoded `deposit:<hex>` durable-state key built
-/// via `deposit_recipient_string`; the rollup address is the kernel-receiver
-/// `sr1…` address. Temple / Beacon SDK accepts micheline JSON for
-/// `parameters.value`, so we emit that shape directly. (Upstream patch ③.)
-fn deposit_mint_michelson_params(pubkey_hash: &F, rollup_address: &str) -> serde_json::Value {
-    let recipient = deposit_recipient_string(pubkey_hash);
-    serde_json::json!({
-        "prim": "Pair",
-        "args": [
-            { "bytes": hex::encode(recipient.as_bytes()) },
-            { "string": rollup_address },
-        ],
-    })
-}
-
-/// Michelson parameters for the FA2 ticketer's `%mint` entrypoint.
-/// Shape matches `tezos/fa2_bridge_ticketer.tz`:
-///   pair (nat %amount) (pair (bytes %receiver) (address %rollup))
-///
-/// Caller MUST have already authorised this ticketer to pull
-/// `amount` of the FA2 contract's configured `token_id` via
-/// %update_operators on the FA2 contract. The ticketer's %mint
-/// dispatches FA2 %transfer to pull tokens from SENDER into
-/// SELF_ADDRESS before minting the L2 ticket to the rollup.
-fn deposit_mint_fa2_michelson_params(
-    amount: u64,
-    pubkey_hash: &F,
-    rollup_address: &str,
-) -> serde_json::Value {
-    let recipient = deposit_recipient_string(pubkey_hash);
-    serde_json::json!({
-        "prim": "Pair",
-        "args": [
-            { "int": amount.to_string() },
-            {
-                "prim": "Pair",
-                "args": [
-                    { "bytes": hex::encode(recipient.as_bytes()) },
-                    { "string": rollup_address },
-                ],
-            },
-        ],
-    })
-}
-
 /// Derive a deterministic blinding factor for a fresh deposit pool.
 /// The blind is `H("tzel-deposit-blind", master_sk, address_index,
 /// deposit_nonce)`, so the *blind itself* is recoverable from the
@@ -10547,82 +8318,30 @@ fn derive_deposit_blind(master_sk: &F, address_index: u32, deposit_nonce: u64) -
     hash(&payload)
 }
 
-/// Bridge deposit: derives a fresh deposit-pool `pubkey_hash` from the
-/// wallet's auth tree and a deterministic blind, then L1-tickets `amount`
-/// mutez to `deposit:<hex(pubkey_hash)>`. Multiple deposits to the same
-/// pool aggregate as top-ups. The actual `(v, fee, producer_fee, recipient)`
-/// is chosen at shield time, not deposit time, so this command is
-/// meta-information only — it just funds a balance the wallet later signs
-/// against.
-fn cmd_bridge_deposit(
-    path: &str,
-    profile: &WalletNetworkProfile,
-    amount: u64,
-    asset_id: F,
-    prepare_only: bool,
-) -> Result<(), String> {
-    // FA2 deposits cannot be submitted through octez-client's
-    // transfer-mutez flow — FA2 tokens move via the FA2 contract's
-    // own %transfer entrypoint, which the user must pre-authorise
-    // and which only the L1 signer (Temple / Beacon / Ledger) can
-    // sign. Refuse anything but `prepare-only` for non-tez deposits
-    // and emit the ticketer's mint params for the signer to use.
-    let is_tez = asset_id == ASSET_TEZ;
-    if !is_tez && !prepare_only {
-        return Err("FA2 deposits require --prepare-only: the L1 signer must \
-             call %update_operators on the FA2 contract and then sign \
-             the FA2 ticketer's %mint(amount, receiver, rollup) \
-             entrypoint. The wallet emits the Michelson params; the \
-             signer drives the L1 ops."
-            .into());
+/// Deposit: derives a fresh deposit-pool `pubkey_hash` from the wallet's
+/// auth tree and a deterministic blind, saves the pending pool, and prints
+/// the EVM gateway call that credits `amount` mutez to it. Multiple
+/// deposits to the same pool aggregate as top-ups. The actual `(v, fee,
+/// producer_fee, recipient)` is chosen at shield time.
+///
+/// The wallet holds no public-account key: the caller signs and sends the
+/// printed transaction (e.g. with `cast send` or a browser wallet).
+fn cmd_deposit(path: &str, profile: &ZoneProfile, amount: u64) -> Result<(), String> {
+    if amount == 0 {
+        return Err("deposit amount must be greater than zero".into());
     }
-    let rollup = RollupRpc::new(profile);
-    let head_hash = rollup.head_hash()?;
-    let auth_domain = rollup.read_felt_at_block(&head_hash, DURABLE_AUTH_DOMAIN)?;
-
-    // For FA2 we resolve the ticketer from the asset_id via the
-    // kernel's compose_asset_registry. The tez ticketer comes from
-    // the wallet profile. Either way `bridge_contract` holds the
-    // KT1 we'll target with the mint call.
-    let bridge_contract: String = if is_tez {
-        profile.bridge_ticketer.clone()
-    } else {
-        let registry = compose_asset_registry(&profile.bridge_ticketer);
-        ticketer_for_asset(&registry, &asset_id)
-            .ok_or_else(|| {
-                format!(
-                    "asset_id {} is not in the kernel-binary FA2 bridge \
-                     registry — the kernel won't accept its tickets even \
-                     if the L1 signer submits them",
-                    hex::encode(asset_id),
-                )
-            })?
-            .to_string()
-    };
+    let zone = zone::zone_state(profile);
+    let block = zone.head()?;
+    let auth_domain = zone.auth_domain(block)?;
 
     let mut wallet = load_wallet(path)?;
     let master_sk = wallet.master_sk;
 
-    // Pick the auth tree that owns this new pool. Default to allocating a
-    // fresh address so each deposit has its own pubkey_hash and pools
-    // don't aggregate by accident.
+    // Allocate a fresh address so each deposit has its own pubkey_hash and
+    // pools don't aggregate by accident.
     let (address_state, recipient_address) = wallet.next_address()?;
     let address_index = address_state.index;
     save_wallet(path, &wallet)?;
-
-    // Refuse to send the L1 ticket unless every preflight gate
-    // passes. Producer-fee owner_tag matching no longer applies at
-    // deposit time (the producer-fee recipient is chosen at shield
-    // time), but the rollup the wallet just inspected via
-    // `rollup_node_url` MUST match the rollup the L1 mint is going to
-    // target via `rollup_address`, otherwise a stale/malicious profile
-    // could pass verifier+ticketer preflight while the irreversible
-    // L1 ticket flies to the wrong rollup. Bridge-ticketer mismatch
-    // would also burn mutez to a pool that the configured rollup
-    // never sees.
-    rollup.ensure_rollup_address_matches()?;
-    rollup.ensure_verifier_configured(&head_hash)?;
-    rollup.ensure_bridge_ticketer_matches(&head_hash, &profile.bridge_ticketer)?;
 
     // Deterministic blind: address index plus the wallet's running deposit
     // nonce. Stored locally so we can re-derive pubkey_hash on demand.
@@ -10638,15 +8357,10 @@ fn cmd_bridge_deposit(
         &blind,
     );
 
-    // Persist the pool entry BEFORE the L1 ticket. If save_wallet fails we
-    // haven't sent any mutez, so nothing is stranded. If
-    // `deposit_to_bridge` fails after, the wallet has a phantom pending
-    // pool (no operation_hash) which the user can detect and prune via
-    // `tzel-wallet check` — strictly better than losing the blind for a
-    // successful L1 deposit (which would strand the pool, since only the
-    // wallet that knows the blind can recompute pubkey_hash and shield).
-    let pending = PendingDeposit {
-        asset_id,
+    // Persist the pool entry before anyone sends the deposit: only the
+    // wallet that knows the blind can recompute pubkey_hash and shield.
+    wallet.pending_deposits.push(PendingDeposit {
+        asset_id: ASSET_TEZ,
         pubkey_hash,
         blind,
         address_index,
@@ -10654,106 +8368,35 @@ fn cmd_bridge_deposit(
         amount,
         operation_hash: None,
         shielded_cm: None,
-    };
-    wallet.pending_deposits.push(pending);
+    });
     save_wallet(path, &wallet)?;
 
-    if prepare_only {
-        // Upstream patch ③. Emit the Michelson parameters instead of driving
-        // octez-client. The caller (e.g. tzel-wallet-daemon) will pass them
-        // to a browser-side signer (Temple/Beacon), wait for broadcast, and
-        // POST the resulting op_hash to /api/deposit/submitted.
-        //
-        // Pool-model adaptation: the deposit identifier is now `pubkey_hash`,
-        // not the legacy per-secret `deposit_id`. The rollup recipient string
-        // is `deposit_recipient_string(pubkey_hash)` ⇒ `deposit:<hex>`, which
-        // is exactly what the bridge ticketer's `mint` entrypoint expects.
-        let pubkey_hash_hex_str = pubkey_hash_hex(&pubkey_hash);
-        // For FA2 we emit `pair (nat amount) (pair (bytes receiver)
-        // (address rollup))`; the FA2 ticketer's mint pulls
-        // `amount` of token_id from SENDER (the L1 signer) via the
-        // FA2 %transfer entrypoint. For tez we keep the existing
-        // shape `pair (bytes receiver) (address rollup)` and the L1
-        // signer carries the amount in implicit AMOUNT (mutez sent
-        // with the call).
-        let params = if is_tez {
-            deposit_mint_michelson_params(&pubkey_hash, &profile.rollup_address)
-        } else {
-            deposit_mint_fa2_michelson_params(amount, &pubkey_hash, &profile.rollup_address)
-        };
-        let asset_label = if is_tez { "tez (mutez)" } else { "FA2" };
-        let asset_id_hex = hex::encode(asset_id);
-        user_out!(
-            json: {
-                "bridge_contract" => &bridge_contract,
-                "entrypoint" => "mint",
-                "params" => params.clone(),
-                "pubkey_hash" => &pubkey_hash_hex_str,
-                "asset_id" => &asset_id_hex,
-                "amount" => amount,
-                "pending_saved" => true,
-            },
-            human: "Prepared bridge deposit of {} {} for pool {} (not submitted)",
-            amount, asset_label, pubkey_hash_hex_str
+    let call = zone::deposit_call(&pubkey_hash, amount);
+    let cast = call.cast_command(&profile.rpc_url);
+    let pubkey_hash_hex_str = pubkey_hash_hex(&pubkey_hash);
+    user_out!(
+        json: {
+            "to" => &call.to,
+            "signature" => &call.signature,
+            "args" => &call.args,
+            "value_wei" => &call.value_wei,
+            "cast_command" => &cast,
+            "pubkey_hash" => &pubkey_hash_hex_str,
+            "asset_id" => hex::encode(ASSET_TEZ),
+            "amount" => amount,
+            "pending_saved" => true,
+        },
+        human: "Prepared deposit of {} mutez into pool {} (not sent)",
+        amount, pubkey_hash_hex_str
+    );
+    if !json_mode() {
+        println!("Send this EVM transaction from a funded account of the zone:");
+        println!("  {}", cast);
+        println!(
+            "Then run `tzel-wallet shield --pubkey-hash {}` once it is applied.",
+            pubkey_hash_hex_str
         );
-        if !json_mode() {
-            println!("bridge_contract: {}", bridge_contract);
-            println!("entrypoint:      mint");
-            println!(
-                "params:          {}",
-                serde_json::to_string(&params).unwrap_or_default()
-            );
-            if !is_tez {
-                println!(
-                    "FA2 deposit prerequisite: caller must first \
-                     %update_operators on the FA2 contract authorising \
-                     bridge_contract to pull {} units of its configured \
-                     token_id.",
-                    amount,
-                );
-            }
-            println!(
-                "Caller must sign + broadcast the operation (e.g. via Temple) \
-                 and then notify the daemon via POST /api/deposit/submitted."
-            );
-        }
-        return Ok(());
     }
-
-    let submission = rollup.deposit_to_bridge(&pubkey_hash, amount)?;
-    // Match the PendingDeposit by (asset_id, pubkey_hash). Today the
-    // freshly-pushed entry above is the only one with this
-    // pubkey_hash (deposit_nonce makes pubkey_hash uniquely derived
-    // per L1 mint), so `pubkey_hash` alone would still resolve to
-    // the right entry — but every other PendingDeposit lookup in
-    // this file is keyed by (asset_id, pubkey_hash), and a future
-    // refactor that allowed pubkey_hash reuse across assets would
-    // silently regress this site otherwise. Pair-keying restores
-    // parity.
-    if let Some(p) = wallet
-        .pending_deposits
-        .iter_mut()
-        .find(|p| p.asset_id == asset_id && p.pubkey_hash == pubkey_hash)
-    {
-        p.operation_hash = submission.operation_hash.clone();
-    }
-    save_wallet(path, &wallet)?;
-    println!(
-        "Submitted L1 bridge deposit of {} mutez to pool {}",
-        amount,
-        pubkey_hash_hex(&pubkey_hash)
-    );
-    if let Some(op_hash) = &submission.operation_hash {
-        println!("Operation hash: {}", op_hash);
-    }
-    if !submission.output.is_empty() {
-        println!("{}", submission.output);
-    }
-    println!(
-        "Run `tzel-wallet shield --pubkey-hash {}` once the \
-         deposit settles on the rollup.",
-        pubkey_hash_hex(&pubkey_hash)
-    );
     Ok(())
 }
 
@@ -10778,16 +8421,15 @@ fn cmd_bridge_deposit(
 /// here.
 fn cmd_recover_deposits(
     path: &str,
-    profile: &WalletNetworkProfile,
+    profile: &ZoneProfile,
     max_address_index: u32,
     max_deposit_nonce: u64,
 ) -> Result<(), String> {
     let mut wallet = load_wallet(path)?;
     let master_sk = wallet.master_sk;
-    let rollup = RollupRpc::new(profile);
-    rollup.ensure_rollup_address_matches()?;
-    let head_hash = rollup.head_hash()?;
-    let auth_domain = rollup.read_felt_at_block(&head_hash, DURABLE_AUTH_DOMAIN)?;
+    let zone = zone::zone_state(profile);
+    let block = zone.head()?;
+    let auth_domain = zone.auth_domain(block)?;
 
     // Materialize addresses 0..=max_address_index. `materialize_addresses`
     // derives any addresses below `addr_counter` that aren't already in
@@ -10817,16 +8459,11 @@ fn cmd_recover_deposits(
         .collect();
 
     // Recovery scans every registered asset's pool keyed by every
-    // candidate pubkey_hash. ASSET_TEZ is always first; any FA2
-    // entries from COMPILE_TIME_FA2_BRIDGES follow. The (i, j) grid
-    // is the same as before — derive_deposit_blind doesn't depend on
-    // asset_id — but each candidate pubkey_hash is now probed against
-    // every registered asset, not just tez.
-    let mut scan_assets: Vec<F> = Vec::with_capacity(1 + COMPILE_TIME_FA2_BRIDGES.len());
-    scan_assets.push(ASSET_TEZ);
-    for ticketer in COMPILE_TIME_FA2_BRIDGES {
-        scan_assets.push(derive_asset_id(ticketer));
-    }
+    // candidate pubkey_hash: ASSET_TEZ first, then the zone's registered
+    // assets. derive_deposit_blind doesn't depend on asset_id, so each
+    // candidate pubkey_hash is probed against every asset.
+    let mut scan_assets: Vec<F> = vec![ASSET_TEZ];
+    scan_assets.extend(zone.assets(block)?.into_iter().filter(|a| *a != ASSET_TEZ));
 
     let mut recovered = 0usize;
     let mut max_nonce_seen: Option<u64> = None;
@@ -10847,8 +8484,7 @@ fn cmd_recover_deposits(
                 if known_pools.contains(&(*asset_id, pubkey_hash)) {
                     continue;
                 }
-                let balance =
-                    rollup.try_read_deposit_balance(&head_hash, asset_id, &pubkey_hash)?;
+                let balance = zone.pool_balance(block, asset_id, &pubkey_hash)?;
                 let Some(amount) = balance else { continue };
                 if amount == 0 {
                     continue;
@@ -10907,93 +8543,6 @@ fn cmd_recover_deposits(
         );
     }
     Ok(())
-}
-
-fn cmd_operator_status(profile: &WalletNetworkProfile, submission_id: &str) -> Result<(), String> {
-    let operator_url = profile
-        .operator_url
-        .as_deref()
-        .ok_or_else(|| "this wallet profile has no operator_url configured".to_string())?;
-    let resp = load_operator_submission(
-        operator_url,
-        profile.operator_bearer_token.as_deref(),
-        submission_id,
-    )?;
-    // Upstream patch ①.
-    if json_mode() {
-        user_json_put(
-            "submission",
-            serde_json::to_value(&resp.submission).unwrap_or(serde_json::Value::Null),
-        );
-        eprintln!("{}", format_rollup_submission(&resp.submission));
-    } else {
-        println!("{}", format_rollup_submission(&resp.submission));
-    }
-    Ok(())
-}
-
-fn print_rollup_submission(submission: &RollupSubmissionReceipt) {
-    // Upstream patch ①: in --json mode these fields are merged into the
-    // caller's top-level result; the human-readable form still appears on
-    // stderr for progress visibility.
-    if json_mode() {
-        user_json_put(
-            "submission_id",
-            match &submission.submission_id {
-                Some(id) => serde_json::Value::String(id.clone()),
-                None => serde_json::Value::Null,
-            },
-        );
-        user_json_put(
-            "operation_hash",
-            match &submission.operation_hash {
-                Some(h) => serde_json::Value::String(h.clone()),
-                None => serde_json::Value::Null,
-            },
-        );
-        user_json_put(
-            "submission_output",
-            serde_json::Value::String(submission.output.clone()),
-        );
-        if let Some(submission_id) = &submission.submission_id {
-            eprintln!("Submission id: {}", submission_id);
-        }
-        if let Some(op_hash) = &submission.operation_hash {
-            eprintln!("Operation hash: {}", op_hash);
-        }
-        if !submission.output.is_empty() {
-            eprintln!("{}", submission.output);
-        }
-        return;
-    }
-    if let Some(submission_id) = &submission.submission_id {
-        println!("Submission id: {}", submission_id);
-    }
-    if let Some(op_hash) = &submission.operation_hash {
-        println!("Operation hash: {}", op_hash);
-    }
-    if !submission.output.is_empty() {
-        println!("{}", submission.output);
-    }
-}
-
-fn print_rollup_sync_hint(submission: &RollupSubmissionReceipt) {
-    let hint = if submission.pending_dal {
-        "The operator has parked this message for DAL publication; wait for it to reach L1 before syncing."
-    } else {
-        "Run `tzel-wallet sync` after the rollup processes the message."
-    };
-    // Upstream patch ①.
-    if json_mode() {
-        user_json_put(
-            "pending_dal",
-            serde_json::Value::Bool(submission.pending_dal),
-        );
-        user_json_put("sync_hint", serde_json::Value::String(hint.to_string()));
-        eprintln!("{}", hint);
-    } else {
-        println!("{}", hint);
-    }
 }
 
 fn cmd_transfer(
@@ -11602,9 +9151,107 @@ fn cmd_unshield(
 /// the witness still cannot redirect funds. Each shield consumes one
 /// LM-OTS key from the pool-owning address's auth tree (mirroring transfer
 /// / unshield).
-fn cmd_shield_rollup(
+/// Publish an operation's payload on the DAL and submit the operation to
+/// the sequencer.
+fn submit_to_zone(
+    profile: &ZoneProfile,
+    op: &zone::wire::Operation,
+    payload: &zone::wire::Payload,
+) -> Result<ZoneSubmission, String> {
+    let publisher = dal_publisher(profile)?;
+    let node = zone::EvmNode::new(profile);
+    phase_event!("submitting", {
+        "rpc_url": &profile.rpc_url,
+        "kind": op.kind(),
+        "payload_bytes": payload.encode().len() as u64,
+    });
+    let submission = zone::submit_operation(
+        op,
+        payload,
+        &publisher,
+        &node,
+        &zone::RetryPolicy::default(),
+    )?;
+    phase_event!("submitted", {
+        "tx_hash": &submission.tx_hash,
+        "payload_hash": &submission.payload_hash,
+        "segments": serde_json::to_value(&submission.segments).unwrap_or(serde_json::Value::Null),
+    });
+    Ok(submission)
+}
+
+/// The burned fee of a new operation. The fee is a public output of the
+/// proof, fixed before the payload's size is known, so it covers the
+/// largest payload and the most inputs: by default the current required
+/// fee for those, with the profile's margin. A requested fee must at least
+/// cover that worst case at the current base fee.
+fn zone_tx_fee(
+    zone: &impl zone::ZoneState,
+    profile: &ZoneProfile,
+    requested: Option<u64>,
+) -> Result<u64, String> {
+    let base_fee = zone.base_fee_per_gas()?;
+    match requested {
+        Some(fee) => {
+            let worst = zone::required_fee(
+                base_fee,
+                zone::wire::MAX_INPUTS,
+                zone::wire::MAX_PAYLOAD_BYTES,
+            );
+            ensure_required_tx_fee(fee, worst)?;
+            Ok(fee)
+        }
+        None => Ok(zone::offered_fee(base_fee, profile.fee_margin_percent)),
+    }
+}
+
+/// Balances of the wallet's deposit pools, keyed by `(asset_id,
+/// pubkey_hash)`; empty pools are absent.
+fn load_pool_balances(
+    zone: &impl zone::ZoneState,
+    block: u64,
+    pending: &[PendingDeposit],
+) -> Result<std::collections::HashMap<(F, F), u64>, String> {
+    let mut map = std::collections::HashMap::new();
+    for p in pending {
+        let key = (p.asset_id, p.pubkey_hash);
+        if map.contains_key(&key) {
+            continue;
+        }
+        if let Some(balance) = zone.pool_balance(block, &p.asset_id, &p.pubkey_hash)? {
+            map.insert(key, balance);
+        }
+    }
+    Ok(map)
+}
+
+fn print_zone_submission(submission: &ZoneSubmission) {
+    let hint = "Run `tzel-wallet sync` once the zone has applied the operation.";
+    if json_mode() {
+        user_json_put(
+            "operation_hash",
+            serde_json::Value::String(submission.tx_hash.clone()),
+        );
+        user_json_put(
+            "payload_hash",
+            serde_json::Value::String(submission.payload_hash.clone()),
+        );
+        user_json_put(
+            "dal_segments",
+            serde_json::to_value(&submission.segments).unwrap_or(serde_json::Value::Null),
+        );
+        user_json_put("sync_hint", serde_json::Value::String(hint.to_string()));
+        eprintln!("Operation hash: {}", submission.tx_hash);
+        eprintln!("{}", hint);
+    } else {
+        println!("Operation hash: {}", submission.tx_hash);
+        println!("{}", hint);
+    }
+}
+
+fn cmd_shield(
     path: &str,
-    profile: &WalletNetworkProfile,
+    profile: &ZoneProfile,
     pubkey_hash_arg: &str,
     amount_arg: Option<u64>,
     asset_id: F,
@@ -11618,15 +9265,14 @@ fn cmd_shield_rollup(
         "pubkey_hash": pubkey_hash_arg,
         "recipient": serde_json::Value::Null,
     });
-    let rollup = RollupRpc::new(profile);
+    let zone = zone::zone_state(profile);
     let pubkey_hash = parse_pubkey_hash_hex(pubkey_hash_arg)?;
 
-    let head_hash = rollup.head_hash()?;
-    let snapshot = rollup.load_state_snapshot_at_block(&head_hash)?;
-    let fee = snapshot.required_tx_fee;
-    ensure_positive_dal_fee(profile.dal_fee)?;
-    let producer_fee = profile.dal_fee;
-    let producer_address = profile.dal_fee_address.clone();
+    let block = zone.head()?;
+    let auth_domain = zone.auth_domain(block)?;
+    let fee = zone_tx_fee(&zone, profile, None)?;
+    let producer_fee = profile.producer_fee;
+    let producer_address = profile.producer_address.clone();
 
     // Pool must currently hold at least the fixed fees; otherwise even a
     // zero-value shield can't settle. E.6: the pool is now keyed by
@@ -11644,8 +9290,8 @@ fn cmd_shield_rollup(
     // "insufficient balance" or build a request the kernel would reject
     // for an empty/underfunded tez pool.
     let is_tez_shield = asset_id == ASSET_TEZ;
-    let pool_balance = rollup
-        .try_read_deposit_balance(&head_hash, &asset_id, &pubkey_hash)?
+    let pool_balance = zone
+        .pool_balance(block, &asset_id, &pubkey_hash)?
         .ok_or_else(|| {
             format!(
                 "deposit pool (asset_id {}, {}) not found or already drained",
@@ -11679,8 +9325,8 @@ fn cmd_shield_rollup(
     // catches the failure early instead of submitting a doomed
     // request.
     if !is_tez_shield {
-        let tez_pool_balance = rollup
-            .try_read_deposit_balance(&head_hash, &ASSET_TEZ, &pubkey_hash)?
+        let tez_pool_balance = zone
+            .pool_balance(block, &ASSET_TEZ, &pubkey_hash)?
             .ok_or_else(|| {
                 format!(
                     "FA2 shield requires a tez deposit pool at {} to fund tx_fee + producer_fee ({}); none found",
@@ -11690,7 +9336,7 @@ fn cmd_shield_rollup(
             })?;
         if tez_pool_balance < tez_fees {
             return Err(format!(
-                "FA2 shield: tez deposit pool {} balance {} < tx_fee {} + producer_fee {} = {} (rollup and producer fees are permanently tez)",
+                "FA2 shield: tez deposit pool {} balance {} < tx_fee {} + producer_fee {} = {} (burned and producer fees are permanently tez)",
                 pubkey_hash_hex(&pubkey_hash),
                 tez_pool_balance,
                 fee,
@@ -11724,7 +9370,6 @@ fn cmd_shield_rollup(
     let address_index = pending_match.address_index;
     let stored_auth_domain = pending_match.auth_domain;
 
-    let auth_domain = snapshot.auth_domain;
     if auth_domain != stored_auth_domain {
         return Err(format!(
             "auth_domain mismatch: kernel {} != local PendingDeposit {} for pool {}",
@@ -11869,18 +9514,8 @@ fn cmd_shield_rollup(
         producer_cm: note_producer.cm,
         producer_enc: note_producer.enc,
     };
-    let kernel_req = shield_req_to_kernel(&req)?;
-    // Upstream patch ④: about to POST to operator.
-    let kernel_msg = KernelInboxMessage::Shield(kernel_req);
-    let payload_bytes = encode_kernel_inbox_message(&kernel_msg)
-        .map(|p| p.len() as u64)
-        .unwrap_or(0);
-    phase_event!("submitting_to_operator", {
-        "operator_url": profile.operator_url.as_deref().unwrap_or(""),
-        "payload_bytes": payload_bytes,
-    });
-    let submission = rollup.submit_kernel_message(&kernel_msg)?;
-    emit_operator_done_event(&submission);
+    let (op, payload) = zone::shield_operation(&req)?;
+    let submission = submit_to_zone(profile, &op, &payload)?;
     // Mark every local PendingDeposit FOR THIS ASSET AND POOL as
     // consumed by *this* shield's recipient cm — overwriting any
     // previous cm recorded against the same (asset_id, pubkey_hash).
@@ -11914,14 +9549,13 @@ fn cmd_shield_rollup(
         fee,
         producer_fee
     );
-    print_rollup_submission(&submission);
-    print_rollup_sync_hint(&submission);
+    print_zone_submission(&submission);
     Ok(())
 }
 
-fn cmd_transfer_rollup(
+fn cmd_send(
     path: &str,
-    profile: &WalletNetworkProfile,
+    profile: &ZoneProfile,
     to_path: &str,
     amount: u64,
     fee: Option<u64>,
@@ -11936,16 +9570,15 @@ fn cmd_transfer_rollup(
         "deposit_id": serde_json::Value::Null,
         "recipient": to_path,
     });
-    let rollup = RollupRpc::new(profile);
-    let snapshot = rollup.load_state_snapshot_at_head()?;
-    let fee = resolve_requested_tx_fee(fee, snapshot.required_tx_fee)?;
-    ensure_positive_dal_fee(profile.dal_fee)?;
+    let zone = zone::zone_state(profile);
+    let snapshot = zone.snapshot(zone.head()?)?;
+    let fee = zone_tx_fee(&zone, profile, fee)?;
     let root = snapshot.current_root();
 
     let mut w = load_wallet(path)?;
     let outgoing_seed = w.account().outgoing_seed;
     let recipient = load_address(to_path)?;
-    let producer_address = &profile.dal_fee_address;
+    let producer_address = &profile.producer_address;
 
     // Multi-asset note selection.
     //   - When sending tez, we pick tez notes covering amount + fee
@@ -11961,7 +9594,7 @@ fn cmd_transfer_rollup(
     let change_primary: u64; // FA2 (or tez) refund routed to change_1
     let change_tez: u64; // tez refund routed to change_2
     let tez_fees = fee
-        .checked_add(profile.dal_fee)
+        .checked_add(profile.producer_fee)
         .ok_or_else(|| "transfer total spend overflow".to_string())?;
     if is_tez {
         let total = amount
@@ -12035,7 +9668,7 @@ fn cmd_transfer_rollup(
     )?;
     let note_4 = build_output_note_with_outgoing(
         producer_address,
-        profile.dal_fee,
+        profile.producer_fee,
         Some(b"dal"),
         &outgoing_seed,
         OutgoingNoteRole::ProducerFee,
@@ -12175,7 +9808,7 @@ fn cmd_transfer_rollup(
         // Output 4: producer fee — permanently tez
         args.push(felt_to_hex(&note_4.cm));
         args.push(felt_to_hex(&producer_address.d_j));
-        args.push(felt_u64_to_hex(profile.dal_fee));
+        args.push(felt_u64_to_hex(profile.producer_fee));
         args.push(felt_to_hex(&note_4.rseed));
         args.push(felt_to_hex(&producer_address.auth_root));
         args.push(felt_to_hex(&producer_address.auth_pub_seed));
@@ -12212,25 +9845,15 @@ fn cmd_transfer_rollup(
         enc_4: note_4.enc,
         proof,
     };
-    let kernel_req = transfer_req_to_kernel(&req)?;
-    // Upstream patch ④: about to POST to operator.
-    let kernel_msg = KernelInboxMessage::Transfer(kernel_req);
-    let payload_bytes = encode_kernel_inbox_message(&kernel_msg)
-        .map(|p| p.len() as u64)
-        .unwrap_or(0);
-    phase_event!("submitting_to_operator", {
-        "operator_url": profile.operator_url.as_deref().unwrap_or(""),
-        "payload_bytes": payload_bytes,
-    });
-    let submission = rollup.submit_kernel_message(&kernel_msg)?;
-    emit_operator_done_event(&submission);
+    let (op, payload) = zone::transfer_operation(&req)?;
+    let submission = submit_to_zone(profile, &op, &payload)?;
     // Upstream patch ①: pre-compute hex forms before nullifiers is moved
     // into register_pending_spend.
     let nullifiers_hex: Vec<String> = nullifiers.iter().map(hex::encode).collect();
     w.register_pending_spend(
         nullifiers,
         format!("transfer {}", amount),
-        submission.operation_hash.clone(),
+        Some(submission.tx_hash.clone()),
     );
     save_wallet(path, &w)?;
 
@@ -12249,7 +9872,7 @@ fn cmd_transfer_rollup(
         json: {
             "amount" => amount,
             "fee" => fee,
-            "dal_fee" => profile.dal_fee,
+            "dal_fee" => profile.producer_fee,
             "change" => change_primary,
             "change_tez" => change_tez,
             "nullifiers" => nullifiers_hex,
@@ -12258,47 +9881,51 @@ fn cmd_transfer_rollup(
             "producer_cm" => &cm_4_hex,
         },
         human: "Submitted transfer of {} with fee {} + dal fee {} and change {}",
-        amount, fee, profile.dal_fee, change_primary
+        amount, fee, profile.producer_fee, change_primary
     );
-    print_rollup_submission(&submission);
-    print_rollup_sync_hint(&submission);
+    print_zone_submission(&submission);
     Ok(())
 }
 
-fn cmd_unshield_rollup(
+fn cmd_unshield_zone(
     path: &str,
-    profile: &WalletNetworkProfile,
+    profile: &ZoneProfile,
     amount: u64,
     fee: Option<u64>,
-    recipient: Option<&str>,
+    recipient: &str,
     exit_asset_id: F,
     pc: &ProveConfig,
 ) -> Result<(), String> {
     // Upstream patch ④: phase event — entered the unshield path.
-    // recipient may be `None` here (= default to caller's L1 address);
-    // we forward that as null in the JSON.
     phase_event!("op_started", {
         "kind": "unshield",
         "amount": amount,
         "deposit_id": serde_json::Value::Null,
-        "recipient": recipient.map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
+        "recipient": recipient,
     });
     if amount == 0 {
         return Err("unshield requires non-zero amount (v_pub > 0)".into());
     }
-    let rollup = RollupRpc::new(profile);
-    let recipient = resolve_rollup_unshield_recipient(&rollup, recipient)?;
-    let snapshot = rollup.load_state_snapshot_at_head()?;
-    let fee = resolve_requested_tx_fee(fee, snapshot.required_tx_fee)?;
-    ensure_positive_dal_fee(profile.dal_fee)?;
+    // The zone pays out tez only, for now (tezosx-tzel-runtime refuses an
+    // unshield of any other asset).
+    if exit_asset_id != ASSET_TEZ {
+        return Err(format!(
+            "the zone pays out tez only; cannot unshield asset {}",
+            hex::encode(exit_asset_id)
+        ));
+    }
+    let recipient = zone::zone_recipient(recipient)?;
+    let zone = zone::zone_state(profile);
+    let snapshot = zone.snapshot(zone.head()?)?;
+    let fee = zone_tx_fee(&zone, profile, fee)?;
     let root = snapshot.current_root();
 
     let mut w = load_wallet(path)?;
     let outgoing_seed = w.account().outgoing_seed;
-    let producer_address = &profile.dal_fee_address;
+    let producer_address = &profile.producer_address;
     let is_tez_exit = exit_asset_id == ASSET_TEZ;
     let tez_fees = fee
-        .checked_add(profile.dal_fee)
+        .checked_add(profile.producer_fee)
         .ok_or_else(|| "unshield total spend overflow".to_string())?;
     // Multi-asset note selection. Tez exits draw from a single pool
     // (amount + fee + producer_fee from tez). FA2 exits draw from
@@ -12394,7 +10021,7 @@ fn cmd_unshield_rollup(
     };
     let producer_note = build_output_note_with_outgoing(
         producer_address,
-        profile.dal_fee,
+        profile.producer_fee,
         Some(b"dal"),
         &outgoing_seed,
         OutgoingNoteRole::ProducerFee,
@@ -12544,7 +10171,7 @@ fn cmd_unshield_rollup(
         }
 
         args.push(felt_to_hex(&producer_address.d_j));
-        args.push(felt_u64_to_hex(profile.dal_fee));
+        args.push(felt_u64_to_hex(profile.producer_fee));
         args.push(felt_to_hex(&producer_note.rseed));
         args.push(felt_to_hex(&producer_address.auth_root));
         args.push(felt_to_hex(&producer_address.auth_pub_seed));
@@ -12581,31 +10208,19 @@ fn cmd_unshield_rollup(
         enc_fee: producer_note.enc,
         proof,
     };
-    let kernel_req = unshield_req_to_kernel(&req)?;
-    // Upstream patch ④: about to POST to operator.
-    let kernel_msg = KernelInboxMessage::Unshield(kernel_req);
-    let payload_bytes = encode_kernel_inbox_message(&kernel_msg)
-        .map(|p| p.len() as u64)
-        .unwrap_or(0);
-    phase_event!("submitting_to_operator", {
-        "operator_url": profile.operator_url.as_deref().unwrap_or(""),
-        "payload_bytes": payload_bytes,
-    });
-    let submission = rollup.submit_kernel_message(&kernel_msg)?;
-    emit_operator_done_event(&submission);
+    let (op, payload) = zone::unshield_operation(&req, exit_asset_id)?;
+    let submission = submit_to_zone(profile, &op, &payload)?;
     // Upstream patch ①: pre-compute hex forms before nullifiers is moved
     // into register_pending_spend.
     let nullifiers_hex: Vec<String> = nullifiers.iter().map(hex::encode).collect();
     w.register_pending_spend(
         nullifiers,
         format!("unshield {}", amount),
-        submission.operation_hash.clone(),
+        Some(submission.tx_hash.clone()),
     );
     save_wallet(path, &w)?;
 
-    // Upstream patch ①: emit a structured envelope while preserving the new
-    // L1-recipient outbox/cementation wording introduced by the streamline-
-    // unshield-withdrawals rewrite.
+    // Upstream patch ①: emit a structured envelope.
     let change_cm_hex = if change_primary > 0 {
         Some(hex::encode(&cm_change))
     } else {
@@ -12616,12 +10231,12 @@ fn cmd_unshield_rollup(
     } else {
         None
     };
-    let outbox_note = "The L1 release now comes from this unshield via the normal smart-rollup outbox/cementation flow.";
+    let outbox_note = "The zone pays the recipient, in its runtime, when it applies this unshield.";
     user_out!(
         json: {
             "amount" => amount,
             "fee" => fee,
-            "dal_fee" => profile.dal_fee,
+            "dal_fee" => profile.producer_fee,
             // "change" historically meant the single refund (tez).
             // Keep that key as the primary-asset refund (exit-asset);
             // expose the tez refund separately for FA2 exits.
@@ -12634,10 +10249,10 @@ fn cmd_unshield_rollup(
             "producer_cm" => hex::encode(&producer_note.cm),
             "outbox_note" => outbox_note,
         },
-        human: "Submitted unshield of {} to L1 recipient {} with fee {} + dal fee {}",
-        amount, recipient, fee, profile.dal_fee
+        human: "Submitted unshield of {} to {} with fee {} + producer fee {}",
+        amount, recipient, fee, profile.producer_fee
     );
-    print_rollup_submission(&submission);
+    print_zone_submission(&submission);
     if json_mode() {
         eprintln!("{}", outbox_note);
     } else {
@@ -12839,623 +10454,113 @@ fn finalize_successful_spend(
 #[cfg(test)]
 mod network_profile_tests {
     use super::*;
-    use std::collections::HashMap;
-
-    fn sample_dal_fee_address() -> PaymentAddress {
-        let wallet = super::tests::test_wallet(1);
-        super::tests::payment_address_for_wallet_address(&wallet, 0)
+    fn sample_profile() -> ZoneProfile {
+        super::tests::zone_profile_for_url("http://127.0.0.1:1")
     }
 
     #[test]
-    fn network_profile_roundtrip_persists_shadownet_settings() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let wallet_path = dir.path().join("wallet.json");
-        let profile_path = default_network_profile_path(wallet_path.to_str().unwrap());
-        let profile = shadownet_profile(
-            "https://rollup.shadownet.example".into(),
-            "sr1ExampleRollup".into(),
-            "KT1ExampleTicketer".into(),
-            1,
-            sample_dal_fee_address(),
-            Some("https://operator.shadownet.example".into()),
-            Some("operator-secret".into()),
-            "alice".into(),
-            Some("tz1alicepublicaccount".into()),
-            Some("/tmp/octez-client".into()),
-            Some("https://rpc.shadownet.example".into()),
-            Some("ProtoExample".into()),
-            Some("octez-client".into()),
-            Some("2".into()),
-        );
-
-        save_network_profile(&profile_path, &profile).expect("save profile");
-        let loaded = load_network_profile(&profile_path).expect("load profile");
-        assert_eq!(loaded, profile);
-    }
-
-    #[test]
-    fn load_required_network_profile_reads_saved_shadownet_profile() {
+    fn network_profile_roundtrips_and_validates() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
+        let mut saved = sample_profile();
+        saved.state_rpc_url = Some("http://127.0.0.1:2".into());
+        saved.dal = Some(zone::DalPublisherProfile {
+            dal_node_url: "http://127.0.0.1:3".into(),
+            slots: vec![4, 5],
+            source_alias: "publisher".into(),
+            octez_client_bin: "octez-client".into(),
+            octez_client_dir: None,
+            octez_node_endpoint: "http://127.0.0.1:4".into(),
+            octez_protocol: None,
+        });
         let profile_path = default_network_profile_path(wallet_path_str);
-        let saved = shadownet_profile(
-            "https://saved-rollup.example".into(),
-            "sr1SavedRollup".into(),
-            "KT1SavedTicketer".into(),
-            1,
-            sample_dal_fee_address(),
-            None,
-            None,
-            "bootstrap1".into(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
         save_network_profile(&profile_path, &saved).expect("save profile");
-
         let loaded = load_required_network_profile(wallet_path_str).expect("saved profile");
         assert_eq!(loaded, saved);
-        assert_eq!(loaded.public_account, "bootstrap1");
+        assert_eq!(loaded.state_rpc_url(), "http://127.0.0.1:2");
+
+        let mut bad = sample_profile();
+        bad.producer_fee = 0;
+        assert!(save_network_profile(&profile_path, &bad)
+            .unwrap_err()
+            .contains("producer_fee"));
+        let mut bad = sample_profile();
+        bad.network = "shadownet".into();
+        assert!(bad.validate().unwrap_err().contains("unsupported"));
+        let mut bad = saved.clone();
+        bad.dal.as_mut().unwrap().slots.clear();
+        assert!(bad.validate().is_err());
     }
 
+    /// Sync with a zone where the wallet's note was spent and its deposit
+    /// pool drained: the finalize step asks the zone about the wallet's
+    /// own nullifiers and pools, and prunes both.
     #[test]
-    fn save_network_profile_rejects_operator_url_without_token() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let profile_path = dir.path().join("wallet.network.json");
-        let profile = shadownet_profile(
-            "https://saved-rollup.example".into(),
-            "sr1SavedRollup".into(),
-            "KT1SavedTicketer".into(),
-            1,
-            sample_dal_fee_address(),
-            Some("https://operator.shadownet.example".into()),
-            None,
-            "bootstrap1".into(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-
-        let err = save_network_profile(&profile_path, &profile).unwrap_err();
-        assert!(err.contains("operator_url requires operator_bearer_token"));
-    }
-
-    #[test]
-    fn load_required_network_profile_rejects_saved_operator_url_without_token() {
+    #[serial_test::serial(sync_checkpoint_hook)]
+    fn sync_prunes_spent_notes_and_drained_pools() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
-        let profile_path = default_network_profile_path(wallet_path_str);
-        let bad_profile = serde_json::json!({
-            "network": "shadownet",
-            "rollup_node_url": "https://saved-rollup.example",
-            "rollup_address": "sr1SavedRollup",
-            "bridge_ticketer": "KT1SavedTicketer",
-            "dal_fee": 1,
-            "dal_fee_address": sample_dal_fee_address(),
-            "operator_url": "https://operator.shadownet.example",
-            "source_alias": "bootstrap1",
-            "public_account": "bootstrap1",
-            "octez_client_bin": "octez-client",
-            "burn_cap": "1"
-        });
-        std::fs::write(
-            &profile_path,
-            serde_json::to_string_pretty(&bad_profile).unwrap(),
-        )
-        .expect("write bad profile");
-
-        let err = load_required_network_profile(wallet_path_str).unwrap_err();
-        assert!(err.contains("operator_url requires operator_bearer_token"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cmd_unshield_rollup_skips_octez_lookup_for_explicit_l1_recipient() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let wallet_path = dir.path().join("wallet.json");
-        let wallet_path_str = wallet_path.to_str().unwrap();
-        let note_value = 200_000u64;
         let mut wallet = super::tests::test_wallet(1);
-        let addr = wallet.addresses[0].clone();
-        let acc = wallet.account();
-        let nk_spend = derive_nk_spend(&acc.nk, &addr.d_j);
-        let nk_tag = derive_nk_tag(&nk_spend);
-        let otag = owner_tag(&addr.auth_root, &addr.auth_pub_seed, &nk_tag);
-        let rseed = felt_tag(b"canonical-unshield");
-        let rcm = derive_rcm(&rseed);
-        let cm = commit(&addr.d_j, note_value, &ASSET_TEZ, &rcm, &otag);
-        wallet.notes.push(Note {
-            nk_spend,
-            nk_tag,
-            auth_root: addr.auth_root,
-            d_j: addr.d_j,
-            v: note_value,
-            rseed,
-            cm,
-            index: 0,
-            addr_index: 0,
-            asset_id: ASSET_TEZ,
-        });
+        wallet.scanned = 0;
+        let mut recoverable = std::collections::HashMap::new();
+        recoverable.insert(0u64, (40u64, felt_tag(b"prune-note-0")));
+        recoverable.insert(1u64, (60u64, felt_tag(b"prune-note-1")));
+        let mut zone = sync_zone_for_window(&wallet, 3, &recoverable);
+        let pkh_drained = felt_tag(b"prune-drained-pool");
+        let pkh_funded = felt_tag(b"prune-funded-pool");
+        for (pkh, shielded_cm) in [
+            (pkh_drained, Some(zone.cms[2])),
+            (pkh_funded, Some(zone.cms[2])),
+        ] {
+            wallet.pending_deposits.push(PendingDeposit {
+                asset_id: ASSET_TEZ,
+                pubkey_hash: pkh,
+                blind: felt_tag(b"prune-blind"),
+                address_index: 0,
+                auth_domain: ZERO,
+                amount: 10,
+                operation_hash: None,
+                shielded_cm,
+            });
+        }
+        zone.pools.insert((ASSET_TEZ, pkh_funded), 7);
         save_wallet(wallet_path_str, &wallet).expect("save wallet");
 
-        let note = super::tests::note_memo_for_wallet_address(
-            &wallet,
-            0,
-            note_value,
-            wallet.notes[0].rseed,
-            None,
-        );
-        let encoded = canonical_wire::encode_published_note(&note.cm, &note.enc)
-            .expect("published note should encode");
-        let root = MerkleTree::from_leaves(vec![note.cm]).root();
-
-        let octez_log = dir.path().join("octez.log");
-        let octez_client = dir.path().join("fake-octez-client.sh");
-        let reprove = dir.path().join("fake-reprove.sh");
-        std::fs::write(
-            &octez_client,
-            format!(
-                "#!/bin/sh\nset -eu\necho \"$@\" >> '{}'\necho 'octez should not be invoked for canonical unshield recipients' >&2\nexit 64\n",
-                octez_log.display()
-            ),
-        )
-        .expect("write fake octez-client");
-        std::fs::set_permissions(&octez_client, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake octez-client");
-        std::fs::write(
-            &reprove,
-            "#!/bin/sh\nset -eu\nout=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = '--output' ]; then\n    out=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\nprintf '%s' '{\"proof_bytes\":\"de\",\"output_preimage\":[]}' > \"$out\"\n",
-        )
-        .expect("write fake reprove");
-        std::fs::set_permissions(&reprove, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake reprove");
-
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/block/head/hash".into(),
-                (200, "\"BLunshieldhead\"".into()),
-            ),
-            (
-                "/global/block/BLunshieldhead/level".into(),
-                (200, "10".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLunshieldhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_AUTH_DOMAIN
-                ),
-                (200, format!("\"{}\"", hex::encode(default_auth_domain()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLunshieldhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_TREE_SIZE
-                ),
-                (200, format!("\"{}\"", hex::encode(1u64.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLunshieldhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_TREE_ROOT
-                ),
-                (200, format!("\"{}\"", hex::encode(root))),
-            ),
-            (
-                format!(
-                    "/global/block/BLunshieldhead/durable/wasm_2_0_0/length?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
-                ),
-                (200, encoded.len().to_string()),
-            ),
-            (
-                format!(
-                    "/global/block/BLunshieldhead/durable/wasm_2_0_0/value?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
-                ),
-                (200, format!("\"{}\"", hex::encode(encoded))),
-            ),
-            (
-                format!(
-                    "/global/block/BLunshieldhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLunshieldhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLunshieldhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            // Verifier config: owner_tag=ZERO so the wallet's gate proceeds
-            // with a warning (not a hard refuse) for the test fixture.
-            {
-                let cfg = tzel_services::kernel_wire::KernelVerifierConfig {
-                    auth_domain: default_auth_domain(),
-                    verified_program_hashes: ProgramHashes {
-                        shield: hash(b"test-shield"),
-                        transfer: hash(b"test-transfer"),
-                        unshield: hash(b"test-unshield"),
-                    },
-                };
-                let encoded = tzel_services::kernel_wire::encode_kernel_verifier_config(&cfg)
-                    .expect("verifier config encodes");
-                (
-                    format!(
-                        "/global/block/BLunshieldhead/durable/wasm_2_0_0/length?key={}",
-                        DURABLE_VERIFIER_CONFIG
-                    ),
-                    (200, encoded.len().to_string()),
-                )
-            },
-            {
-                let cfg = tzel_services::kernel_wire::KernelVerifierConfig {
-                    auth_domain: default_auth_domain(),
-                    verified_program_hashes: ProgramHashes {
-                        shield: hash(b"test-shield"),
-                        transfer: hash(b"test-transfer"),
-                        unshield: hash(b"test-unshield"),
-                    },
-                };
-                let encoded = tzel_services::kernel_wire::encode_kernel_verifier_config(&cfg)
-                    .expect("verifier config encodes");
-                (
-                    format!(
-                        "/global/block/BLunshieldhead/durable/wasm_2_0_0/value?key={}",
-                        DURABLE_VERIFIER_CONFIG
-                    ),
-                    (200, format!("\"{}\"", hex::encode(&encoded))),
-                )
-            },
-        ]));
-        let operator_url = super::tests::spawn_mock_http_server(HashMap::from([(
-            "/v1/rollup/submissions".into(),
-            (
-                200,
-                serde_json::to_string(&SubmitRollupMessageResp {
-                    submission: RollupSubmission {
-                        id: "sub-unshield".into(),
-                        kind: RollupSubmissionKind::Unshield,
-                        rollup_address: "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP".into(),
-                        status: RollupSubmissionStatus::PendingDal,
-                        transport: RollupSubmissionTransport::Dal,
-                        operation_hash: Some("ooCanonicalUnshield".into()),
-                        dal_chunks: vec![],
-                        commitment: None,
-                        published_level: None,
-                        slot_index: None,
-                        payload_hash: None,
-                        payload_len: 123,
-                        detail: Some("queued".into()),
-                    },
-                })
-                .expect("serialize operator response"),
-            ),
-        )]));
-        let mut profile = super::tests::rollup_profile_for_url(&base_url);
-        profile.operator_url = Some(operator_url);
-        profile.operator_bearer_token = Some("operator-secret".into());
-        profile.octez_client_bin = octez_client.to_str().unwrap().into();
-
-        let pc = ProveConfig {
-            skip_proof: false,
-            reprove_bin: reprove.to_str().unwrap().into(),
-            executables_dir: "cairo/target/dev".into(),
-            proving_service_url: None,
-        };
-        let recipient = "tz1LhXujSfRndomkcC64pCpkkjLWQwsmCUMk";
-        let amount = note_value - MIN_TX_FEE - profile.dal_fee;
-
-        cmd_unshield_rollup(
+        // First sync: both notes found, nothing spent.
+        let url = super::tests::spawn_mock_zone(zone.clone());
+        cmd_sync(
             wallet_path_str,
-            &profile,
-            amount,
-            None,
-            Some(recipient),
-            ASSET_TEZ,
-            &pc,
+            &super::tests::zone_profile_for_url(&url),
+            2,
         )
-        .expect("explicit L1 unshield recipient should not require octez source lookup");
+        .expect("first sync");
+        let synced = load_wallet(wallet_path_str).expect("reload");
+        assert_eq!(synced.scanned, 3);
+        assert_eq!(synced.notes.len(), 2);
+        // The drained pool's shield output was observed: pruned.
+        assert_eq!(synced.pending_deposits.len(), 1);
+        assert_eq!(synced.pending_deposits[0].pubkey_hash, pkh_funded);
 
-        let octez_log = std::fs::read_to_string(&octez_log).unwrap_or_default();
-        assert!(
-            octez_log.trim().is_empty(),
-            "unexpected octez invocations: {octez_log}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cmd_unshield_rollup_exact_fa2_exit_zeroes_disabled_change_1_asset() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let wallet_path = dir.path().join("wallet.json");
-        let wallet_path_str = wallet_path.to_str().unwrap();
-        let fa2_asset_id = derive_asset_id("KT1BuEZtb68c1Q4yjtckcNjGELqWt56Xyesc");
-        let fa2_note_value = 50_000u64;
-        let tez_note_value = MIN_TX_FEE + 1;
-        let mut wallet = super::tests::test_wallet(1);
-        let addr = wallet.addresses[0].clone();
-        let acc = wallet.account();
-        let nk_spend = derive_nk_spend(&acc.nk, &addr.d_j);
-        let nk_tag = derive_nk_tag(&nk_spend);
-        let otag = owner_tag(&addr.auth_root, &addr.auth_pub_seed, &nk_tag);
-
-        let rseed_fa2 = felt_tag(b"exact-fa2-unshield-note");
-        let cm_fa2 = commit(
-            &addr.d_j,
-            fa2_note_value,
-            &fa2_asset_id,
-            &derive_rcm(&rseed_fa2),
-            &otag,
-        );
-        wallet.notes.push(Note {
-            nk_spend,
-            nk_tag,
-            auth_root: addr.auth_root,
-            d_j: addr.d_j,
-            v: fa2_note_value,
-            rseed: rseed_fa2,
-            cm: cm_fa2,
-            index: 0,
-            addr_index: 0,
-            asset_id: fa2_asset_id,
-        });
-
-        let rseed_tez = felt_tag(b"exact-fa2-unshield-tez-fee");
-        let cm_tez = commit(
-            &addr.d_j,
-            tez_note_value,
-            &ASSET_TEZ,
-            &derive_rcm(&rseed_tez),
-            &otag,
-        );
-        wallet.notes.push(Note {
-            nk_spend,
-            nk_tag,
-            auth_root: addr.auth_root,
-            d_j: addr.d_j,
-            v: tez_note_value,
-            rseed: rseed_tez,
-            cm: cm_tez,
-            index: 1,
-            addr_index: 0,
-            asset_id: ASSET_TEZ,
-        });
-        save_wallet(wallet_path_str, &wallet).expect("save wallet");
-
-        let note_0 = super::tests::note_memo_for_wallet_address_with_asset(
-            &wallet,
-            0,
-            fa2_note_value,
-            rseed_fa2,
-            None,
-            &fa2_asset_id,
-        );
-        let note_1 =
-            super::tests::note_memo_for_wallet_address(&wallet, 0, tez_note_value, rseed_tez, None);
-        let encoded_0 = canonical_wire::encode_published_note(&cm_fa2, &note_0.enc).unwrap();
-        let encoded_1 = canonical_wire::encode_published_note(&cm_tez, &note_1.enc).unwrap();
-        let root = MerkleTree::from_leaves(vec![cm_fa2, cm_tez]).root();
-
-        let captured_args_path = dir.path().join("captured_args.json");
-        let reprove = dir.path().join("fake-reprove-fa2.sh");
-        std::fs::write(
-            &reprove,
-            format!(
-                "#!/bin/sh\nset -eu\nout=''\nargs_in=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = '--output' ]; then\n    out=\"$2\"\n    shift 2\n  elif [ \"$1\" = '--arguments-file' ]; then\n    args_in=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\ncp \"$args_in\" '{}'\nprintf '%s' '{{\"proof_bytes\":\"de\",\"output_preimage\":[]}}' > \"$out\"\n",
-                captured_args_path.display()
-            ),
-        )
-        .expect("write fake reprove");
-        std::fs::set_permissions(&reprove, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake reprove");
-
-        let cfg = tzel_services::kernel_wire::KernelVerifierConfig {
-            auth_domain: default_auth_domain(),
-            verified_program_hashes: ProgramHashes {
-                shield: hash(b"test-shield"),
-                transfer: hash(b"test-transfer"),
-                unshield: hash(b"test-unshield"),
-            },
-        };
-        let encoded_cfg = tzel_services::kernel_wire::encode_kernel_verifier_config(&cfg).unwrap();
-
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/block/head/hash".into(),
-                (200, "\"BLfa2head\"".into()),
-            ),
-            ("/global/block/BLfa2head/level".into(), (200, "10".into())),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_AUTH_DOMAIN
-                ),
-                (200, format!("\"{}\"", hex::encode(default_auth_domain()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_TREE_SIZE
-                ),
-                (200, format!("\"{}\"", hex::encode(2u64.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_TREE_ROOT
-                ),
-                (200, format!("\"{}\"", hex::encode(root))),
-            ),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
-                ),
-                (200, encoded_0.len().to_string()),
-            ),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
-                ),
-                (200, format!("\"{}\"", hex::encode(&encoded_0))),
-            ),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 1)
-                ),
-                (200, encoded_1.len().to_string()),
-            ),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 1)
-                ),
-                (200, format!("\"{}\"", hex::encode(&encoded_1))),
-            ),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_VERIFIER_CONFIG
-                ),
-                (200, encoded_cfg.len().to_string()),
-            ),
-            (
-                format!(
-                    "/global/block/BLfa2head/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_VERIFIER_CONFIG
-                ),
-                (200, format!("\"{}\"", hex::encode(&encoded_cfg))),
-            ),
-        ]));
-        let operator_url = super::tests::spawn_mock_http_server(HashMap::from([(
-            "/v1/rollup/submissions".into(),
-            (
-                200,
-                serde_json::to_string(&SubmitRollupMessageResp {
-                    submission: RollupSubmission {
-                        id: "sub-fa2-unshield".into(),
-                        kind: RollupSubmissionKind::Unshield,
-                        rollup_address: "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP".into(),
-                        status: RollupSubmissionStatus::PendingDal,
-                        transport: RollupSubmissionTransport::Dal,
-                        operation_hash: Some("ooFa2Unshield".into()),
-                        dal_chunks: vec![],
-                        commitment: None,
-                        published_level: None,
-                        slot_index: None,
-                        payload_hash: None,
-                        payload_len: 123,
-                        detail: Some("queued".into()),
-                    },
-                })
-                .unwrap(),
-            ),
-        )]));
-        let mut profile = super::tests::rollup_profile_for_url(&base_url);
-        profile.operator_url = Some(operator_url);
-        profile.operator_bearer_token = Some("operator-secret".into());
-
-        let pc = ProveConfig {
-            skip_proof: false,
-            reprove_bin: reprove.to_str().unwrap().into(),
-            executables_dir: "cairo/target/dev".into(),
-            proving_service_url: None,
-        };
-        let recipient = "tz1LhXujSfRndomkcC64pCpkkjLWQwsmCUMk";
-
-        // Exact-amount FA2 unshield: amount == fa2_note_value, so change_primary == 0.
-        cmd_unshield_rollup(
+        // Second sync: note 0 is spent.
+        let spent = synced
+            .notes
+            .iter()
+            .find(|n| n.index == 0)
+            .map(note_nullifier)
+            .expect("note 0");
+        zone.nullifiers.insert(spent);
+        let url = super::tests::spawn_mock_zone(zone);
+        cmd_sync(
             wallet_path_str,
-            &profile,
-            fa2_note_value,
-            None,
-            Some(recipient),
-            fa2_asset_id,
-            &pc,
+            &super::tests::zone_profile_for_url(&url),
+            2,
         )
-        .expect("exact-amount FA2 unshield should succeed");
-
-        let captured_json =
-            std::fs::read_to_string(&captured_args_path).expect("read captured args");
-        let args: Vec<String> = serde_json::from_str(&captured_json).expect("parse captured args");
-        let n = 2usize;
-        let change_1_base = 7 + 9 * n + n * DEPTH + n * AUTH_DEPTH + n * AUTH_SIG_FELTS + n;
-        // has_change_val == 0
-        assert_eq!(args[change_1_base], felt_u64_to_hex(0));
-        // Disabled change_1 slot must emit ASSET_TEZ (zero) for its asset field so
-        // UnshieldChangeSlot::commitment_or_zero in tzel-guest accepts it.
-        assert_eq!(args[change_1_base + 8], felt_to_hex(&ASSET_TEZ));
-        // Meanwhile asset_pub and primary_non_tez_asset at the end of args remain fa2_asset_id.
-        assert_eq!(args[args.len() - 2], felt_to_hex(&fa2_asset_id));
-        assert_eq!(args[args.len() - 1], felt_to_hex(&fa2_asset_id));
-    }
-
-    #[test]
-    fn display_network_profile_redacts_operator_bearer_token() {
-        let profile = shadownet_profile(
-            "https://saved-rollup.example".into(),
-            "sr1SavedRollup".into(),
-            "KT1SavedTicketer".into(),
-            1,
-            sample_dal_fee_address(),
-            Some("https://operator.shadownet.example".into()),
-            Some("operator-secret".into()),
-            "bootstrap1".into(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-
-        let displayed = display_network_profile_json(&profile);
-        assert!(displayed.contains("\"operator_bearer_token\": \"<redacted>\""));
-        assert!(!displayed.contains("operator-secret"));
+        .expect("second sync");
+        let synced = load_wallet(wallet_path_str).expect("reload");
+        assert_eq!(synced.notes.len(), 1);
+        assert_eq!(synced.notes[0].index, 1);
     }
 
     #[cfg(unix)]
@@ -13465,22 +10570,7 @@ mod network_profile_tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let profile_path = dir.path().join("wallet.network.json");
-        let profile = shadownet_profile(
-            "https://saved-rollup.example".into(),
-            "sr1SavedRollup".into(),
-            "KT1SavedTicketer".into(),
-            1,
-            sample_dal_fee_address(),
-            Some("https://operator.shadownet.example".into()),
-            Some("operator-secret".into()),
-            "bootstrap1".into(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let profile = sample_profile();
 
         save_network_profile(&profile_path, &profile).expect("save profile");
 
@@ -13490,1048 +10580,6 @@ mod network_profile_tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
-    }
-
-    #[test]
-    fn parse_rollup_rpc_bytes_accepts_json_hex_and_utf8() {
-        assert_eq!(
-            parse_rollup_rpc_bytes("\"0x616263\"").expect("json hex"),
-            b"abc"
-        );
-        assert_eq!(parse_rollup_rpc_bytes("646566").expect("bare hex"), b"def");
-        assert_eq!(
-            parse_rollup_rpc_bytes("\"tz1Alice\"").expect("utf8"),
-            b"tz1Alice"
-        );
-    }
-
-    #[test]
-    fn rollup_rpc_load_notes_since_reads_chunked_note_payloads() {
-        let wallet = super::tests::test_wallet(1);
-        let mut rseed = ZERO;
-        rseed[0] = 0x55;
-        let note_memo =
-            super::tests::note_memo_for_wallet_address(&wallet, 0, 77, rseed, Some(b"chunked"));
-        let encoded = canonical_wire::encode_published_note(&note_memo.cm, &note_memo.enc)
-            .expect("published note should encode");
-        assert!(encoded.len() > DURABLE_NOTE_CHUNK_BYTES);
-
-        let note_len_key = indexed_durable_note_len_key(0);
-        let mut routes = HashMap::from([
-            (
-                "/global/block/head/durable/wasm_2_0_0/length?key=/tzel/v1/state/tree/size".into(),
-                (200, "8".into()),
-            ),
-            (
-                "/global/block/head/durable/wasm_2_0_0/value?key=/tzel/v1/state/tree/size".into(),
-                (200, format!("\"{}\"", hex::encode(1u64.to_le_bytes()))),
-            ),
-            (
-                "/global/block/head/durable/wasm_2_0_0/length?key=/tzel/v1/state/notes/0000000000000000".into(),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/length?key={}",
-                    note_len_key
-                ),
-                (200, "8".into()),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/value?key={}",
-                    note_len_key
-                ),
-                (
-                    200,
-                    format!("\"{}\"", hex::encode((encoded.len() as u64).to_le_bytes())),
-                ),
-            ),
-        ]);
-        for (chunk_index, chunk) in encoded.chunks(DURABLE_NOTE_CHUNK_BYTES).enumerate() {
-            routes.insert(
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/value?key={}",
-                    indexed_durable_note_chunk_key(0, chunk_index)
-                ),
-                (200, format!("\"{}\"", hex::encode(chunk))),
-            );
-        }
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rollup = RollupRpc::new(&profile);
-
-        let feed = rollup
-            .load_notes_since(0)
-            .expect("chunked note should load");
-        assert_eq!(feed.next_cursor, 1);
-        assert_eq!(feed.notes.len(), 1);
-        assert_eq!(feed.notes[0].index, note_memo.index);
-        assert_eq!(feed.notes[0].cm, note_memo.cm);
-        assert_eq!(feed.notes[0].enc.tag, note_memo.enc.tag);
-        assert_eq!(feed.notes[0].enc.ct_d, note_memo.enc.ct_d);
-        assert_eq!(feed.notes[0].enc.ct_v, note_memo.enc.ct_v);
-        assert_eq!(feed.notes[0].enc.nonce, note_memo.enc.nonce);
-        assert_eq!(
-            feed.notes[0].enc.encrypted_data,
-            note_memo.enc.encrypted_data
-        );
-    }
-
-    #[test]
-    fn rollup_rpc_rejects_oversized_chunked_note_lengths() {
-        let note_len_key = indexed_durable_note_len_key(0);
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/block/head/durable/wasm_2_0_0/length?key=/tzel/v1/state/tree/size".into(),
-                (200, "8".into()),
-            ),
-            (
-                "/global/block/head/durable/wasm_2_0_0/value?key=/tzel/v1/state/tree/size".into(),
-                (200, format!("\"{}\"", hex::encode(1u64.to_le_bytes()))),
-            ),
-            (
-                "/global/block/head/durable/wasm_2_0_0/length?key=/tzel/v1/state/notes/0000000000000000".into(),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/length?key={}",
-                    note_len_key
-                ),
-                (200, "8".into()),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/value?key={}",
-                    note_len_key
-                ),
-                (
-                    200,
-                    format!(
-                        "\"{}\"",
-                        hex::encode(((MAX_PUBLISHED_NOTE_BYTES as u64) + 1).to_le_bytes())
-                    ),
-                ),
-            ),
-        ]));
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rollup = RollupRpc::new(&profile);
-
-        let err = rollup
-            .load_notes_since(0)
-            .expect_err("oversized note length should fail");
-        assert!(err.contains("exceeds max supported size"));
-    }
-
-    #[test]
-    fn rollup_rpc_current_required_tx_fee_resets_after_idle_level() {
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/block/head/hash".into(),
-                (200, "\"BLmockhead\"".into()),
-            ),
-            ("/global/block/BLmockhead/level".into(), (200, "11".into())),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "4".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(10i32.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "4".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(10i32.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "8".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(3u64.to_le_bytes()))),
-            ),
-        ]));
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rollup = RollupRpc::new(&profile);
-
-        assert_eq!(rollup.current_required_tx_fee().unwrap(), MIN_TX_FEE);
-    }
-
-    #[test]
-    fn rollup_rpc_current_required_tx_fee_quotes_next_inbox_level_not_congested_head() {
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/block/head/hash".into(),
-                (200, "\"BLmockhead\"".into()),
-            ),
-            ("/global/block/BLmockhead/level".into(), (200, "10".into())),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "4".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(10i32.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "4".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(10i32.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "8".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(6u64.to_le_bytes()))),
-            ),
-        ]));
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rollup = RollupRpc::new(&profile);
-
-        assert_eq!(rollup.current_required_tx_fee().unwrap(), MIN_TX_FEE);
-    }
-
-    #[test]
-    fn rollup_rpc_current_required_tx_fee_uses_pinned_head_next_level_congestion() {
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/block/head/hash".into(),
-                (200, "\"BLmockhead\"".into()),
-            ),
-            ("/global/block/BLmockhead/level".into(), (200, "10".into())),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "4".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(11i32.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "4".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(11i32.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "8".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(3u64.to_le_bytes()))),
-            ),
-        ]));
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rollup = RollupRpc::new(&profile);
-
-        assert_eq!(
-            rollup.current_required_tx_fee().unwrap(),
-            required_tx_fee_for_private_tx_count(3)
-        );
-    }
-
-    #[test]
-    fn rollup_rpc_current_required_tx_fee_ignores_mismatched_fee_metadata() {
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/block/head/hash".into(),
-                (200, "\"BLmockhead\"".into()),
-            ),
-            ("/global/block/BLmockhead/level".into(), (200, "10".into())),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "4".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(11i32.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "4".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(10i32.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "8".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(6u64.to_le_bytes()))),
-            ),
-        ]));
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rollup = RollupRpc::new(&profile);
-
-        assert_eq!(rollup.current_required_tx_fee().unwrap(), MIN_TX_FEE);
-    }
-
-    #[test]
-    fn rollup_rpc_current_required_tx_fee_does_not_require_tree_routes() {
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/block/head/hash".into(),
-                (200, "\"BLmockhead\"".into()),
-            ),
-            ("/global/block/BLmockhead/level".into(), (200, "12".into())),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-        ]));
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rollup = RollupRpc::new(&profile);
-
-        assert_eq!(rollup.current_required_tx_fee().unwrap(), MIN_TX_FEE);
-    }
-
-    #[test]
-    fn rollup_rpc_current_required_tx_fee_pins_reads_to_one_head_hash() {
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/block/head/hash".into(),
-                (200, "\"BLstable\"".into()),
-            ),
-            ("/global/block/BLstable/level".into(), (200, "10".into())),
-            (
-                format!(
-                    "/global/block/BLstable/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLstable/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLstable/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            ("/global/block/head/level".into(), (200, "10".into())),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "4".into()),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(11i32.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "4".into()),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(11i32.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "8".into()),
-            ),
-            (
-                format!(
-                    "/global/block/head/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, format!("\"{}\"", hex::encode(6u64.to_le_bytes()))),
-            ),
-        ]));
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rollup = RollupRpc::new(&profile);
-
-        assert_eq!(rollup.current_required_tx_fee().unwrap(), MIN_TX_FEE);
-    }
-
-    #[test]
-    fn cmd_wallet_check_fails_when_full_snapshot_is_incomplete() {
-        let dir = tempfile::tempdir().unwrap();
-        let wallet_path = dir.path().join("wallet.json");
-        let wallet_path_str = wallet_path.to_str().unwrap();
-        let profile_path = default_network_profile_path(wallet_path_str);
-        let wallet = super::tests::test_wallet(1);
-        let note =
-            super::tests::note_memo_for_wallet_address(&wallet, 0, 91, felt_tag(b"check"), None);
-        let encoded = canonical_wire::encode_published_note(&note.cm, &note.enc)
-            .expect("published note should encode");
-
-        save_wallet(wallet_path_str, &wallet).expect("save wallet");
-
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            ("/global/block/head/hash".into(), (200, "\"BLmockhead\"".into())),
-            (
-                "/global/smart_rollup_address".into(),
-                (200, "\"sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP\"".into()),
-            ),
-            ("/global/block/BLmockhead/level".into(), (200, "12".into())),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_AUTH_DOMAIN
-                ),
-                (200, format!("\"{}\"", hex::encode(default_auth_domain()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_TREE_SIZE
-                ),
-                (200, format!("\"{}\"", hex::encode(2u64.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_TREE_ROOT
-                ),
-                (200, format!("\"{}\"", hex::encode(default_auth_domain()))),
-            ),
-            (
-                "/global/block/BLmockhead/durable/wasm_2_0_0/value?key=/tzel/v1/state/balances/count"
-                    .into(),
-                (200, format!("\"{}\"", hex::encode(0u64.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
-                ),
-                (200, "1".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
-                ),
-                (200, format!("\"{}\"", hex::encode(encoded))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 1)
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    indexed_durable_note_len_key(1)
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-        ]));
-
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        save_network_profile(&profile_path, &profile).expect("save profile");
-
-        let err = cmd_wallet_check(wallet_path_str, &profile)
-            .expect_err("wallet check should fail when the rollup snapshot is incomplete");
-        assert!(
-            err.contains("missing note 1"),
-            "expected missing note error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn cmd_wallet_check_succeeds_with_consistent_snapshot() {
-        let dir = tempfile::tempdir().unwrap();
-        let wallet_path = dir.path().join("wallet.json");
-        let wallet_path_str = wallet_path.to_str().unwrap();
-        let profile_path = default_network_profile_path(wallet_path_str);
-        let wallet = super::tests::test_wallet(1);
-        let note =
-            super::tests::note_memo_for_wallet_address(&wallet, 0, 91, felt_tag(b"check-ok"), None);
-        let encoded = canonical_wire::encode_published_note(&note.cm, &note.enc)
-            .expect("published note should encode");
-        let root = MerkleTree::from_leaves(vec![note.cm]).root();
-
-        save_wallet(wallet_path_str, &wallet).expect("save wallet");
-
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            ("/global/block/head/hash".into(), (200, "\"BLmockhead\"".into())),
-            (
-                "/global/smart_rollup_address".into(),
-                (200, "\"sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP\"".into()),
-            ),
-            ("/global/block/BLmockhead/level".into(), (200, "12".into())),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_AUTH_DOMAIN
-                ),
-                (200, format!("\"{}\"", hex::encode(default_auth_domain()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_TREE_SIZE
-                ),
-                (200, format!("\"{}\"", hex::encode(1u64.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_TREE_ROOT
-                ),
-                (200, format!("\"{}\"", hex::encode(root))),
-            ),
-            (
-                "/global/block/BLmockhead/durable/wasm_2_0_0/value?key=/tzel/v1/state/balances/count"
-                    .into(),
-                (200, format!("\"{}\"", hex::encode(0u64.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
-                ),
-                (200, encoded.len().to_string()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
-                ),
-                (200, format!("\"{}\"", hex::encode(encoded))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-        ]));
-
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        save_network_profile(&profile_path, &profile).expect("save profile");
-
-        cmd_wallet_check(wallet_path_str, &profile).expect("wallet check should succeed");
-    }
-
-    #[test]
-    fn cmd_wallet_check_fails_on_tree_root_mismatch() {
-        let dir = tempfile::tempdir().unwrap();
-        let wallet_path = dir.path().join("wallet.json");
-        let wallet_path_str = wallet_path.to_str().unwrap();
-        let profile_path = default_network_profile_path(wallet_path_str);
-        let wallet = super::tests::test_wallet(1);
-        let note =
-            super::tests::note_memo_for_wallet_address(&wallet, 0, 52, felt_tag(b"root"), None);
-        let encoded = canonical_wire::encode_published_note(&note.cm, &note.enc)
-            .expect("published note should encode");
-
-        save_wallet(wallet_path_str, &wallet).expect("save wallet");
-
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            ("/global/block/head/hash".into(), (200, "\"BLmockhead\"".into())),
-            (
-                "/global/smart_rollup_address".into(),
-                (200, "\"sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP\"".into()),
-            ),
-            ("/global/block/BLmockhead/level".into(), (200, "12".into())),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_AUTH_DOMAIN
-                ),
-                (200, format!("\"{}\"", hex::encode(default_auth_domain()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_TREE_SIZE
-                ),
-                (200, format!("\"{}\"", hex::encode(1u64.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_TREE_ROOT
-                ),
-                (200, format!("\"{}\"", hex::encode(default_auth_domain()))),
-            ),
-            (
-                "/global/block/BLmockhead/durable/wasm_2_0_0/value?key=/tzel/v1/state/balances/count"
-                    .into(),
-                (200, format!("\"{}\"", hex::encode(0u64.to_le_bytes()))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
-                ),
-                (200, encoded.len().to_string()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    indexed_durable_key(DURABLE_NOTE_PREFIX, 0)
-                ),
-                (200, format!("\"{}\"", hex::encode(encoded))),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_LAST_INPUT_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_FEE_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}",
-                    DURABLE_PRIVATE_TX_COUNT_IN_LEVEL
-                ),
-                (200, "null".into()),
-            ),
-        ]));
-
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        save_network_profile(&profile_path, &profile).expect("save profile");
-
-        let err = cmd_wallet_check(wallet_path_str, &profile)
-            .expect_err("wallet check should fail on tree root mismatch");
-        assert!(
-            err.contains("tree root mismatch"),
-            "expected tree root mismatch error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn cmd_wallet_check_fails_when_rollup_node_serves_a_different_rollup() {
-        // The actual L1 mint targets `profile.rollup_address`. If the
-        // wallet's `rollup_node_url` happens to point at a different
-        // rollup, every other preflight check is testing the wrong
-        // state. The new `ensure_rollup_address_matches` gate at the
-        // top of `cmd_wallet_check` (and `cmd_bridge_deposit`) catches
-        // this before any other probe runs.
-        let dir = tempfile::tempdir().unwrap();
-        let wallet_path = dir.path().join("wallet.json");
-        let wallet_path_str = wallet_path.to_str().unwrap();
-        let profile_path = default_network_profile_path(wallet_path_str);
-        let wallet = super::tests::test_wallet(1);
-        save_wallet(wallet_path_str, &wallet).expect("save wallet");
-
-        // Mock server reports a *different* rollup than the wallet
-        // profile pins. Nothing else needs to be mocked because the
-        // rollup-address check fails first.
-        let other_address = "sr1Ghp7iJC91k5tukgzMQTfUbY2t8ssVaHJk";
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([(
-            "/global/smart_rollup_address".into(),
-            (200, format!("\"{}\"", other_address)),
-        )]));
-
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        // sanity: the test fixture profile is pinned to a different sr1
-        assert_ne!(profile.rollup_address, other_address);
-        save_network_profile(&profile_path, &profile).expect("save profile");
-
-        let err = cmd_wallet_check(wallet_path_str, &profile)
-            .expect_err("wallet check must reject a wrong-rollup mock node");
-        assert!(
-            err.contains("rollup-node served address")
-                && err.contains("does not match wallet profile.rollup_address"),
-            "expected rollup-address mismatch error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn cmd_check_network_ok_when_rollup_node_serves_the_profile_rollup() {
-        // The standalone `check-network` preflight only cross-checks the
-        // served rollup address against the profile — no wallet-state reads.
-        // When the node serves the rollup the profile pins, it succeeds so
-        // the daemon/entrypoint can gate startup on it.
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([(
-            "/global/smart_rollup_address".into(),
-            // Matches `rollup_profile_for_url`'s pinned `rollup_address`.
-            (200, "\"sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP\"".into()),
-        )]));
-
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        assert_eq!(
-            profile.rollup_address,
-            "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP"
-        );
-
-        cmd_check_network(&profile).expect("check-network must accept a matching rollup node");
-    }
-
-    #[test]
-    fn cmd_check_network_fails_when_rollup_node_serves_a_different_rollup() {
-        // Mirror of the deposit-path guard: a node serving a different
-        // rollup than the profile pins must be rejected with the same clear
-        // mismatch error, so a wrong `rollup_node_url` is caught at startup.
-        let other_address = "sr1Ghp7iJC91k5tukgzMQTfUbY2t8ssVaHJk";
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([(
-            "/global/smart_rollup_address".into(),
-            (200, format!("\"{}\"", other_address)),
-        )]));
-
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        assert_ne!(profile.rollup_address, other_address);
-
-        let err = cmd_check_network(&profile)
-            .expect_err("check-network must reject a wrong-rollup mock node");
-        assert!(
-            err.contains("rollup-node served address")
-                && err.contains("does not match wallet profile.rollup_address"),
-            "expected rollup-address mismatch error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn cmd_recover_deposits_finds_funded_pool_from_seed_alone() {
-        // After wallet-file loss the user keeps the seed. The new
-        // `tzel-wallet recover-deposits` command brute-forces the
-        // `(address_index, deposit_nonce)` grid up to user-supplied
-        // bounds, recomputes each candidate `pubkey_hash`, and
-        // probes the rollup. A funded pool produces a fresh
-        // `PendingDeposit` entry and `deposit_nonce` is bumped past
-        // the highest recovered value so a subsequent `deposit`
-        // doesn't collide.
-        //
-        // Test wallet uses the prederived 3-address fixture so we
-        // don't pay the full LMS rebuild cost.
-        let dir = tempfile::tempdir().unwrap();
-        let wallet_path = dir.path().join("wallet.json");
-        let wallet_path_str = wallet_path.to_str().unwrap();
-        let profile_path = default_network_profile_path(wallet_path_str);
-        // Wallet starts with no `pending_deposits` and `deposit_nonce
-        // = 0` — exactly the state after a fresh recovery from seed.
-        let wallet = super::tests::test_wallet(3);
-        save_wallet(wallet_path_str, &wallet).expect("save wallet");
-
-        // Plant a balance for (address_index=1, deposit_nonce=2).
-        // Picking values away from the diagonal exercises the full
-        // grid scan, not just the simple case.
-        let auth_domain = default_auth_domain();
-        let target_addr_index = 1u32;
-        let target_deposit_nonce = 2u64;
-        let target_addr = wallet.addresses[target_addr_index as usize].clone();
-        let target_blind =
-            derive_deposit_blind(&wallet.master_sk, target_addr_index, target_deposit_nonce);
-        let target_pubkey_hash = deposit_pubkey_hash(
-            &auth_domain,
-            &target_addr.auth_root,
-            &target_addr.auth_pub_seed,
-            &target_blind,
-        );
-        let funded_balance: u64 = 314_159;
-
-        // E.6: pool key is now `<prefix><asset_hex>/<pubkey_hex>`.
-        // This test exercises the tez pool only.
-        let funded_length_route = format!(
-            "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}{}/{}",
-            DURABLE_DEPOSIT_BALANCE_PREFIX,
-            hex::encode(ASSET_TEZ),
-            hex::encode(target_pubkey_hash),
-        );
-        let funded_value_route = format!(
-            "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}{}/{}",
-            DURABLE_DEPOSIT_BALANCE_PREFIX,
-            hex::encode(ASSET_TEZ),
-            hex::encode(target_pubkey_hash),
-        );
-
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/smart_rollup_address".into(),
-                (200, "\"sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP\"".into()),
-            ),
-            (
-                "/global/block/head/hash".into(),
-                (200, "\"BLmockhead\"".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_AUTH_DOMAIN
-                ),
-                (200, format!("\"{}\"", hex::encode(auth_domain))),
-            ),
-            // Funded pool: length+value mocked to return the planted
-            // balance; every other candidate falls through to the
-            // mock server's default 404, which `try_read_deposit_
-            // balance` parses as None.
-            (funded_length_route, (200, "\"8\"".into())),
-            (
-                funded_value_route,
-                (
-                    200,
-                    format!("\"{}\"", hex::encode(funded_balance.to_le_bytes())),
-                ),
-            ),
-        ]));
-
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        save_network_profile(&profile_path, &profile).expect("save profile");
-
-        cmd_recover_deposits(wallet_path_str, &profile, 2, 4)
-            .expect("recover-deposits should succeed");
-
-        let recovered = load_wallet(wallet_path_str).expect("reload wallet");
-        assert_eq!(
-            recovered.pending_deposits.len(),
-            1,
-            "exactly one pool should have been recovered"
-        );
-        let pending = &recovered.pending_deposits[0];
-        assert_eq!(pending.pubkey_hash, target_pubkey_hash);
-        assert_eq!(pending.address_index, target_addr_index);
-        assert_eq!(pending.blind, target_blind);
-        assert_eq!(pending.auth_domain, auth_domain);
-        assert_eq!(pending.amount, funded_balance);
-        assert!(pending.shielded_cm.is_none());
-        // `deposit_nonce` bumped past the highest recovered value so
-        // a subsequent fresh `deposit` doesn't reuse blind (i=*, j=2).
-        assert_eq!(recovered.deposit_nonce, target_deposit_nonce + 1);
-    }
-
-    #[test]
-    fn cmd_recover_deposits_skips_pools_already_tracked_locally() {
-        // If the wallet already has a PendingDeposit for the funded
-        // pubkey_hash, recovery must NOT add a duplicate. (The
-        // command is idempotent under repeated runs.)
-        let dir = tempfile::tempdir().unwrap();
-        let wallet_path = dir.path().join("wallet.json");
-        let wallet_path_str = wallet_path.to_str().unwrap();
-        let profile_path = default_network_profile_path(wallet_path_str);
-        let mut wallet = super::tests::test_wallet(3);
-
-        let auth_domain = default_auth_domain();
-        let target_addr = wallet.addresses[0].clone();
-        let blind = derive_deposit_blind(&wallet.master_sk, 0, 0);
-        let pkh = deposit_pubkey_hash(
-            &auth_domain,
-            &target_addr.auth_root,
-            &target_addr.auth_pub_seed,
-            &blind,
-        );
-        wallet.pending_deposits.push(PendingDeposit {
-            asset_id: ASSET_TEZ,
-            pubkey_hash: pkh,
-            blind,
-            address_index: 0,
-            auth_domain,
-            amount: 999,
-            operation_hash: Some("opPreexisting".into()),
-            shielded_cm: None,
-        });
-        save_wallet(wallet_path_str, &wallet).expect("save wallet");
-
-        let funded_length_route = format!(
-            "/global/block/BLmockhead/durable/wasm_2_0_0/length?key={}{}/{}",
-            DURABLE_DEPOSIT_BALANCE_PREFIX,
-            hex::encode(ASSET_TEZ),
-            hex::encode(pkh),
-        );
-        let funded_value_route = format!(
-            "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}{}/{}",
-            DURABLE_DEPOSIT_BALANCE_PREFIX,
-            hex::encode(ASSET_TEZ),
-            hex::encode(pkh),
-        );
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/smart_rollup_address".into(),
-                (200, "\"sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP\"".into()),
-            ),
-            (
-                "/global/block/head/hash".into(),
-                (200, "\"BLmockhead\"".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLmockhead/durable/wasm_2_0_0/value?key={}",
-                    DURABLE_AUTH_DOMAIN
-                ),
-                (200, format!("\"{}\"", hex::encode(auth_domain))),
-            ),
-            (funded_length_route, (200, "\"8\"".into())),
-            (
-                funded_value_route,
-                (200, format!("\"{}\"", hex::encode(42u64.to_le_bytes()))),
-            ),
-        ]));
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        save_network_profile(&profile_path, &profile).expect("save profile");
-
-        cmd_recover_deposits(wallet_path_str, &profile, 2, 4)
-            .expect("recover-deposits idempotent run");
-        let after = load_wallet(wallet_path_str).expect("reload wallet");
-        assert_eq!(
-            after.pending_deposits.len(),
-            1,
-            "no duplicate entry must be added for an already-tracked pool"
-        );
     }
 
     #[test]
@@ -14670,79 +10718,6 @@ mod network_profile_tests {
         assert_eq!(&ts[16..17], ":");
     }
 
-    /// `operator_done` no longer reuses `pending_dal` as a dishonest
-    /// "attested" flag. The new payload exposes (a) the real transport
-    /// the operator picked, (b) an `attested: bool` that is true ONLY
-    /// for DAL submissions that reached `SubmittedToL1`, and (c) the
-    /// DAL slot pointer fields when applicable. Direct-inbox
-    /// submissions explicitly report `attested: false` because they
-    /// never enter the attestation pipeline.
-    #[test]
-    fn operator_done_event_uses_real_transport_and_status() {
-        // DAL transport, terminal: attested=true.
-        let dal_terminal = RollupSubmissionReceipt {
-            output: String::new(),
-            operation_hash: Some("oNetherOp1".into()),
-            submission_id: Some("sub-A".into()),
-            pending_dal: false,
-            transport: Some(RollupSubmissionTransport::Dal),
-            final_status: Some(RollupSubmissionStatus::SubmittedToL1),
-            slot_index: Some(27),
-            published_level: Some(3_077_084),
-        };
-        let attested = matches!(dal_terminal.transport, Some(RollupSubmissionTransport::Dal))
-            && matches!(
-                dal_terminal.final_status,
-                Some(RollupSubmissionStatus::SubmittedToL1)
-            );
-        assert!(attested, "DAL+SubmittedToL1 must surface attested=true");
-
-        // DirectInbox, terminal: attested=false (never went through DAL).
-        let direct = RollupSubmissionReceipt {
-            output: String::new(),
-            operation_hash: Some("oNetherOp2".into()),
-            submission_id: Some("sub-B".into()),
-            pending_dal: false,
-            transport: Some(RollupSubmissionTransport::DirectInbox),
-            final_status: Some(RollupSubmissionStatus::SubmittedToL1),
-            slot_index: None,
-            published_level: None,
-        };
-        let direct_attested = matches!(direct.transport, Some(RollupSubmissionTransport::Dal))
-            && matches!(
-                direct.final_status,
-                Some(RollupSubmissionStatus::SubmittedToL1)
-            );
-        assert!(
-            !direct_attested,
-            "direct-inbox transport must surface attested=false"
-        );
-
-        // DAL transport, NON-terminal (e.g. polling timeout):
-        // attested=false even though pending_dal would historically
-        // have been true.
-        let dal_pending = RollupSubmissionReceipt {
-            output: String::new(),
-            operation_hash: None,
-            submission_id: Some("sub-C".into()),
-            pending_dal: true,
-            transport: Some(RollupSubmissionTransport::Dal),
-            final_status: Some(RollupSubmissionStatus::CommitmentIncluded),
-            slot_index: Some(31),
-            published_level: Some(3_077_084),
-        };
-        let pending_attested =
-            matches!(dal_pending.transport, Some(RollupSubmissionTransport::Dal))
-                && matches!(
-                    dal_pending.final_status,
-                    Some(RollupSubmissionStatus::SubmittedToL1)
-                );
-        assert!(
-            !pending_attested,
-            "non-terminal DAL submission must NOT claim attestation"
-        );
-    }
-
     /// Per-address breakdown aggregates `note.v` by `addr_index`, with
     /// pending-spent notes counted in `balance` but excluded from
     /// `available`. Empty addresses (no notes bound) still appear in
@@ -14877,196 +10852,6 @@ mod network_profile_tests {
         assert_eq!(civil_from_days(20_568), (2026, 4, 25));
     }
 
-    /// Pin the micheline-JSON shape that `--prepare-only` deposits emit.
-    /// The bridge ticketer's `mint` entrypoint expects
-    /// `Pair (bytes recipient) (string rollup_address)`, where `recipient`
-    /// is the ASCII-encoded `deposit:<hex(pubkey_hash)>` durable-state
-    /// key. A drift in either field name (`prim`, `args`, `bytes`,
-    /// `string`) or in the recipient encoding would silently break
-    /// every Temple/Beacon-driven deposit, since the daemon forwards
-    /// this object verbatim to the signer.
-    #[test]
-    fn deposit_mint_michelson_params_match_expected_shape() {
-        // Deterministic 32-byte pubkey_hash so the recipient hex is
-        // pinned: 0x01, 0x02, ..., 0x20.
-        let pubkey_hash: F = std::array::from_fn(|i| (i as u8) + 1);
-        let rollup_address = "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP";
-        let params = deposit_mint_michelson_params(&pubkey_hash, rollup_address);
-
-        assert_eq!(params["prim"], "Pair");
-        let args = params["args"].as_array().expect("args is an array");
-        assert_eq!(args.len(), 2);
-
-        // First arg: bytes(ASCII("deposit:" + hex(pubkey_hash))).
-        let recipient_ascii = format!("deposit:{}", hex::encode(&pubkey_hash));
-        assert_eq!(
-            args[0]["bytes"].as_str().expect("bytes is a string"),
-            hex::encode(recipient_ascii.as_bytes()),
-        );
-        assert!(
-            args[0].get("string").is_none(),
-            "first arg must be `bytes`, not `string`"
-        );
-
-        // Second arg: string(rollup_address) verbatim.
-        assert_eq!(args[1]["string"], rollup_address);
-        assert!(
-            args[1].get("bytes").is_none(),
-            "second arg must be `string`, not `bytes`"
-        );
-    }
-
-    /// FA2 mint Michelson params: `pair (nat amount) (pair (bytes
-    /// receiver) (address rollup))`. Pinned exactly because the L1
-    /// signer (Temple/Beacon/Ledger) needs to see this shape and
-    /// any drift would silently send the L1 ticket with bad
-    /// parameters.
-    #[test]
-    fn deposit_mint_fa2_michelson_params_match_expected_shape() {
-        let pubkey_hash: F = std::array::from_fn(|i| (i as u8) + 1);
-        let rollup_address = "sr1C7caq3WfNfQMAri4QxNb9Fkxsn6WrgMQP";
-        let amount = 1_000_000u64;
-        let params = deposit_mint_fa2_michelson_params(amount, &pubkey_hash, rollup_address);
-
-        // Outer pair.
-        assert_eq!(params["prim"], "Pair");
-        let outer = params["args"].as_array().unwrap();
-        assert_eq!(outer.len(), 2);
-
-        // First: nat amount, as Michelson int literal (string-encoded
-        // — the JSON encoding of Micheline preserves natural numbers
-        // as decimal strings to keep big integers safe).
-        assert_eq!(outer[0]["int"], amount.to_string());
-        assert!(outer[0].get("bytes").is_none());
-
-        // Second: nested pair (bytes receiver, address rollup).
-        assert_eq!(outer[1]["prim"], "Pair");
-        let inner = outer[1]["args"].as_array().unwrap();
-        assert_eq!(inner.len(), 2);
-
-        let recipient_ascii = format!("deposit:{}", hex::encode(&pubkey_hash));
-        assert_eq!(
-            inner[0]["bytes"].as_str().unwrap(),
-            hex::encode(recipient_ascii.as_bytes()),
-        );
-        assert_eq!(inner[1]["string"], rollup_address);
-    }
-
-    /// Pool-model port of the legacy
-    /// `rollup_rpc_load_balances_preserves_raw_json_deposit_balance_key`.
-    /// The kernel's deposit-pool balance loader translates each
-    /// `PendingDeposit.pubkey_hash` into the durable-storage key
-    /// `/tzel/v1/state/deposits/balance/<hex(asset_id)>/<hex(pubkey_hash)>`
-    /// and decodes the LE-u64 value at that key. Spawn a mock rollup-
-    /// node that serves exactly that key/value pair, push a
-    /// PendingDeposit with the matching pubkey_hash, and assert the
-    /// loader returns the expected balance keyed on pubkey_hash.
-    /// E.6 pool lookups are now scoped by asset_id; this test
-    /// exercises the tez pool.
-    #[test]
-    fn rollup_rpc_load_pool_balances_preserves_pubkey_hash_key() {
-        let pubkey_hash: F = felt_tag(b"pool-balance-test-pkh");
-        let amount: u64 = 4_321u64;
-        let balance_key = format!(
-            "{}{}/{}",
-            DURABLE_DEPOSIT_BALANCE_PREFIX,
-            hex::encode(ASSET_TEZ),
-            hex::encode(pubkey_hash),
-        );
-
-        let base_url = super::tests::spawn_mock_http_server(HashMap::from([
-            (
-                "/global/block/head/hash".into(),
-                (200, "\"BLpoolhead\"".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLpoolhead/durable/wasm_2_0_0/length?key={}",
-                    balance_key
-                ),
-                (200, "8".into()),
-            ),
-            (
-                format!(
-                    "/global/block/BLpoolhead/durable/wasm_2_0_0/value?key={}",
-                    balance_key
-                ),
-                (200, format!("\"{}\"", hex::encode(amount.to_le_bytes()))),
-            ),
-        ]));
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let pending = vec![PendingDeposit {
-            asset_id: ASSET_TEZ,
-            pubkey_hash,
-            blind: felt_tag(b"pool-balance-test-blind"),
-            address_index: 0,
-            auth_domain: felt_tag(b"pool-balance-test-auth-domain"),
-            amount: 0,
-            operation_hash: None,
-            shielded_cm: None,
-        }];
-
-        let balances = RollupRpc::new(&profile)
-            .load_pool_balances_at_head(&pending)
-            .expect("load_pool_balances_at_head should succeed");
-
-        assert_eq!(balances.get(&(ASSET_TEZ, pubkey_hash)), Some(&amount));
-        assert_eq!(balances.len(), 1);
-    }
-
-    /// Pool-model port of the legacy
-    /// `bridge_deposit_persists_secret_before_l1_submission` invariant.
-    ///
-    /// Original test wrote a fake `octez-client` that grepped wallet.json
-    /// for a `"deposit_id"` field and exited non-zero if absent, then
-    /// asserted `cmd_bridge_deposit` succeeded — proving the wallet was
-    /// persisted with the deposit secret before the L1 ticket was sent.
-    ///
-    /// The pool-model rewrite of `cmd_bridge_deposit` now:
-    ///   - issues `head_hash` + `read_felt_at_block(auth_domain)` BEFORE
-    ///     touching the wallet, so the test needs durable-storage routes
-    ///     for auth_domain;
-    ///   - calls `next_address`, which on a single-address fixture
-    ///     triggers a fresh LMS rebuild (~tens of seconds);
-    ///   - calls `ensure_rollup_address_matches`,
-    ///     `ensure_verifier_configured`, `ensure_bridge_ticketer_matches`,
-    ///     each requiring more mock routes;
-    ///   - persists the wallet (with a `pubkey_hash` PendingDeposit, no
-    ///     more `deposit_id`/`secret`) BEFORE running octez-client.
-    ///
-    /// The invariant being pinned is the same as the original — wallet
-    /// persistence happens before the L1 broadcast — but reconstructing
-    /// it now requires both an LMS-rebuild-tolerant test harness and a
-    /// full preflight-route mock. The first alone exceeds the budgeted
-    /// per-test effort; ignore for now and revisit when test_wallet has
-    /// a multi-address fixture variant that skips the rebuild.
-    #[test]
-    #[ignore = "TODO: re-implement on pool model — requires LMS-rebuild + full bridge preflight mock"]
-    fn bridge_deposit_persists_pubkey_hash_before_l1_submission() {}
-
-    /// Pool-model port of the legacy
-    /// `cmd_shield_rollup_pins_fee_and_balance_reads_to_same_head`.
-    ///
-    /// Original test asserted that `cmd_shield_rollup` reads fee + pool
-    /// balance from the same block head: serving inconsistent values on
-    /// `BLoldhead` vs `head` and confirming the shield rejected.
-    ///
-    /// The pool-model rewrite already structurally pins both reads to
-    /// the same `head_hash` (one call, then `&head_hash` is reused for
-    /// `load_state_snapshot_at_block` and `try_read_deposit_balance`),
-    /// so the head-pinning property is now baked into the call shape
-    /// rather than being a regression risk: a future code change that
-    /// re-introduced two `head_hash()` calls would still typecheck.
-    /// Recreating a black-box test that exercises this requires the
-    /// full shield preflight mock (state snapshot + nullifiers feed +
-    /// notes feed + deposit balance + verifier config), the same LMS
-    /// rebuild as bridge_deposit, and a second wallet for the recipient
-    /// payment-address fixture. Total mock surface is ~30 routes;
-    /// budget exceeded — ignore for now.
-    #[test]
-    #[ignore = "TODO: re-implement on pool model — head-pinning is now structural, but black-box mock surface is large"]
-    fn cmd_shield_rollup_pins_fee_and_balance_reads_to_same_head() {}
-
     /// `cmd_keygen` without `at_tree_size` preserves the legacy default
     /// (`scanned = 0`) so existing callers that don't yet pass the
     /// new flag aren't surprised. Locks the back-compat contract.
@@ -15149,133 +10934,48 @@ mod network_profile_tests {
         pid
     }
 
-    /// Build the minimal route table `cmd_rollup_sync` needs for a wallet
-    /// scanning [start, tree_size). `recoverable_at` selects which note
-    /// indices are recoverable by the test wallet (others are random
-    /// non-decryptable bytes — they exercise the "skip non-recoverable"
-    /// path of `try_recover_note`). All routes are pinned to `block_hash`.
-    fn sync_routes_for_window(
+    /// A zone of `tree_size` notes for a wallet scanning it.
+    /// `recoverable_at` selects which note indices are recoverable by the
+    /// test wallet (others are non-decryptable fillers — they exercise
+    /// the "skip non-recoverable" path of `try_recover_note`).
+    fn sync_zone_for_window(
         wallet: &WalletFile,
-        block_hash: &str,
         tree_size: u64,
         recoverable_at: &std::collections::HashMap<u64, (u64, F)>, // index -> (value, rseed)
-    ) -> HashMap<String, (u16, String)> {
-        let mut routes: HashMap<String, (u16, String)> = HashMap::new();
-        routes.insert(
-            "/global/block/head/hash".into(),
-            (200, format!("\"{}\"", block_hash)),
-        );
-        // Length probes for "do we have a full DURABLE_NOTE_PREFIX entry?":
-        // we always serve via the direct key, so length = encoded.len().
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                block_hash, DURABLE_TREE_SIZE
-            ),
-            (200, format!("\"{}\"", hex::encode(tree_size.to_le_bytes()))),
-        );
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                block_hash, DURABLE_NULLIFIER_COUNT
-            ),
-            (200, format!("\"{}\"", hex::encode(0u64.to_le_bytes()))),
-        );
-
+    ) -> super::tests::MockZone {
+        let mut zone = super::tests::MockZone::default();
         for i in 0..tree_size {
-            let key = indexed_durable_key(DURABLE_NOTE_PREFIX, i);
-            let bytes = if let Some((value, rseed)) = recoverable_at.get(&i) {
-                let nm =
-                    super::tests::note_memo_for_wallet_address(wallet, 0, *value, *rseed, None);
-                canonical_wire::encode_published_note(&nm.cm, &nm.enc)
-                    .expect("published note encodes")
+            let nm = if let Some((value, rseed)) = recoverable_at.get(&i) {
+                super::tests::note_memo_for_wallet_address(wallet, 0, *value, *rseed, None)
             } else {
-                // Forge a "valid published note" wrapping a non-recoverable
-                // payload (random cm + zero-length enc). The wallet decodes
-                // it via canonical_wire then `try_recover_note` returns
-                // None — exactly the behaviour we want for filler notes.
-                let cm = felt_tag(format!("filler-cm-{}", i).as_bytes());
-                let nm = super::tests::note_memo_for_wallet_address(
+                // A well-formed published note whose commitment does not
+                // match its payload: `try_recover_note` returns None.
+                let mut nm = super::tests::note_memo_for_wallet_address(
                     wallet,
                     0,
                     1,
                     felt_tag(format!("filler-rseed-{}", i).as_bytes()),
                     None,
                 );
-                canonical_wire::encode_published_note(&cm, &nm.enc).expect("filler note encodes")
+                nm.cm = felt_tag(format!("filler-cm-{}", i).as_bytes());
+                nm
             };
-            routes.insert(
-                format!(
-                    "/global/block/{}/durable/wasm_2_0_0/length?key={}",
-                    block_hash, key
-                ),
-                (200, bytes.len().to_string()),
-            );
-            routes.insert(
-                format!(
-                    "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                    block_hash, key
-                ),
-                (200, format!("\"{}\"", hex::encode(bytes))),
-            );
+            zone.push_note(&nm);
         }
-        routes
+        zone
     }
 
     // ---------------------------------------------------------------------
     // Sync-acceleration tests (P2): concurrent HTTP fetch + parallel decrypt.
     // ---------------------------------------------------------------------
 
-    /// Build the mock-rollup route table for `note_count` direct (non-chunked)
-    /// notes. The first half of the routes are the tree-size length+value
-    /// pair; the rest are per-note `length` + `value` for the direct key.
-    /// `chunked_len_routes` is set to "null" because the direct path always
-    /// fires first, so the chunked-len fallback should never be consulted.
-    fn mock_routes_for_direct_notes(notes: &[NoteMemo]) -> HashMap<String, (u16, String)> {
-        let count = notes.len() as u64;
-        let mut routes = HashMap::from([
-            (
-                "/global/block/head/durable/wasm_2_0_0/length?key=/tzel/v1/state/tree/size".into(),
-                (200u16, "8".into()),
-            ),
-            (
-                "/global/block/head/durable/wasm_2_0_0/value?key=/tzel/v1/state/tree/size".into(),
-                (200u16, format!("\"{}\"", hex::encode(count.to_le_bytes()))),
-            ),
-            (
-                "/global/block/head/durable/wasm_2_0_0/length?key=/tzel/v1/state/nullifiers/count"
-                    .into(),
-                (200u16, "8".into()),
-            ),
-            (
-                "/global/block/head/durable/wasm_2_0_0/value?key=/tzel/v1/state/nullifiers/count"
-                    .into(),
-                (200u16, format!("\"{}\"", hex::encode(0u64.to_le_bytes()))),
-            ),
-        ]);
-        for (idx, nm) in notes.iter().enumerate() {
-            let key = indexed_durable_key(DURABLE_NOTE_PREFIX, idx as u64);
-            let encoded = canonical_wire::encode_published_note(&nm.cm, &nm.enc)
-                .expect("encode published note for mock");
-            routes.insert(
-                format!("/global/block/head/durable/wasm_2_0_0/length?key={key}"),
-                (200u16, format!("{}", encoded.len())),
-            );
-            routes.insert(
-                format!("/global/block/head/durable/wasm_2_0_0/value?key={key}"),
-                (200u16, format!("\"{}\"", hex::encode(&encoded))),
-            );
-        }
-        routes
-    }
-
-    /// Sentinel pre-existing → cmd_rollup_sync exits at the first checkpoint.
+    /// Sentinel pre-existing → cmd_sync exits at the first checkpoint.
     /// Confirms `w.scanned` advanced by exactly DEFAULT_CHECKPOINT_EVERY (the batch
     /// boundary) when tree_size > DEFAULT_CHECKPOINT_EVERY, and reflects the full
     /// tree_size when smaller.
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_exits_at_first_checkpoint_when_sentinel_present() {
+    fn cmd_sync_exits_at_first_checkpoint_when_sentinel_present() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -15285,22 +10985,16 @@ mod network_profile_tests {
         save_wallet(wallet_path_str, &wallet).expect("save wallet");
 
         let tree_size: u64 = (DEFAULT_CHECKPOINT_EVERY as u64) * 3;
-        let block_hash = "BLyieldsentinel";
-        let routes = sync_routes_for_window(
-            &wallet,
-            block_hash,
-            tree_size,
-            &std::collections::HashMap::new(),
-        );
+        let zone = sync_zone_for_window(&wallet, tree_size, &std::collections::HashMap::new());
 
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
+        let base_url = super::tests::spawn_mock_zone(zone);
+        let profile = super::tests::zone_profile_for_url(&base_url);
 
         // Pre-create the sentinel: first checkpoint must exit cleanly.
         let yield_path = wallet_yield_path(wallet_path_str);
         std::fs::write(&yield_path, b"yield").expect("write sentinel");
 
-        cmd_rollup_sync(wallet_path_str, &profile, DEFAULT_CHECKPOINT_EVERY)
+        cmd_sync(wallet_path_str, &profile, DEFAULT_CHECKPOINT_EVERY)
             .expect("sync should yield without error");
 
         let saved = load_wallet(wallet_path_str).expect("reload wallet");
@@ -15321,19 +11015,19 @@ mod network_profile_tests {
     ///
     /// **Tautology guard** (PR-#24 coverage audit, post-B1): the second
     /// run uses a *restricted* mock where notes `[0..trigger_at)` return
-    /// 503. The correct shape — `cmd_rollup_sync` reads `w.scanned`
+    /// 503. The correct shape — `cmd_sync` reads `w.scanned`
     /// (= trigger_at after the first run) and resumes from there —
     /// touches only notes `[trigger_at..tree_size)`, all of which are
     /// served. A regression that resets `w.scanned = 0` at the top of
-    /// `cmd_rollup_sync` (the auditor's mutation) would re-issue
-    /// fetches for the restricted range and the second `cmd_rollup_sync`
+    /// `cmd_sync` (the auditor's mutation) would re-issue
+    /// fetches for the restricted range and the second `cmd_sync`
     /// call would Err out, failing this test loudly. Without this
     /// restriction, the original test passed under that mutation
     /// because both shapes converge on `final_state.scanned == tree_size`
     /// after enough work — it didn't actually verify "resumed from".
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_resumes_from_checkpointed_cursor() {
+    fn cmd_sync_resumes_from_checkpointed_cursor() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -15350,7 +11044,6 @@ mod network_profile_tests {
         // headroom for the full unit-tests job.
         let custom_k: usize = 5;
         let tree_size: u64 = (custom_k as u64) * 3 + 2;
-        let block_hash = "BLresumecheckpoint";
         let trigger_at = custom_k * 2;
 
         let mut recoverable: std::collections::HashMap<u64, (u64, F)> =
@@ -15360,9 +11053,9 @@ mod network_profile_tests {
         recoverable.insert(13, (303, felt_tag(b"resume-note-13")));
 
         // Mock #1 — full route set for the first run.
-        let routes_full = sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
-        let url_full = super::tests::spawn_mock_http_server(routes_full);
-        let profile_full = super::tests::rollup_profile_for_url(&url_full);
+        let zone_full = sync_zone_for_window(&wallet, tree_size, &recoverable);
+        let url_full = super::tests::spawn_mock_zone(zone_full);
+        let profile_full = super::tests::zone_profile_for_url(&url_full);
 
         // Trip the sentinel after the second checkpoint (cursor reaches
         // 2 * custom_k). The hook fires at every checkpoint
@@ -15375,7 +11068,7 @@ mod network_profile_tests {
             }
         });
 
-        cmd_rollup_sync(wallet_path_str, &profile_full, custom_k).expect("first sync should yield");
+        cmd_sync(wallet_path_str, &profile_full, custom_k).expect("first sync should yield");
 
         let mid = load_wallet(wallet_path_str).expect("reload mid wallet");
         assert_eq!(
@@ -15397,37 +11090,24 @@ mod network_profile_tests {
             "note at index 13 lies past the yield boundary and must NOT be recovered yet"
         );
 
-        // Mock #2 — restricted: notes [0..trigger_at) return 503. The
-        // resume run MUST NOT re-fetch already-scanned indices; if it
-        // does (regression that ignores `w.scanned`), the 503 surfaces
-        // as an Err and the test fails.
-        let mut routes_restricted =
-            sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
-        for i in 0..(trigger_at as u64) {
-            let note_key = indexed_durable_key(DURABLE_NOTE_PREFIX, i);
-            routes_restricted.insert(
-                format!(
-                    "/global/block/{}/durable/wasm_2_0_0/length?key={}",
-                    block_hash, note_key
-                ),
-                (503, "\"already scanned, must not be re-fetched\"".into()),
-            );
-            routes_restricted.insert(
-                format!(
-                    "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                    block_hash, note_key
-                ),
-                (503, "\"already scanned, must not be re-fetched\"".into()),
-            );
-        }
-        let url_restricted = super::tests::spawn_mock_http_server(routes_restricted);
-        let profile_restricted = super::tests::rollup_profile_for_url(&url_restricted);
+        // Mock #2 — restricted: the receipts of the blocks holding notes
+        // [0..trigger_at) cannot be read. The resume run MUST NOT re-fetch
+        // already-scanned indices; if it does (regression that ignores
+        // `w.scanned`), the read error surfaces as an Err and the test
+        // fails.
+        let mut zone_restricted = sync_zone_for_window(&wallet, tree_size, &recoverable);
+        // Note i lands in block i + 1.
+        zone_restricted
+            .failing_blocks
+            .extend(1..=(trigger_at as u64));
+        let url_restricted = super::tests::spawn_mock_zone(zone_restricted);
+        let profile_restricted = super::tests::zone_profile_for_url(&url_restricted);
 
         // Resume: clear the sentinel and the hook; second run completes.
         clear_sync_checkpoint_hook();
         std::fs::remove_file(&yield_path).expect("remove sentinel");
 
-        cmd_rollup_sync(wallet_path_str, &profile_restricted, custom_k)
+        cmd_sync(wallet_path_str, &profile_restricted, custom_k)
             .expect("second sync should finish without re-fetching restricted indices");
         let final_state = load_wallet(wallet_path_str).expect("reload final wallet");
         assert_eq!(
@@ -15444,15 +11124,15 @@ mod network_profile_tests {
         );
     }
 
-    /// Three-iteration yield-then-resume — mirrors `cmd_rollup_sync_watch`'s
-    /// loop body (`loop { cmd_rollup_sync(); sleep(); }`) without
+    /// Three-iteration yield-then-resume — mirrors `cmd_sync_watch`'s
+    /// loop body (`loop { cmd_sync(); sleep(); }`) without
     /// invoking the loop directly (the watch fn has no clean escape
     /// short of an error). Drives a sentinel that persists across two
     /// consecutive iterations, then is removed before the third —
     /// asserts cumulative state (`w.scanned`, `w.notes`) advances
     /// correctly through repeated yields without corruption.
     ///
-    /// The load-bearing property: `seen_cms` is per-`cmd_rollup_sync`
+    /// The load-bearing property: `seen_cms` is per-`cmd_sync`
     /// call (not process-global), but finalize reseeds `known_cms` with
     /// `w.notes.iter().map(|n| n.cm)` — so notes recovered in iter 1
     /// remain observed for the iter 3 prune even though that iteration's
@@ -15461,7 +11141,7 @@ mod network_profile_tests {
     /// `w.notes` into `known_cms`) would surface here.
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_watch_loop_body_yields_twice_then_finishes() {
+    fn cmd_sync_watch_loop_body_yields_twice_then_finishes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -15478,7 +11158,6 @@ mod network_profile_tests {
         // headroom. Same shape as the resume test above.
         let custom_k: usize = 5;
         let tree_size: u64 = (custom_k as u64) * 3 + 2;
-        let block_hash = "BLwatchloop";
 
         // Recoverable notes spread across all three iterations so the
         // test can assert progressive recovery.
@@ -15494,9 +11173,9 @@ mod network_profile_tests {
             (303, felt_tag(b"watch-loop-note-iter3")),
         );
 
-        let routes = sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
+        let zone = sync_zone_for_window(&wallet, tree_size, &recoverable);
+        let base_url = super::tests::spawn_mock_zone(zone);
+        let profile = super::tests::zone_profile_for_url(&base_url);
 
         // Sentinel persists for iter 1 and iter 2. Use legacy `b"yield"`
         // content so the CLI treats it as live (no stale-PID unlink
@@ -15505,7 +11184,7 @@ mod network_profile_tests {
         std::fs::write(&yield_path, b"yield").expect("seed sentinel");
 
         // Iter 1: 0 → K, yield.
-        cmd_rollup_sync(wallet_path_str, &profile, custom_k).expect("iter 1 yields cleanly");
+        cmd_sync(wallet_path_str, &profile, custom_k).expect("iter 1 yields cleanly");
         let after_iter1 = load_wallet(wallet_path_str).expect("reload after iter 1");
         assert_eq!(
             after_iter1.scanned, custom_k,
@@ -15523,7 +11202,7 @@ mod network_profile_tests {
         );
 
         // Iter 2: K → 2K, yield. Sentinel still present.
-        cmd_rollup_sync(wallet_path_str, &profile, custom_k)
+        cmd_sync(wallet_path_str, &profile, custom_k)
             .expect("iter 2 yields cleanly with sentinel still live");
         let after_iter2 = load_wallet(wallet_path_str).expect("reload after iter 2");
         assert_eq!(
@@ -15541,7 +11220,7 @@ mod network_profile_tests {
 
         // Iter 3: sentinel removed → scan finishes.
         std::fs::remove_file(&yield_path).expect("remove sentinel before iter 3");
-        cmd_rollup_sync(wallet_path_str, &profile, custom_k).expect("iter 3 finishes the scan");
+        cmd_sync(wallet_path_str, &profile, custom_k).expect("iter 3 finishes the scan");
         let final_state = load_wallet(wallet_path_str).expect("reload final");
         assert_eq!(
             final_state.scanned, tree_size as usize,
@@ -15563,7 +11242,7 @@ mod network_profile_tests {
     /// must serde-parse cleanly — never a half-written file.
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_intermediate_wallet_is_always_parseable() {
+    fn cmd_sync_intermediate_wallet_is_always_parseable() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap().to_string();
@@ -15573,15 +11252,9 @@ mod network_profile_tests {
         save_wallet(&wallet_path_str, &wallet).expect("save wallet");
 
         let tree_size: u64 = (DEFAULT_CHECKPOINT_EVERY as u64) * 4;
-        let block_hash = "BLatomicparse";
-        let routes = sync_routes_for_window(
-            &wallet,
-            block_hash,
-            tree_size,
-            &std::collections::HashMap::new(),
-        );
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
+        let zone = sync_zone_for_window(&wallet, tree_size, &std::collections::HashMap::new());
+        let base_url = super::tests::spawn_mock_zone(zone);
+        let profile = super::tests::zone_profile_for_url(&base_url);
 
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_reader = stop.clone();
@@ -15603,8 +11276,7 @@ mod network_profile_tests {
             reads
         });
 
-        cmd_rollup_sync(&wallet_path_str, &profile, DEFAULT_CHECKPOINT_EVERY)
-            .expect("sync should finish");
+        cmd_sync(&wallet_path_str, &profile, DEFAULT_CHECKPOINT_EVERY).expect("sync should finish");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let reads = reader.join().expect("reader thread");
         assert!(
@@ -15616,7 +11288,7 @@ mod network_profile_tests {
         assert_eq!(final_state.scanned, tree_size as usize);
     }
 
-    /// `cmd_rollup_sync` rejects `checkpoint_every = 0` early with a
+    /// `cmd_sync` rejects `checkpoint_every = 0` early with a
     /// clear error message. Without this guard the inner `while
     /// w.scanned < tree_size` loop would compute `batch_end =
     /// w.scanned + 0 = w.scanned`, do zero work, never advance, and
@@ -15625,7 +11297,7 @@ mod network_profile_tests {
     /// refactor can't silently drop the check.
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_refuses_zero_checkpoint_every() {
+    fn cmd_sync_refuses_zero_checkpoint_every() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().expect("utf8 path");
@@ -15638,9 +11310,9 @@ mod network_profile_tests {
         // deliberately-unreachable port to make this guarantee
         // explicit (a regression that lets the loop start would hang
         // on the connect, not pass).
-        let profile = super::tests::rollup_profile_for_url("http://127.0.0.1:1");
+        let profile = super::tests::zone_profile_for_url("http://127.0.0.1:1");
 
-        let err = cmd_rollup_sync(wallet_path_str, &profile, 0)
+        let err = cmd_sync(wallet_path_str, &profile, 0)
             .expect_err("checkpoint_every = 0 must be rejected");
         assert!(
             err.contains("--checkpoint-every must be > 0"),
@@ -15648,7 +11320,7 @@ mod network_profile_tests {
         );
     }
 
-    /// `cmd_rollup_sync` honours the runtime `checkpoint_every` parameter,
+    /// `cmd_sync` honours the runtime `checkpoint_every` parameter,
     /// not a hardcoded constant. Trips the sentinel via the test hook
     /// after the second batch boundary at K=7 (cursor=14) and asserts
     /// `wallet.json.scanned == 14` exactly. Without this test, a future
@@ -15659,7 +11331,7 @@ mod network_profile_tests {
     /// `SYNC_CHECKPOINT_HOOK` is not raced.
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_respects_custom_checkpoint_every() {
+    fn cmd_sync_respects_custom_checkpoint_every() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -15671,12 +11343,11 @@ mod network_profile_tests {
         let custom_k: usize = 7;
         let trigger_at: usize = custom_k * 2;
         let tree_size: u64 = (custom_k as u64) * 5;
-        let block_hash = "BLcustomk";
 
         let recoverable = std::collections::HashMap::new();
-        let routes = sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
+        let zone = sync_zone_for_window(&wallet, tree_size, &recoverable);
+        let base_url = super::tests::spawn_mock_zone(zone);
+        let profile = super::tests::zone_profile_for_url(&base_url);
 
         let yield_path = wallet_yield_path(wallet_path_str).to_path_buf();
         let yield_clone = yield_path.clone();
@@ -15686,8 +11357,7 @@ mod network_profile_tests {
             }
         });
 
-        cmd_rollup_sync(wallet_path_str, &profile, custom_k)
-            .expect("sync should yield without error");
+        cmd_sync(wallet_path_str, &profile, custom_k).expect("sync should yield without error");
 
         let saved = load_wallet(wallet_path_str).expect("reload wallet");
         assert_eq!(
@@ -15714,7 +11384,7 @@ mod network_profile_tests {
     /// value. Caller sees Err. wallet.json on disk shows scanned=10.
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_http_error_mid_batch_preserves_last_checkpoint() {
+    fn cmd_sync_http_error_mid_batch_preserves_last_checkpoint() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -15725,25 +11395,16 @@ mod network_profile_tests {
 
         let custom_k: usize = 10;
         let tree_size: u64 = 35;
-        let block_hash = "BLhttperror";
 
         let recoverable = std::collections::HashMap::new();
-        let mut routes = sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
+        let mut zone = sync_zone_for_window(&wallet, tree_size, &recoverable);
 
-        // Override one route in the second batch [10..20) to 503.
-        // The CLI fetches length-then-value; failing the value read
-        // is enough — the inner `?` aborts the whole sync.
-        let bad_key = indexed_durable_key(DURABLE_NOTE_PREFIX, 15);
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                block_hash, bad_key
-            ),
-            (503, "{\"error\":\"Service Unavailable\"}".to_string()),
-        );
+        // Fail the read of note 15 (block 16), in the second batch
+        // [10..20): the inner `?` aborts the whole sync.
+        zone.failing_blocks.insert(16);
 
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
+        let base_url = super::tests::spawn_mock_zone(zone);
+        let profile = super::tests::zone_profile_for_url(&base_url);
 
         // Pre-create a sentinel-NOT marker: assert the CLI doesn't
         // create the sentinel as part of error handling. We start
@@ -15751,10 +11412,10 @@ mod network_profile_tests {
         let yield_path = wallet_yield_path(wallet_path_str).to_path_buf();
         assert!(!yield_path.exists(), "sentinel must not pre-exist");
 
-        let err = cmd_rollup_sync(wallet_path_str, &profile, custom_k)
-            .expect_err("sync must error on the 503");
+        let err =
+            cmd_sync(wallet_path_str, &profile, custom_k).expect_err("sync must error on the 503");
         assert!(
-            err.contains("sync failed") || err.contains("durable") || err.contains("HTTP"),
+            err.contains("sync failed") && err.contains("unavailable"),
             "error must reference the underlying RPC failure, got: {err}",
         );
 
@@ -15786,7 +11447,7 @@ mod network_profile_tests {
     /// wallet.json and assert it parses + cursor==20.
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_panic_mid_batch_preserves_wallet_json() {
+    fn cmd_sync_panic_mid_batch_preserves_wallet_json() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap().to_string();
@@ -15797,12 +11458,11 @@ mod network_profile_tests {
 
         let custom_k: usize = 10;
         let tree_size: u64 = 35;
-        let block_hash = "BLpanic";
 
         let recoverable = std::collections::HashMap::new();
-        let routes = sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
+        let zone = sync_zone_for_window(&wallet, tree_size, &recoverable);
+        let base_url = super::tests::spawn_mock_zone(zone);
+        let profile = super::tests::zone_profile_for_url(&base_url);
 
         let panic_at: usize = custom_k * 2;
         set_sync_checkpoint_hook(move |_path, scanned| {
@@ -15813,13 +11473,13 @@ mod network_profile_tests {
 
         let path_for_thread = wallet_path_str.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            cmd_rollup_sync(&path_for_thread, &profile, custom_k)
+            cmd_sync(&path_for_thread, &profile, custom_k)
         }));
         clear_sync_checkpoint_hook();
 
         assert!(
             result.is_err(),
-            "the hook must propagate panic out of cmd_rollup_sync"
+            "the hook must propagate panic out of cmd_sync"
         );
 
         // Wallet must still be parseable + cursor at the last
@@ -15849,7 +11509,7 @@ mod network_profile_tests {
     /// sentinel, scan everything, and finish with `scanned == tree_size`.
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_recovers_from_stale_yield_sentinel() {
+    fn cmd_sync_recovers_from_stale_yield_sentinel() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -15860,12 +11520,11 @@ mod network_profile_tests {
 
         let custom_k: usize = 10;
         let tree_size: u64 = 25;
-        let block_hash = "BLstalepid";
 
         let recoverable = std::collections::HashMap::new();
-        let routes = sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
+        let zone = sync_zone_for_window(&wallet, tree_size, &recoverable);
+        let base_url = super::tests::spawn_mock_zone(zone);
+        let profile = super::tests::zone_profile_for_url(&base_url);
 
         // Pre-create the sentinel with a deliberately-dead PID. Spawn
         // a trivial child, wait for it to exit, and use its
@@ -15879,7 +11538,7 @@ mod network_profile_tests {
         std::fs::write(&yield_path, format!("{}\n", dead_pid)).expect("write stale sentinel");
         assert!(yield_path.exists(), "sentinel must be present pre-sync");
 
-        cmd_rollup_sync(wallet_path_str, &profile, custom_k)
+        cmd_sync(wallet_path_str, &profile, custom_k)
             .expect("sync should complete after recovering from stale sentinel");
 
         // Scan ran to completion despite the pre-existing sentinel.
@@ -15904,7 +11563,7 @@ mod network_profile_tests {
     /// sentinel as "stale" and break preemption.
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_treats_legacy_sentinel_content_as_live() {
+    fn cmd_sync_treats_legacy_sentinel_content_as_live() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -15915,12 +11574,11 @@ mod network_profile_tests {
 
         let custom_k: usize = 10;
         let tree_size: u64 = 30;
-        let block_hash = "BLlegacy";
 
         let recoverable = std::collections::HashMap::new();
-        let routes = sync_routes_for_window(&wallet, block_hash, tree_size, &recoverable);
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
+        let zone = sync_zone_for_window(&wallet, tree_size, &recoverable);
+        let base_url = super::tests::spawn_mock_zone(zone);
+        let profile = super::tests::zone_profile_for_url(&base_url);
 
         let yield_path = wallet_yield_path(wallet_path_str);
         // Non-numeric: a real daemon hasn't migrated to PID-content yet,
@@ -15928,7 +11586,7 @@ mod network_profile_tests {
         // CLI must yield (treat as live).
         std::fs::write(&yield_path, b"yield").expect("write legacy sentinel");
 
-        cmd_rollup_sync(wallet_path_str, &profile, custom_k)
+        cmd_sync(wallet_path_str, &profile, custom_k)
             .expect("sync should yield without error on legacy sentinel");
 
         let saved = load_wallet(wallet_path_str).expect("reload wallet");
@@ -15943,14 +11601,14 @@ mod network_profile_tests {
     }
 
     /// `--watch` + `--checkpoint-every 0`: the validation in
-    /// cmd_rollup_sync fires on the FIRST iteration (before any RPC
-    /// call), the `?` propagates, and `cmd_rollup_sync_watch`'s
-    /// outer `loop { cmd_rollup_sync(...)?; sleep; }` aborts cleanly.
+    /// cmd_sync fires on the FIRST iteration (before any RPC
+    /// call), the `?` propagates, and `cmd_sync_watch`'s
+    /// outer `loop { cmd_sync(...)?; sleep; }` aborts cleanly.
     /// No infinite loop, no spurious progress, error message
     /// matches the validation surface.
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_watch_with_zero_checkpoint_every_aborts_first_iter() {
+    fn cmd_sync_watch_with_zero_checkpoint_every_aborts_first_iter() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -15963,864 +11621,17 @@ mod network_profile_tests {
         // sleep, we'd deadline rather than fail-fast on the
         // unreachable URL: the test would hang well past its
         // budget. Asserts the validation is genuinely pre-RPC.
-        let profile = super::tests::rollup_profile_for_url("http://127.0.0.1:1");
+        let profile = super::tests::zone_profile_for_url("http://127.0.0.1:1");
 
         // interval_secs=1 because the loop only sleeps if
-        // cmd_rollup_sync returns Ok — which it must NOT here.
-        let err = cmd_rollup_sync_watch(wallet_path_str, &profile, 1, 0)
+        // cmd_sync returns Ok — which it must NOT here.
+        let err = cmd_sync_watch(wallet_path_str, &profile, 1, 0)
             .expect_err("watch + K=0 must abort before sleeping");
         assert!(
             err.contains("--checkpoint-every must be > 0"),
             "watch must surface the same validation error as a one-shot sync, \
              got: {err}",
         );
-    }
-
-    /// `load_pool_balances_at_block` must read pool balances against the
-    /// caller-provided block_ref, NOT re-resolve `head` internally. This
-    /// is the consistency invariant `cmd_rollup_sync`'s finalize relies
-    /// on: nullifiers + pool balances must come from the same pinned
-    /// head as the note slice, otherwise a slow-lane drain that lands
-    /// between reads would silently evict a `pending_deposit` whose
-    /// `shielded_cm` was never observed in the same run.
-    ///
-    /// Drives two block hashes pointing at different pool-balance
-    /// values: the test asserts `_at_block(BL_old)` returns the OLD
-    /// value even when "head" would resolve to BL_new. A regression
-    /// that calls `head_hash()` inside the helper picks up NEW and
-    /// fails this test loudly.
-    #[test]
-    fn rollup_rpc_load_pool_balances_at_block_uses_pinned_block() {
-        use std::collections::HashMap;
-        let pkh: F = felt_tag(b"pool-pinned-test");
-        let pkh_hex = hex::encode(pkh);
-        let key = format!(
-            "{}{}/{}",
-            DURABLE_DEPOSIT_BALANCE_PREFIX,
-            hex::encode(ASSET_TEZ),
-            pkh_hex
-        );
-
-        let block_old = "BLpinnedold";
-        let block_new = "BLpinnednew";
-        let value_old: u64 = 1_000_000;
-        let value_new: u64 = 5_000_000;
-        let bytes_old = value_old.to_le_bytes();
-        let bytes_new = value_new.to_le_bytes();
-
-        let mut routes: HashMap<String, (u16, String)> = HashMap::new();
-        // Head resolves to NEW: a regression that calls `self.head_hash()`
-        // inside the helper would pick this up and read NEW value
-        // (5_000_000), not OLD (1_000_000).
-        routes.insert(
-            "/global/block/head/hash".into(),
-            (200, format!("\"{}\"", block_new)),
-        );
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/length?key={}",
-                block_old, key
-            ),
-            (200, "8".into()),
-        );
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                block_old, key
-            ),
-            (200, format!("\"{}\"", hex::encode(bytes_old))),
-        );
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/length?key={}",
-                block_new, key
-            ),
-            (200, "8".into()),
-        );
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                block_new, key
-            ),
-            (200, format!("\"{}\"", hex::encode(bytes_new))),
-        );
-
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rpc = RollupRpc::new(&profile);
-        let pending = vec![PendingDeposit {
-            pubkey_hash: pkh,
-            blind: felt_tag(b"pool-pinned-blind"),
-            address_index: 0,
-            auth_domain: felt_tag(b"auth-domain-pinned"),
-            amount: 0,
-            asset_id: ASSET_TEZ,
-            operation_hash: None,
-            shielded_cm: None,
-        }];
-
-        let pinned = rpc
-            .load_pool_balances_at_block(block_old, &pending)
-            .expect("load_pool_balances_at_block must succeed");
-        let pinned_value = pinned.get(&(ASSET_TEZ, pkh)).copied();
-        assert_eq!(
-            pinned_value,
-            Some(value_old),
-            "_at_block must read the pinned block, not re-resolve head"
-        );
-    }
-
-    /// Mirror of `rollup_rpc_load_pool_balances_at_block_uses_pinned_block`
-    /// for `load_state_snapshot_at_block`. `cmd_wallet_check` reads both
-    /// helpers against the same captured `head_hash`; this test locks
-    /// the snapshot helper's pinned-block invariant the same way the
-    /// pool-balance test locks the balance helper's. Without it, a
-    /// regression that re-resolves head inside
-    /// `load_state_snapshot_at_block` would break the banner (mixed
-    /// auth-domain / required-fee snapshot vs pool view) and slip past
-    /// CI.
-    #[test]
-    fn rollup_rpc_load_state_snapshot_at_block_uses_pinned_block() {
-        use std::collections::HashMap;
-        let block_old = "BLsnapold";
-        let block_new = "BLsnapnew";
-        let auth_domain_old: F = felt_tag(b"auth-domain-snap-old");
-        let auth_domain_new: F = felt_tag(b"auth-domain-snap-new");
-        let empty_root: F = MerkleTree::from_leaves(vec![]).root();
-
-        let mut routes: HashMap<String, (u16, String)> = HashMap::new();
-        // Head resolves to NEW. A regression that calls `self.head_hash()`
-        // inside `load_state_snapshot_at_block` would pick up NEW and
-        // surface `auth_domain_new` instead of `auth_domain_old`.
-        routes.insert(
-            "/global/block/head/hash".into(),
-            (200, format!("\"{}\"", block_new)),
-        );
-
-        for (block, dom) in [(block_old, auth_domain_old), (block_new, auth_domain_new)] {
-            // block_level — both blocks at level 100; required_tx_fee
-            // chain falls back to 0 because LAST_INPUT_LEVEL is null.
-            routes.insert(
-                format!("/global/block/{}/level", block),
-                (200, "100".into()),
-            );
-            // tree_size = 0 ⇒ no per-note URL routes needed.
-            routes.insert(
-                format!(
-                    "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                    block, DURABLE_TREE_SIZE
-                ),
-                (200, format!("\"{}\"", hex::encode(0u64.to_le_bytes()))),
-            );
-            // tree_root = empty-tree root (matches what
-            // `load_state_snapshot_at_block` recomputes from zero notes).
-            routes.insert(
-                format!(
-                    "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                    block, DURABLE_TREE_ROOT
-                ),
-                (200, format!("\"{}\"", hex::encode(empty_root))),
-            );
-            // auth_domain — DIFFERENT between blocks (the differentiator).
-            routes.insert(
-                format!(
-                    "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                    block, DURABLE_AUTH_DOMAIN
-                ),
-                (200, format!("\"{}\"", hex::encode(dom))),
-            );
-            // Optional reads return null ⇒ required_tx_fee = 0.
-            for opt_key in [
-                DURABLE_LAST_INPUT_LEVEL,
-                DURABLE_PRIVATE_TX_FEE_LEVEL,
-                DURABLE_PRIVATE_TX_COUNT_IN_LEVEL,
-            ] {
-                routes.insert(
-                    format!(
-                        "/global/block/{}/durable/wasm_2_0_0/length?key={}",
-                        block, opt_key
-                    ),
-                    (200, "null".into()),
-                );
-            }
-        }
-
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rpc = RollupRpc::new(&profile);
-
-        let snap = rpc
-            .load_state_snapshot_at_block(block_old)
-            .expect("load_state_snapshot_at_block must succeed");
-        assert_eq!(
-            snap.auth_domain, auth_domain_old,
-            "_at_block must read auth_domain at the pinned block, not the re-resolved head"
-        );
-        assert_eq!(
-            snap.tree.leaves.len(),
-            0,
-            "tree_size = 0 ⇒ snapshot has no notes"
-        );
-        // Note: `required_tx_fee` is the same for both blocks (idle
-        // fee-level chain ⇒ count=0 ⇒ base fee), so it can't
-        // distinguish pinned-vs-re-resolved here. The auth_domain
-        // assertion above is the load-bearing one.
-    }
-
-    /// E2E regression for the `cmd_rollup_sync` finalize call site.
-    /// Drives a full sync against a stateful mock whose `/head/hash`
-    /// route returns `block_old` on the first read (so the function
-    /// pins to it) and `block_new` on every subsequent read. The
-    /// scan must drive at least one batch through the loop AND the
-    /// `pending_deposit.shielded_cm` must match a cm observed in
-    /// that batch's `seen_cms`, otherwise the eviction predicate
-    /// `drained_on_chain && cm_observed` cannot fire and the test
-    /// is tautological (cf. PR-#24 review B1: an earlier draft of
-    /// this test had `tree_size = 0` + `shielded_cm = None` and
-    /// passed under the regression — load-bearing assertion was
-    /// dead).
-    ///
-    /// Setup driving the load-bearing path:
-    ///   - tree_size = 1, one published note at index 0 wrapping
-    ///     `observed_cm` (a stable felt the test pre-computes).
-    ///   - `wallet.pending_deposits[0].shielded_cm = Some(observed_cm)`
-    ///     so finalize evaluates `cm_observed = true`.
-    ///   - block_old: pool funded at 1 ꜩ (the truth pinned by sync).
-    ///   - block_new: pool drained (length null, returns 0 ⇒
-    ///     `drained_on_chain = true`).
-    ///
-    /// Correct shape: head pinned to block_old at the top, pool
-    /// reads at block_old → funded → deposit retained. Counter
-    /// resolves head exactly once.
-    ///
-    /// Regression (`load_pool_balances_at_head` at the finalize
-    /// call site): head re-resolved during finalize → block_new
-    /// → pool drained → `drained_on_chain && cm_observed` ⇒ true ⇒
-    /// deposit evicted → `pending_deposits.len() == 0` ⇒ assertion
-    /// fails. Verified mechanically by reverting line 7972 of the
-    /// commit being asserted, running this test, observing failure,
-    /// then restoring.
-    #[test]
-    #[serial_test::serial(sync_checkpoint_hook)]
-    fn cmd_rollup_sync_pins_pool_reads_to_finalize_head() {
-        use std::collections::HashMap;
-        use std::net::TcpListener;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        let block_old = "BLfinalizeold";
-        let block_new = "BLfinalizenew";
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let wallet_path = dir.path().join("wallet.json");
-        let wallet_path_str = wallet_path.to_str().unwrap();
-
-        // Pre-compute the cm we will publish at index 0 AND wire as
-        // the deposit's `shielded_cm`. This is the load-bearing
-        // coupling: the batch scan pushes `observed_cm` into
-        // `seen_cms`, finalize sees `cm_observed = true`, and pool
-        // reads at the regression's `block_new` (drained) would then
-        // satisfy `drained_on_chain && cm_observed` ⇒ eviction.
-        let observed_cm: F = felt_tag(b"e2e-finalize-observed-cm");
-
-        let mut wallet = super::tests::test_wallet(1);
-        wallet.scanned = 0;
-        let pkh = felt_tag(b"finalize-pin-pool-pkh");
-        wallet.pending_deposits.push(PendingDeposit {
-            pubkey_hash: pkh,
-            blind: felt_tag(b"finalize-pin-blind"),
-            address_index: 0,
-            auth_domain: felt_tag(b"finalize-pin-auth"),
-            amount: 1_000_000,
-            asset_id: ASSET_TEZ,
-            operation_hash: None,
-            shielded_cm: Some(observed_cm),
-        });
-        save_wallet(wallet_path_str, &wallet).expect("save wallet");
-
-        // Encode a published-note wrapping `observed_cm`. Any enc
-        // payload works (this note is non-recoverable from the
-        // wallet's keys; what matters is the cm flowing into
-        // `seen_cms`, which `apply_scan_feed_recover_batch` does
-        // unconditionally).
-        let filler_nm = super::tests::note_memo_for_wallet_address(
-            &wallet,
-            0,
-            1,
-            felt_tag(b"finalize-pin-filler-rseed"),
-            None,
-        );
-        let note_bytes = canonical_wire::encode_published_note(&observed_cm, &filler_nm.enc)
-            .expect("published note encodes");
-        let note_key = indexed_durable_key(DURABLE_NOTE_PREFIX, 0);
-
-        let pkh_hex = hex::encode(pkh);
-        let pool_key = format!(
-            "{}{}/{}",
-            DURABLE_DEPOSIT_BALANCE_PREFIX,
-            hex::encode(ASSET_TEZ),
-            pkh_hex
-        );
-        let value_old: u64 = 1_000_000;
-        let tree_size: u64 = 1;
-
-        let mut routes: HashMap<String, (u16, String)> = HashMap::new();
-        // Mirror the same per-block durable shape on both blocks so
-        // the regression-induced re-resolution doesn't 404 on tree /
-        // nullifier reads — the failure must surface specifically at
-        // the pool-balance read, not as a generic RPC error.
-        for block in [block_old, block_new] {
-            routes.insert(
-                format!(
-                    "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                    block, DURABLE_TREE_SIZE
-                ),
-                (200, format!("\"{}\"", hex::encode(tree_size.to_le_bytes()))),
-            );
-            routes.insert(
-                format!(
-                    "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                    block, DURABLE_NULLIFIER_COUNT
-                ),
-                (200, format!("\"{}\"", hex::encode(0u64.to_le_bytes()))),
-            );
-            routes.insert(
-                format!(
-                    "/global/block/{}/durable/wasm_2_0_0/length?key={}",
-                    block, note_key
-                ),
-                (200, note_bytes.len().to_string()),
-            );
-            routes.insert(
-                format!(
-                    "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                    block, note_key
-                ),
-                (200, format!("\"{}\"", hex::encode(&note_bytes))),
-            );
-        }
-        // Pool balance — funded at block_old (length=8 + value=1_000_000),
-        // drained at block_new (length=null, helper returns 0 ⇒
-        // `drained_on_chain = true`).
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/length?key={}",
-                block_old, pool_key
-            ),
-            (200, "8".into()),
-        );
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                block_old, pool_key
-            ),
-            (200, format!("\"{}\"", hex::encode(value_old.to_le_bytes()))),
-        );
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/length?key={}",
-                block_new, pool_key
-            ),
-            (200, "null".into()),
-        );
-
-        // Stateful listener: head/hash uses a counter; everything else
-        // falls back to the routes HashMap.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http server");
-        let addr = listener.local_addr().expect("mock server addr");
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counter_thread = counter.clone();
-        let block_old_owned = block_old.to_string();
-        let block_new_owned = block_new.to_string();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                use std::io::{Read, Write};
-                let mut stream = match stream {
-                    Ok(s) => s,
-                    Err(_) => break,
-                };
-                let mut buffer = [0u8; 8192];
-                let read = match stream.read(&mut buffer) {
-                    Ok(n) => n,
-                    Err(_) => continue,
-                };
-                if read == 0 {
-                    continue;
-                }
-                let request = String::from_utf8_lossy(&buffer[..read]);
-                let path = request
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/")
-                    .to_string();
-                let (status, body) = if path == "/global/block/head/hash" {
-                    let n = counter_thread.fetch_add(1, Ordering::SeqCst);
-                    let block = if n == 0 {
-                        &block_old_owned
-                    } else {
-                        &block_new_owned
-                    };
-                    (200u16, format!("\"{}\"", block))
-                } else {
-                    routes
-                        .get(&path)
-                        .cloned()
-                        .unwrap_or_else(|| (404, "null".to_string()))
-                };
-                let response = format!(
-                    "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    status,
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-
-        let base_url = format!("http://{}", addr);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-
-        cmd_rollup_sync(wallet_path_str, &profile, DEFAULT_CHECKPOINT_EVERY)
-            .expect("sync should finish on a stable empty tree");
-
-        let saved = load_wallet(wallet_path_str).expect("reload wallet");
-        // The pool was funded at block_old (the pinned head). The
-        // pending_deposit must still be there. If a regression has
-        // finalize re-resolve head (which now serves block_new where
-        // the pool is drained), the deposit gets evicted as "drained
-        // pending prune" and this assertion fails.
-        assert_eq!(
-            saved.pending_deposits.len(),
-            1,
-            "finalize must read pool balances at the pinned block_old (funded), \
-             NOT a re-resolved block_new (drained); regression evicts the deposit"
-        );
-        assert_eq!(
-            saved.pending_deposits[0].pubkey_hash, pkh,
-            "the surviving pending_deposit must be the one we set up"
-        );
-        // Strong sanity: `cmd_rollup_sync` MUST resolve
-        // `head_hash()` exactly once and pin the result for every
-        // subsequent read. Any future regression that re-introduces
-        // a head-resolving call inside the loop or finalize will
-        // bump this counter — and a single extra resolution lands
-        // on `block_new` (drained), satisfying the eviction predicate
-        // and failing the `pending_deposits` assertion above too.
-        // We keep both checks because they fail differently
-        // (resolution count tells you WHERE to look; eviction tells
-        // you the SHAPE of the bug).
-        let resolutions = counter.load(Ordering::SeqCst);
-        assert_eq!(
-            resolutions, 1,
-            "cmd_rollup_sync must resolve head/hash exactly once (pinned thereafter); \
-             got {} resolutions — a head-resolving helper crept back into the call path",
-            resolutions
-        );
-    }
-
-    /// Companion to `cmd_rollup_sync_pins_pool_reads_to_finalize_head`:
-    /// proves the fixture's failure mechanism is REAL (not tautological)
-    /// without touching the production call site. Builds the same
-    /// stateful mock + same wallet shape, then invokes
-    /// `load_pool_balances_at_head` (the head-resolving helper, what
-    /// the regression would call) followed by `apply_scan_feed_finalize`
-    /// with `seen_cms = [observed_cm]`. The pool resolves to `block_new`
-    /// (drained) → `drained_on_chain && cm_observed` ⇒ deposit evicted.
-    ///
-    /// This test exists because PR-#24 reviewers caught an earlier
-    /// version of the e2e test where the eviction predicate could
-    /// never fire (`shielded_cm = None` ⇒ `cm_observed` always
-    /// false), making the load-bearing assertion dead. By asserting
-    /// here that the same fixture, when fed through the regression
-    /// helper, DOES evict, we lock in that the e2e test's
-    /// assertion is exercising a live mechanism.
-    #[test]
-    fn fixture_for_finalize_pin_test_actually_evicts_under_regression_helper() {
-        use std::collections::HashMap;
-        use std::net::TcpListener;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        let block_old = "BLfixturetestold";
-        let block_new = "BLfixturetestnew";
-        let observed_cm: F = felt_tag(b"e2e-finalize-observed-cm-fixture");
-
-        let mut wallet = super::tests::test_wallet(1);
-        let pkh = felt_tag(b"finalize-pin-pool-pkh-fixture");
-        wallet.pending_deposits.push(PendingDeposit {
-            pubkey_hash: pkh,
-            blind: felt_tag(b"finalize-pin-blind-fixture"),
-            address_index: 0,
-            auth_domain: felt_tag(b"finalize-pin-auth-fixture"),
-            amount: 1_000_000,
-            asset_id: ASSET_TEZ,
-            operation_hash: None,
-            shielded_cm: Some(observed_cm),
-        });
-
-        let pkh_hex = hex::encode(pkh);
-        let pool_key = format!(
-            "{}{}/{}",
-            DURABLE_DEPOSIT_BALANCE_PREFIX,
-            hex::encode(ASSET_TEZ),
-            pkh_hex
-        );
-        let value_old: u64 = 1_000_000;
-
-        let mut routes: HashMap<String, (u16, String)> = HashMap::new();
-        // block_old: pool funded.
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/length?key={}",
-                block_old, pool_key
-            ),
-            (200, "8".into()),
-        );
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/value?key={}",
-                block_old, pool_key
-            ),
-            (200, format!("\"{}\"", hex::encode(value_old.to_le_bytes()))),
-        );
-        // block_new: pool drained.
-        routes.insert(
-            format!(
-                "/global/block/{}/durable/wasm_2_0_0/length?key={}",
-                block_new, pool_key
-            ),
-            (200, "null".into()),
-        );
-
-        // Stateful listener: head_old first, head_new thereafter.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http server");
-        let addr = listener.local_addr().expect("mock server addr");
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counter_thread = counter.clone();
-        let block_old_owned = block_old.to_string();
-        let block_new_owned = block_new.to_string();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                use std::io::{Read, Write};
-                let mut stream = match stream {
-                    Ok(s) => s,
-                    Err(_) => break,
-                };
-                let mut buffer = [0u8; 8192];
-                let read = match stream.read(&mut buffer) {
-                    Ok(n) => n,
-                    Err(_) => continue,
-                };
-                if read == 0 {
-                    continue;
-                }
-                let request = String::from_utf8_lossy(&buffer[..read]);
-                let path = request
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/")
-                    .to_string();
-                let (status, body) = if path == "/global/block/head/hash" {
-                    let n = counter_thread.fetch_add(1, Ordering::SeqCst);
-                    let block = if n == 0 {
-                        &block_old_owned
-                    } else {
-                        &block_new_owned
-                    };
-                    (200u16, format!("\"{}\"", block))
-                } else {
-                    routes
-                        .get(&path)
-                        .cloned()
-                        .unwrap_or_else(|| (404, "null".to_string()))
-                };
-                let response = format!(
-                    "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    status,
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-
-        let base_url = format!("http://{}", addr);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rpc = RollupRpc::new(&profile);
-
-        // Burn one head/hash resolution to mimic the "scan ran first
-        // and pinned to block_old" preamble.
-        let pinned = rpc.head_hash().expect("first head/hash resolves to old");
-        assert_eq!(pinned, block_old, "first resolution serves block_old");
-
-        // Now invoke the REGRESSION helper — which re-resolves head,
-        // landing on block_new (drained).
-        let drained_pool = rpc
-            .load_pool_balances_at_head(&wallet.pending_deposits)
-            .expect("regression helper succeeds");
-        assert_eq!(
-            drained_pool.get(&(ASSET_TEZ, pkh)).copied().unwrap_or(0),
-            0,
-            "regression read at block_new must see drained pool"
-        );
-
-        // Feed that drained view into finalize with the observed cm
-        // present in seen_cms — exactly the path the e2e test
-        // protects against.
-        let seen_cms = vec![observed_cm];
-        let summary = apply_scan_feed_finalize(&mut wallet, &seen_cms, vec![], &drained_pool);
-        assert_eq!(
-            wallet.pending_deposits.len(),
-            0,
-            "fixture must demonstrate the regression actually evicts \
-             the deposit; if it doesn't, the sibling e2e test is \
-             tautological and protects nothing"
-        );
-        assert_eq!(
-            summary.pruned_drained_pools, 1,
-            "finalize must report exactly the one regression-induced eviction"
-        );
-    }
-
-    fn build_recoverable_notes(wallet: &WalletFile, count: usize) -> Vec<NoteMemo> {
-        (0..count)
-            .map(|i| {
-                let mut rseed = ZERO;
-                rseed[0] = (i & 0xff) as u8;
-                rseed[1] = ((i >> 8) & 0xff) as u8;
-                let mut note_memo = super::tests::note_memo_for_wallet_address(
-                    wallet,
-                    0,
-                    100 + i as u64,
-                    rseed,
-                    Some(format!("memo-{i}").as_bytes()),
-                );
-                note_memo.index = i;
-                note_memo
-            })
-            .collect()
-    }
-
-    /// Guards `TZEL_SYNC_CONCURRENCY` env mutations from racing other
-    /// tests reading the same env. cargo-test runs in-binary tests in
-    /// parallel; without the mutex, one test setting N=1 could leak into
-    /// another's read.
-    fn sync_concurrency_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        static GUARD: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        GUARD
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap()
-    }
-
-    /// 2.A test #1: scanning the same window with `TZEL_SYNC_CONCURRENCY=1`
-    /// and `=8` must yield byte-for-byte the same `NotesFeedResp`.
-    /// Validates that out-of-order completion is reassembled correctly.
-    #[test]
-    fn concurrent_fetch_returns_same_results_as_sequential() {
-        let _guard = sync_concurrency_env_guard();
-        let wallet = super::tests::test_wallet(1);
-        let memos = build_recoverable_notes(&wallet, 100);
-
-        let routes = mock_routes_for_direct_notes(&memos);
-        let base_url = super::tests::spawn_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rollup = RollupRpc::new(&profile);
-
-        // Sequential
-        std::env::set_var(SYNC_CONCURRENCY_ENV, "1");
-        let seq_feed = rollup
-            .load_notes_since(0)
-            .expect("sequential load should succeed");
-        // Concurrent
-        std::env::set_var(SYNC_CONCURRENCY_ENV, "8");
-        let conc_feed = rollup
-            .load_notes_since(0)
-            .expect("concurrent load should succeed");
-        std::env::remove_var(SYNC_CONCURRENCY_ENV);
-
-        assert_eq!(seq_feed.next_cursor, conc_feed.next_cursor);
-        assert_eq!(seq_feed.notes.len(), 100);
-        assert_eq!(conc_feed.notes.len(), 100);
-        for (a, b) in seq_feed.notes.iter().zip(conc_feed.notes.iter()) {
-            assert_eq!(a.index, b.index);
-            assert_eq!(a.cm, b.cm);
-            assert_eq!(a.enc.tag, b.enc.tag);
-            assert_eq!(a.enc.ct_d, b.enc.ct_d);
-            assert_eq!(a.enc.ct_v, b.enc.ct_v);
-            assert_eq!(a.enc.nonce, b.enc.nonce);
-            assert_eq!(a.enc.encrypted_data, b.enc.encrypted_data);
-        }
-        // Indices should also still be strictly monotonic — out-of-order
-        // arrival from the unordered futures must not bleed into the
-        // returned vector.
-        for (i, nm) in conc_feed.notes.iter().enumerate() {
-            assert_eq!(nm.index, i);
-        }
-    }
-
-    /// 2.A test #2: a 5xx on a single durable read must abort the entire
-    /// concurrent batch. The error message must mention an HTTP status so
-    /// callers (and `tzel-wallet check`) can route it to the right
-    /// diagnostic; it must NOT contain note-decrypt phrasing (we never
-    /// reached the post-fetch decode step).
-    ///
-    /// Post-#25 review S5 strengthening: previously this test only
-    /// asserted "an error came back". A "drain all in-flight before
-    /// propagating" refactor would still satisfy that. The strengthened
-    /// version uses a counted mock server and asserts that the number of
-    /// HTTP requests *actually served* is strictly less than the upper
-    /// bound of "every index was probed once", which proves cancellation
-    /// short-circuited rather than draining.
-    #[test]
-    fn concurrent_fetch_aborts_on_5xx() {
-        let _guard = sync_concurrency_env_guard();
-        let wallet = super::tests::test_wallet(1);
-        // Bigger fixture (50 notes, sabotage at index 7) so a "drain
-        // everything" refactor would serve >> the early-abort baseline.
-        // At concurrency=4, a correct abort serves at most ~12 length
-        // probes (concurrency in flight + the indices already
-        // dispatched up to index 7) before short-circuiting.
-        let memos = build_recoverable_notes(&wallet, 50);
-        let mut routes = mock_routes_for_direct_notes(&memos);
-
-        // Sabotage the length probe for index 7. The concurrent path's
-        // first request per index is the direct-key length probe; making
-        // that 500 is the cleanest "fetch failed mid-batch" signal. (A
-        // gateway status such as 503 is retried first; 500 is final.)
-        let bad_key = indexed_durable_key(DURABLE_NOTE_PREFIX, 7);
-        routes.insert(
-            format!("/global/block/head/durable/wasm_2_0_0/length?key={bad_key}"),
-            (500, "internal".into()),
-        );
-
-        let (base_url, served) = super::tests::spawn_counted_mock_http_server(routes);
-        let profile = super::tests::rollup_profile_for_url(&base_url);
-        let rollup = RollupRpc::new(&profile);
-
-        std::env::set_var(SYNC_CONCURRENCY_ENV, "4");
-        let err = rollup
-            .load_notes_since(0)
-            .expect_err("concurrent fetch must propagate the 5xx");
-        std::env::remove_var(SYNC_CONCURRENCY_ENV);
-
-        assert!(
-            err.contains("500"),
-            "expected error to mention HTTP 500, got: {err}"
-        );
-        assert!(
-            err.contains("rollup RPC"),
-            "expected error to attribute the failure to a rollup RPC URL, got: {err}"
-        );
-
-        // Allow a brief drain window for in-flight responses already
-        // queued on the network. Then confirm cancellation actually
-        // short-circuited: a "drain everything before propagating"
-        // refactor would serve roughly 50 length probes + 50 value
-        // fetches = ~100 requests. A correct abort serves dramatically
-        // fewer (the pipeline-depth bound is ~concurrency-in-flight on
-        // top of the indices 0..=7 the dispatcher had already enqueued
-        // by the time index 7's 500 came back).
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let n = served.load(std::sync::atomic::Ordering::SeqCst);
-        let total_indices = memos.len();
-        // Two requests per index would be ~100 served on a "drain"
-        // refactor. Even being generous to schedule jitter, half that
-        // is well above any plausible early-abort path.
-        assert!(
-            n < total_indices,
-            "abort must short-circuit before serving every index; \
-             served={n} requests for {total_indices} indices (a 'drain' \
-             refactor would have served ~{} or more)",
-            total_indices,
-        );
-    }
-
-    /// 2.A B3 test: a single `reqwest::Client` survives multiple
-    /// sequential batches via `SyncFetcher`. Without this, `cmd_rollup_sync`
-    /// would rebuild the client (and re-warm the connection pool) on every
-    /// per-K-commit batch — at K=50 across a 67k-commit sync that's ~1340
-    /// cold-start handshakes the design doc claimed were amortised away.
-    ///
-    /// Counts served HTTP requests across two back-to-back fetches: each
-    /// note triggers a length probe + a value probe = 2 requests, so two
-    /// 10-note batches should serve exactly 40. The test cares that the
-    /// SECOND batch lands without rebuilding any client; if `SyncFetcher`
-    /// were respawned per batch, the test would still pass on counts but
-    /// the timing model the design doc describes would be wrong. The
-    /// stronger contract — "same `SyncFetcher` instance services both" —
-    /// is enforced by reusing the binding across both calls below; a
-    /// future refactor that drops the client per call would force this
-    /// test to be re-shaped, which is exactly the kind of compile-time
-    /// signal we want.
-    #[test]
-    #[serial_test::serial(sync_fetcher_new_count)]
-    fn sync_fetcher_amortises_client_across_batches() {
-        // Snapshot the global `SyncFetcher::new` counter before the
-        // test. A correct implementation calls `SyncFetcher::new` once
-        // per `cmd_rollup_sync` invocation (here: once for both
-        // batches); a regression that rebuilds it per batch bumps the
-        // counter twice. Counter is gated on `#[serial(...)]` so two
-        // concurrent tests sharing this static do not stomp each
-        // other.
-        let new_before = SYNC_FETCHER_NEW_COUNT.with(|count| count.get());
-
-        let wallet = super::tests::test_wallet(1);
-        let memos = build_recoverable_notes(&wallet, 10);
-        let routes = mock_routes_for_direct_notes(&memos);
-
-        let (base_url, served) = super::tests::spawn_counted_mock_http_server(routes);
-        let fetcher = SyncFetcher::new(4).expect("SyncFetcher init");
-        let indices: Vec<u64> = (0..10).collect();
-
-        let r1 = fetcher
-            .fetch(&base_url, "head", &indices, 4)
-            .expect("first fetch");
-        assert_eq!(r1.len(), 10);
-        let n_after_first = served.load(std::sync::atomic::Ordering::SeqCst);
-
-        let r2 = fetcher
-            .fetch(&base_url, "head", &indices, 4)
-            .expect("second fetch");
-        assert_eq!(r2.len(), 10);
-        let n_after_second = served.load(std::sync::atomic::Ordering::SeqCst);
-
-        assert_eq!(
-            r1, r2,
-            "two back-to-back fetches against the same window must produce identical results"
-        );
-        // 1 length + 1 value per index per call ⇒ exactly 20 served per call.
-        assert_eq!(
-            n_after_first, 20,
-            "first batch should serve exactly 1 length + 1 value per index"
-        );
-        assert_eq!(
-            n_after_second - n_after_first,
-            20,
-            "second batch should serve exactly 1 length + 1 value per index"
-        );
-
-        // **Load-bearing amortisation assertion** (post-#25-review):
-        // exactly one `SyncFetcher::new` call backed both fetches. A
-        // regression that constructs a fresh `SyncFetcher` per batch
-        // would surface here as `delta == 2`, and `cmd_rollup_sync`
-        // would lose the TLS+runtime+worker-thread amortisation across
-        // batches (the storm described in PR #25 review B3).
-        let new_after = SYNC_FETCHER_NEW_COUNT.with(|count| count.get());
-        assert_eq!(
-            new_after - new_before,
-            1,
-            "exactly one SyncFetcher must service both batches; \
-             a per-batch rebuild would bump the counter to 2"
-        );
-
-        // SyncFetcher is dropped here ⇒ worker thread receives Shutdown
-        // and joins. If the channel had been closed early or the runtime
-        // had panicked, the next fetch would hang or error; the test
-        // body finishing without timeout is the live-fetcher signal.
-        drop(fetcher);
     }
 
     /// 2.C test (post-#25 review B1 rewrite): rayon parallel
@@ -16843,7 +11654,7 @@ mod network_profile_tests {
     /// oracle equality on both branches, loud.
     ///
     /// The hot-path target is `apply_scan_feed_recover_batch` (the
-    /// per-batch recover function `cmd_rollup_sync` calls), not the
+    /// per-batch recover function `cmd_sync` calls), not the
     /// legacy `apply_scan_feed` (used only by the dead `cmd_scan` path).
     /// That's the function the rayon `par_iter` was added to in B2; this
     /// test pins the contract for the function callers actually hit.
@@ -16994,24 +11805,6 @@ mod network_profile_tests {
         assert_eq!(wallet_seq.scanned, total);
         assert_eq!(wallet_par.scanned, total);
     }
-
-    #[test]
-    fn effective_octez_protocol_supports_default_explicit_and_auto_modes() {
-        let mut profile = crate::tests::rollup_profile_for_url("http://127.0.0.1:28944");
-        assert_eq!(effective_octez_protocol(&profile), Some("PtTALLiN"));
-
-        profile.octez_protocol =
-            Some("ProtoALphaALphaALphaALphaALphaALphaALphaALphaDdp3zK".to_string());
-        assert_eq!(
-            effective_octez_protocol(&profile),
-            Some("ProtoALphaALphaALphaALphaALphaALphaALphaALphaDdp3zK")
-        );
-
-        for auto_value in ["auto", "AUTO", "none", "NONE", "", "   "] {
-            profile.octez_protocol = Some(auto_value.to_string());
-            assert_eq!(effective_octez_protocol(&profile), None);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -17062,112 +11855,6 @@ mod http_and_path_tests {
         (format!("http://{addr}"), count)
     }
 
-    /// An operator that answers each connection with the next status in
-    /// `statuses` (the last one repeats), as a `SubmitRollupMessageResp`.
-    fn scripted_operator(statuses: Vec<RollupSubmissionStatus>) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        std::thread::spawn(move || {
-            for (n, stream) in listener.incoming().enumerate() {
-                let Ok(mut stream) = stream else { break };
-                let mut buf = [0u8; 65536];
-                let _ = stream.read(&mut buf);
-                let status = statuses[n.min(statuses.len() - 1)];
-                let body = serde_json::to_string(&SubmitRollupMessageResp {
-                    submission: RollupSubmission {
-                        id: "sub-1".into(),
-                        kind: RollupSubmissionKind::Transfer,
-                        rollup_address: "sr1test".into(),
-                        status,
-                        transport: RollupSubmissionTransport::Dal,
-                        operation_hash: None,
-                        dal_chunks: vec![],
-                        commitment: None,
-                        published_level: None,
-                        slot_index: None,
-                        payload_hash: None,
-                        payload_len: 1,
-                        detail: Some("in batch sub-0".into()),
-                    },
-                })
-                .unwrap();
-                let _ = stream.write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
-            }
-        });
-        format!("http://{addr}")
-    }
-
-    fn submit_to(url: &str) -> Result<RollupSubmissionReceipt, String> {
-        submit_kernel_message_via_operator(
-            url,
-            None,
-            "sr1test",
-            RollupSubmissionKind::Transfer,
-            vec![1],
-        )
-    }
-
-    /// An aggregating operator answers `pending_dal`; the wallet polls on
-    /// to the terminal status instead of returning at once.
-    #[test]
-    fn a_pending_dal_answer_is_polled_to_the_end() {
-        use RollupSubmissionStatus::*;
-        let url = scripted_operator(vec![PendingDal, Attested, SubmittedToL1]);
-        let receipt = submit_to(&url).unwrap();
-        assert_eq!(receipt.final_status, Some(SubmittedToL1));
-        assert!(!receipt.pending_dal);
-    }
-
-    /// A submission the operator gives up on is an error, so its inputs are
-    /// not held as pending spends.
-    #[test]
-    fn a_failed_submission_is_an_error() {
-        use RollupSubmissionStatus::*;
-        let url = scripted_operator(vec![PendingDal, Failed]);
-        let err = submit_to(&url).unwrap_err();
-        assert!(err.contains("failed"), "{err}");
-        let url = scripted_operator(vec![Failed]);
-        assert!(submit_to(&url).is_err());
-    }
-
-    /// An operator that drops the connection after reading the request may
-    /// still publish it: the submission is reported pending (its inputs stay
-    /// reserved), not failed.
-    #[test]
-    fn a_dropped_submission_is_pending_not_failed() {
-        let (url, _) = scripted_server(vec![Reply::Drop], "");
-        let receipt = submit_to(&url).unwrap();
-        assert!(receipt.pending_dal);
-        assert_eq!(receipt.final_status, None);
-        assert!(
-            receipt.output.contains("outcome unknown"),
-            "{}",
-            receipt.output
-        );
-
-        // Nothing listening: the request never left, so it is an error.
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        assert!(submit_to(&format!("http://127.0.0.1:{port}")).is_err());
-
-        assert!(post_outcome_unknown(&ureq::Error::Timeout(
-            ureq::Timeout::Global
-        )));
-        assert!(!post_outcome_unknown(&ureq::Error::Timeout(
-            ureq::Timeout::Connect
-        )));
-        assert!(!post_outcome_unknown(&ureq::Error::StatusCode(502)));
-    }
-
     #[test]
     fn a_bare_file_name_lives_in_the_current_directory() {
         use std::path::Path;
@@ -17179,6 +11866,26 @@ mod http_and_path_tests {
         );
         #[cfg(unix)]
         sync_parent_dir(Path::new("alice.wallet")).expect("cwd is openable");
+    }
+
+    fn get_text(url: &str) -> Result<String, String> {
+        let resp =
+            http_get_retrying(url, None).map_err(|e| http_get_error(&e, HTTP_GET_ATTEMPTS))?;
+        resp.into_body()
+            .read_to_string()
+            .map_err(|e| format!("read response: {e}"))
+    }
+
+    fn get_text_allow_404(url: &str) -> Result<Option<String>, String> {
+        match http_get_retrying(url, None) {
+            Ok(resp) => resp
+                .into_body()
+                .read_to_string()
+                .map(Some)
+                .map_err(|e| format!("read response: {e}")),
+            Err(ureq::Error::StatusCode(404)) => Ok(None),
+            Err(e) => Err(http_get_error(&e, HTTP_GET_ATTEMPTS)),
+        }
     }
 
     #[test]
@@ -17223,27 +11930,6 @@ mod http_and_path_tests {
             .unwrap()
             .port();
         let err = get_text(&format!("http://127.0.0.1:{port}/v")).unwrap_err();
-        assert!(err.contains("node unreachable"), "{err}");
-    }
-
-    #[test]
-    fn the_concurrent_sync_path_retries_too() {
-        let (url, count) = scripted_server(
-            vec![Reply::Drop, Reply::Status(502), Reply::Status(200)],
-            "\"07\"",
-        );
-        let client = build_concurrent_http_client(1).unwrap();
-        let text =
-            run_async_isolated(async move { fetch_text_async(&client, &format!("{url}/v")).await })
-                .unwrap();
-        assert_eq!(text, "\"07\"");
-        assert_eq!(count.load(Ordering::SeqCst), 3);
-
-        let (url, _) = scripted_server(vec![Reply::Drop], "");
-        let client = build_concurrent_http_client(1).unwrap();
-        let err =
-            run_async_isolated(async move { fetch_text_async(&client, &format!("{url}/v")).await })
-                .unwrap_err();
         assert!(err.contains("node unreachable"), "{err}");
     }
 }
