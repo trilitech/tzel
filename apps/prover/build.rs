@@ -1,6 +1,5 @@
 //! Emits the `tzel_insecure_sandbox` cfg for THIS crate only, from the
-//! `TZEL_INSECURE_SANDBOX=1` build-time env var. See
-//! `tezos/rollup-kernel/build.rs` for the full rationale: scoping the cfg to
+//! `TZEL_INSECURE_SANDBOX=1` build-time env var. Scoping the cfg to
 //! this crate (instead of a global `RUSTFLAGS=--cfg`) keeps the heavy prover
 //! deps (`leanvm`) on their no-cfg fingerprint so they are reused across the
 //! prod and sandbox builds instead of recompiled.

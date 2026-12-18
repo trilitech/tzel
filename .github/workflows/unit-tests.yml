@@ -37,46 +37,21 @@ jobs:
       - name: Run Rust unit tests
         run: |
           cargo test -p tzel-core --lib
-          # tzel-host (guest witness builders, pinned ELF digest) lives in the
-          # trilitech/leanVM fork; run its tests at the rev Cargo.toml pins.
-          rev=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["dependencies"]["tzel-host"]["rev"])')
-          git init -q "$RUNNER_TEMP/leanVM"
-          git -C "$RUNNER_TEMP/leanVM" fetch -q --depth 1 https://github.com/trilitech/leanVM "$rev"
-          git -C "$RUNNER_TEMP/leanVM" checkout -q FETCH_HEAD
-          CARGO_TARGET_DIR="$PWD/target" cargo test --manifest-path "$RUNNER_TEMP/leanVM/Cargo.toml" -p tzel-host
           cargo test -p tzel-verifier --lib
           cargo test --lib -p tzel-services
           cargo test --test integration -p tzel-services
-          cargo test --manifest-path services/tzel/Cargo.toml --bin tzel-operator
-          cargo test -p tzel-rollup-kernel --lib
-          cargo test -p tzel-rollup-kernel --test bridge_flow
-          cargo test -p tzel-rollup-kernel --test multiasset_routing
-          cargo test -p tzel-rollup-kernel --bin verified_bridge_fixture_message
-          cargo test -p tzel-rollup-kernel --no-default-features --lib
-          cargo test -p tzel-rollup-kernel --no-default-features --test bridge_flow
           cargo test -p tzel-wallet-app --lib
           cargo test -p tzel-ledger-app --bin sp-ledger
           cargo test -p tzel-demo
 
       - name: Check deployment script syntax
         run: |
-          bash -n scripts/octez_rollup_sandbox_smoke.sh
-          bash -n scripts/octez_rollup_sandbox_dal_smoke.sh
-          bash -n scripts/prepare_rollup_config_admin.sh
-          bash -n scripts/submit_rollup_config.sh
-          bash -n scripts/build_rollup_kernel_release.sh
           bash -n scripts/install_tzel_binaries.sh
-          bash -n scripts/init_shadownet_operator_box.sh
-          bash -n scripts/shadownet_operator_preflight.sh
-          bash -n scripts/shadownet_live_e2e_smoke.sh
+          bash -n scripts/prover_preflight.sh
 
       - name: Run script unit tests
         run: |
           PYTHONPATH=. python3 -m unittest \
-            scripts.tests.test_build_alpha_sandbox_params \
-            scripts.tests.test_submit_rollup_config \
-            scripts.tests.test_octez_rollup_sandbox_dal_smoke \
-            scripts.tests.test_shadownet_operator_paths \
             scripts.tests.test_workflow_references
 
   ocaml:

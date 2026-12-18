@@ -43,7 +43,6 @@ COMPONENTS=(
   "wallet|cargo test -p tzel-wallet-app --bin sp-client --no-run --message-format=json|$ROOT/apps/wallet/src||measure"
   "ledger|cargo test -p tzel-ledger-app --bin sp-ledger --no-run --message-format=json|$ROOT/apps/ledger/src||measure"
   "demo|cargo test -p tzel-demo --no-run --message-format=json|$ROOT/apps/demo/src||measure"
-  "rollup-kernel|cargo test -p tzel-rollup-kernel --lib --no-run --message-format=json|$ROOT/tezos/rollup-kernel/src||measure"
   "prover-app|cargo test -p tzel-prover-app --bin reprove --no-run --message-format=json|$ROOT/apps/prover/src||measure"
 )
 

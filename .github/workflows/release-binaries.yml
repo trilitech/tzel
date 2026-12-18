@@ -113,7 +113,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.description=tzel runtime binaries (tzel-wallet, tzel-detect, tzel-operator, reprove, gen-proof-bench-args) for downstream image consumption
+            org.opencontainers.image.description=tzel runtime binaries (tzel-wallet, tzel-detect, reprove, gen-proof-bench-args) for downstream image consumption
 
       - name: Smoke binaries
         env:
@@ -129,7 +129,7 @@ jobs:
           docker run --rm "$SMOKE_TAG"
           # User-facing CLIs: clap exits 0 on --help, so a non-zero exit
           # means the binary itself failed to start.
-          for bin in tzel-wallet tzel-detect tzel-operator reprove; do
+          for bin in tzel-wallet tzel-detect reprove; do
             echo "smoking $bin --help"
             docker run --rm --entrypoint "$bin" "$SMOKE_TAG" --help >/dev/null
           done

@@ -240,7 +240,7 @@ mod tests {
         static FIXTURE: OnceLock<VerifiedBridgeFixture> = OnceLock::new();
         FIXTURE.get_or_init(|| {
             serde_json::from_str(include_str!(
-                "../../tezos/rollup-kernel/testdata/verified_bridge_flow.json"
+                "../testdata/verified_flow.json"
             ))
             .expect("checked-in verified bridge fixture should parse")
         })
@@ -462,7 +462,7 @@ mod tests {
     #[test]
     fn test_verified_bridge_fixture_proofs_do_not_carry_verify_meta() {
         let value: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tezos/rollup-kernel/testdata/verified_bridge_flow.json"
+            "../testdata/verified_flow.json"
         ))
         .expect("checked-in verified bridge fixture should parse as JSON");
 

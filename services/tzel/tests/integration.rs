@@ -1,7 +1,5 @@
 //! Integration tests covering the bootloader output-preimage shape and
-//! the slow N=7 transfer real-proof guard. End-to-end demo-ledger flows
-//! moved out when `cmd_shield` was deleted; the kernel-side equivalents
-//! now live in `tezos/rollup-kernel/tests/bridge_flow.rs`.
+//! the slow N=7 transfer real-proof guard.
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};

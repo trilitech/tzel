@@ -4,12 +4,11 @@
 # as ghcr.io/<owner>/tzel-binaries:<tag> from
 # .github/workflows/release-binaries.yml. Not meant to be run on its
 # own — downstream image builds (in tzel-infra: wallet daemon,
-# operator, proving-service) consume it via `COPY --from=...`.
+# proving-service) consume it via `COPY --from=...`.
 #
 # What's inside:
 #   /usr/local/bin/tzel-wallet           — wallet CLI
 #   /usr/local/bin/tzel-detect           — wallet auto-detect daemon
-#   /usr/local/bin/tzel-operator         — operator service
 #   /usr/local/bin/reprove               — leanVM ZK STARK prover binary (apps/prover)
 #   /usr/local/bin/gen-proof-bench-args  — proving-service helper
 #   /opt/tzel/VERSION                    — commit SHA + build timestamp
@@ -32,7 +31,7 @@ COPY . .
 # resolved once. The leanVM guest ELF (`tzel.elf`) is compiled into
 # `tzel-host`, so `reprove` is completely self-contained.
 RUN cargo build --release \
-        -p tzel-services --bin tzel-operator --bin gen-proof-bench-args \
+        -p tzel-services --bin gen-proof-bench-args \
         -p tzel-wallet-app --bin tzel-wallet --bin tzel-detect \
         -p tzel-prover-app --bin reprove
 
@@ -44,7 +43,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=rust-builder /src/target/release/tzel-operator        /usr/local/bin/tzel-operator
 COPY --from=rust-builder /src/target/release/tzel-wallet          /usr/local/bin/tzel-wallet
 COPY --from=rust-builder /src/target/release/tzel-detect          /usr/local/bin/tzel-detect
 COPY --from=rust-builder /src/target/release/gen-proof-bench-args /usr/local/bin/gen-proof-bench-args

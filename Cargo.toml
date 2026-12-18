@@ -9,7 +9,6 @@ members = [
   "core",
   "hashes",
   "services/tzel",
-  "tezos/rollup-kernel",
   "verifier",
 ]
 
@@ -58,7 +57,7 @@ tracing-subscriber = { version = "0.3.23", features = ["std", "env-filter"] }
 
 
 # FrodoKEM is ~100x slower unoptimized (keygen/encaps/decaps each expand a
-# 976x976 matrix with SHAKE128), which makes debug-mode wallet/operator
+# 976x976 matrix with SHAKE128), which makes debug-mode wallet
 # tests impractically slow. Optimize the KEM, its hash, and tzel-core (where
 # the KEM's generic code is monomorphized) even in dev. opt-level does not
 # turn off debug assertions or overflow checks.

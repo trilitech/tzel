@@ -1,10 +1,12 @@
-//! Generator for `tezos/rollup-kernel/testdata/verified_bridge_flow.json`.
+//! Generator for `verifier/testdata/verified_flow.json`, and for the Tezos X
+//! zone's fixtures (the TzEL runtime's `testdata/` and its Tezt tests, which
+//! set `TZEL_FIXTURE_AUTH_DOMAIN`, `TZEL_FIXTURE_RECIPIENT` and
+//! `TZEL_FIXTURE_PATH`).
 //!
-//! Produces a triple of (shield, transfer, unshield) STARK proofs against the
-//! current Cairo executables in `cairo/target/dev/`. The verifier-side tests
-//! load the fixture and check that each proof validates against its program
-//! hash and that tampering with the public-output preimage breaks
-//! verification.
+//! Produces a triple of (shield, transfer, unshield) leanVM proofs. The
+//! verifier-side tests load the fixture and check that each proof validates
+//! against its program hash and that tampering with the public-output
+//! preimage breaks verification.
 //!
 //! The shield circuit verifies an in-circuit LM-OTS signature under the
 //! recipient's auth tree (post-Phase-3 deposit-pool design), so the shield
@@ -27,8 +29,7 @@ use std::process::Command;
 use tzel_services::*;
 use tzel_verifier::{leanvm_program_hashes, DirectProofVerifier, ProofBundle as VerifyProofBundle};
 
-const FIXTURE_PATH: &str = "tezos/rollup-kernel/testdata/verified_bridge_flow.json";
-const BRIDGE_TICKETER: &str = "KT1BuEZtb68c1Q4yjtckcNjGELqWt56Xyesc";
+const FIXTURE_PATH: &str = "verifier/testdata/verified_flow.json";
 const WITHDRAWAL_RECIPIENT: &str = "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx";
 const DAL_PRODUCER_FEE: u64 = 1;
 const SHIELD_AMOUNT: u64 = 400_000;
@@ -41,7 +42,6 @@ struct VerifiedBridgeFixture {
     #[serde(with = "hex_f")]
     auth_domain: F,
     program_hashes: ProgramHashes,
-    bridge_ticketer: String,
     shield: ShieldReq,
     transfer: TransferReq,
     unshield: UnshieldReq,
@@ -82,8 +82,9 @@ struct FixtureBdsState {
     auth_path: Vec<F>,
 }
 
-/// The unshield recipient: the L1 address by default, or
-/// `TZEL_FIXTURE_RECIPIENT` (e.g. `tezos:tz1...` for the Tezos X runtime).
+/// The unshield recipient: a bare L1 address by default, or
+/// `TZEL_FIXTURE_RECIPIENT` (e.g. `tezos:tz1...`, as the Tezos X runtime
+/// requires).
 fn withdrawal_recipient() -> String {
     std::env::var("TZEL_FIXTURE_RECIPIENT").unwrap_or_else(|_| WITHDRAWAL_RECIPIENT.into())
 }
@@ -311,7 +312,6 @@ fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
     Ok(VerifiedBridgeFixture {
         auth_domain,
         program_hashes,
-        bridge_ticketer: BRIDGE_TICKETER.into(),
         shield: ShieldReq {
             asset_id: ASSET_TEZ,
             pubkey_hash: shield_pubkey_hash,
