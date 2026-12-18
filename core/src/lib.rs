@@ -7,7 +7,6 @@ pub mod l1_address;
 pub mod lms;
 #[cfg(test)]
 mod lms_rfc8554_tc2;
-pub mod operator_api;
 
 use blake2s_simd::Params;
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
@@ -57,8 +56,7 @@ pub const ASSET_TEZ: F = ZERO;
 /// DIFFERENT asset_ids, and any L1 deposit from the canonical
 /// ticketer wouldn't match the non-canonical registry entry. Today
 /// every production caller passes already-canonical strings
-/// (`transfer.sender.to_base58_check()`, `COMPILE_TIME_FA2_BRIDGES`
-/// constants), so this is safe. Future entry points reading
+/// (`transfer.sender.to_base58_check()`, registry constants), so this is safe. Future entry points reading
 /// ticketer strings from untrusted sources (CLI args, JSON config,
 /// env vars) MUST canonicalize via `validate_l1_ticketer_canonical`
 /// before hashing — otherwise a stranded-funds bug is one
@@ -84,7 +82,7 @@ pub fn derive_asset_id(ticketer: &str) -> F {
 /// user funds.
 ///
 /// Production callers that already produce canonical b58 strings
-/// (canonical b58check strings, `COMPILE_TIME_FA2_BRIDGES`)
+/// (canonical b58check strings)
 /// do not need to call this — it's an idempotent no-op for those
 /// inputs. The defensive value is at the system boundary.
 pub fn validate_l1_ticketer_canonical(ticketer: &str) -> Result<String, String> {
@@ -154,104 +152,16 @@ impl AssetEntry {
     }
 }
 
-/// Compile-time FA2 bridge registry. Changing this list is a kernel
-/// upgrade (same governance surface as any other protocol change).
-/// Each entry must be a distinct L1 ticketer address; asset_ids are
-/// structurally derived from the address by `derive_asset_id` so two
-/// entries cannot collide unless their ticketer strings collide.
-///
-/// The tez bridge is NOT included here — its ticketer address is
-/// instance-specific (deployed per network) and lives in the durable
-/// `BridgeConfig`. Compose the full registry at runtime with
-/// `compose_asset_registry(tez_ticketer)`.
-///
-/// Currently-registered FA2 bridges:
-///
-/// - `KT1Um36QJyoMhLNWRohmZAszpaLhQKZRSuo7` (shadownet) — demo FA2
-///   ticketer originated 2026-06-08 by `tz1hfLgWHKNtJE5HhizdY2LvqnQJGd5oQ82K`
-///   with storage `(Pair "KT1HbQepzV1nVGg8QVznG7z4RcHseD5kwqBn" 0)`.
-///   The underlying FA2 contract address in the storage is a
-///   placeholder; for any real bridge deployment, originate a fresh
-///   ticketer pointing at the production FA2 contract and add its
-///   KT1 here. Derived asset_id:
-///   `b7d8096d79337ace4125ac100f3b2270d9ba5c2ac2300b2916c970ade16b9105`.
-///
-///   This entry is "live" on shadownet only — mainnet builds should
-///   remove it via a kernel upgrade once a production FA2 ticketer
-///   replaces it. We keep the demo entry pinned in the source so
-///   shadownet's wallet/kernel-test workflows have a real KT1 to
-///   target through `gh.gitlab.com/tezos/tezos`-grade origination,
-///   not just a synthetic test override.
-pub const COMPILE_TIME_FA2_BRIDGES: &[&str] = &["KT1Um36QJyoMhLNWRohmZAszpaLhQKZRSuo7"];
-
-/// Build the full asset registry for the running kernel: tez entry
-/// first (using the durable BridgeConfig's ticketer), followed by the
-/// compile-time FA2 bridges. Used by apply_shield / apply_unshield
-/// for membership checks and by the outbox dispatcher (E.4) for
-/// asset → ticketer lookups.
-pub fn compose_asset_registry(tez_ticketer: &str) -> Vec<AssetEntry> {
-    #[cfg(feature = "test-fa2-bridges")]
-    {
-        let override_list = test_fa2_bridges::current();
-        if !override_list.is_empty() {
-            return compose_asset_registry_with(tez_ticketer, &override_list);
-        }
-    }
-    compose_asset_registry_with(tez_ticketer, COMPILE_TIME_FA2_BRIDGES)
-}
-
-/// Test-only FA2 bridge override. Enabled by the `test-fa2-bridges`
-/// cargo feature; tests in downstream crates flip it on, register
-/// synthetic ticketers via `test_fa2_bridges::set`, and exercise the
-/// kernel's deposit / shield / unshield routing paths against them.
-/// The override is a thread-local so parallel test runners don't
-/// interfere with each other.
-///
-/// **Do not enable this feature in release builds.** A kernel compiled
-/// with the override active is one `set()` call away from accepting
-/// arbitrary FA2 ticketer addresses.
-#[cfg(feature = "test-fa2-bridges")]
-pub mod test_fa2_bridges {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static OVERRIDE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
-
-    /// Replace the thread-local FA2 ticketer list. Pass an empty
-    /// slice to clear (after which compose_asset_registry falls back
-    /// to the compile-time const).
-    pub fn set<S: AsRef<str>>(ticketers: &[S]) {
-        OVERRIDE.with(|cell| {
-            *cell.borrow_mut() = ticketers.iter().map(|s| s.as_ref().to_string()).collect();
-        });
-    }
-
-    /// Clear the override.
-    pub fn clear() {
-        OVERRIDE.with(|cell| cell.borrow_mut().clear());
-    }
-
-    /// Internal: snapshot of the current override. Public so the
-    /// `compose_asset_registry` body can read it without re-entering
-    /// the module; not meant for direct test use.
-    pub fn current() -> Vec<String> {
-        OVERRIDE.with(|cell| cell.borrow().clone())
-    }
-}
-
-/// Like `compose_asset_registry` but takes an explicit FA2 ticketer
-/// list — letting tests and tooling exercise the routing helpers
-/// without having to mutate the kernel-binary const.
+/// The asset registry: the tez entry first, then one entry per FA2
+/// ticketer.
 ///
 /// Defense-in-depth: skips any FA2 ticketer string that equals the
 /// `tez_ticketer`. The registry's `find`-based lookups return the
 /// first match, so if the tez ticketer appeared again as an FA2
 /// entry, FA2 deposits at that address would silently route to the
 /// tez pool. Skipping (rather than erroring) keeps the function
-/// total — kernel binaries with a misconfigured const fall back to
-/// the safe "this address only serves tez" interpretation rather
-/// than refusing to boot.
+/// total: a misconfigured list falls back to the safe "this address
+/// only serves tez" interpretation rather than failing.
 pub fn compose_asset_registry_with<S: AsRef<str>>(
     tez_ticketer: &str,
     fa2_ticketers: &[S],
@@ -1923,9 +1833,8 @@ pub struct Ledger {
 /// MUST treat write methods as infallible after a successful preparation
 /// step**, because the generic `apply_*` paths cannot roll back partial
 /// writes. The kernel-side outbox-emitting unshield path therefore does
-/// NOT route through these methods on the failure-prone branch — see
-/// `prepare_durable_unshield_commit` / `apply_durable_unshield_commit` in
-/// `tezos/rollup-kernel/src/lib.rs`.
+/// NOT route through these methods on the failure-prone branch: it
+/// prepares, then commits writes that cannot fail.
 pub trait LedgerState {
     fn auth_domain(&self) -> Result<F, String>;
     fn required_tx_fee(&self) -> Result<u64, String>;

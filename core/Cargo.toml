@@ -24,14 +24,5 @@ nom = "7"
 rand = "0.9"
 serde_json = "1"
 
-[features]
-default = []
-# Test-only feature: enables a thread-local override on
-# COMPILE_TIME_FA2_BRIDGES so integration tests in downstream crates
-# (notably tezos-rollup-kernel) can register synthetic FA2 ticketers
-# without polluting the production kernel binary. NEVER enable this
-# in release builds.
-test-fa2-bridges = []
-
 [dev-dependencies]
 proptest = "1"
