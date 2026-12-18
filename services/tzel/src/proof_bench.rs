@@ -151,7 +151,6 @@ pub fn build_shield_bench_witness() -> BenchWitness {
         &mh_recipient,
         &mh_producer,
         &ASSET_TEZ,
-        &ASSET_TEZ,
     );
     let sig = auth_sign(&ask_j, 0, &sighash);
 

@@ -6,12 +6,12 @@
 
 > **WARNING: This project is under active development. Neither the cryptographic scheme nor the implementation should be assumed secure. Do not use for real value. See `specs/spec.md` for the protocol definition used by the code in this repository.**
 
-Privacy on blockchains today relies on elliptic curve cryptography that quantum computers will break. TzEL replaces every elliptic curve with post-quantum alternatives — BLAKE2s hashing, FrodoKEM-976 unstructured-lattice encryption, LMS hash-based one-time spend authorization (RFC 8554 structure over BLAKE2s) verified inside the STARK, and zero-knowledge STARK proofs from the leanVM zkVM. Proofs are about 450 KiB; one verification takes about 92 ms in the WASM verifier under wasmtime and under 70 ms natively (see [Running benchmarks](#running-benchmarks)).
+Privacy on blockchains today relies on elliptic curve cryptography that quantum computers will break. TzEL replaces every elliptic curve with post-quantum alternatives — Keccak-256 hashing in the circuits (BLAKE2s client-side), FrodoKEM-976 unstructured-lattice encryption, LMS hash-based one-time spend authorization (RFC 8554 structure) verified inside the STARK, and STARK proofs from leanVM. Proofs are zero-knowledge (leanVM's zk mode) and about 310 to 320 KiB.
 
 ### Features
 
-- **Post-quantum end-to-end.** No elliptic curves anywhere. BLAKE2s for commitments and nullifiers, FrodoKEM-976 for encrypted memos, LMS / LM-OTS one-time signatures (RFC 8554 structure over BLAKE2s) for spend authorization (verified inside the STARK), and hash-based STARKs (leanVM) for proofs.
-- **~450 KiB zero-knowledge proofs from leanVM.** The circuits are one Rust guest program (`programs/tzel/guest` in the [trilitech/leanVM](https://github.com/trilitech/leanVM) fork, pinned by git revision in `Cargo.toml`). leanVM is a RISC-V (rv64im) zkVM with a BLAKE2s compression instruction; its zero-knowledge mode is built with the VEIL compiler. The verifier checks each proof against the guest ELF compiled into it and against the BLAKE2s digest of the values the guest committed. There is a single proof layer; no recursion or wrapping.
+- **Post-quantum end-to-end.** No elliptic curves anywhere. Keccak-256 for commitments, nullifiers and every hash in the circuits (`circuit/HASHES.md`), FrodoKEM-976 for encrypted memos, LMS / LM-OTS one-time signatures (RFC 8554 structure over the Keccak hash layer) for spend authorization (verified inside the STARK), and hash-based STARKs (leanVM) for proofs.
+- **~310-320 KiB zero-knowledge STARK proofs from leanVM.** The circuits are one zkDSL guest (`circuit/guests/tzel.py`) compiled for upstream [leanEthereum/leanVM](https://github.com/leanEthereum/leanVM) (pinned by git revision in `Cargo.toml`) into 11 programs, one per operation and input count. The verifier checks each proof against the program compiled into it, with the transaction's sighash as public input. There is a single proof layer; no recursion or wrapping. Proofs are made in leanVM's zk mode.
 - **Delegated proving with spend-bound authorization.** Outsource proof generation to an untrusted server. Each spend uses a fresh one-time hash-signature key from a Merkle tree, and the signature is verified inside the STARK, so the prover cannot redirect funds by changing outputs.
 - **Fuzzy message detection.** FrodoKEM-based detection keys let a lightweight indexer flag likely-incoming transactions without being able to read them.
 - **Diversified addresses.** Generate unlimited unlinkable addresses from a single master key.
@@ -61,7 +61,7 @@ For deployment-oriented installs with standard paths instead of a workspace chec
 - shared binary installer: `./scripts/install_tzel_binaries.sh --prefix /usr/local`
 - live public-box smoke: `TZEL_SMOKE_L1_RECIPIENT=tz1... ./scripts/shadownet_live_e2e_smoke.sh /etc/tzel/shadownet.env`
 
-> **WARNING:** The ledger refuses to start unless you pass either `--reprove-bin` (verified STARK proofs) or `--trust-me-bro` (development only, no cryptographic verification). In verified mode it verifies each proof with the `reprove` binary (the leanVM prover and verifier from `apps/prover`; the binary and flag names predate the leanVM migration) and checks that the proof's output preimage carries the expected `shield` / `transfer` / `unshield` program hash. `--trust-me-bro` is never appropriate for real value.
+> **WARNING:** The ledger refuses to start unless you pass either `--reprove-bin` (verified STARK proofs) or `--trust-me-bro` (development only, no cryptographic verification). In verified mode it verifies each proof with the `reprove` binary (the leanVM prover and verifier from `apps/prover`; the binary and flag names predate leanVM) and checks that the proof's output preimage carries the expected `shield` / `transfer` / `unshield` program hash. `--trust-me-bro` is never appropriate for real value.
 >
 > **REFERENCE IMPLEMENTATION NOTE:** `sp-ledger` is a localhost demo / reference implementation of the proof, nullifier, root, commitment, pubkey_hash binding, deposit-pool, and memo-hash checks. Its `/deposit` endpoint credits an aggregated pool keyed by `pubkey_hash` and `/shield` debits one — both demo-only and unauthenticated, not appropriate for a real public endpoint. The wallet's primary shield path is `tzel-wallet shield --pubkey-hash <hex> --amount <v>` against a configured rollup profile.
 >
@@ -80,11 +80,11 @@ For local testing and fast integration loops, `--trust-me-bro` is useful: `sp-cl
 |                     +------------------+--------------+ |
 |                     | Delegated Prover (untrusted)    | |
 | witness data:       |                                 | |
-| nk_spend, d_j, --> | leanVM: run TzEL guest (RISC-V) | |
+| nk_spend, d_j, --> | leanVM: TzEL zkDSL program     | |
 | v, rseed, paths,    |      |                          | |
-| auth_sig            | ZK STARK prover (VEIL)          | |
+| auth_sig            | STARK prover (zk pending)       | |
 |                     |      |                          | |
-|                     | ZK proof (~450 KiB)             | |
+|                     | proof (~175-200 KiB)            | |
 |                     | (LMS sig verified in-circuit)   | |
 |                     +------+--------------------------+ |
 |                            |                            |
@@ -161,14 +161,19 @@ services/               Rust libraries used by the shells and tests
 ocaml/                  Independent OCaml implementation
   protocol/             Pure protocol modules
   services/             Ledger/prover service modules
-lean/                   Lean 4 formal model of the circuits (spec, guest
-                        mirror, soundness proofs, differential test)
+circuit/                The zkDSL TzEL guest, its hosts and HASHES.md
+hashes/                 The Keccak hash layer (tzel-hashes), shared by
+                        core and the circuit
+lean/                   Lean 4 formal model of the circuits (pending
+                        migration: it models the old RISC-V guest)
 ```
 
-The circuits themselves are not in this repository. They are the Rust guest
-program `programs/tzel/guest` in the [trilitech/leanVM](https://github.com/trilitech/leanVM)
-fork; the `leanvm`, `tzel-statement` and `tzel-host` crates are pulled from
-that fork at the git revision pinned in `Cargo.toml` and `verifier/Cargo.toml`.
+The circuits are in `circuit/`: the zkDSL guest `circuit/guests/tzel.py`, the
+hosts that build its witnesses, and the argument-file parser of the prover.
+The verifier compiles the guest into its program table at build time
+(`verifier/build.rs`). leanVM's crates are pulled from upstream
+leanEthereum/leanVM at the revision pinned in `Cargo.toml`, which needs Rust
+1.97 or later (`rust-toolchain.toml` pins 1.99.0).
 
 ## Running benchmarks
 
@@ -180,19 +185,17 @@ The script proves and verifies shield, unshield (`N=1`, `N=5`) and transfer
 (`N=1`, `N=2`, `N=5`) and prints prove time, verify time, peak RSS and proof
 size.
 
-> **TODO:** leanVM proving times and peak memory have not been published since
-> the migration; the previous table (Cairo/Stwo prover) was removed. Re-run
-> `bench.sh` on a reference machine and add the numbers here.
+Proving times are in `circuit/BENCH.md` (0.1 to 1 s per proof on an idle
+machine; much longer under load).
 
-Known figures for the current leanVM stack:
+Known figures for the current stack (zkDSL guest on upstream leanVM, plain proofs):
 
 | Quantity | Value | Source |
 | --- | ---: | --- |
-| Proof size (zstd-compressed `proof_bytes`) | shield 446.6 KiB, transfer `N=1` 444.7 KiB, unshield `N=1` 446.1 KiB | `tezos/rollup-kernel/testdata/verified_bridge_flow.json` |
+| Proof size (zstd-compressed `proof_bytes`) | about 175 KiB (`N=1`) to 195 KiB (`N=5`) | `circuit/BENCH.md` |
 | Note data per output | 32,895 bytes | `specs/spec.md`, "On-Chain Note Data" |
-| Verification, WASM verifier under wasmtime | about 92 ms (1.49e9 WASM instructions, honest proof) | `specs/tezosx.md` §6 |
-| Verification, native | under 70 ms | `specs/tezosx.md` §6 |
-| Verification in the WASM PVM | 3.98e9 ticks honest, 4.33e9 worst case found | `specs/tezosx-detailed.md` §9.1 |
+| Verification, WASM verifier (wasmtime fuel) | 2.9e8 to 3.2e8 instructions; heap peak 9.5 MB | `specs/tezosx-detailed.md` §9.1 |
+| Verification in the WASM PVM | 2.68e9 ticks (transfer `N=1`), 2.83e9 (shield), 3.08e9 (transfer `N=5`) | `specs/tezosx-detailed.md` §9.1 |
 
 ## Rollup kernel MVP
 

@@ -6,10 +6,10 @@ use crate::{
     commit, derive_account, derive_address, derive_ask, derive_auth_pub_seed,
     derive_auth_secret_seed, derive_kem_detect_seed, derive_kem_keys, derive_kem_view_seed,
     derive_nk_spend, derive_nk_tag, derive_note_aead_nonce, derive_rcm, hash, hash_merkle,
-    hash_two, kem_keygen_from_seed, memo_ct_hash, nullifier, owner_tag, sighash_fold, Account,
-    EncryptedNote, NoteMemo, PaymentAddress, ASSET_TEZ, AUTH_TREE_SIZE, DETECT_K,
-    ENCRYPTED_NOTE_BYTES, F, KEM_CIPHERTEXT_BYTES, NOTE_AEAD_NONCE_BYTES,
-    OUTGOING_RECOVERY_CT_BYTES, ZERO,
+    hash_two, kem_keygen_from_seed, memo_ct_hash, nullifier, owner_tag, shield_sighash,
+    transfer_sighash, unshield_sighash, Account, EncryptedNote, NoteMemo, PaymentAddress,
+    ASSET_TEZ, AUTH_TREE_SIZE, DETECT_K, ENCRYPTED_NOTE_BYTES, F, KEM_CIPHERTEXT_BYTES,
+    NOTE_AEAD_NONCE_BYTES, OUTGOING_RECOVERY_CT_BYTES, ZERO,
 };
 use blake2s_simd::Params;
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
@@ -89,7 +89,7 @@ fn account() -> (F, Account) {
 fn merkle_root(depth: usize, leaves: &[F]) -> F {
     let mut zero_hashes = vec![ZERO];
     for level in 0..depth {
-        zero_hashes.push(hash_merkle(&zero_hashes[level], &zero_hashes[level]));
+        zero_hashes.push(hash_merkle(level, &zero_hashes[level], &zero_hashes[level]));
     }
 
     let mut level_nodes = leaves.to_vec();
@@ -107,7 +107,7 @@ fn merkle_root(depth: usize, leaves: &[F]) -> F {
             } else {
                 zero_hashes[level]
             };
-            next.push(hash_merkle(&left, &right));
+            next.push(hash_merkle(level, &left, &right));
             i += 2;
             if i >= level_nodes.len() && !next.is_empty() {
                 break;
@@ -546,47 +546,62 @@ pub fn generate_protocol_v1_value() -> Value {
         )
     };
 
+    // One hash of the public outputs per kind (circuit/HASHES.md).
     let sighash = {
-        let transfer_items = vec![
-            felt_of_u64(0x01),
-            hash(b"domain"),
-            hash(b"root"),
-            hash(b"nf0"),
-            hash(b"cm1"),
-            hash(b"cm2"),
-            ZERO,
-            ZERO,
-        ];
-        let unshield_items = vec![
-            felt_of_u64(0x02),
-            hash(b"domain"),
-            hash(b"root"),
-            hash(b"nf0"),
-            felt_of_u64(5000),
-            hash(b"bob"),
-            ZERO,
-            ZERO,
-        ];
-        let cases = vec![
-            vec![felt_of_u64(1), felt_of_u64(2), felt_of_u64(3)],
-            transfer_items,
-            unshield_items,
-        ];
-        Value::Array(
-            cases
-                .into_iter()
-                .map(|items| {
-                    let mut acc = items[0];
-                    for item in &items[1..] {
-                        acc = sighash_fold(&acc, item);
-                    }
-                    json!({
-                        "items": items.iter().map(hex_felt).collect::<Vec<_>>(),
-                        "result": hex_felt(&acc),
-                    })
-                })
-                .collect(),
-        )
+        let (domain, root, nf0) = (hash(b"domain"), hash(b"root"), hash(b"nf0"));
+        let (cm1, cm2, bob) = (hash(b"cm1"), hash(b"cm2"), hash(b"bob"));
+        let pkh = hash(b"pubkey_hash");
+        json!([
+            {
+                "kind": "transfer",
+                "auth_domain": hex_felt(&domain),
+                "root": hex_felt(&root),
+                "nullifiers": [hex_felt(&nf0)],
+                "fee": 100_000,
+                "cms": [hex_felt(&cm1), hex_felt(&cm2), hex_felt(&ZERO), hex_felt(&ZERO)],
+                "memo_ct_hashes": [hex_felt(&ZERO), hex_felt(&ZERO), hex_felt(&ZERO), hex_felt(&ZERO)],
+                "result": hex_felt(&transfer_sighash(
+                    &domain, &root, &[nf0], 100_000, &cm1, &cm2, &ZERO, &ZERO, &ZERO, &ZERO,
+                    &ZERO, &ZERO,
+                )),
+            },
+            {
+                "kind": "unshield",
+                "auth_domain": hex_felt(&domain),
+                "root": hex_felt(&root),
+                "nullifiers": [hex_felt(&nf0)],
+                "v_pub": 5000,
+                "asset_pub": hex_felt(&ASSET_TEZ),
+                "fee": 100_000,
+                "recipient": hex_felt(&bob),
+                "cm_change": hex_felt(&cm1),
+                "memo_ct_hash_change": hex_felt(&ZERO),
+                "cm_change_2": hex_felt(&ZERO),
+                "memo_ct_hash_change_2": hex_felt(&ZERO),
+                "cm_fee": hex_felt(&cm2),
+                "memo_ct_hash_fee": hex_felt(&ZERO),
+                "result": hex_felt(&unshield_sighash(
+                    &domain, &root, &[nf0], 5000, &ASSET_TEZ, 100_000, &bob, &cm1, &ZERO, &ZERO,
+                    &ZERO, &cm2, &ZERO,
+                )),
+            },
+            {
+                "kind": "shield",
+                "auth_domain": hex_felt(&domain),
+                "pubkey_hash": hex_felt(&pkh),
+                "v_note": 7000,
+                "fee": 100_000,
+                "producer_fee": 1,
+                "cm_note": hex_felt(&cm1),
+                "cm_producer": hex_felt(&cm2),
+                "memo_ct_hash_note": hex_felt(&ZERO),
+                "memo_ct_hash_producer": hex_felt(&ZERO),
+                "asset_new": hex_felt(&ASSET_TEZ),
+                "result": hex_felt(&shield_sighash(
+                    &domain, &pkh, 7000, 100_000, 1, &cm1, &cm2, &ZERO, &ZERO, &ASSET_TEZ,
+                )),
+            },
+        ])
     };
 
     let account_ids = {
@@ -720,14 +735,14 @@ mod tests {
 
     #[test]
     fn test_merkle_root_handles_empty_and_sparse_prefixes() {
-        let zero1 = hash_merkle(&ZERO, &ZERO);
-        let zero2 = hash_merkle(&zero1, &zero1);
+        let zero1 = hash_merkle(0, &ZERO, &ZERO);
+        let zero2 = hash_merkle(1, &zero1, &zero1);
         assert_eq!(merkle_root(2, &[]), zero2);
 
         let leaves = [felt_of_u64(1), felt_of_u64(2), felt_of_u64(3)];
-        let level0_left = hash_merkle(&leaves[0], &leaves[1]);
-        let level0_right = hash_merkle(&leaves[2], &ZERO);
-        let expected = hash_merkle(&level0_left, &level0_right);
+        let level0_left = hash_merkle(0, &leaves[0], &leaves[1]);
+        let level0_right = hash_merkle(0, &leaves[2], &ZERO);
+        let expected = hash_merkle(1, &level0_left, &level0_right);
         assert_eq!(merkle_root(2, &leaves), expected);
     }
 

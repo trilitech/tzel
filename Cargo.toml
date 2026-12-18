@@ -5,7 +5,9 @@ members = [
   "apps/ledger",
   "apps/prover",
   "apps/wallet",
+  "circuit",
   "core",
+  "hashes",
   "services/tzel",
   "tezos/rollup-kernel",
   "verifier",
@@ -31,20 +33,17 @@ transmute_undefined_repr = "allow"
 cognitive_complexity = "allow"
 
 [workspace.dependencies]
-# leanVM and the TzEL guest/host/statement crates come from the trilitech/leanVM
-# fork (branch `tzel`), pinned by commit. Bumping the rev can change the guest
-# ELF and so the program hash; the pinned-digest tests in tzel-host and
-# tzel-verifier catch that.
-bench = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-leanvm = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-primitives = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-fiat_shamir = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-pcs = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-flock = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-parallel = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-zk = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-leanvm_guest = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
-tzel-host = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
+# Upstream leanVM (leanEthereum/leanVM), as a library: the zkDSL compiler, the ISA, the portable verifier and the
+# provers. The TzEL guest and its host code live in `circuit/`. Bumping the rev can change the compiled programs and
+# so their Fiat-Shamir IVs; the pinned program-hash tests in tzel-verifier catch that.
+isa = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+lean-verifier = { package = "verifier", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+zkdsl_compiler = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+lean-primitives = { package = "stable_primitives", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+lean-vm-core = { package = "stable_lean_vm_core", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+experimental_dispatch = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+lean-aggregation = { package = "aggregation", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
 libc = "0.2"
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
@@ -74,3 +73,18 @@ opt-level = 3
 
 [profile.dev.package.tzel-core]
 opt-level = 3
+
+# leanVM in zk mode with the aggregation of zk proofs, at F192 (upstream #1160: E = K[y]/(y^3 + y + 1) over
+# K = GF(2^64), plain WHIR, the WHIR query grind alone): the fork's branch `zk-agg` at 98654f9565,
+# on zk-mode b8f65f06de with the prepared-bytecode commit, the aggregation trees and the zk child verifier. Every
+# leanVM crate comes from it, so the prover, the compiler and the verifier agree. The F128 series is tagged
+# `zk-agg-f128-final` (in TzEL too, at b8cb8bd).
+[patch."https://github.com/leanEthereum/leanVM"]
+isa = { git = "https://github.com/trilitech/leanVM", rev = "98654f9565e3cd4fea57f33c8b96845f9c339f10" }
+verifier = { git = "https://github.com/trilitech/leanVM", rev = "98654f9565e3cd4fea57f33c8b96845f9c339f10" }
+zkdsl_compiler = { git = "https://github.com/trilitech/leanVM", rev = "98654f9565e3cd4fea57f33c8b96845f9c339f10" }
+keccak256 = { git = "https://github.com/trilitech/leanVM", rev = "98654f9565e3cd4fea57f33c8b96845f9c339f10" }
+stable_primitives = { git = "https://github.com/trilitech/leanVM", rev = "98654f9565e3cd4fea57f33c8b96845f9c339f10" }
+stable_lean_vm_core = { git = "https://github.com/trilitech/leanVM", rev = "98654f9565e3cd4fea57f33c8b96845f9c339f10" }
+experimental_dispatch = { git = "https://github.com/trilitech/leanVM", rev = "98654f9565e3cd4fea57f33c8b96845f9c339f10" }
+aggregation = { git = "https://github.com/trilitech/leanVM", rev = "98654f9565e3cd4fea57f33c8b96845f9c339f10" }

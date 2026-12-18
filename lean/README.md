@@ -1,5 +1,11 @@
 # Lean 4 model of the TzEL circuits
 
+> **PENDING MIGRATION.** TzEL no longer builds the guest this model
+> describes. It proves the zkDSL guest `circuit/guests/tzel.py` on upstream
+> leanVM, over the Keccak hash layer of `circuit/HASHES.md`. The Impl
+> theorems are about the old RISC-V guest (fork commit `5be051f`), not the
+> shipped circuit. See `STATUS.md`, "Pending migration".
+
 This directory is a Lean 4 formalization of the TzEL circuits: the leanVM
 guest program at `programs/tzel/guest/src/{lib,main}.rs` in the
 [trilitech/leanVM](https://github.com/trilitech/leanVM) fork, at the commit

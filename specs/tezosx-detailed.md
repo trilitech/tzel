@@ -14,6 +14,24 @@ References:
   statement I inferred and did not read in code. **TBD(`NAME`)** marks a
   constant to be fixed, usually by the phase-0 benchmarks.
 
+**Migration note (circuit).** Since this draft, TzEL proves a zkDSL guest
+(`circuit/guests/tzel.py`) on upstream leanVM instead of the RISC-V guest
+of the trilitech fork that the `guest lib.rs` citations below refer to.
+What changes for this design:
+
+- every statement hash is a Keccak-256 role (`circuit/HASHES.md`);
+- the proof's public input is the sighash, one hash of the public outputs;
+- the verifier checks a proof against one of 11 programs, one per kind and
+  input count;
+- proof bytes are `zstd(LVK1 ‖ proof)`, about 175 to 200 KiB;
+- proofs are plain, not zero-knowledge, until leanVM's zk mode is adopted;
+- aggregation is not migrated.
+
+The public outputs, their order and the `output_preimage` framing are
+unchanged, so §1 still holds. §9.1's verification cost was re-measured
+(see there). The citations of `guest lib.rs` / `main.rs` are kept as
+references to the old guest.
+
 ---
 
 ## 0. Findings that shape this document
@@ -169,7 +187,7 @@ Segment := RLP list [ published_level:u32, slot_index:u8, first_page:u16, page_c
 TzelPayload := RLP list [
   magic        : bytes = "TZELPAY1"
   proof        : bytes                      // proof_bytes as consumed by tzel-verifier:
-                                            // zstd(LVM1 || leanVM proof), ≤ TZEL_MAX_PROOF_BYTES
+                                            // zstd(LVK1 || leanVM proof), ≤ TZEL_MAX_PROOF_BYTES
   notes        : [PublishedNoteBytes]       // §1.4 order
 ]
 ```
@@ -1178,6 +1196,28 @@ G_total(kind, N, P, n_cm, payout) =
     padding). The production kernel's call-depth guard
     (`smart-rollup-instrument`) adds about 3%. The kernel is priced from
     `TZEL_TICKS_VERIFY` = 4.6e9.
+  - **zkDSL guest on upstream leanVM (current).** Re-measured after the
+    migration (tzel-verifier on leanEthereum/leanVM 317edd7e45 plus the
+    local `Bytecode::from_prepared` patch; full LTO, one codegen unit; no
+    SIMD). The verifier ships its 11 programs in leanVM's prepared form,
+    so it does not rehash a program's bytecode at each run. Without that
+    form, preparing the program dominated: 4.9e8 instructions for a
+    transfer, 9.6e8 for the shield.
+
+    | proof | WASM instructions | PVM ticks (`kernel_run`) |
+    |---|---|---|
+    | transfer, N=1 | 2.88e8 | 2.68e9 |
+    | transfer, N=5 | 3.19e8 | 3.08e9 |
+    | shield | 3.11e8 | 2.83e9 |
+    | transfer N=1, programs not prepared | 7.59e8 | 9.04e9 |
+
+    Invalid inputs cost less: 1.97e8 instructions for 2 MiB of trailing
+    padding, 2.0e7 for a proof that fails at once. The PVM charges about
+    9.3 ticks per instruction on this code. Heap peak is 9.5 MB, linear
+    memory 15 MB. The verifier wasm grows by about 1.6 MB for the
+    programs. The padded-tables case is not re-measured: upstream's
+    prover has no option to pad tables. `TZEL_TICKS_VERIFY` = 4.6e9 still
+    bounds every measured case.
   - **Gas.** `TZEL_GAS_VERIFY_BASE` = 7.1M gas, about 1.5 times
     `4.6e9 / 983`, is the worst-case verification. Each extra input adds
     ~4e6 instructions of verification (1.490e9 with one input, 1.506e9 with

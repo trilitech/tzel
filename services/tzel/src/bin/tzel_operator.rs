@@ -3576,56 +3576,15 @@ mod tests {
         config
     }
 
-    /// The transfer `fixture_transfer_message` carries, re-proved at `rate`
-    /// from a fresh witness: a valid proof whose shape depends on the rate.
-    fn transfer_proved_at(rate: leanvm::Rate) -> KernelInboxMessage {
-        let program = leanvm::Program::from_elf(tzel_host::ELF).unwrap();
-        let (hdr, inputs, run) = tzel_host::build_exact_transfer_salted(2, false, 11);
-        let proven = leanvm::Prover::new(rate)
-            .zero_knowledge(leanvm::Randomness::Os)
-            .prove(&program, &run.advice)
-            .unwrap();
-        let output_preimage = tzel_host::wrap_bootloader_output_preimage(
-            tzel_host::PROGRAM_HASH_TRANSFER,
-            &tzel_host::transfer_public_outputs(&hdr, &inputs),
-        )
-        .iter()
-        .map(tzel_host::felt_to_bytes_le)
-        .collect();
-        let mut message = fixture_transfer_message();
-        if let KernelInboxMessage::Transfer(req) = &mut message {
-            req.proof = tzel_core::kernel_wire::KernelStarkProof {
-                proof_bytes: tzel_verifier::ProofBundle::encode_leanvm_proof_bytes(
-                    &proven.proof.to_bytes(),
-                )
-                .unwrap(),
-                output_preimage,
-            };
-        }
-        message
-    }
-
-    /// A valid proof at the wallets' rate is batched; a valid proof at
-    /// another rate has a shape the kernel does not aggregate, so it goes
-    /// the single-proof way instead of being refused.
+    /// Aggregation is not migrated to the zkDSL guest: no proof has a
+    /// canonical leaf shape, so a valid transfer goes the single-proof way
+    /// instead of being refused.
     #[test]
-    #[cfg_attr(
-        debug_assertions,
-        ignore = "proves two transfers: run with cargo test --release"
-    )]
-    fn only_canonical_shapes_are_batched() {
-        assert!(aggregation_key(BATCH_ROLLUP, &fixture_transfer_message())
-            .unwrap()
-            .is_some());
-        assert!(
-            aggregation_key(BATCH_ROLLUP, &transfer_proved_at(leanvm::Rate::MIN))
-                .unwrap()
-                .is_some()
-        );
-        let other = transfer_proved_at(leanvm::Rate::new(3).unwrap());
-        let (_, stub) = batch_key(BATCH_ROLLUP, &other).expect("the proof is valid");
+    fn no_shape_is_batched_until_aggregation_is_migrated() {
+        let message = fixture_transfer_message();
+        let (_, stub) = batch_key(BATCH_ROLLUP, &message).expect("the proof is valid");
         assert!(!tzel_verifier::aggregate::is_canonical_leaf_stub(&stub));
-        assert_eq!(aggregation_key(BATCH_ROLLUP, &other).unwrap(), None);
+        assert_eq!(aggregation_key(BATCH_ROLLUP, &message).unwrap(), None);
     }
 
     /// Without aggregation too, a transaction whose proof does not verify
@@ -3797,10 +3756,7 @@ mod tests {
     /// over them and stores one batch submission whose payload the verifier
     /// accepts; each member then reports the batch's progress.
     #[test]
-    #[cfg_attr(
-        debug_assertions,
-        ignore = "proves an aggregation tree: run with cargo test --release"
-    )]
+    #[ignore = "aggregation is not migrated to the zkDSL guest (verifier/src/aggregate.rs)"]
     fn a_full_queue_becomes_one_verified_batch() {
         let config = aggregating_config(2, Duration::from_secs(3600));
         let message = fixture_transfer_message();

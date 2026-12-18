@@ -1217,17 +1217,11 @@ mod tests {
             let h = hash(&input);
             assert_eq!(h[31] & 0xF8, 0, "hash output >251 bits at input {}", i);
 
-            let h2 = hash_merkle(&input, &ZERO);
-            assert_eq!(h2[31] & 0xF8, 0, "hash_merkle output >251 bits");
-
-            let h3 = owner_tag(&input, &ZERO, &ZERO);
-            assert_eq!(h3[31] & 0xF8, 0, "owner_tag output >251 bits");
-
+            // The statements' hashes (hash_merkle, owner_tag, the
+            // sighash, ...) are Keccak-256 with full 256-bit digests
+            // (circuit/HASHES.md); the BLAKE2s derivations stay masked.
             let h4 = derive_nk_spend(&input, &ZERO);
             assert_eq!(h4[31] & 0xF8, 0, "derive_nk_spend output >251 bits");
-
-            let h6 = sighash_fold(&input, &ZERO);
-            assert_eq!(h6[31] & 0xF8, 0, "sighash_fold output >251 bits");
         }
     }
 
@@ -1316,16 +1310,22 @@ mod tests {
         assert!(r.unwrap_err().contains("memo_ct_hash_change should be 0"));
     }
 
-    /// Regression: sighash uses dedicated sighSP__ IV.
+    /// Regression: the sighash is domain-separated from the other hashes:
+    /// the same fields give a different digest under another tag.
     #[test]
-    fn test_regression_sighash_dedicated_iv() {
+    fn test_regression_sighash_dedicated_tag() {
         let a = random_felt();
         let b = random_felt();
-        let generic = hash_two(&a, &b);
-        let sh = sighash_fold(&a, &b);
+        let sh = tzel_core::statement_hashes::sighash(1, 0, &[&a, &b]);
         assert_ne!(
-            generic, sh,
-            "sighash fold must differ from generic hash (different IVs)"
+            sh,
+            hash_merkle(0, &a, &b),
+            "sighash must differ from a tree node"
+        );
+        assert_ne!(
+            sh,
+            hash_two(&a, &b),
+            "sighash must differ from the generic hash"
         );
     }
 
@@ -1598,11 +1598,11 @@ mod tests {
             // Walk the path manually to verify
             let mut current = *leaf;
             let mut idx = i;
-            for sib in &siblings {
+            for (level, sib) in siblings.iter().enumerate() {
                 current = if idx & 1 == 1 {
-                    hash_merkle(sib, &current)
+                    hash_merkle(level, sib, &current)
                 } else {
-                    hash_merkle(&current, sib)
+                    hash_merkle(level, &current, sib)
                 };
                 idx /= 2;
             }
@@ -2021,7 +2021,7 @@ mod tests {
     /// first) of `Q || Cksm(Q)`, and signatures verify.
     #[test]
     fn test_mutant_ots_sign_then_verify() {
-        use tzel_core::lms::{checksum, coef, digits_of, message_digest, Blake2s256, AUTH_LMOTS};
+        use tzel_core::lms::{checksum, coef, digits_of, message_digest, Tzel, AUTH_LMOTS};
         let ask_j = [0x55; 32];
         let msg = hash(b"test message for lms");
         let sig = auth_sign(&ask_j, 0, &msg);
@@ -2032,7 +2032,7 @@ mod tests {
         );
 
         let id = auth_lms_id(&pub_seed).unwrap();
-        let q_digest = message_digest::<Blake2s256>(&id, 0, &sig[0], &msg);
+        let q_digest = message_digest::<Tzel>(&id, 0, &sig[0], &msg);
         let digits = digits_of(AUTH_LMOTS, &q_digest);
         assert_eq!(digits.len(), LMOTS_P);
         // Message digits: base-4, most significant pair of bits first.

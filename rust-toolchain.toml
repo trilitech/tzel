@@ -1,0 +1,5 @@
+# The circuit crate and the provers build on upstream leanVM, which needs Rust 1.97 or later (`cfg_select!`,
+# `isolate_lowest_one`). Pinned so the whole workspace, and the wasm32 kernel with it, builds with one toolchain.
+[toolchain]
+channel = "1.99.0"
+targets = ["wasm32-unknown-unknown"]

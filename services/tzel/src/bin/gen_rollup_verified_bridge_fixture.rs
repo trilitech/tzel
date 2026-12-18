@@ -396,7 +396,6 @@ fn generate_shield_proof(
         &mh,
         &producer_mh,
         &ASSET_TEZ,
-        &ASSET_TEZ,
     );
     let sig = auth_sign(&recipient.ask_j, auth_idx, &sighash);
 
