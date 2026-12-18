@@ -20,7 +20,7 @@ TzEL is deployed as a **zone of Tezos X**: a runtime of the Tezos X kernel (`tez
 - **1 KB encrypted memos.** End-to-end encrypted with FrodoKEM-976 + ChaCha20-Poly1305.
 - **Flexible N->4 transfers.** Spend up to 5 notes in a single proof and produce a recipient, up to two change notes (one per asset under the multiasset 2-accumulator design), and a DAL-producer fee note without dummy notes.
 - **Multiasset.** Notes carry an `asset_id`; the protocol, circuits and state transitions handle any number of assets, with fees always in tez. The on-chain commitment hides which asset a note carries, so rare-asset transactions blend with the common-asset crowd. The zone registers assets under `/tzel/state/asset/`; today only tez can be deposited, and token deposits are future work.
-- **Aggregated batches (in progress).** User proofs are zero-knowledge; an aggregator folds a batch of them into one plain leanVM proof, so the kernel verifies one proof per batch (`specs/aggregation.md`). This work is on a parallel branch.
+- **Aggregated batches (in progress).** User proofs are zero-knowledge, at rate 1/16; an aggregator folds a batch of them into plain leanVM proofs, one root per program, so the kernel verifies the roots instead of every proof (`specs/aggregation.md`, `aggregator/`). The zone does not take batches yet.
 
 ### How it works
 
