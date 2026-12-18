@@ -87,7 +87,7 @@ fn batch_guests(out: &std::path::Path) {
     );
     writeln!(
         table,
-        "pub(crate) static GUESTS: [(usize, [u8; 32], [u8; 32], &[u8], &[u8]); {}] = [",
+        "pub(crate) static GUESTS: [Guest; {}] = [",
         BATCH_GUEST_PINS.len()
     )
     .unwrap();

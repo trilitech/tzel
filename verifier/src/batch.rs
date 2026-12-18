@@ -37,6 +37,9 @@ use tzel_core::batch_wire::{
 
 use crate::programs::{self, Statement, PROGRAMS};
 
+/// A pair of batch guests: (kbc, leaf IV, node IV, zstd prepared leaf, zstd prepared node).
+type Guest = (usize, [u8; 32], [u8; 32], &'static [u8], &'static [u8]);
+
 include!(concat!(env!("OUT_DIR"), "/batch_guests.rs"));
 
 /// The largest prepared guest accepted (they are about 5.7 MB).

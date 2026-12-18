@@ -277,12 +277,7 @@ pub fn decode_aggregate_batch(bytes: &[u8]) -> Result<AggregateBatch, String> {
         let n = usize::from(r.u8()?);
         bounded("member preimage felts", n, 1, MAX_MEMBER_PREIMAGE_FELTS)?;
         let felts = r.take(n * FELT_BYTES)?;
-        members.push(
-            felts
-                .chunks_exact(FELT_BYTES)
-                .map(|c| c.try_into().unwrap())
-                .collect(),
-        );
+        members.push(felts.as_chunks::<FELT_BYTES>().0.to_vec());
     }
     let n_roots = usize::from(r.u8()?);
     bounded("roots", n_roots, 1, MAX_BATCH_ROOTS)?;

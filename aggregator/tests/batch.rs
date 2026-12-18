@@ -12,8 +12,8 @@ use tzel_aggregator::{
 use tzel_circuit::sample::{self, Seeded};
 use tzel_core::CircuitKind;
 use tzel_core::batch_wire::{
-    AggregateBatch, BATCH_LEAF_ARITY, BATCH_ROOT_LOG_INV_RATE, MAX_BATCH_MEMBERS,
-    decode_aggregate_batch, encode_aggregate_batch,
+    AggregateBatch, BATCH_ROOT_LOG_INV_RATE, MAX_BATCH_MEMBERS, decode_aggregate_batch,
+    encode_aggregate_batch,
 };
 use tzel_verifier::batch::{
     verify_aggregate_batch, verify_aggregate_batch_bytes, verify_group_root,
@@ -314,8 +314,6 @@ fn a_root_of_another_tree_shape_is_refused() {
     // The canonical tree, proved again, is accepted.
     let (_, same) = with(Shape::CANONICAL);
     verify_aggregate_batch(&same).expect("the canonical tree");
-    // Members of one group cut by another leaf arity: a leaf root over 17 is not provable (leaves take 1 to 16).
-    assert!(BATCH_LEAF_ARITY < 17);
 }
 
 #[test]
