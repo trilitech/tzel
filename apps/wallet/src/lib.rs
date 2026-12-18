@@ -470,9 +470,15 @@ struct WalletFile {
     /// when they share an address index.
     #[serde(default)]
     deposit_nonce: u64,
+    /// LM-OTS key index each address must skip to before it signs again,
+    /// set when the wallet looks restored (see `apply_lms_floors`) and
+    /// applied by `reserve_next_auth`. Kept apart from `ots_key_indices`,
+    /// which always equals the address's BDS state.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    ots_skip_to: std::collections::HashMap<u32, u32>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct WalletAuthFloor {
     #[serde(with = "hex_f")]
     wallet_fingerprint: F,
@@ -890,6 +896,26 @@ impl WalletFile {
             .ok_or_else(|| format!("missing address record {}", addr_index))?;
         let ask_j = derive_ask(&ask_base, addr_index);
         let bds = &mut addr.bds;
+        // After a restore, skip the keys a lost copy of the wallet may have
+        // used, before signing with any.
+        if let Some(&target) = self.ots_skip_to.get(&addr_index) {
+            if bds.next_index < target {
+                if target as usize >= AUTH_TREE_SIZE {
+                    return Err(format!(
+                        "LMS keys exhausted for address {} — generate a new address",
+                        addr_index
+                    ));
+                }
+                eprintln!(
+                    "tzel-wallet: skipping one-time keys {}..{} of address {} (restored wallet)",
+                    bds.next_index, target, addr_index
+                );
+                while bds.next_index < target {
+                    bds.advance(&ask_j, &addr.auth_pub_seed)?;
+                }
+            }
+            self.ots_skip_to.remove(&addr_index);
+        }
         let key_idx = bds.next_index;
         if (key_idx as usize) >= AUTH_TREE_SIZE {
             return Err(format!(
@@ -1014,10 +1040,15 @@ impl WalletFile {
 
     fn wallet_auth_floor(&self) -> WalletAuthFloor {
         let mut ots_key_indices = self.ots_key_indices.clone();
-        for addr in &self.addresses {
-            let next_index = addr.bds.next_index;
+        let pending = self.ots_skip_to.iter().map(|(&j, &n)| (j, n));
+        for (index, next_index) in self
+            .addresses
+            .iter()
+            .map(|addr| (addr.index, addr.bds.next_index))
+            .chain(pending)
+        {
             ots_key_indices
-                .entry(addr.index)
+                .entry(index)
                 .and_modify(|current| *current = (*current).max(next_index))
                 .or_insert(next_index);
         }
@@ -1498,14 +1529,36 @@ fn acquire_wallet_lock(path: &str) -> Result<WalletLock, String> {
     Ok(WalletLock { _file: file })
 }
 
+/// Load a wallet and bring its LM-OTS state up to every floor recorded for
+/// it: the wallet file, its sidecar, and the host-wide floor. A wallet that
+/// looks restored (no sidecar of its own, or behind a floor) also skips a
+/// random number of keys on every address before it signs again
+/// (`apply_lms_floors`).
 fn load_wallet(path: &str) -> Result<WalletFile, String> {
     warn_if_wallet_permissions_are_too_open(path);
     let data = std::fs::read_to_string(path).map_err(|e| format!("read wallet: {}", e))?;
     let mut wallet: WalletFile =
         serde_json::from_str(&data).map_err(|e| format!("parse wallet: {}", e))?;
-    let floor = enforce_wallet_auth_floor(path, &wallet)?;
+    let fingerprint = hash(&wallet.master_sk);
+    let sidecar = read_wallet_auth_floor(path, &fingerprint)?;
+    let host = read_host_auth_floor(&fingerprint)?;
+    let bypass = std::env::var(ACCEPT_MISSING_LMS_FLOOR_ENV).as_deref() == Ok("1");
+    refuse_signed_wallet_without_floor(path, &wallet, sidecar.is_some(), host.is_some(), bypass)?;
+    // Every save writes the sidecar: a wallet with addresses but no sidecar
+    // of its own was copied or restored.
+    let copied = sidecar.is_none() && wallet.addr_counter > 0;
+    let floors: Vec<&WalletAuthFloor> = sidecar.iter().chain(host.iter()).collect();
+    if apply_lms_floors(&mut wallet, &floors, copied, &mut lms_restore_skip) {
+        eprintln!(
+            "tzel-wallet: warning — this wallet looks restored or copied (no LMS floor of its \
+             own at `{}`, or behind a recorded floor): every address skips {} to {} one-time keys \
+             before it signs again, so keys a lost copy may have used are not reused.",
+            wallet_auth_floor_path(path).display(),
+            LMS_RESTORE_SKIP_MIN,
+            LMS_RESTORE_SKIP_MAX,
+        );
+    }
     wallet.materialize_addresses()?;
-    refuse_signed_wallet_without_floor(path, &wallet, floor)?;
     Ok(wallet)
 }
 
@@ -1558,32 +1611,313 @@ fn save_watch_wallet(path: &str, watch: &WatchWalletFile) -> Result<(), String> 
     save_private_json(path, watch, "watch wallet")
 }
 
+/// Write the wallet's floors: its sidecar and the host-wide one. Called by
+/// every `save_wallet`, so a reserved one-time key is recorded in all of
+/// them before the signature leaves the wallet.
 fn save_wallet_auth_floor(path: &str, floor: &WalletAuthFloor) -> Result<(), String> {
+    write_auth_floor_file(&wallet_auth_floor_path(path), floor, "wallet auth floor")?;
+    save_host_auth_floor(floor)
+}
+
+fn write_auth_floor_file(
+    floor_path: &Path,
+    floor: &WalletAuthFloor,
+    label: &str,
+) -> Result<(), String> {
     let data =
-        serde_json::to_string_pretty(floor).map_err(|e| format!("serialize floor: {}", e))?;
-    let floor_path = wallet_auth_floor_path(path);
-    let (tmp, mut file) = create_private_temp_file(&floor_path, "wallet auth floor")?;
+        serde_json::to_string_pretty(floor).map_err(|e| format!("serialize {}: {}", label, e))?;
+    let (tmp, mut file) = create_private_temp_file(floor_path, label)?;
     file.write_all(data.as_bytes())
-        .map_err(|e| format!("write floor tmp: {}", e))?;
+        .map_err(|e| format!("write {} tmp: {}", label, e))?;
     file.sync_all()
-        .map_err(|e| format!("fsync floor tmp: {}", e))?;
+        .map_err(|e| format!("fsync {} tmp: {}", label, e))?;
     drop(file);
-    std::fs::rename(&tmp, &floor_path).map_err(|e| format!("rename floor: {}", e))?;
-    set_wallet_permissions(&floor_path)?;
-    sync_parent_dir(&floor_path)
+    std::fs::rename(&tmp, floor_path).map_err(|e| format!("rename {}: {}", label, e))?;
+    set_wallet_permissions(floor_path)?;
+    sync_parent_dir(floor_path)
 }
 
 /// The next LM-OTS key index the wallet would sign with for `addr_index`: the
 /// materialized address's BDS state when there is one (that is what
-/// `reserve_next_auth` uses), else the index the address will be derived at.
+/// `reserve_next_auth` uses), else the index the address will be derived at,
+/// raised to any pending skip.
 fn current_wallet_ots_floor(wallet: &WalletFile, addr_index: u32) -> u32 {
-    wallet
+    let next = wallet
         .addresses
         .iter()
         .find(|addr| addr.index == addr_index)
         .map(|addr| addr.bds.next_index)
         .or_else(|| wallet.ots_key_indices.get(&addr_index).copied())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    next.max(wallet.ots_skip_to.get(&addr_index).copied().unwrap_or(0))
+}
+
+/// Raise `addr_index`'s next LM-OTS key to at least `target`: through a
+/// pending skip for a materialized address (its BDS state advances when it
+/// next signs), or the index it will be derived at otherwise.
+fn raise_ots_floor(wallet: &mut WalletFile, addr_index: u32, target: u32) {
+    let map = if wallet.addresses.iter().any(|a| a.index == addr_index) {
+        &mut wallet.ots_skip_to
+    } else {
+        &mut wallet.ots_key_indices
+    };
+    let entry = map.entry(addr_index).or_insert(0);
+    *entry = (*entry).max(target);
+}
+
+/// After a restore, every address skips ahead a uniformly random number of
+/// one-time keys in `LMS_RESTORE_SKIP_MIN..=LMS_RESTORE_SKIP_MAX` before it
+/// signs again.
+///
+/// A restored copy cannot know how many keys a lost newer copy used since
+/// the backup. Each address has `AUTH_TREE_SIZE` = 2^15 = 32,768 keys, and
+/// spends one per input note it holds (a transfer's change goes to a fresh
+/// address), so a copy uses few keys of any one address between backups: a
+/// skip of at least 512 covers that with a wide margin. The random part
+/// keeps two restores of the same backup from landing on the same keys. At
+/// most 2,048 (1/16 of the tree) per restore keeps at least 16 restores'
+/// worth of keys on every address, and advancing the BDS state that far
+/// costs a few seconds, once.
+const LMS_RESTORE_SKIP_MIN: u32 = 512;
+const LMS_RESTORE_SKIP_MAX: u32 = 2048;
+
+fn lms_restore_skip_from(random: u32) -> u32 {
+    LMS_RESTORE_SKIP_MIN + random % (LMS_RESTORE_SKIP_MAX - LMS_RESTORE_SKIP_MIN + 1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A fixed restore skip for tests (advancing a depth-15 BDS state by
+    /// hundreds of keys is slow in debug builds).
+    static TEST_LMS_RESTORE_SKIP: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+fn lms_restore_skip() -> u32 {
+    #[cfg(test)]
+    if let Some(n) = TEST_LMS_RESTORE_SKIP.with(|c| c.get()) {
+        return n;
+    }
+    let r = random_felt();
+    lms_restore_skip_from(u32::from_le_bytes([r[0], r[1], r[2], r[3]]))
+}
+
+/// Bring `wallet`'s LM-OTS state up to the highest of itself and `floors`
+/// (each address's next key, and the address count), and when the wallet
+/// looks restored skip every address ahead by `skip()` keys more. The
+/// wallet is restored when the caller says so (`restored`: a copy without
+/// its sidecar, a seed-only recovery, the missing-floor override) or when
+/// it is behind any floor. Returns whether it was. Nothing is signed here:
+/// the skips apply when an address next signs, and are saved with the
+/// wallet (and its floors) by the next `save_wallet`.
+fn apply_lms_floors(
+    wallet: &mut WalletFile,
+    floors: &[&WalletAuthFloor],
+    mut restored: bool,
+    skip: &mut dyn FnMut() -> u32,
+) -> bool {
+    let mut required: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    for floor in floors {
+        if floor.addr_counter > wallet.addr_counter {
+            restored = true;
+            wallet.addr_counter = floor.addr_counter;
+        }
+        for (&j, &next) in &floor.ots_key_indices {
+            let entry = required.entry(j).or_insert(0);
+            *entry = (*entry).max(next);
+        }
+    }
+    if required
+        .iter()
+        .any(|(&j, &next)| current_wallet_ots_floor(wallet, j) < next)
+    {
+        restored = true;
+    }
+    let indices: std::collections::BTreeSet<u32> = (0..wallet.addr_counter)
+        .chain(required.keys().copied())
+        .collect();
+    for j in indices {
+        let current = current_wallet_ots_floor(wallet, j);
+        let mut target = current.max(required.get(&j).copied().unwrap_or(0));
+        if restored {
+            target = target
+                .saturating_add(skip())
+                .min(AUTH_TREE_SIZE as u32);
+        }
+        if target > current {
+            raise_ots_floor(wallet, j, target);
+        }
+    }
+    restored
+}
+
+/// Set to `1` to load a wallet that has signed before but has no LMS floor
+/// (neither its sidecar nor a host-wide one), after checking that the
+/// wallet file is the latest copy. The wallet then skips keys as a restored
+/// one does.
+const ACCEPT_MISSING_LMS_FLOOR_ENV: &str = "TZEL_WALLET_ACCEPT_MISSING_LMS_FLOOR";
+
+/// True when some address of `wallet` has already used a one-time key.
+fn wallet_has_signed(wallet: &WalletFile) -> bool {
+    wallet.addresses.iter().any(|addr| addr.bds.next_index > 0)
+        || wallet.ots_key_indices.values().any(|next| *next > 0)
+}
+
+/// Every save writes the floor sidecar (and the host-wide floor), so a
+/// wallet that has signed but has no floor at all was copied or restored
+/// without it, most often from a backup onto another machine. If that copy
+/// is stale, signing from it reuses LM-OTS one-time keys, and two signatures
+/// under one such key let anyone forge a spend authorization. Refuse unless
+/// the user confirms the copy is current.
+fn refuse_signed_wallet_without_floor(
+    path: &str,
+    wallet: &WalletFile,
+    has_sidecar: bool,
+    has_host_floor: bool,
+    bypass: bool,
+) -> Result<(), String> {
+    if has_sidecar || has_host_floor || !wallet_has_signed(wallet) {
+        return Ok(());
+    }
+    let floor_path = wallet_auth_floor_path(path);
+    if bypass {
+        eprintln!(
+            "tzel-wallet: warning — no LMS floor for this wallet at `{}`; continuing because \
+             {}=1. The next save writes a new floor.",
+            floor_path.display(),
+            ACCEPT_MISSING_LMS_FLOOR_ENV,
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "this wallet has signed before but has no LMS floor sidecar of its own at `{}` (nor a \
+         host-wide one), so the wallet may be a stale backup. Signing from a stale copy reuses \
+         one-time keys and lets anyone forge a spend. If this wallet file is certainly the \
+         latest copy, rerun with {}=1 once; the wallet then skips ahead in its one-time keys \
+         and the next save writes a new floor.",
+        floor_path.display(),
+        ACCEPT_MISSING_LMS_FLOOR_ENV,
+    ))
+}
+
+fn parse_auth_floor(
+    data: &str,
+    where_: &Path,
+    fingerprint: &F,
+) -> Result<Option<WalletAuthFloor>, String> {
+    let floor: WalletAuthFloor = serde_json::from_str(data)
+        .map_err(|e| format!("parse auth floor {}: {}", where_.display(), e))?;
+    Ok((floor.wallet_fingerprint == *fingerprint).then_some(floor))
+}
+
+/// The wallet's own floor sidecar; `None` when there is none, or it is
+/// another wallet's.
+fn read_wallet_auth_floor(path: &str, fingerprint: &F) -> Result<Option<WalletAuthFloor>, String> {
+    let floor_path = wallet_auth_floor_path(path);
+    match std::fs::read_to_string(&floor_path) {
+        Ok(data) => parse_auth_floor(&data, &floor_path, fingerprint),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Unreadable is not missing: a sidecar we cannot check must not
+        // turn the rollback check off.
+        Err(err) => Err(format!("read auth floor {}: {}", floor_path.display(), err)),
+    }
+}
+
+/// Environment variable naming the directory of the host-wide LMS floors,
+/// instead of `$XDG_STATE_HOME/tzel` (or `~/.local/state/tzel`).
+const LMS_STATE_DIR_ENV: &str = "TZEL_WALLET_STATE_DIR";
+
+#[cfg(test)]
+thread_local! {
+    /// Tests never touch the real home: the host-wide floor is off unless a
+    /// test points it at a directory of its own.
+    static TEST_HOST_FLOOR_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The directory of the host-wide LMS floors: `$TZEL_WALLET_STATE_DIR`,
+/// else `$XDG_STATE_HOME/tzel`, else `~/.local/state/tzel`. `None` when
+/// none can be named (no home directory).
+fn host_floor_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_HOST_FLOOR_DIR.with(|dir| dir.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+        if let Some(dir) = var(LMS_STATE_DIR_ENV) {
+            return Some(PathBuf::from(dir));
+        }
+        if let Some(dir) = var("XDG_STATE_HOME").map(PathBuf::from) {
+            if dir.is_absolute() {
+                return Some(dir.join("tzel"));
+            }
+        }
+        var("HOME").map(|home| PathBuf::from(home).join(".local").join("state").join("tzel"))
+    }
+}
+
+/// The host-wide floor of the wallet with this fingerprint. Keyed by the
+/// wallet, not its path, so it holds wherever a copy of the wallet is
+/// loaded from on this host, and survives the wallet's directory (sidecar
+/// included) being restored from a backup.
+fn host_floor_path(fingerprint: &F) -> Option<PathBuf> {
+    host_floor_dir().map(|dir| dir.join(format!("lms-floor-{}.json", hex::encode(fingerprint))))
+}
+
+fn read_host_auth_floor(fingerprint: &F) -> Result<Option<WalletAuthFloor>, String> {
+    let Some(path) = host_floor_path(fingerprint) else {
+        return Ok(None);
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(data) => parse_auth_floor(&data, &path, fingerprint)?
+            .map(Some)
+            .ok_or_else(|| format!("host-wide LMS floor {} names another wallet", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "read host-wide LMS floor {}: {} (set {} to move it)",
+            path.display(),
+            err,
+            LMS_STATE_DIR_ENV
+        )),
+    }
+}
+
+/// The highest of two floors of one wallet.
+fn merge_auth_floors(mut a: WalletAuthFloor, b: &WalletAuthFloor) -> WalletAuthFloor {
+    a.addr_counter = a.addr_counter.max(b.addr_counter);
+    for (&j, &next) in &b.ots_key_indices {
+        let entry = a.ots_key_indices.entry(j).or_insert(0);
+        *entry = (*entry).max(next);
+    }
+    a
+}
+
+/// Raise the host-wide floor to `floor`: it only ever grows, whichever copy
+/// of the wallet saves.
+fn save_host_auth_floor(floor: &WalletAuthFloor) -> Result<(), String> {
+    let Some(path) = host_floor_path(&floor.wallet_fingerprint) else {
+        return Ok(());
+    };
+    let dir = parent_dir_or_cwd(&path);
+    std::fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "create host-wide LMS floor directory {}: {} (set {} to move it)",
+            dir.display(),
+            e,
+            LMS_STATE_DIR_ENV
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let merged = match read_host_auth_floor(&floor.wallet_fingerprint)? {
+        Some(existing) => merge_auth_floors(existing, floor),
+        None => floor.clone(),
+    };
+    write_auth_floor_file(&path, &merged, "host-wide LMS floor")
 }
 
 /// The directory holding `path`. A bare file name such as `alice.wallet` has
@@ -1623,105 +1957,6 @@ fn create_private_temp_file(
         }
     }
     Err(format!("create {} tmp: too many collisions", label))
-}
-
-/// Set to `1` to load a wallet that has signed before but has no LMS floor
-/// sidecar, after checking that the wallet file is the latest copy.
-const ACCEPT_MISSING_LMS_FLOOR_ENV: &str = "TZEL_WALLET_ACCEPT_MISSING_LMS_FLOOR";
-
-/// True when some address of `wallet` has already used a one-time key.
-fn wallet_has_signed(wallet: &WalletFile) -> bool {
-    wallet.addresses.iter().any(|addr| addr.bds.next_index > 0)
-        || wallet.ots_key_indices.values().any(|next| *next > 0)
-}
-
-/// Every save writes the floor sidecar, so a wallet that has signed but has
-/// no sidecar was copied or restored without it, most often from a backup.
-/// If that copy is stale, signing from it reuses LM-OTS one-time keys, and
-/// two signatures under one such key let anyone forge a spend authorization.
-/// Refuse unless the user confirms the copy is current.
-fn refuse_signed_wallet_without_floor(
-    path: &str,
-    wallet: &WalletFile,
-    floor: FloorStatus,
-) -> Result<(), String> {
-    if floor == FloorStatus::Checked {
-        return Ok(());
-    }
-    let floor_path = wallet_auth_floor_path(path);
-    if !wallet_has_signed(wallet) {
-        // Nothing to roll back in this copy, but it may be an early backup of
-        // a wallet that has signed since: nothing local can tell.
-        if wallet.addr_counter > 0 {
-            eprintln!(
-                "tzel-wallet: warning — no LMS floor sidecar for this wallet at `{}`. If this \
-                 file is a backup of a wallet that has signed since, signing from it reuses \
-                 one-time keys; use the latest copy instead.",
-                floor_path.display(),
-            );
-        }
-        return Ok(());
-    }
-    if std::env::var(ACCEPT_MISSING_LMS_FLOOR_ENV).as_deref() == Ok("1") {
-        eprintln!(
-            "tzel-wallet: warning — no LMS floor sidecar for this wallet at `{}`; continuing \
-             because {}=1. The next save writes a new floor.",
-            floor_path.display(),
-            ACCEPT_MISSING_LMS_FLOOR_ENV,
-        );
-        return Ok(());
-    }
-    Err(format!(
-        "this wallet has signed before but has no LMS floor sidecar of its own at `{}`, so the \
-         wallet may be a stale backup. Signing from a stale copy reuses one-time keys and lets \
-         anyone forge a spend. If this wallet file is certainly the latest copy, rerun with \
-         {}=1 once; the next save writes a new floor.",
-        floor_path.display(),
-        ACCEPT_MISSING_LMS_FLOOR_ENV,
-    ))
-}
-
-/// Whether the wallet was checked against its own floor sidecar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FloorStatus {
-    Checked,
-    /// No sidecar, or one written for a different wallet.
-    Missing,
-}
-
-fn enforce_wallet_auth_floor(path: &str, wallet: &WalletFile) -> Result<FloorStatus, String> {
-    let floor_path = wallet_auth_floor_path(path);
-    let data = match std::fs::read_to_string(&floor_path) {
-        Ok(data) => data,
-        // A wallet that never signed has nothing to roll back; one that has
-        // is refused by `refuse_signed_wallet_without_floor` once its
-        // addresses are materialized.
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(FloorStatus::Missing),
-        // Unreadable is not missing: a sidecar we cannot check must not
-        // turn the rollback check off.
-        Err(err) => return Err(format!("read auth floor {}: {}", floor_path.display(), err)),
-    };
-    let floor: WalletAuthFloor =
-        serde_json::from_str(&data).map_err(|e| format!("parse auth floor: {}", e))?;
-    if floor.wallet_fingerprint != hash(&wallet.master_sk) {
-        return Ok(FloorStatus::Missing);
-    }
-    if wallet.addr_counter < floor.addr_counter {
-        return Err(format!(
-            "wallet appears to be restored from a stale backup: addr_counter {} is behind durable LMS floor {}",
-            wallet.addr_counter, floor.addr_counter
-        ));
-    }
-    for (addr_index, required_next) in &floor.ots_key_indices {
-        let current_next = current_wallet_ots_floor(wallet, *addr_index);
-        if current_next < *required_next {
-            return Err(format!(
-                "wallet appears to be restored from a stale backup: address {} next_ots_index {} is behind durable LMS floor {}",
-                addr_index, current_next, required_next
-            ));
-        }
-    }
-    Ok(FloorStatus::Checked)
 }
 
 #[cfg(unix)]
@@ -2109,6 +2344,12 @@ fn verify_proof_bundle(
 #[derive(Parser)]
 #[command(name = "tzel-wallet", about = "TzEL CLI wallet for a Tezos X zone")]
 struct UserCli {
+    /// The wallet file. Its one-time (LM-OTS) key positions are also
+    /// recorded in `<wallet>.xmss-floor` and in a host-wide floor under
+    /// `$TZEL_WALLET_STATE_DIR` (default `$XDG_STATE_HOME/tzel`, else
+    /// `~/.local/state/tzel`). A wallet behind either, or copied without its
+    /// sidecar, skips ahead 512 to 2048 keys on every address before it
+    /// signs again, so a restored backup never reuses a one-time key.
     #[arg(short, long, default_value = "wallet.json")]
     wallet: String,
 
@@ -3609,6 +3850,7 @@ fn cmd_keygen(path: &str, at_tree_size: Option<u64>) -> Result<(), String> {
         pending_spends: vec![],
         pending_deposits: vec![],
         deposit_nonce: 0,
+        ots_skip_to: std::collections::HashMap::new(),
     };
     save_wallet(path, &w)?;
     // Upstream patch ①.
@@ -4444,6 +4686,7 @@ mod tests {
             pending_spends: vec![],
             pending_deposits: vec![],
             deposit_nonce: 0,
+            ots_skip_to: std::collections::HashMap::new(),
         };
         if std::env::var_os("TZEL_WRITE_WALLET_FIXTURE").is_some() {
             let mut json = serde_json::to_string_pretty(&rebuilt).expect("fixture encode");
@@ -4492,6 +4735,7 @@ mod tests {
             pending_spends: vec![],
             pending_deposits: vec![],
             deposit_nonce: 0,
+            ots_skip_to: std::collections::HashMap::new(),
         };
         if addr_counter as usize > cached {
             wallet
@@ -5804,7 +6048,8 @@ mod tests {
     }
 
     #[test]
-    fn test_load_wallet_rejects_stale_backup_against_auth_floor() {
+    fn test_load_wallet_skips_ahead_from_a_stale_backup() {
+        TEST_LMS_RESTORE_SKIP.with(|c| c.set(Some(5)));
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -5821,11 +6066,20 @@ mod tests {
         save_wallet(wallet_path_str, &advanced).expect("save advanced wallet");
 
         std::fs::copy(&backup_path, &wallet_path).expect("restore stale wallet file");
-        let err = match load_wallet(wallet_path_str) {
-            Ok(_) => panic!("stale restore should be rejected"),
-            Err(err) => err,
-        };
-        assert!(err.contains("stale backup"), "unexpected error: {}", err);
+        // Behind its floor: brought up to it, then 5 more keys skipped.
+        let mut restored = load_wallet(wallet_path_str).expect("stale restore loads");
+        assert_eq!(restored.addresses[0].bds.next_index, 0);
+        assert_eq!(restored.ots_skip_to.get(&0), Some(&6));
+        assert_eq!(restored.wallet_auth_floor().ots_key_indices.get(&0), Some(&6));
+        let (key_idx, _, _, _) = restored.reserve_next_auth(0).expect("sign after the skip");
+        assert_eq!(key_idx, 6);
+        assert!(restored.ots_skip_to.is_empty());
+        save_wallet(wallet_path_str, &restored).expect("save restored wallet");
+        // Saved: up to date with its floor, no further skip.
+        let reloaded = load_wallet(wallet_path_str).expect("reload");
+        assert_eq!(reloaded.addresses[0].bds.next_index, 7);
+        assert!(reloaded.ots_skip_to.is_empty());
+        TEST_LMS_RESTORE_SKIP.with(|c| c.set(None));
     }
 
     #[test]
@@ -5854,14 +6108,27 @@ mod tests {
             Ok(_) => panic!("stale BDS state must be rejected"),
             Err(err) => err,
         };
-        assert!(err.contains("stale backup"), "unexpected error: {}", err);
+        assert!(
+            err.contains("wallet is inconsistent"),
+            "unexpected error: {}",
+            err
+        );
 
-        // Without the floor sidecar, the mismatch itself is still refused.
+        // Without the floor sidecar, it is refused as a signed wallet with no
+        // floor; with the override, the mismatch itself is still refused.
         std::fs::remove_file(wallet_auth_floor_path(wallet_path_str)).unwrap();
         let err = match load_wallet(wallet_path_str) {
             Ok(_) => panic!("inconsistent key index must be rejected"),
             Err(err) => err,
         };
+        assert!(
+            err.contains(ACCEPT_MISSING_LMS_FLOOR_ENV),
+            "unexpected error: {}",
+            err
+        );
+        let mut wallet: WalletFile =
+            serde_json::from_str(&std::fs::read_to_string(&wallet_path).unwrap()).unwrap();
+        let err = wallet.materialize_addresses().unwrap_err();
         assert!(
             err.contains("wallet is inconsistent"),
             "unexpected error: {}",
@@ -5871,6 +6138,7 @@ mod tests {
 
     #[test]
     fn test_load_wallet_refuses_a_signed_wallet_without_its_floor() {
+        TEST_LMS_RESTORE_SKIP.with(|c| c.set(Some(3)));
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.json");
         let wallet_path_str = wallet_path.to_str().unwrap();
@@ -5879,8 +6147,11 @@ mod tests {
         save_wallet(wallet_path_str, &test_wallet(1)).expect("save wallet");
         std::fs::remove_file(wallet_auth_floor_path(wallet_path_str)).unwrap();
         let mut wallet = load_wallet(wallet_path_str).expect("unsigned wallet loads");
+        // But it is a copy: it skips ahead before signing.
+        assert_eq!(wallet.ots_skip_to.get(&0), Some(&3));
 
-        let _ = wallet.reserve_next_auth(0).expect("advance auth state");
+        let (key_idx, _, _, _) = wallet.reserve_next_auth(0).expect("advance auth state");
+        assert_eq!(key_idx, 3);
         save_wallet(wallet_path_str, &wallet).expect("save signed wallet");
         std::fs::remove_file(wallet_auth_floor_path(wallet_path_str)).unwrap();
         let err = match load_wallet(wallet_path_str) {
@@ -5892,6 +6163,161 @@ mod tests {
             "unexpected error: {}",
             err
         );
+        // The override lets it load (as a restored wallet, which skips).
+        let loaded: WalletFile =
+            serde_json::from_str(&std::fs::read_to_string(&wallet_path).unwrap()).unwrap();
+        assert!(refuse_signed_wallet_without_floor(wallet_path_str, &loaded, false, false, true)
+            .is_ok());
+        // A host-wide floor is a floor.
+        assert!(refuse_signed_wallet_without_floor(wallet_path_str, &loaded, false, true, false)
+            .is_ok());
+        TEST_LMS_RESTORE_SKIP.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn test_lms_restore_skip_stays_in_its_bounds() {
+        assert_eq!(lms_restore_skip_from(0), LMS_RESTORE_SKIP_MIN);
+        assert_eq!(
+            lms_restore_skip_from(LMS_RESTORE_SKIP_MAX - LMS_RESTORE_SKIP_MIN),
+            LMS_RESTORE_SKIP_MAX
+        );
+        for r in [1, 1535, 1536, 1537, 77_777, u32::MAX - 1, u32::MAX] {
+            let skip = lms_restore_skip_from(r);
+            assert!((LMS_RESTORE_SKIP_MIN..=LMS_RESTORE_SKIP_MAX).contains(&skip), "{skip}");
+        }
+        // Real draws, too.
+        for _ in 0..32 {
+            let skip = lms_restore_skip();
+            assert!((LMS_RESTORE_SKIP_MIN..=LMS_RESTORE_SKIP_MAX).contains(&skip), "{skip}");
+        }
+        // At least 16 restores fit in every address's keys.
+        assert!(16 * LMS_RESTORE_SKIP_MAX as usize <= AUTH_TREE_SIZE);
+    }
+
+    fn floor_of(w: &WalletFile, addr_counter: u32, indices: &[(u32, u32)]) -> WalletAuthFloor {
+        WalletAuthFloor {
+            wallet_fingerprint: hash(&w.master_sk),
+            addr_counter,
+            ots_key_indices: indices.iter().copied().collect(),
+        }
+    }
+
+    #[test]
+    fn test_lms_floors_take_the_max_and_skip_when_restored() {
+        let mut skip = || 10u32;
+
+        // Up to date with both floors: nothing changes.
+        let mut w = test_wallet(2);
+        let level = floor_of(&w, 2, &[(0, 0), (1, 0)]);
+        assert!(!apply_lms_floors(&mut w, &[&level, &level], false, &mut skip));
+        assert!(w.ots_skip_to.is_empty());
+
+        // Behind the sidecar on address 0 and the host floor on address 1:
+        // the max of all three, then the restore skip on every address.
+        let sidecar = floor_of(&w, 2, &[(0, 4), (1, 1)]);
+        let host = floor_of(&w, 2, &[(0, 2), (1, 7)]);
+        assert!(apply_lms_floors(&mut w, &[&sidecar, &host], false, &mut skip));
+        assert_eq!(w.ots_skip_to.get(&0), Some(&14));
+        assert_eq!(w.ots_skip_to.get(&1), Some(&17));
+        assert_eq!(w.wallet_auth_floor().ots_key_indices.get(&1), Some(&17));
+        // The BDS state itself only moves when the address signs.
+        assert_eq!(w.addresses[0].bds.next_index, 0);
+
+        // A restore the caller knows of (copy without sidecar, seed-only
+        // recovery, override) skips even with no floor behind.
+        let mut w = test_wallet(2);
+        assert!(apply_lms_floors(&mut w, &[], true, &mut skip));
+        assert_eq!(w.ots_skip_to.get(&0), Some(&10));
+        assert_eq!(w.ots_skip_to.get(&1), Some(&10));
+
+        // A floor with more addresses: the count follows, and an address not
+        // derived yet will be derived at its skipped index.
+        let mut w = test_wallet(1);
+        let more = floor_of(&w, 3, &[(0, 0), (2, 5)]);
+        assert!(apply_lms_floors(&mut w, &[&more], false, &mut skip));
+        assert_eq!(w.addr_counter, 3);
+        assert_eq!(w.ots_skip_to.get(&0), Some(&10));
+        assert_eq!(w.ots_key_indices.get(&1), Some(&10));
+        assert_eq!(w.ots_key_indices.get(&2), Some(&15));
+
+        // Never past the last key.
+        let mut w = test_wallet(1);
+        let mut huge = || u32::MAX;
+        assert!(apply_lms_floors(&mut w, &[], true, &mut huge));
+        assert_eq!(w.ots_skip_to.get(&0), Some(&(AUTH_TREE_SIZE as u32)));
+        assert!(w.reserve_next_auth(0).unwrap_err().contains("exhausted"));
+    }
+
+    #[test]
+    fn test_reserve_next_auth_advances_to_a_pending_skip() {
+        let mut w = test_wallet(1);
+        let ask_j = derive_ask(&w.account().ask_base, 0);
+        let pub_seed = w.addresses[0].auth_pub_seed;
+        // A small tree, so that the expected path is cheap to rebuild.
+        let (small, root) = AuthBdsState::new_with_params(&ask_j, &pub_seed, 4, 2).unwrap();
+        w.addresses[0].bds = small;
+        w.addresses[0].auth_root = root;
+        w.ots_key_indices.insert(0, 0);
+        w.ots_skip_to.insert(0, 5);
+        let (key_idx, auth_root, _, path) = w.reserve_next_auth(0).expect("reserve");
+        assert_eq!(key_idx, 5);
+        assert_eq!(auth_root, root);
+        let (expected, _) =
+            AuthBdsState::from_index_with_params(&ask_j, &pub_seed, 5, 4, 2).unwrap();
+        assert_eq!(path, expected.current_path());
+        assert!(w.ots_skip_to.is_empty());
+        assert_eq!(w.ots_key_indices.get(&0), Some(&6));
+    }
+
+    #[test]
+    fn test_host_wide_floor_catches_a_restored_wallet_directory() {
+        TEST_LMS_RESTORE_SKIP.with(|c| c.set(Some(4)));
+        let state = tempfile::tempdir().unwrap();
+        TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = Some(state.path().join("tzel")));
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+        let floor_path = wallet_auth_floor_path(wallet_path_str);
+
+        let original = test_wallet(1);
+        save_wallet(wallet_path_str, &original).expect("save");
+        let backup_wallet = std::fs::read(&wallet_path).unwrap();
+        let backup_floor = std::fs::read(&floor_path).unwrap();
+        let host_path = host_floor_path(&hash(&original.master_sk)).expect("host floor path");
+        assert!(host_path.exists());
+
+        let mut advanced = load_wallet(wallet_path_str).expect("load");
+        let _ = advanced.reserve_next_auth(0).expect("sign");
+        let _ = advanced.reserve_next_auth(0).expect("sign");
+        save_wallet(wallet_path_str, &advanced).expect("save advanced");
+        let host: WalletAuthFloor =
+            serde_json::from_str(&std::fs::read_to_string(&host_path).unwrap()).unwrap();
+        assert_eq!(host.ots_key_indices.get(&0), Some(&2));
+
+        // The wallet's directory, sidecar included, restored from a backup:
+        // only the host-wide floor remembers the two keys.
+        std::fs::write(&wallet_path, &backup_wallet).unwrap();
+        std::fs::write(&floor_path, &backup_floor).unwrap();
+        let restored = load_wallet(wallet_path_str).expect("restored wallet loads");
+        assert_eq!(restored.ots_skip_to.get(&0), Some(&6));
+
+        // The host-wide floor never goes down, whichever copy saves.
+        save_host_auth_floor(&floor_of(&original, 1, &[(0, 1)])).unwrap();
+        let host: WalletAuthFloor =
+            serde_json::from_str(&std::fs::read_to_string(&host_path).unwrap()).unwrap();
+        assert_eq!(host.ots_key_indices.get(&0), Some(&2));
+
+        // Another wallet's floor under this wallet's name is refused.
+        let mut other = floor_of(&original, 1, &[(0, 0)]);
+        other.wallet_fingerprint = [0x77; 32];
+        std::fs::write(&host_path, serde_json::to_string(&other).unwrap()).unwrap();
+        match load_wallet(wallet_path_str) {
+            Ok(_) => panic!("another wallet's host-wide floor must be refused"),
+            Err(err) => assert!(err.contains("another wallet"), "{err}"),
+        }
+
+        TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = None);
+        TEST_LMS_RESTORE_SKIP.with(|c| c.set(None));
     }
 
     #[test]
@@ -6151,6 +6577,7 @@ mod tests {
             pending_spends: vec![],
             pending_deposits: vec![],
             deposit_nonce: 0,
+            ots_skip_to: std::collections::HashMap::new(),
         };
 
         let (state0, addr0) = wallet.next_address().expect("first fixture address");
@@ -6177,6 +6604,7 @@ mod tests {
             pending_spends: vec![],
             pending_deposits: vec![],
             deposit_nonce: 0,
+            ots_skip_to: std::collections::HashMap::new(),
         };
 
         wallet
@@ -7834,6 +8262,15 @@ fn cmd_recover_deposits(
     if wallet.addr_counter < target_count {
         wallet.addr_counter = target_count;
     }
+    // Recovering deposits means a newer copy of this wallet was lost: it may
+    // have signed with keys this one has not recorded. Skip ahead on every
+    // address, before the missing ones are derived (at their skipped index).
+    apply_lms_floors(&mut wallet, &[], true, &mut lms_restore_skip);
+    eprintln!(
+        "Skipping {} to {} one-time keys on every address: a lost copy of this wallet may have \
+         used some",
+        LMS_RESTORE_SKIP_MIN, LMS_RESTORE_SKIP_MAX
+    );
     let needs_derivation = (wallet.addresses.len() as u32) < target_count;
     if needs_derivation {
         eprintln!(
