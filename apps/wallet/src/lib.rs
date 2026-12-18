@@ -1810,6 +1810,28 @@ fn load_address(path: &str) -> Result<PaymentAddress, String> {
 /// allocation.
 const HTTP_JSON_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Refuse a note whose commitment is not the leaf at its index in the tree
+/// the wallet proves against: the note record is wrong (a corrupted wallet,
+/// or a scan fed bad data), and signing for it would spend a one-time key on
+/// an operation that cannot be valid.
+fn ensure_note_in_tree(snapshot: &zone::ZoneSnapshot, note: &Note) -> Result<(), String> {
+    match snapshot.tree.leaves.get(note.index) {
+        Some(leaf) if *leaf == note.cm => Ok(()),
+        Some(leaf) => Err(format!(
+            "note at tree index {} has commitment {} but the zone's tree holds {} there; \
+             refusing to sign for it",
+            note.index,
+            short(&note.cm),
+            short(leaf)
+        )),
+        None => Err(format!(
+            "note at tree index {} is outside the zone's tree of {} leaves; refusing to sign for it",
+            note.index,
+            snapshot.tree.leaves.len()
+        )),
+    }
+}
+
 fn ensure_path_matches_root(
     path_root: &F,
     expected_root: &F,
@@ -2382,18 +2404,33 @@ enum UserCmd {
     },
     /// Export detection material for delegated scanning.
     ExportDetect {
+        /// File to write (never the wallet file or its sidecars). Prints
+        /// to stdout when omitted.
         #[arg(long)]
         out: Option<String>,
+        /// Overwrite --out if it exists.
+        #[arg(long)]
+        force: bool,
     },
     /// Export viewing material for delegated scanning and note validation.
     ExportView {
+        /// File to write (never the wallet file or its sidecars). Prints
+        /// to stdout when omitted.
         #[arg(long)]
         out: Option<String>,
+        /// Overwrite --out if it exists.
+        #[arg(long)]
+        force: bool,
     },
     /// Export outgoing viewing material for sent-output recovery.
     ExportOutgoing {
+        /// File to write (never the wallet file or its sidecars). Prints
+        /// to stdout when omitted.
         #[arg(long)]
         out: Option<String>,
+        /// Overwrite --out if it exists.
+        #[arg(long)]
+        force: bool,
     },
     /// Manage a watch-only detection or viewing wallet.
     Watch {
@@ -2768,9 +2805,15 @@ fn run_user(cli: UserCli) -> Result<(), String> {
                 &pc,
             )
         }
-        UserCmd::ExportDetect { out } => cmd_export_detect(&cli.wallet, out.as_deref()),
-        UserCmd::ExportView { out } => cmd_export_view(&cli.wallet, out.as_deref()),
-        UserCmd::ExportOutgoing { out } => cmd_export_outgoing(&cli.wallet, out.as_deref()),
+        UserCmd::ExportDetect { out, force } => {
+            cmd_export_detect(&cli.wallet, out.as_deref(), force)
+        }
+        UserCmd::ExportView { out, force } => {
+            cmd_export_view(&cli.wallet, out.as_deref(), force)
+        }
+        UserCmd::ExportOutgoing { out, force } => {
+            cmd_export_outgoing(&cli.wallet, out.as_deref(), force)
+        }
         UserCmd::Watch { cmd } => run_watch_wallet(&cli.wallet, cmd),
     };
     // Upstream patch ④: phase event — terminal failure. The daemon picks
@@ -3093,8 +3136,10 @@ fn generate_proof(reprove_bin: &str, circuit: &str, args: &[String]) -> Result<P
         })?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("reprove failed: {}", stderr));
+        return Err(format!(
+            "reprove failed: {}",
+            zone::sanitize_process_output(&output.stderr)
+        ));
     }
 
     // Parse the proof bundle
@@ -3356,7 +3401,7 @@ fn compute_program_hash(reprove_bin: &str, executable: &str) -> Result<String, S
     if !out.status.success() {
         return Err(format!(
             "reprove --program-hash failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            zone::sanitize_process_output(&out.stderr)
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -3596,9 +3641,58 @@ fn cmd_addresses(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_json_stdout_or_file<T: Serialize>(value: &T, out: Option<&str>) -> Result<(), String> {
+/// Refuse an export destination that is the wallet file or one of its
+/// sidecars (lock, LMS floor, yield sentinel, network profile), however it is
+/// named (symlinks and `..` resolved; hard links detected on Unix), and any
+/// other existing file unless `force`.
+fn check_export_destination(wallet_path: &str, out: &str, force: bool) -> Result<(), String> {
+    let out_resolved = wallet_sidecar_base(out);
+    let wallet_resolved = wallet_sidecar_base(wallet_path);
+    let protected = [
+        wallet_resolved.clone(),
+        wallet_lock_path(wallet_path).to_string_lossy().into_owned(),
+        wallet_auth_floor_path(wallet_path)
+            .to_string_lossy()
+            .into_owned(),
+        wallet_sidecar_base(&wallet_yield_path(wallet_path).to_string_lossy()),
+        wallet_sidecar_base(&default_network_profile_path(wallet_path).to_string_lossy()),
+    ];
+    if protected.contains(&out_resolved) {
+        return Err(format!(
+            "refusing to export to {}: it is the wallet file or one of its sidecars",
+            out
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(out), std::fs::metadata(&wallet_resolved)) {
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return Err(format!(
+                    "refusing to export to {}: it is the wallet file (a hard link)",
+                    out
+                ));
+            }
+        }
+    }
+    if std::fs::symlink_metadata(out).is_ok() && !force {
+        return Err(format!(
+            "{} already exists; pass --force to overwrite it",
+            out
+        ));
+    }
+    Ok(())
+}
+
+fn write_json_stdout_or_file<T: Serialize>(
+    value: &T,
+    wallet_path: &str,
+    out: Option<&str>,
+    force: bool,
+) -> Result<(), String> {
     let data = serde_json::to_string_pretty(value).map_err(|e| format!("serialize json: {}", e))?;
     if let Some(path) = out {
+        check_export_destination(wallet_path, path, force)?;
         save_private_json(path, value, "export")?;
         // Upstream patch ①.
         user_out!(
@@ -3620,28 +3714,28 @@ fn write_json_stdout_or_file<T: Serialize>(value: &T, out: Option<&str>) -> Resu
     Ok(())
 }
 
-fn cmd_export_detect(path: &str, out: Option<&str>) -> Result<(), String> {
+fn cmd_export_detect(path: &str, out: Option<&str>, force: bool) -> Result<(), String> {
     let w = load_wallet(path)?;
     // Export detection root only: holder can derive per-address dk_d_j
     // for known address indices, but cannot decrypt memos or spend.
     let exported = WatchKeyMaterial::from_detect_wallet(&w);
-    write_json_stdout_or_file(&exported, out)
+    write_json_stdout_or_file(&exported, path, out, force)
 }
 
-fn cmd_export_view(path: &str, out: Option<&str>) -> Result<(), String> {
+fn cmd_export_view(path: &str, out: Option<&str>, force: bool) -> Result<(), String> {
     let w = load_wallet(path)?;
     // Export incoming_seed plus public address metadata so delegated viewers
     // can decrypt and validate incoming notes without spend authority.
     let exported = WatchKeyMaterial::from_view_wallet(&w);
-    write_json_stdout_or_file(&exported, out)
+    write_json_stdout_or_file(&exported, path, out, force)
 }
 
-fn cmd_export_outgoing(path: &str, out: Option<&str>) -> Result<(), String> {
+fn cmd_export_outgoing(path: &str, out: Option<&str>, force: bool) -> Result<(), String> {
     let w = load_wallet(path)?;
     // Export outgoing_seed only: holder can recover sender-encrypted output metadata,
     // but cannot detect incoming notes or spend.
     let exported = WatchKeyMaterial::from_outgoing_wallet(&w);
-    write_json_stdout_or_file(&exported, out)
+    write_json_stdout_or_file(&exported, path, out, force)
 }
 
 fn load_watch_material(path: &str) -> Result<WatchKeyMaterial, String> {
@@ -5216,7 +5310,7 @@ mod tests {
 
         let w = test_wallet(2);
         save_wallet(wallet_path_str, &w).expect("save wallet");
-        cmd_export_view(wallet_path_str, Some(material_path_str)).expect("export view");
+        cmd_export_view(wallet_path_str, Some(material_path_str), false).expect("export view");
         cmd_watch_init(watch_path_str, material_path_str, false).expect("init watch wallet");
 
         let watch = load_watch_wallet(watch_path_str).expect("load watch wallet");
@@ -5252,7 +5346,7 @@ mod tests {
 
         let w = test_wallet(3);
         save_wallet(wallet_path_str, &w).expect("save wallet");
-        cmd_export_detect(wallet_path_str, Some(material_path_str)).expect("export detect");
+        cmd_export_detect(wallet_path_str, Some(material_path_str), false).expect("export detect");
         cmd_watch_init(watch_path_str, material_path_str, false).expect("init watch wallet");
 
         let watch = load_watch_wallet(watch_path_str).expect("load watch wallet");
@@ -5290,8 +5384,8 @@ mod tests {
 
         let w = test_wallet(2);
         save_wallet(wallet_path_str, &w).expect("save wallet");
-        cmd_export_view(wallet_path_str, Some(view_path_str)).expect("export view");
-        cmd_export_detect(wallet_path_str, Some(detect_path_str)).expect("export detect");
+        cmd_export_view(wallet_path_str, Some(view_path_str), false).expect("export view");
+        cmd_export_detect(wallet_path_str, Some(detect_path_str), false).expect("export detect");
         cmd_watch_init(watch_path_str, view_path_str, false).expect("init view watch");
 
         let err = cmd_watch_init(watch_path_str, detect_path_str, false)
@@ -5322,7 +5416,7 @@ mod tests {
             note_memo_for_wallet_address(&w, 0, 91, felt_tag(b"watch-service-view"), Some(b"hi"));
 
         save_wallet(wallet_path_str, &w).expect("save wallet");
-        cmd_export_view(wallet_path_str, Some(material_path_str)).expect("export view");
+        cmd_export_view(wallet_path_str, Some(material_path_str), false).expect("export view");
         cmd_watch_init(watch_path_str, material_path_str, false).expect("init watch wallet");
 
         let mut zone = MockZone::default();
@@ -5361,7 +5455,7 @@ mod tests {
         let note = note_memo_for_wallet_address(&w, 0, 73, felt_tag(b"watch-service-detect"), None);
 
         save_wallet(wallet_path_str, &w).expect("save wallet");
-        cmd_export_detect(wallet_path_str, Some(material_path_str)).expect("export detect");
+        cmd_export_detect(wallet_path_str, Some(material_path_str), false).expect("export detect");
         cmd_watch_init(watch_path_str, material_path_str, false).expect("init watch wallet");
 
         let mut zone = MockZone::default();
@@ -5393,7 +5487,7 @@ mod tests {
 
         let w = test_wallet(1);
         save_wallet(wallet_path_str, &w).expect("save wallet");
-        cmd_export_view(wallet_path_str, Some(material_path_str)).expect("export view");
+        cmd_export_view(wallet_path_str, Some(material_path_str), false).expect("export view");
         cmd_watch_init(watch_path_str, material_path_str, false).expect("init watch wallet");
 
         let status = load_detection_service_status(watch_path_str).expect("load service status");
@@ -8194,6 +8288,11 @@ fn cmd_send(
         .iter()
         .map(|&i| note_nullifier(&w.notes[i]))
         .collect();
+    // Before any one-time key is reserved: every input must be in the tree
+    // the proof is made against, at its index.
+    for &i in &selected {
+        ensure_note_in_tree(&snapshot, &w.notes[i])?;
+    }
 
     // Recipient gets `amount` of `recipient_asset_id`.
     let note_1 = build_output_note_with_outgoing_asset(
@@ -8529,6 +8628,11 @@ fn cmd_unshield_zone(
         .iter()
         .map(|&i| note_nullifier(&w.notes[i]))
         .collect();
+    // Before any one-time key is reserved: every input must be in the tree
+    // the proof is made against, at its index.
+    for &i in &selected {
+        ensure_note_in_tree(&snapshot, &w.notes[i])?;
+    }
 
     // change_1 carries the exit-asset refund (FA2 refund for FA2
     // exits, or the leftover tez for tez exits).
@@ -10206,4 +10310,71 @@ mod path_tests {
         sync_parent_dir(Path::new("alice.wallet")).expect("cwd is openable");
     }
 
+    fn note_at(index: usize, cm: F) -> Note {
+        Note {
+            nk_spend: ZERO,
+            nk_tag: ZERO,
+            auth_root: ZERO,
+            d_j: ZERO,
+            v: 1,
+            rseed: ZERO,
+            cm,
+            index,
+            addr_index: 0,
+            asset_id: ASSET_TEZ,
+        }
+    }
+
+    #[test]
+    fn a_note_must_be_the_leaf_at_its_index_before_signing() {
+        let snapshot = zone::ZoneSnapshot {
+            auth_domain: ZERO,
+            tree: MerkleTree::from_leaves(vec![[1; 32], [2; 32], [3; 32]]),
+        };
+        assert!(ensure_note_in_tree(&snapshot, &note_at(1, [2; 32])).is_ok());
+        let err = ensure_note_in_tree(&snapshot, &note_at(1, [3; 32])).unwrap_err();
+        assert!(err.contains("refusing to sign"), "{err}");
+        let err = ensure_note_in_tree(&snapshot, &note_at(3, [3; 32])).unwrap_err();
+        assert!(err.contains("outside"), "{err}");
+    }
+
+    #[test]
+    fn an_export_never_overwrites_the_wallet_or_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = dir.path().join("wallet.json");
+        let wallet_str = wallet.to_str().unwrap();
+        std::fs::write(&wallet, b"{}").unwrap();
+        let other = dir.path().join("other.json");
+        let other_str = other.to_str().unwrap();
+
+        // The wallet itself, by any name, and its sidecars: even with --force.
+        for out in [
+            wallet_str.to_string(),
+            format!("{}/./wallet.json", dir.path().display()),
+            format!("{}.xmss-floor", wallet_str),
+            format!("{}.lock", wallet_str),
+            format!("{}.network.json", wallet_str),
+        ] {
+            let err = check_export_destination(wallet_str, &out, true).unwrap_err();
+            assert!(err.contains("sidecars"), "{out}: {err}");
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&wallet, &link).unwrap();
+            assert!(check_export_destination(wallet_str, link.to_str().unwrap(), true).is_err());
+            let hard = dir.path().join("hard.json");
+            std::fs::hard_link(&wallet, &hard).unwrap();
+            let err = check_export_destination(wallet_str, hard.to_str().unwrap(), true)
+                .unwrap_err();
+            assert!(err.contains("hard link"), "{err}");
+        }
+
+        // A new file is fine; an existing one needs --force.
+        assert!(check_export_destination(wallet_str, other_str, false).is_ok());
+        std::fs::write(&other, b"x").unwrap();
+        let err = check_export_destination(wallet_str, other_str, false).unwrap_err();
+        assert!(err.contains("--force"), "{err}");
+        assert!(check_export_destination(wallet_str, other_str, true).is_ok());
+    }
 }

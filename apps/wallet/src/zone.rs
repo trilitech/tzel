@@ -838,6 +838,11 @@ pub(crate) struct DurableZone<S> {
 /// Leaves and nullifiers are read this many per batch request.
 const READ_BATCH: usize = 256;
 
+/// Most leaves reserved up front when reading the tree. The count comes from
+/// the node, which could claim any size: the vector grows past this as the
+/// leaves actually arrive.
+const MAX_PREALLOCATED_LEAVES: usize = 1 << 16;
+
 impl<S: DurableSource> DurableZone<S> {
     fn tree_size_or_zero(&self, block: u64) -> Result<u64, String> {
         Ok(u64_value(self.source.value(path::TREE_SIZE, block)?, path::TREE_SIZE)?.unwrap_or(0))
@@ -888,7 +893,11 @@ impl<S: DurableSource> ZoneState for DurableZone<S> {
     }
 
     fn leaves(&self, block: u64, count: u64) -> Result<Vec<F>, String> {
-        let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        let mut out = Vec::with_capacity(
+            usize::try_from(count)
+                .unwrap_or(usize::MAX)
+                .min(MAX_PREALLOCATED_LEAVES),
+        );
         let mut i = 0u64;
         while i < count {
             let end = count.min(i + READ_BATCH as u64);
@@ -938,7 +947,12 @@ impl<S: DurableSource> ZoneState for DurableZone<S> {
             })?;
             for r in decode_receipts(&raw)? {
                 for (k, bytes) in r.notes.iter().enumerate() {
-                    let index = r.first_leaf + k as u64;
+                    let index = r.first_leaf.checked_add(k as u64).ok_or_else(|| {
+                        format!(
+                            "receipts of block {} name a note index past u64 (first leaf {})",
+                            b, r.first_leaf
+                        )
+                    })?;
                     if index < next {
                         continue;
                     }
@@ -1323,6 +1337,10 @@ impl OctezDalPublisher {
         slot_index: u8,
         proof: &str,
     ) -> Result<String, String> {
+        // Both come from the DAL node and go to `octez-client` as arguments:
+        // one starting with `-` would be read as an option.
+        check_dal_argument(commitment, "commitment")?;
+        check_dal_argument(proof, "commitment proof")?;
         let p = &self.profile;
         let mut command = std::process::Command::new(&p.octez_client_bin);
         if let Some(dir) = &p.octez_client_dir {
@@ -1349,18 +1367,17 @@ impl OctezDalPublisher {
         let output = command
             .output()
             .map_err(|e| format!("failed to start {}: {}", p.octez_client_bin, e))?;
-        let text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
         if !output.status.success() {
             return Err(format!(
                 "publishing the DAL commitment failed: {}",
-                text.trim()
+                sanitize_process_output(&[output.stdout.as_slice(), output.stderr.as_slice()].concat())
             ));
         }
-        Ok(text)
+        Ok(format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
     }
 
     fn block_level(&self, block_hash: &str) -> Result<u32, String> {
@@ -1371,6 +1388,55 @@ impl OctezDalPublisher {
         );
         Ok(Self::get_json::<BlockHeader>(&url)?.level)
     }
+}
+
+/// A DAL commitment or commitment proof, as the DAL node returned it, is
+/// passed to `octez-client` as a positional argument: refuse one that would
+/// be read as an option, or that is not a plain base58/hex token.
+pub(crate) fn check_dal_argument(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || !value.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(format!(
+            "the DAL node returned a malformed {}: {:?}",
+            what,
+            truncate_for_display(value, 80)
+        ));
+    }
+    Ok(())
+}
+
+/// Most bytes of a subprocess's output quoted in an error.
+pub(crate) const MAX_QUOTED_OUTPUT_BYTES: usize = 2048;
+
+/// `s`, cut to at most `max` bytes on a character boundary.
+fn truncate_for_display(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... [{} more bytes]", &s[..end], s.len() - end)
+}
+
+/// A subprocess's output, fit to quote in an error message: control
+/// characters (terminal escapes included) replaced, except newlines and
+/// tabs, and the whole bounded to [`MAX_QUOTED_OUTPUT_BYTES`].
+pub(crate) fn sanitize_process_output(bytes: &[u8]) -> String {
+    let text: String = String::from_utf8_lossy(bytes)
+        .chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    truncate_for_display(text.trim(), MAX_QUOTED_OUTPUT_BYTES)
 }
 
 /// The block hash in `octez-client`'s "Operation found in block: <hash>".
@@ -1445,7 +1511,7 @@ impl PayloadPublisher for OctezDalPublisher {
             let block = extract_inclusion_block(&output).ok_or_else(|| {
                 format!(
                     "octez-client did not report the commitment's inclusion block: {}",
-                    output.trim()
+                    sanitize_process_output(output.as_bytes())
                 )
             })?;
             let published_level = self.block_level(&block)?;
@@ -1749,6 +1815,29 @@ mod tests {
             parts.iter().map(|(s, c, p)| (*s, c.len(), *p)).collect();
         assert_eq!(shape, vec![(4, 100, 4), (5, 100, 4), (6, 50, 2)]);
         assert!(split_payload(&payload, 100, 30, &[4, 5]).is_err());
+    }
+
+    #[test]
+    fn dal_arguments_that_look_like_options_are_refused() {
+        assert!(check_dal_argument("sh1abcDEF123", "commitment").is_ok());
+        assert!(check_dal_argument("-v", "commitment").is_err());
+        assert!(check_dal_argument("--endpoint", "commitment proof").is_err());
+        assert!(check_dal_argument("", "commitment").is_err());
+        assert!(check_dal_argument("sh1 abc", "commitment").is_err());
+        assert!(check_dal_argument("8a0f\n-x", "commitment proof").is_err());
+    }
+
+    #[test]
+    fn process_output_is_bounded_and_stripped_of_control_characters() {
+        let out = sanitize_process_output(b"bad \x1b[31mred\x1b[0m\r\nline 2\tok\x07");
+        assert_eq!(out, "bad ?[31mred?[0m?\nline 2\tok?");
+        let long = vec![b'x'; 10 * MAX_QUOTED_OUTPUT_BYTES];
+        let out = sanitize_process_output(&long);
+        assert!(out.len() < MAX_QUOTED_OUTPUT_BYTES + 64, "{}", out.len());
+        assert!(out.ends_with("more bytes]"));
+        // Cut on a character boundary.
+        let wide = "é".repeat(MAX_QUOTED_OUTPUT_BYTES);
+        assert!(sanitize_process_output(wide.as_bytes()).starts_with("éé"));
     }
 
     #[test]
