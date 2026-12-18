@@ -2991,6 +2991,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "562d481066bde0658276a35467c4af00bdc6ee726305698a55b86e61d7ad82bb"
 
 [[package]]
+name = "tzel-aggregator"
+version = "0.1.0"
+dependencies = [
+ "aggregation",
+ "anyhow",
+ "hex",
+ "isa",
+ "serde_json",
+ "stable_lean_vm_core",
+ "stable_primitives",
+ "tzel-circuit",
+ "tzel-core",
+ "tzel-verifier",
+ "verifier",
+]
+
+[[package]]
 name = "tzel-circuit"
 version = "0.1.0"
 dependencies = [
@@ -3114,11 +3131,13 @@ dependencies = [
 name = "tzel-verifier"
 version = "0.1.0"
 dependencies = [
+ "aggregation",
  "anyhow",
  "hex",
  "isa",
  "serde",
  "serde_json",
+ "sha3",
  "stable_lean_vm_core",
  "tzel-circuit",
  "tzel-core",
