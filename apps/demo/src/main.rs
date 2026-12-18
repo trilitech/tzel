@@ -1,7 +1,13 @@
 /// TzEL v2 demo — post-quantum ledger + wallet.
 ///
-/// This program demonstrates the full TzEL v2 protocol without a
-/// blockchain or STARK proofs. It simulates:
+/// This program illustrates the TzEL key hierarchy and transaction flows
+/// without a blockchain or STARK proofs. It is a self-contained teaching
+/// model, NOT the protocol: it keeps its own BLAKE2s-based hashes with
+/// 251-bit truncation (a leftover of the Cairo era), while TzEL hashes with
+/// Keccak-256 over 32-byte values (`circuit/HASHES.md`, the `hashes`
+/// crate), proves with leanVM, and runs as a Tezos X zone. Nothing it
+/// computes (commitments, nullifiers, roots) matches the real protocol's
+/// values. It simulates:
 ///
 ///   - **Commitment tree T**: append-only Merkle tree of note commitments
 ///   - **Nullifier set NF_set**: prevents double-spend
@@ -27,7 +33,7 @@
 ///
 /// - Commitment: `cm = H_commit(d_j, v, asset_id, rcm, owner_tag)` — 5-ary as of multiasset; binds address + value + asset + auth + nullifier keys
 /// - Nullifier:  `nf = H_nf(nk_spend, H_nf(cm, pos))` — position-dependent, per-address
-/// - All hashing: BLAKE2s-256, 251-bit truncated, personalized IVs
+/// - All hashing (this demo only): BLAKE2s-256, 251-bit truncated, personalized IVs
 use blake2s_simd::Params;
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
 use rand::Rng as _;

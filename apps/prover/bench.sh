@@ -51,10 +51,10 @@ fmt_gb() { echo "$(( $1 / 1048576 )).$(( ($1 % 1048576) * 10 / 1048576 ))"; }
 
 if [ "$RECURSIVE" = "1" ]; then
     echo ""
-    echo "--- leanVM STARK (plain mode: not zero-knowledge yet) ---"
+    echo "--- leanVM STARK (zero-knowledge, rate 1/16) ---"
     echo ""
 
-    declare -a CAIRO_PROVES CIRCUIT_PROVES TOTAL_PROVES VERIFY_TIMES PROOF_SIZES PEAK_MEMS
+    declare -a CIRCUIT_PROVES TOTAL_PROVES VERIFY_TIMES PROOF_SIZES PEAK_MEMS
 
     for i in "${!CASES[@]}"; do
         IFS="|" read -r label executable kind n_inputs <<<"${CASES[$i]}"
@@ -68,7 +68,6 @@ if [ "$RECURSIVE" = "1" ]; then
         fi
 
         OUTPUT=$("$REPROVE_BIN" "$executable" --arguments-file "$args_file" 2>&1)
-        CAIRO_PROVES[$i]=$(echo "$OUTPUT" | grep "^cairo_prove_ms=" | cut -d= -f2)
         CIRCUIT_PROVES[$i]=$(echo "$OUTPUT" | grep "^circuit_prove_ms=" | cut -d= -f2)
         TOTAL_PROVES[$i]=$(echo "$OUTPUT" | grep "^prove_ms=" | cut -d= -f2)
         VERIFY_TIMES[$i]=$(echo "$OUTPUT" | grep "^verify_ms=" | cut -d= -f2)
@@ -78,13 +77,13 @@ if [ "$RECURSIVE" = "1" ]; then
     done
 
     echo ""
-    echo "=== Results (depth=$DEPTH, plain STARK) ==="
+    echo "=== Results (depth=$DEPTH, zk STARK) ==="
     echo ""
-    printf "  %-18s %10s %12s %10s %8s %10s %10s\n" \
-        "Operation" "Cairo" "Circuit" "Total" "Verify" "Proof" "Peak RSS"
+    printf "  %-18s %12s %10s %8s %10s %10s\n" \
+        "Operation" "Circuit" "Total" "Verify" "Proof" "Peak RSS"
     for i in "${!CASES[@]}"; do
-        printf "  %-18s %8sms %10sms %8sms %6sms %7sKB %7sGB\n" \
-            "$(echo "${CASES[$i]}" | cut -d'|' -f1)" "${CAIRO_PROVES[$i]}" "${CIRCUIT_PROVES[$i]}" \
+        printf "  %-18s %10sms %8sms %6sms %7sKB %7sGB\n" \
+            "$(echo "${CASES[$i]}" | cut -d'|' -f1)" "${CIRCUIT_PROVES[$i]}" \
             "${TOTAL_PROVES[$i]}" "${VERIFY_TIMES[$i]}" \
             "$(fmt_kb ${PROOF_SIZES[$i]})" "$(fmt_gb ${PEAK_MEMS[$i]})"
     done

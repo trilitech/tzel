@@ -41,7 +41,7 @@ sha256 = "e91e28b78f3a0cbbc8d3f23c8e851e9bf818d3cf89adac0ed329561c896f1922"
 
 [[pending]]
 source = "circuit/HASHES.md"
-sha256 = "9f724710a526f1c0a34003ed5fa8d6e3e945baea87d2f0e2c4ec8b3bc207d115"
+sha256 = "bda0fe4cda6e8cc2f540a109aec5347fd5551953b11930ee5cba9ff7e64551b7"
 
 [[pending]]
 source = "hashes/src/lib.rs"

@@ -219,7 +219,6 @@ fn main() -> Result<()> {
     }
 
     eprintln!("Total wall: {}ms", t_total.elapsed().as_millis());
-    println!("cairo_prove_ms=0");
     println!("circuit_prove_ms={}", prove_ms);
     println!("prove_ms={}", prove_ms);
     println!("verify_ms={}", verify_ms);

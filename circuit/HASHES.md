@@ -31,7 +31,7 @@ In the VM a 32-byte value is two memory cells, bytes 0 to 16 and 16 to 32, each 
 | LMS leaf | `K ‖ I ‖ T` | 64 | node number `2^15 + q` | `tzelLMSL` |
 | LMS interior node | `left ‖ right ‖ I ‖ T` | 96 | node number `r` | `tzelLMSI` |
 
-Every input but the commitment's (two permutations) and `K`'s (32) fits one Keccak permutation, one `KECCAK` instruction.
+A Keccak-256 permutation absorbs 136 bytes, and an input of `len` bytes takes `floor(len / 136) + 1` permutations (the padding needs at least one byte), one `KECCAK` instruction each. Every input above of at most 128 bytes takes one. The commitment takes two, `K` 32, and the sighash three or four: a transfer's is `32 (11 + n)` bytes (384 to 512: three permutations for one input, four for 2 to 5), an unshield's `32 (10 + n) + 48` (400 to 528: three for one input, four for 2 to 5), a shield's 288 (three).
 
 ## Notes and nullifiers
 
@@ -44,11 +44,11 @@ Every input but the commitment's (two permutations) and `K`'s (32) fits one Kecc
 
 A transaction's sighash is one hash of its public fields in a fixed order, then `T_SIGH(kind + 256 · n_inputs)`, `kind` 1 for a transfer, 2 an unshield, 3 a shield.
 
-- **Transfer** (`kind` 1, `n` inputs, four outputs): `auth_domain ‖ root ‖ nf_1 ‖ … ‖ nf_n ‖ fee ‖ cm_1 ‖ … ‖ cm_4 ‖ memo_ct_hash_1 ‖ … ‖ memo_ct_hash_4 ‖ T`, the fee a 16-byte field: `32 (11 + n) + 16 + 16` bytes.
-- **Unshield** (`kind` 2, `n` inputs): `auth_domain ‖ root ‖ nf_1 ‖ … ‖ nf_n ‖ v_pub ‖ asset_pub ‖ fee ‖ recipient ‖ cm_change_1 ‖ memo_ct_hash_change_1 ‖ cm_change_2 ‖ memo_ct_hash_change_2 ‖ cm_fee ‖ memo_ct_hash_fee ‖ T`, `v_pub` and `fee` 16-byte fields. A disabled change slot has commitment and memo hash 32 zero bytes.
-- **Shield** (`kind` 3, `n = 0`): `auth_domain ‖ pubkey_hash ‖ v_note ‖ fee ‖ producer_fee ‖ cm_note ‖ cm_producer ‖ memo_ct_hash_note ‖ memo_ct_hash_producer ‖ asset_new ‖ T`, the three amounts 16-byte fields. The note's LMS key signs the sighash, and `pubkey_hash = H(auth_domain ‖ auth_root ‖ I ‖ blind ‖ T_PKH)` names that key.
+- **Transfer** (`kind` 1, `n` inputs, four outputs): `auth_domain ‖ root ‖ nf_1 ‖ … ‖ nf_n ‖ fee ‖ cm_1 ‖ … ‖ cm_4 ‖ memo_ct_hash_1 ‖ … ‖ memo_ct_hash_4 ‖ T`, the fee a 16-byte field: `32 (10 + n) + 16 + 16 = 32 (11 + n)` bytes.
+- **Unshield** (`kind` 2, `n` inputs): `auth_domain ‖ root ‖ nf_1 ‖ … ‖ nf_n ‖ v_pub ‖ asset_pub ‖ fee ‖ recipient ‖ cm_change_1 ‖ memo_ct_hash_change_1 ‖ cm_change_2 ‖ memo_ct_hash_change_2 ‖ cm_fee ‖ memo_ct_hash_fee ‖ T`, `v_pub` and `fee` 16-byte fields: `32 (10 + n) + 48` bytes. A disabled change slot has commitment and memo hash 32 zero bytes.
+- **Shield** (`kind` 3, `n = 0`): `auth_domain ‖ pubkey_hash ‖ v_note ‖ fee ‖ producer_fee ‖ cm_note ‖ cm_producer ‖ memo_ct_hash_note ‖ memo_ct_hash_producer ‖ asset_new ‖ T`, the three amounts 16-byte fields: 288 bytes. The note's LMS key signs the sighash, and `pubkey_hash = H(auth_domain ‖ auth_root ‖ I ‖ blind ‖ T_PKH)` names that key.
 
-The sighash is what every input's LMS key signs, and it is also the proof's **public input**, its two cells. The public outputs of each kind are the sighash's fields, in this order, the same as the RISC-V guest's `main.rs` commits after its bootloader header (`[1, 3 + k, program_hash, k]`). The header has no counterpart: the verifier knows the program it checks a proof against (its bytecode seeds the transcript), one program per kind and input count, and the trailer holds both. A verifier rebuilds the sighash from the outputs it is given and checks the proof against it.
+The sighash is what every input's LMS key signs, and it is also the proof's **public input**, its two cells. The public outputs of each kind are the sighash's fields, in this order: the `k` 32-byte felts (an amount a felt holding its `u64`) a proof bundle's output preimage carries after its header `[1, 3 + k, program_hash, k]` (`tzel_verifier::output_preimage`). The header is not hashed: the verifier knows the program it checks a proof against (its bytecode seeds the transcript), one program per kind and input count, and the trailer holds both. A verifier rebuilds the sighash from the outputs it is given and checks the proof against it.
 
 ## LMS and LM-OTS
 

@@ -10,7 +10,8 @@ A UTXO-based private transaction system with:
 
 - **Merkle commitment tree** for note storage
 - **Nullifiers** for double-spend prevention
-- **STARKs from leanVM**: the circuits are one zkDSL guest (`circuit/guests/tzel.py`) compiled for upstream leanVM, one program per operation and input count. There is one proof per transaction, with no recursion. Transaction proofs are made in leanVM's zk mode. See [Proof System](#proof-system).
+- **STARKs from leanVM**: the circuits are one zkDSL guest (`circuit/guests/tzel.py`) compiled for upstream leanVM, one program per operation and input count. Each transaction has one zk proof, made in leanVM's zk mode; an aggregator may replace a batch's proofs by one aggregate root (`specs/aggregation.md`). See [Proof System](#proof-system).
+- **A Tezos X zone**: TzEL runs as a runtime of the Tezos X kernel (`tezosx-tzel-runtime` in the Tezos X repository; `specs/tezosx.md`, `specs/tezosx-detailed.md`). Its operations are a Tezos X transaction kind of their own, unsigned and authorized by their proofs; value enters through deposits from the EVM and Michelson runtimes and leaves to accounts of either.
 - **Post-quantum cryptography**: Keccak-256 for every hash a circuit computes (`circuit/HASHES.md`), BLAKE2s for client-side derivations, FrodoKEM-976-SHAKE for memos/detection, LMS / LM-OTS (RFC 8554's structure over the Keccak hash layer) for spend authorization verified inside the STARK, STARKs for proofs. No elliptic curves.
 - **Delegated proving**: untrusted provers generate the STARK proof; the LMS signature is included in the witness and verified inside the STARK, so the proof itself proves spend authorization
 - **Unlinkable spend authorization**: each spend uses a fresh one-time LM-OTS key from the address's LMS tree of one-time public keys. The tree root stays private inside the STARK, so on-chain outputs cannot be linked back to the spender's address.
@@ -160,8 +161,8 @@ For circuit purposes, `d_j`, `auth_root_j`, and `nk_tag_j` matter. The FrodoKEM 
 rseed       — random per-note seed
 rcm         = H_rcm(rseed)                                      — commitment randomness
 owner_tag   = H_owner(auth_root_j, nk_tag_j, I_j)               — fuses the LMS public key + nullifier binding
-asset_id    — 32-byte L2 asset tag (ASSET_TEZ = 0 for tez; FA2 = H("tzel:asset:" || ticketer_kt1))
-cm          = H_commit(d_j, v, asset_id, rcm, owner_tag)        — note commitment
+asset_id    — 32-byte asset identifier (ASSET_TEZ = 0 for tez; a token's = H("tzel:asset:" || reference))
+cm          = H_commit(d_j, asset_id, rcm, owner_tag; v)        — note commitment
 nf          = H_nf(nk_spend_j, cm, pos)                         — position-dependent nullifier
 ```
 
@@ -183,77 +184,53 @@ This prevents an attacker from creating two identical commitments (same d_j, v, 
 
 ## Multiasset
 
-Notes can carry any registered L2 asset. Tez is the default; FA2 tokens are bridged via per-asset KT1 ticketer contracts.
+Notes can carry any asset. Tez is the default; tokens (FA2 and ERC-20) are to enter through one vault contract per token runtime (`specs/tezosx.md` §2). The vaults are not implemented yet, so the zone currently admits tez only in deposits, shields and unshields; the note format, the circuits and transfers already carry the asset.
 
 ### Asset identity
 
-The L2 `asset_id` is a 32-byte felt:
+The `asset_id` is a 32-byte felt:
 - `ASSET_TEZ = 0x00..00` is reserved for tez.
-- FA2 assets use `asset_id = H("tzel:asset:" || ticketer_kt1_address)` (BLAKE2s-251 with the same personalization as `hash`). One FA2 ticketer KT1 maps to exactly one L2 `asset_id`; the binding is structural rather than registered, so the ticketer address alone determines the asset.
+- A token's `asset_id = H("tzel:asset:" || reference)`, the reference a canonical string naming the token in its runtime (`specs/tezosx-detailed.md` §6.2: a Michelson contract and token id, or an EVM address). The binding is structural rather than registered: the token alone determines its identifier, so any observer can recompute it.
 
-The kernel composes a registered-asset list as `compose_asset_registry(tez_ticketer)` over a compile-time constant `COMPILE_TIME_FA2_BRIDGES: &[&str]`. The first entry is always the tez bridge; subsequent entries are FA2 ticketers. Defense-in-depth: `compose_asset_registry_with` skips any FA2 entry that equals the tez ticketer string, so a misconfigured registry cannot let first-match ordering mask an FA2 entry.
+The zone records which token identifiers its vaults have credited; a shield or unshield of an asset the zone does not know is refused.
 
 ### Per-asset 2-accumulator balance
 
-Transfer and unshield circuits prove value conservation per asset. So that the circuit never has to group values by an unbounded set of asset ids (and so that its execution trace does not depend on which assets the private notes carry), the circuit takes a witness-declared "primary non-tez asset" `A` per transaction and pins every input and output asset to `{ASSET_TEZ, A}`. Two accumulators (`tez_in/tez_out`, `primary_in/primary_out`) close the per-asset balance:
+Transfer and unshield circuits prove value conservation per asset. So that the circuit never has to group values by an unbounded set of asset ids (and so that its execution trace does not depend on which assets the private notes carry), the circuit takes a witness-declared "primary non-tez asset" `A` per transaction, requires `A != ASSET_TEZ`, and pins every input and output asset to `{ASSET_TEZ, A}`. Two accumulators (`tez_in/tez_out`, `primary_in/primary_out`) close the per-asset balance:
 
 ```
 tez_in = tez_out + fee  + (v_pub if asset_pub == ASSET_TEZ)
 primary_in = primary_out + (v_pub if asset_pub == A)
 ```
 
-For pure-tez transactions, no input/output has `asset = A`, so `primary_in = primary_out = 0` trivially. The burned `fee` is always tez. The producer-fee output is pinned to `ASSET_TEZ` in-circuit (`asset_4 = ASSET_TEZ` in transfer; `asset_producer = ASSET_TEZ` in shield; `asset_fee = ASSET_TEZ` in unshield).
+For pure-tez transactions, no input/output has `asset = A`, so `primary_in = primary_out = 0` trivially; the witness still declares some `A != ASSET_TEZ`. The burned `fee` is always tez. The producer-fee output is pinned to `ASSET_TEZ` in-circuit (`asset_4 = ASSET_TEZ` in transfer; the producer note's asset in shield; `asset_fee = ASSET_TEZ` in unshield).
 
-A transaction therefore spans at most TWO assets: tez and the witness's primary. A 3-asset transfer (`tez + FA2_A + FA2_B`) is rejected at the per-input asset check; clients must serialize cross-asset moves as a sequence of 2-asset transactions.
-
-### FA2 bridge ticketer
-
-Each FA2 (contract, token_id) pair gets a dedicated bridge ticketer KT1 with immutable storage `(fa2_contract: address, token_id: nat)` and entrypoints:
-
-- `%mint(amount: nat, receiver: bytes, rollup: address)` — pulls `amount` of `token_id` from the caller's FA2 balance into `SELF_ADDRESS`, then mints an L2 ticket with **canonical content `(0, None)`** addressed to the rollup with payload `(receiver, ticket)`. The receiver bytes are the `deposit:<hex(pubkey_hash)>` L2 string.
-- `%burn(receiver: contract unit, ticket: ticket (pair nat (option bytes)))` — accepts only ticketer-self-minted tickets (verified via `READ_TICKET`), requires `content == (0, None)`, then calls the underlying FA2's `%transfer` to send `amount` of `storage.token_id` from `SELF_ADDRESS` to the receiver's L1 address.
-
-**Critical invariant**: the L2 ticket content is canonical `(0, None)` regardless of `storage.token_id`. The FA2 token_id binding lives in the ticketer's immutable storage; the L2 layer's asset_id derives from the ticketer's KT1 alone. Earlier drafts stuffed `storage.token_id` into the L2 ticket content, which broke bridging for any FA2 with `token_id != 0` because the kernel rejects any deposit ticket whose `content.token_id != 0` (bug #3, fixed in commit `73ad6fb`).
+A transaction therefore spans at most TWO assets: tez and the witness's primary. A 3-asset transfer (`tez + token_A + token_B`) is rejected at the per-input asset check; clients must serialize cross-asset moves as a sequence of 2-asset transactions.
 
 ### Deposit pool keying
 
-The kernel's deposit-pool durable store is keyed by `(asset_id, pubkey_hash)`. Path: `/tzel/v1/state/deposits/balance/<hex(asset_id)>/<hex(pubkey_hash)>`. The same `pubkey_hash` can host distinct pools for tez and an FA2 simultaneously; the bug-#2 shield split-debit explicitly relies on this.
+The zone's deposit pools are keyed by `(asset_id, pubkey_hash)` (`/tzel/state/pool/<hex(asset_id)>/<hex(pubkey_hash)>`, `specs/tezosx-detailed.md` §4.2). The same `pubkey_hash` can host distinct pools for tez and a token simultaneously; the token shield's split debit relies on this.
 
 ### Wire format
 
-Canonical wire `version: 4` (was `3` pre-multiasset). The commitment is 5-ary; the encrypted note payload does NOT carry `asset_id` (a wire-format bump would invalidate every pre-multiasset on-chain ciphertext). The wallet's outgoing-recovery plaintext likewise omits `asset_id`; recovery iterates the candidate registry and picks the asset whose commitment recomputes to the on-chain `cm`.
-
-### Asset removal
-
-Removing an FA2 from `COMPILE_TIME_FA2_BRIDGES` is asymmetric:
-- New deposits for that asset are rejected (sender ticketer no longer in registry).
-- Existing pools / notes for that asset remain in durable state but become unshieldable (`asset_pub` no longer in registered set ⇒ unshield refuses to dispatch the L1 burn).
-- Restoring the asset (re-adding the same KT1 string to the registry) restores spendability since the `asset_id` is structurally derived from the KT1, not registered.
+Canonical wire `version: 4`. The commitment is 5-ary; the encrypted note payload does NOT carry `asset_id`. The wallet's outgoing-recovery plaintext likewise omits `asset_id`; recovery iterates the candidate assets and picks the one whose commitment recomputes to the on-chain `cm`.
 
 ## Transaction Types
 
-The reference rollup currently enforces a burned transaction fee with a floor of:
+Shield, transfer and unshield are TzEL operations: a Tezos X transaction kind of their own (`specs/tezosx-detailed.md` §1), carrying the public outputs and a reference to a DAL payload that holds the proof and the notes. No account signs them and no account pays gas for them: the proof is the authorization, and fees come out of shielded value.
+
+Every operation MUST publish `fee >= required_fee`, a burned fee in mutez that prices the gas the operation consumes:
 
 ```
-MIN_TX_FEE = 100000 mutez   // 0.1 tez
+required_fee = ceil(gas × base_fee_per_gas / 10^12)    // mutez; 1 mutez = 10^12 wei
+gas          = a fixed part (verification and application)
+             + a part per spent input
+             + a part per payload byte
 ```
 
-Shield, transfer, and unshield transactions MUST publish `fee >= required_tx_fee`,
-where `required_tx_fee >= MIN_TX_FEE`.
+`base_fee_per_gas` is the Tezos X block's base fee (the minimum base fee for an operation forced through the delayed inbox). The whole `fee` is burned: it is deducted from consumed value, recreated as no output, and paid to nobody, the sequencer included, so that flooding blocks costs everyone the same. A batch member pays its own gas with a share of the batch root's verification in place of a proof verification (`specs/aggregation.md`).
 
-For the current POC rollup deployment:
-
-- the first two accepted private transactions at a given inbox level require `100000` mutez
-- each additional accepted private transaction at that same inbox level doubles the required fee
-- the doubling schedule is capped after 6 steps
-- when the inbox level advances, the required fee resets to the floor
-
-That burned fee is deducted from consumed value and is not recreated as a public
-or private output.
-
-Each private transaction also carries a distinct `producer_fee > 0` that is
-paid to the DAL slot producer as an ordinary shielded note output. This is a
-separate resource price from the burned rollup fee above.
+Each private transaction also carries a distinct `producer_fee > 0` that is paid as an ordinary shielded tez note to whoever publishes its payload on the DAL (the user, a relayer or an aggregator). This is a separate resource price from the burned fee above.
 
 ### Shield (public -> private)
 
@@ -264,10 +241,10 @@ separate resource price from the burned rollup fee above.
 **Circuit constraints:**
 1. `rcm = H_rcm(rseed)`
 2. `owner_tag = H_owner(auth_root, nk_tag, I)` where `auth_root`, `pub_seed`, and `nk_tag` are private inputs from the recipient's payment address
-3. `cm_new = H_commit(d_j, v_pub, asset_new, rcm, owner_tag)`
-4. `producer_rcm = H(H(TAG_RCM), producer_rseed)`
+3. `cm_new = H_commit(d_j, asset_new, rcm, owner_tag; v_pub)`
+4. `producer_rcm = H_rcm(producer_rseed)`
 5. `producer_owner_tag = H_owner(producer_auth_root, producer_nk_tag, producer_I)`
-6. `cm_producer = H_commit(producer_d_j, producer_fee, ASSET_TEZ, producer_rcm, producer_owner_tag)` — producer-fee output is permanently tez (DAL slot publisher liquidity argument)
+6. `cm_producer = H_commit(producer_d_j, ASSET_TEZ, producer_rcm, producer_owner_tag; producer_fee)` — producer-fee output is permanently tez (DAL slot publisher liquidity argument)
 7. `producer_fee > 0`
 8. `pubkey_hash = H_pubkey(auth_domain, auth_root, I, blind)` (`circuit/HASHES.md`, tag `tzelPKH_`); the `blind` is a private input the wallet derives deterministically from `master_sk` per deposit
 9. LMS signature verification under the recipient's auth tree: the circuit recovers the LM-OTS public key hash from the signature, computes the leaf, and verifies its inclusion in `auth_root`. The signed message is the shield sighash:
@@ -279,25 +256,25 @@ separate resource price from the burned rollup fee above.
 
 `memo_ct_hash` and `producer_memo_ct_hash` are computed client-side as `H(ct_d || tag || ct_v || nonce || encrypted_data || outgoing_ct)` and passed into the circuit as public inputs.
 
-The L1 deposit transaction (signed by the depositor's L1 key) credits the deposit pool keyed by `pubkey_hash`. The actual `(v, fee, producer_fee, cm_recipient, cm_producer)` is chosen at *shield time*, not at deposit time, and the in-circuit LMS sig is what binds it. This means the wallet must be online to sign each shield, but it also makes shielding much more flexible: the same pool can be drained over multiple shields, and the user can pick the recipient at shield time rather than committing at deposit time.
+A deposit (an ordinary EVM or Michelson transaction of the depositor's public account, calling `POST http://tzel/deposit/<hex(pubkey_hash)>` with the value) credits the deposit pool keyed by `pubkey_hash`. The actual `(v, fee, producer_fee, cm_recipient, cm_producer)` is chosen at *shield time*, not at deposit time, and the in-circuit LMS sig is what binds it. This means the wallet must be online to sign each shield, but it also makes shielding much more flexible: the same pool can be drained over multiple shields, and the user can pick the recipient at shield time rather than committing at deposit time.
 
-**Contract / ledger checks:** proof valid (including in-circuit LMS verify), `H(posted_client_note_calldata) == memo_ct_hash`, `H(posted_producer_note_calldata) == producer_memo_ct_hash`, `fee >= required_tx_fee`, and the kernel's pinned public outputs (`auth_domain`, `pubkey_hash`, `v`, `fee`, `producer_fee`, `cm_new`, `cm_producer`, memo hashes, `asset_new`) match the request fields. The kernel also checks that `asset_new` is in the registered-asset list (`compose_asset_registry(tez_ticketer)` over the kernel-binary's `COMPILE_TIME_FA2_BRIDGES`); shields for unregistered assets are rejected. Consensus also requires the deposit pool(s) below to be sufficiently funded.
+**Zone checks:** proof valid (including in-circuit LMS verify), `H(posted_client_note_calldata) == memo_ct_hash`, `H(posted_producer_note_calldata) == producer_memo_ct_hash`, `fee >= required_fee`, the operation's public values are the proved public outputs (the zone rebuilds the statement from them), `asset_new` is an asset the zone knows (tez only, for now), the same shield has not been applied before (a replay after a top-up would mint a duplicate note), and the deposit pool(s) below are sufficiently funded.
 
-**Aggregated deposit pools.** Every L1 ticket the kernel observes for a `deposit:<hex(pubkey_hash)>` recipient credits a per-pool aggregated balance keyed by `(asset_id, pubkey_hash)`. The `asset_id` is determined by the L1 ticketer that minted the deposit ticket: tez ticketer → `ASSET_TEZ`; FA2 ticketer KT1 → `derive_asset_id(KT1) = H("tzel:asset:" || KT1)`. Two tickets to the same recipient string from the same ticketer sum into one balance — there is no per-ticket "slot" to brick. The same `pubkey_hash` can host distinct pools for tez and an FA2 simultaneously, which the bug-#2 fix below explicitly relies on. Properties:
+**Aggregated deposit pools.** Every deposit for a `pubkey_hash` credits a per-pool aggregated balance keyed by `(asset_id, pubkey_hash)`: a tez deposit credits `(ASSET_TEZ, pubkey_hash)`, and a vault's token credit `(asset_id, pubkey_hash)`. Two deposits to the same pool sum into one balance; there is no per-deposit "slot" to brick. The same `pubkey_hash` can host distinct pools for tez and a token simultaneously. Properties:
 
-- A wallet that doesn't reveal its `(auth_root, pub_seed, blind)` triple is the only entity that can produce a valid LMS sig under `auth_root`, and therefore the only entity that can shield against the pool.
-- Dust attackers who mirror-deposit to the same `(asset_id, pubkey_hash)` simply add to the victim's pool balance — they pay L1 token to subsidize the victim's eventual shield.
-- The user can top up an existing pool by sending another L1 ticket; multiple deposits compose linearly.
+- A wallet that doesn't reveal its `(auth_root, I, blind)` triple is the only entity that can produce a valid LMS sig under `auth_root`, and therefore the only entity that can shield against the pool.
+- Dust attackers who mirror-deposit to the same `(asset_id, pubkey_hash)` simply add to the victim's pool balance; they pay to subsidize the victim's eventual shield.
+- The user can top up an existing pool by depositing again; deposits compose linearly.
 
-**Shield debits one or two pools.** For a tez shield (`asset_new == ASSET_TEZ`) the kernel debits `v + fee + producer_fee` from `(ASSET_TEZ, pubkey_hash)`. For a non-tez shield (`asset_new = X`, an FA2), the kernel debits `v` from `(X, pubkey_hash)` AND debits `fee + producer_fee` from `(ASSET_TEZ, pubkey_hash)` — the burned fee is tez, and the producer-fee output note is permanently tez (asserted in-circuit), so the kernel must back both from the user's tez pool at the same `pubkey_hash` (`core::prepare_shield`, `PreparedShield::pool_debits`). **An FA2 shield therefore requires the user to have BOTH an FA2 pool AND a tez pool at the same `pubkey_hash`.** Without this split, an FA2 shield would mint `producer_fee` tez out of nothing — backed only by other users' tez deposits at unshield time. The user picks (recipient, value, fees, asset) at shield time. The kernel:
-1. Verifies the proof (which includes the in-circuit LMS sig and the in-circuit assertion that the producer note is tez).
-2. Pins the proof's public outputs to the request fields, including `asset_new`.
-3. Reads `asset_balance = pool[(asset_new, pubkey_hash)]`. Rejects if it cannot cover the asset-side debit (`v + fee + producer_fee` for tez shields, `v` for FA2 shields).
-4. For FA2 shields ONLY: reads `tez_balance = pool[(ASSET_TEZ, pubkey_hash)]` and rejects if `tez_balance < fee + producer_fee`.
-5. Decrements the asset pool by the asset-side debit. For FA2 shields, ALSO decrements the tez pool by `fee + producer_fee`. If either new balance is zero, that entry is removed.
+**Shield debits one or two pools.** For a tez shield (`asset_new == ASSET_TEZ`) the zone debits `v + fee + producer_fee` from `(ASSET_TEZ, pubkey_hash)`. For a token shield (`asset_new = X`), the zone debits `v` from `(X, pubkey_hash)` AND debits `fee + producer_fee` from `(ASSET_TEZ, pubkey_hash)`: the burned fee is tez, and the producer-fee output note is permanently tez (asserted in-circuit), so the zone must back both from the user's tez pool at the same `pubkey_hash`. **A token shield therefore requires the user to have BOTH a token pool AND a tez pool at the same `pubkey_hash`.** Without this split, a token shield would mint `producer_fee` tez out of nothing, backed only by other users' tez at unshield time. The user picks (recipient, value, fees, asset) at shield time. The zone:
+1. Checks the fee, the asset, that the shield was not applied, and the pools' funding (steps 3 and 4) before any proof work.
+2. Verifies the proof (which includes the in-circuit LMS sig and the in-circuit assertion that the producer note is tez), alone or through its batch's root, against the statement rebuilt from the operation's public values, `asset_new` included.
+3. Reads `asset_balance = pool[(asset_new, pubkey_hash)]`. Rejects if it cannot cover the asset-side debit (`v + fee + producer_fee` for tez shields, `v` for token shields).
+4. For token shields ONLY: reads `tez_balance = pool[(ASSET_TEZ, pubkey_hash)]` and rejects if `tez_balance < fee + producer_fee`.
+5. Decrements the asset pool by the asset-side debit. For token shields, ALSO decrements the tez pool by `fee + producer_fee`. If either new balance is zero, that entry is removed.
 6. Appends `cm_new` and `cm_producer` to the global note tree.
 
-Pool overfunding is fine: the surplus stays available for future shields. Underfunding (or congestion-driven `required_tx_fee` exceeding what the pool covers) just makes shield reject at step 3 or 4 — the user can top up via another L1 ticket and retry. The shield circuit does not commit `fee` into the pool key, so a fee revision between deposit and shield does not strand the pool.
+Pool overfunding is fine: the surplus stays available for future shields. Underfunding (or a base-fee rise making `required_fee` exceed what the pool covers) just makes the shield fail; the user can top up with another deposit and retry. The shield circuit does not commit `fee` into the pool key, so a fee revision between deposit and shield does not strand the pool.
 
 ### Transfer (N->recipient + up to two change notes + producer fee, where 1 <= N <= 5)
 
@@ -310,7 +287,7 @@ Consumes N private notes and creates exactly 4 new private note slots (Phase C):
 | `cm_3` | second change (for the OTHER asset under the 2-asset balance) | matches the other asset, OR is a zero-value placeholder for pure single-asset transfers |
 | `cm_4` | producer fee | permanently `ASSET_TEZ` (DAL slot publisher liquidity argument; asserted in-circuit) |
 
-`N` is a runtime parameter, not a program parameter — the program hash is the same for all N. The guest rejects `N = 0` and `N > MAX_INPUTS`, with `MAX_INPUTS = 5` (the same bound applies to unshield). Each input independently carries a hidden asset, but the circuit's witness pins a single "primary non-tez asset" `A` per transaction so the per-asset balance equations close over exactly two accumulators.
+The guest is compiled once per input count, `1 <= N <= MAX_INPUTS = 5` (the same bound applies to unshield), so a transfer of `N` inputs is proved by the `N`-input transfer program; `N` is also in the sighash's trailer. The program hash names the kind and is the same for every `N` (see [Statement](#statement)). Each input independently carries a hidden asset, but the circuit's witness pins a single "primary non-tez asset" `A` per transaction so the per-asset balance equations close over exactly two accumulators.
 
 **Public outputs:** `[auth_domain, root, nf_0..nf_{N-1}, fee, cm_1, cm_2, cm_3, cm_4, memo_ct_hash_1, memo_ct_hash_2, memo_ct_hash_3, memo_ct_hash_4]` — `2 + N + 9` felts total.
 
@@ -318,57 +295,57 @@ LMS signature verification happens inside the STARK. No auth leaves, public keys
 
 **Circuit constraints:**
 1. For each input i (0..N):
-   - `rcm_i = H(H(TAG_RCM), rseed_i)`
+   - `rcm_i = H_rcm(rseed_i)`
    - `nk_tag_i = H_nktg(nk_spend_i)`
    - `owner_tag_i = H_owner(auth_root_i, nk_tag_i, I_i)`
-   - `cm_i = H_commit(d_j_i, v_i, asset_i, rcm_i, owner_tag_i)`
+   - `cm_i = H_commit(d_j_i, asset_i, rcm_i, owner_tag_i; v_i)`
    - Merkle membership of `cm_i` at position `pos_i` against `root` (commitment tree)
    - `nf_i = H_nf(nk_spend_i, cm_i, pos_i)`
    - `asset_i ∈ {ASSET_TEZ, A}` (the witness-declared primary non-tez asset)
-   - LMS verification (RFC 8554 Algorithms 4b and 6a): the circuit computes the sighash from the public outputs, `Q = H(I || u32str(q) || D_MESG || C || sighash)` from the witness randomizer `C`, and its 128 base-4 digits + 5 checksum digits, checks the target sum, then for each of the 133 chains recovers the end `z_j = chain_j(y_j, a_j .. 3)`. The digits are NOT witness data — they are derived inside the circuit.
-   - `K = H(I || u32str(q) || D_PBLC || z_0 || ... || z_132)` and the leaf `T[2^15 + key_idx_i]`
+   - LMS verification (RFC 8554 Algorithms 4b and 6a, over the Keccak roles of `circuit/HASHES.md`): the circuit computes the sighash from the public outputs, `Q = H_LMOM(C, sighash, I; q)` from the witness randomizer `C`, and its 128 base-4 digits + 5 checksum digits, checks the target sum, then for each of the 133 chains recovers the end `z_j = chain_j(y_j, a_j .. 3)`. The digits are NOT witness data — they are derived inside the circuit.
+   - `K = H_LMOP(z_0, ..., z_132, I; q)` and the leaf `H_LMSL(K, I; 2^15 + key_idx_i)`
    - the 15-level LMS authentication path from that leaf must reach `auth_root_i`
 2. For each output slot k ∈ {1, 2, 3, 4}:
    - `owner_tag_k = H_owner(auth_root_k, nk_tag_k, I_k)`
-   - `cm_k = H_commit(d_j_k, v_k, asset_k, rcm_k, owner_tag_k)`
+   - `cm_k = H_commit(d_j_k, asset_k, rcm_k, owner_tag_k; v_k)`
    - `asset_k ∈ {ASSET_TEZ, A}` (same in-pair constraint as inputs)
 3. `asset_4 = ASSET_TEZ` (producer-fee note permanently tez)
 4. `v_4 > 0`
 5. **Per-asset balance (2-accumulator).** Let `tez_in = sum_{i: asset_i = ASSET_TEZ} v_i`, `primary_in = sum_{i: asset_i = A} v_i`, and analogously `tez_out / primary_out` over the 4 output slots. The circuit asserts both
    - `tez_in = tez_out + fee`  (the public burned fee is always tez)
    - `primary_in = primary_out`
-6. All values are u64 (implicit range check)
+6. All values are u64 (range checked byte by byte; the balance equations are exact integer sums)
 
-**Contract / ledger checks:** proof valid, `fee >= required_tx_fee`, every public nullifier is unique within the transaction, and no public nullifier has already been spent. No signature verification needed — the STARK proof proves spend authorization.
+**Zone checks:** proof valid, `fee >= required_fee`, `root` valid, every public nullifier is unique within the transaction, and no public nullifier has already been spent. No signature verification needed — the STARK proof proves spend authorization.
 
 ### Unshield (N->withdrawal + up to two change notes + producer fee, where 1 <= N <= 5)
 
-Consumes N private notes, queues an L1 withdrawal of `v_pub` units of `asset_pub` to a canonical Tezos recipient (the L1 burn dispatches via the bridge ticketer registered for `asset_pub`), and creates a producer-fee note plus up to two private change notes (one per asset under the 2-accumulator design).
+Consumes N private notes, pays `v_pub` units of `asset_pub` to an account of the EVM or Michelson runtime, and creates a producer-fee note plus up to two private change notes (one per asset under the 2-accumulator design).
 
 **Public outputs:** `[auth_domain, root, nf_0..nf_{N-1}, v_pub, asset_pub, fee, recipient_id, cm_change, memo_ct_hash_change, cm_change_2, memo_ct_hash_change_2, cm_fee, memo_ct_hash_fee]` — `2 + N + 10` felts total.
 
-`recipient_id` is defined in [L1 Withdrawal Recipient Encoding](#l1-withdrawal-recipient-encoding); semantically it is the hash of the canonical L1 recipient string. `asset_pub` is the asset of the unshielded value (`ASSET_TEZ` for a tez exit; an FA2 asset_id for an FA2 exit). The kernel dispatches the L1 burn to `ticketer_for_asset(asset_pub)` and refuses if `asset_pub` is not in the registered set.
+`recipient_id` is defined in [Unshield Recipient Encoding](#unshield-recipient-encoding); it is the hash of the canonical, runtime-qualified recipient string. `asset_pub` is the asset of the unshielded value (`ASSET_TEZ` for a tez exit, a token's `asset_id` for a token exit). A tez payout is a credit to the recipient's balance in its runtime, with no code execution. A token payout is to be a claim redeemed through the token's vault in its own runtime; it is not implemented, and the zone refuses unshields of any asset but tez for now. Leaving for L1 is an unshield to an EVM address followed by the ordinary Tezos X withdrawal.
 
 `cm_change` / `cm_change_2` (and their memo hashes) are 0 if their respective slot is unused. The circuit's witness flags `has_change` and `has_change_2` gate the change-slot computations.
 
 **Circuit constraints:**
 1. Same per-input verification as Transfer (including auth tree membership proof, LMS signature verification, and `asset_i ∈ {ASSET_TEZ, A}` per-input asset check where `A` is the witness-declared primary non-tez asset).
-2. `asset_pub ∈ {ASSET_TEZ, A}` (the L1-exit asset must be in the same in-pair set as inputs/outputs). The audit found a CRITICAL bug in pre-fix versions of this constraint: an unconditional `tez_out += v_pub` mistakenly routed `v_pub` to the tez accumulator regardless of `asset_pub`, allowing a tez-only input set to mint FA2 tokens on L1. The fix (commit `2003bf5`) routes `v_pub` to `tez_out` or `primary_out` based on `asset_pub`.
+2. `asset_pub ∈ {ASSET_TEZ, A}` (the exit asset must be in the same in-pair set as inputs/outputs), and `v_pub` is counted in the accumulator of `asset_pub`: in `tez_out` if `asset_pub == ASSET_TEZ`, in `primary_out` otherwise. Counting it in `tez_out` regardless of `asset_pub` (a bug of an earlier implementation) would let a tez-only input set fund a token exit.
 3. If `has_change`:
    - `owner_tag_c = H_owner(auth_root_c, nk_tag_c, I_c)`
-   - `cm_change = H_commit(d_j_c, v_change, asset_change, rcm_c, owner_tag_c)`
+   - `cm_change = H_commit(d_j_c, asset_change, rcm_c, owner_tag_c; v_change)`
    - `asset_change ∈ {ASSET_TEZ, A}`
 4. If `has_change_2`:
    - Analogous for `cm_change_2`, `asset_change_2 ∈ {ASSET_TEZ, A}`.
 5. If `!has_change` (resp. `!has_change_2`): all witness data for that slot is constrained to zero to eliminate prover malleability.
-6. `cm_fee = H_commit(d_j_fee, v_fee, ASSET_TEZ, rcm_fee, owner_tag_fee)` for the DAL producer note (always tez, asserted in-circuit).
+6. `cm_fee = H_commit(d_j_fee, ASSET_TEZ, rcm_fee, owner_tag_fee; v_fee)` for the DAL producer note (always tez, asserted in-circuit).
 7. `v_fee > 0`.
 8. **Per-asset balance (2-accumulator).** Let `tez_in / primary_in` be the input-side per-asset sums and `tez_out / primary_out` be the output-side per-asset sums over the change slots. The circuit asserts:
    - `tez_in = tez_out + [asset_pub == ASSET_TEZ] * v_pub + v_fee + fee`
    - `primary_in = primary_out + [asset_pub == A] * v_pub`
 9. `v_pub > 0` (an unshield always withdraws something; the kernel and the wallet refuse `v_pub = 0` too).
 
-**Contract / ledger checks:** proof valid, `fee >= required_tx_fee`, every public nullifier is unique within the transaction, no public nullifier has already been spent, `asset_pub` is in the registered-asset list. Verify recipient binding per [L1 Withdrawal Recipient Encoding](#l1-withdrawal-recipient-encoding), queue or emit the L1 withdrawal via `ticketer_for_asset(asset_pub)` for `v_pub`, append `cm_change` / `cm_change_2` to T (if their slots are used), append `cm_fee` to T. No signature verification needed — the STARK proof proves spend authorization.
+**Zone checks:** proof valid, `fee >= required_fee`, `root` valid, every public nullifier is unique within the transaction, no public nullifier has already been spent, `asset_pub` is tez (for now), the zone's supply of `asset_pub` covers `v_pub + fee`, and the recipient parses and can be paid (`specs/tezosx-detailed.md` §7.2). Verify recipient binding per [Unshield Recipient Encoding](#unshield-recipient-encoding), credit `v_pub` to the recipient, append `cm_change` / `cm_change_2` to T (if their slots are used), append `cm_fee` to T. No signature verification needed — the STARK proof proves spend authorization.
 
 ## Proof System
 
@@ -398,74 +375,63 @@ A proof bundle carries `proof_bytes` and `output_preimage`. The reference verifi
 4. verifies the zk-mode leanVM proof against the program of that operation and `N` (compiled into the verifier at build time from `circuit/guests/tzel.py`; its bytecode seeds the transcript), with the sighash as public input;
 5. requires the proof to be at rate 1/16 (`batch_wire::BATCH_USER_LOG_INV_RATE`), so that a proof accepted alone can always be aggregated: the rate the proof's header announces is checked before step 4, so a proof at another rate is refused unverified, and the verified rate after it.
 
-The verifier then checks the program hash for the operation type ([Program binding](#program-binding-all-proof-verified-transactions)) and the ledger checks the public outputs against the request.
+The verifier then checks the program hash for the operation type ([Program binding](#program-binding-all-proof-verified-transactions)) and the zone checks the public outputs against the operation.
 
-**Aggregation** (`specs/aggregation.md`): an aggregator proves one leanVM mixed tree over a batch of zk transaction proofs of any of the programs, and a verifier checks its one root instead of each proof (`tzel_verifier::batch`). The zone does not take batches yet: every proof is published and verified alone.
+**Aggregation** (`specs/aggregation.md`): an aggregator proves one leanVM mixed tree over a batch of zk transaction proofs of any of the 11 programs, and a verifier checks its one root, a plain proof at rate 1/4, instead of each proof (`tzel_verifier::batch`). The batch's wire format carries the member count and the root only: the verifier's caller rebuilds each member's output preimage from the public values the member's operation carries, and the verifier checks the root against those statements, so an aggregator cannot pair a root with other public values. In the zone a batch operation carries its members' public values and one root, and the kernel verifies the root only, never the members' zk proofs, which do not reach the chain; a lone operation carries its own zk proof, which the kernel verifies.
 
-## Contract Consensus Rules
+## Zone Consensus Rules
 
-The circuit proves constraints over private inputs. The on-chain contract enforces all remaining consensus rules. These are **not optional** — omitting any of them breaks the security model.
+The circuit proves constraints over private inputs. The zone's runtime (`tezosx-tzel-runtime`, in the Tezos X kernel) enforces all remaining consensus rules. These are **not optional** — omitting any of them breaks the security model. They apply to every operation, alone or a member of a batch; a batch member that fails one is skipped without affecting the other members.
 
 ### Root validation (all spending transactions)
 
-The contract maintains an append-only set of historical Merkle roots (anchors). For every transfer or unshield, the contract MUST verify that `root` (from the proof's public outputs) is a member of this set. Rejection of unknown roots prevents an attacker from constructing a fake tree containing self-chosen notes and "spending" them with a valid proof against that fake root.
+The zone records every root its tree has had. For every transfer or unshield it MUST verify that `root` (from the proof's public outputs) is a root it recorded: within the window of recent roots for an operation the sequencer includes, or any past root for an operation forced through the delayed inbox (`specs/tezosx-detailed.md` §3.4). Rejection of unknown roots prevents an attacker from constructing a fake tree containing self-chosen notes and "spending" them with a valid proof against that fake root.
 
 ### Authorization-domain validation (all spending transactions)
 
-The contract or verifier environment MUST verify that `auth_domain` (from the proof's public outputs) equals the deployment's configured spend-authorization domain. Rejection of mismatched domains prevents replay of a valid spend authorization onto a mirrored deployment, fork, or verifier migration that shares the same Merkle root history.
+The zone MUST verify that `auth_domain` (from the proof's public outputs) equals its authorization domain. Rejection of mismatched domains prevents replay of a valid spend authorization onto another network, fork, or deployment.
 
-The verifier configuration is **one-shot for the lifetime of the deployment**. The contract MUST reject every subsequent `configure_verifier` message — same fields, different `auth_domain`, different program hashes, anything — once a config is installed. Wallets that read `auth_domain` once therefore never have to worry about it changing under them. The earlier "auth_domain frozen but other fields reconfigurable on a pristine ledger" rule was retired with the deposit-pool redesign; it existed to close a stranding window for in-flight intent-bound deposits, which the pool design no longer has.
+The authorization domain is **fixed for the lifetime of the zone**: it is computed once, when TzEL activates, as `H("tzel:tezosx:auth-domain:v1" || evm_chain_id || michelson_chain_id || deployment_salt)` (`specs/tezosx-detailed.md` §10.3), and stored; nothing can change it. Wallets that read `auth_domain` once therefore never have to worry about it changing under them.
 
-### Verifier configuration
+### Verifier constants
 
-The kernel persists a signed `KernelVerifierConfig` containing:
+There is no verifier configuration message. The programs, their program hashes (`ProgramHashes::leanvm()`) and the aggregation tree's guests are compiled into the kernel, and change only with a kernel upgrade. There is no privileged operator and no on-chain notion of a canonical producer-fee receiver — producer fees are paid in a permissionless market to whoever publishes an operation's payload on the DAL.
 
-- `auth_domain` (frozen by the one-shot rule, see above)
-- `verified_program_hashes` for `run_shield`, `run_transfer`, `run_unshield`
+The producer-fee receiver is **not enforced in-circuit and not enforced on chain**. The shield / transfer / unshield circuits prove only that `cm_producer = H_commit(producer_d_j, ASSET_TEZ, producer_rcm, producer_otag; producer_fee)` (asset pinned to tez in-circuit, see Multiasset section) and that the witness is internally consistent. Enforcement of "the producer note is payable to me" is the publisher's own inclusion policy — they refuse to publish transactions whose producer note isn't routed to them, since that note is their revenue. A wallet that targets a publisher and routes the fee elsewhere simply doesn't get published by it, and can publish its payload itself.
 
-The signature covers all fields. The kernel accepts a configuration only if `verified_program_hashes` equals the three program-hash constants compiled into the verifier (`ProgramHashes::leanvm()`, see [Proof System](#proof-system)); any other value is rejected (`DirectProofVerifier::from_kernel_config`). There is no privileged rollup operator and no on-chain notion of a canonical producer-fee receiver — producer fees are paid in a permissionless market to whichever DAL slot publisher chooses to include the transaction.
+### Wallet preflight
 
-The producer-fee receiver is **not enforced in-circuit and not enforced on chain**. The shield / transfer / unshield circuits prove only that `cm_producer = H_commit(producer_d_j, producer_fee, ASSET_TEZ, producer_rcm, producer_otag)` (asset pinned to tez in-circuit, see Multiasset section) and that the witness is internally consistent. Enforcement of "the producer note is payable to me" is the DAL slot publisher's own inclusion policy — they refuse to bundle transactions whose producer note isn't routed to them, since that note is their revenue. A wallet that targets a publisher and routes the fee elsewhere simply doesn't get included.
-
-### Wallet preflight gates
-
-Bridge deposits and unshield/transfer submissions are irreversible at the L1 / inbox layer. The reference wallet refuses to submit until it has read durable storage and confirmed:
-
-1. **Verifier configured** — `verifier_config.bin` exists. Deposits before configuration would land in a kernel that rejects them.
-2. **Bridge ticketer matches** — `bridge/ticketer` equals the wallet profile's `bridge_ticketer`. The kernel rejects deposits whose `transfer.sender` doesn't match its configured ticketer; an L1 ticket against the wrong ticketer burns mutez to a pool that never appears.
-4. **Rollup address matches** — the rollup node's `/global/smart_rollup_address` equals the wallet profile's `rollup_address`. The kernel reads at `rollup_node_url`; the L1 mint targets `rollup_address`. Without this cross-check, a stale or malicious profile that points the two at different rollups can pass the verifier / ticketer preflight while sending an irreversible L1 ticket to the wrong rollup.
-
-These checks bind the wallet to the deployment it thinks it is talking to. They are reference behavior, not a consensus rule — a custom wallet that skips them merely loses funds privately. There is intentionally no producer-fee-receiver preflight: that fee is a market price the wallet pays to a DAL slot publisher of its own choosing, and the publisher gates inclusion themselves off-chain.
+Deposits and operation submissions are irreversible. The reference wallet reads `auth_domain` from the zone's state (`/tzel/state/config/auth_domain`) before computing a `pubkey_hash` or a sighash, so that its deposits and proofs are for the network it reads; a zone with no authorization domain has not activated TzEL. It refuses to sign an operation whose burned fee exceeds its profile's cap (`max_fee_mutez`), whatever fee the node reports. These checks are reference behavior, not consensus rules — a custom wallet that skips them merely loses funds privately. There is intentionally no producer-fee-receiver preflight: that fee is a market price the wallet pays to a publisher of its own choosing, and the publisher gates inclusion themselves off-chain.
 
 ### Program binding (all proof-verified transactions)
 
-The verifier environment MUST authenticate what was proved before interpreting the public outputs: the proof MUST verify against the pinned TzEL program of the operation and input count, and the `program_hash` word of the verified output preimage MUST equal the expected `shield`, `transfer`, or `unshield` program hash for the operation type being applied. Verifying "some valid leanVM proof" is not sufficient: a proof of another program, or a proof of the TzEL guest carrying another operation's program hash, MUST be rejected. In the reference implementation the first check is step 4 of [Verification](#verification) (the programs are compiled into the verifier) and the second is `validate_single_task_program_hash` against `CircuitKind::expected_program_hash` of the configured hashes.
+The verifier environment MUST authenticate what was proved before interpreting the public outputs: the proof MUST verify against the pinned TzEL program of the operation and input count, and the `program_hash` word of the verified output preimage MUST equal the expected `shield`, `transfer`, or `unshield` program hash for the operation type being applied. Verifying "some valid leanVM proof" is not sufficient: a proof of another program, or a proof of the TzEL guest carrying another operation's program hash, MUST be rejected. In the reference implementation the first check is step 4 of [Verification](#verification) (the programs are compiled into the verifier) and the second is `validate_single_task_program_hash` against `CircuitKind::expected_program_hash` of `ProgramHashes::leanvm()`. In the zone the output preimage is not supplied by the operation: the runtime builds it from the operation's public values, with the program hash of the operation's kind.
 
 ### Public nullifier uniqueness (all spending transactions)
 
-The public output list determines `N`, the number of spent inputs, and exposes exactly `nf_0..nf_{N-1}`. Because those nullifiers and their count are public, pairwise distinctness is a consensus rule rather than a private circuit constraint. The contract MUST reject a transfer or unshield if the public nullifier list contains duplicates, and MUST also reject any `nf_i` that already exists in the global on-chain nullifier set. This prevents double-spends both within one transaction and across transactions. After all validation succeeds, the contract inserts all `nf_i` into the global set. The reference rollup kernel enforces this before appending output notes, queueing the withdrawal, or inserting nullifiers.
+The public output list determines `N`, the number of spent inputs, and exposes exactly `nf_0..nf_{N-1}`. Because those nullifiers and their count are public, pairwise distinctness is a consensus rule rather than a private circuit constraint. The zone MUST reject a transfer or unshield if the public nullifier list contains duplicates, and MUST also reject any `nf_i` that already exists in the global on-chain nullifier set. This prevents double-spends both within one transaction and across transactions. After all validation succeeds, the zone inserts all `nf_i` into the global set. The zone enforces this before verifying any proof, appending output notes, paying out, or inserting nullifiers.
 
 For proof-verified transactions, the ledger MUST bind `N` to the exact verified public-output vector. The verified output preimage is `[1, 3 + k, program_hash, k, public_outputs...]` (see [Proof System](#proof-system)), so the ledger first validates and strips the three framing words and then the length word `k`, checking that `k` equals the number of remaining words. The resulting Transfer vector MUST have exactly `2 + N + 9` public felts (fee + 4 cms + 4 memo hashes), and the resulting Unshield vector MUST have exactly `2 + N + 10` public felts (v_pub + asset_pub + fee + recipient + 2× (cm,mh) for changes + 1× (cm,mh) for the fee note). Shield uses a fixed-size 10-felt vector with no `N`. Accepting a longer vector and interpreting only a suffix is forbidden, because that would make the public input count ambiguous.
 
 ### Commitment binding (all transactions with outputs)
 
-For each output note, the contract MUST verify that the `cm` in the posted note data exactly matches the corresponding `cm` in the proof's public outputs. This binds the on-chain note data (encrypted memo, detection ciphertext) to the proven commitment.
+For each output note, the zone MUST verify that the `cm` in the posted note data exactly matches the corresponding `cm` in the proof's public outputs. This binds the on-chain note data (encrypted memo, detection ciphertext) to the proven commitment.
 
 ### Memo integrity (all transactions with outputs)
 
-For each output note, the contract MUST verify `H(posted_note_calldata) == memo_ct_hash` where `memo_ct_hash` is from the proof's public outputs. This prevents relayers or sequencers from swapping or stripping memo data.
+For each output note, the zone MUST verify `H(posted_note_calldata) == memo_ct_hash` where `memo_ct_hash` is from the proof's public outputs. This prevents relayers or sequencers from swapping or stripping memo data.
 
 ### Shield deposit binding
 
-Bridge deposits for shielding MUST be addressed to the canonical recipient string `deposit:<hex(pubkey_hash)>` where `pubkey_hash = H_pubkey(auth_domain, auth_root, auth_pub_seed, blind)`. Each accepted L1 ticket credits a **per-pool aggregated balance keyed by `(asset_id, pubkey_hash)`**, where `asset_id` is determined by the ticketer KT1 that emitted the L1 ticket (`ASSET_TEZ` for the tez bridge ticketer; `derive_asset_id(KT1)` for an FA2 bridge ticketer). Multiple tickets from the same ticketer to the same recipient string aggregate (top-ups); dust attackers depositing to a victim's pool simply add to the victim's balance.
+Deposits for shielding MUST name their pool by `pubkey_hash = H_pkh(auth_domain, auth_root, I, blind)`, in the deposit route `POST http://tzel/deposit/<hex(pubkey_hash)>`. Each accepted deposit credits a **per-pool aggregated balance keyed by `(asset_id, pubkey_hash)`**: `ASSET_TEZ` for a tez deposit, the token's `asset_id` for a vault's credit. Multiple deposits to the same pool aggregate (top-ups); dust attackers depositing to a victim's pool simply add to the victim's balance.
 
-The shield proof verifies an in-circuit LMS signature under the recipient's auth tree — the same signature scheme used by transfer and unshield. The signed message is the full shield sighash `H_sigh(3, 0; auth_domain, pubkey_hash, v_pub, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new)`, so the prover cannot redirect funds, change values, swap recipients, OR change the asset — only the wallet that holds the corresponding signing key in the auth tree can produce a valid shield.
+The shield proof verifies an in-circuit LMS signature under the recipient's auth tree — the same signature scheme used by transfer and unshield. The signed message is the full shield sighash `H_sigh(auth_domain, pubkey_hash, v_pub, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new; 3, 0)`, so the prover cannot redirect funds, change values, swap recipients, OR change the asset — only the wallet that holds the corresponding signing key in the auth tree can produce a valid shield.
 
-`ShieldReq` carries `(asset_id, pubkey_hash)` selecting the deposit pool plus the user-chosen `(v, fee, producer_fee, cm_recipient, cm_producer)` quintuple. The kernel MUST verify that the proof is valid, the pinned public outputs match the request fields (including `asset_new`), `asset_new` is in the registered-asset set, and the deposit pool(s) are sufficiently funded as described in the Shield section above (one pool for tez shields; both the FA2 pool and the tez pool at the same `pubkey_hash` for FA2 shields). On success the relevant pool(s) are debited; entries reaching zero are removed.
+The shield operation carries `(asset_id, pubkey_hash)` selecting the deposit pool plus the user-chosen `(v, fee, producer_fee, cm_recipient, cm_producer)`. The zone MUST verify that the proof is valid on the statement rebuilt from those fields (including `asset_new`), that `asset_new` is an asset it knows, that the shield has not been applied before, and that the deposit pool(s) are sufficiently funded as described in the Shield section above (one pool for tez shields; both the token pool and the tez pool at the same `pubkey_hash` for token shields). On success the relevant pool(s) are debited; entries reaching zero are removed.
 
 ### Spend authorization (all spending transactions)
 
-LMS signature verification happens entirely inside the STARK circuit. The contract does not verify any signatures — it only verifies the STARK proof. A valid proof guarantees that:
+LMS signature verification happens entirely inside the STARK circuit. The zone does not verify any signatures — it only verifies the STARK proof (or the batch root that covers it). A valid proof guarantees that:
 1. Each input note's LM-OTS key is a leaf in the spender's auth tree (bound to the spent commitment)
 2. A valid LMS signature over the sighash was provided for each input
 
@@ -489,21 +455,21 @@ sighash = H_sigh(2, N; auth_domain, root, nf_0, ..., nf_{N-1}, v_pub, asset_pub,
 
 The sighash is also the proof's public input ([Statement](#statement)).
 
-**Multiasset binding**: in transfer the per-output `asset_k` is not hashed directly into the sighash, but every `cm_k` is, and `cm_k = H_commit(d_j_k, v_k, asset_k, rcm_k, owner_tag_k)` already binds the asset. In unshield `asset_pub` is hashed directly. In shield `asset_new` is hashed directly; the producer note's asset is pinned to tez in-circuit.
+**Multiasset binding**: in transfer the per-output `asset_k` is not hashed directly into the sighash, but every `cm_k` is, and `cm_k = H_commit(d_j_k, asset_k, rcm_k, owner_tag_k; v_k)` already binds the asset. In unshield `asset_pub` is hashed directly. In shield `asset_new` is hashed directly; the producer note's asset is pinned to tez in-circuit.
 
-`auth_domain` is a deployment-specific public input/output chosen by the verifier environment and enforced by the contract or ledger. It MUST uniquely identify the deployment context for spend authorizations. A practical derivation is `H(chain_id || contract_addr || verifier_or_program_id || deployment_salt)`, encoded canonically as a felt.
+`auth_domain` is a deployment-specific public output enforced by the zone. It MUST uniquely identify the deployment context for spend authorizations; the zone derives it from the network's chain ids and a deployment salt (see [Authorization-domain validation](#authorization-domain-validation-all-spending-transactions)).
 
-The kind in the trailer prevents cross-circuit replay (a transfer signature cannot be used for an unshield). `auth_domain` prevents replay across mirrored deployments, forks, or verifier migrations that would otherwise share the same Merkle root history. Nullifier uniqueness still prevents replay of an already-consumed authorization on the same deployment.
+The kind in the trailer prevents cross-circuit replay (a transfer signature cannot be used for an unshield). `auth_domain` prevents replay across networks, forks, or deployments that would otherwise share the same Merkle root history. Nullifier uniqueness still prevents replay of an already-consumed authorization on the same deployment.
 
 **Still out of scope:** `expiry` and per-transaction `nonce` are not currently included in the sighash. As a result, a valid authorization can remain usable until one of its nullifiers is consumed. These remain higher-level anti-withholding / anti-latency controls, not part of the base spend authorization proof.
 
 ### Change output handling (unshield)
 
-If `cm_change == 0` in the proof's public outputs, the contract MUST NOT append any commitment to the tree. If `cm_change != 0`, the contract appends it.
+If `cm_change == 0` in the proof's public outputs, the zone MUST NOT append any commitment to the tree. If `cm_change != 0`, the zone appends it.
 
 ### Tree append ordering
 
-The contract appends commitments to the tree in sequential order (each new commitment gets the next available leaf index) and snapshots the root after each transaction. The new root is added to the historical root set. See Canonical Encodings for Merkle tree structure details.
+The zone appends commitments to the tree in sequential order (each new commitment gets the next available leaf index) and records the root after each transaction. The new root is added to the recorded roots. See Canonical Encodings for Merkle tree structure details.
 
 ## Delegated Proving
 
@@ -511,7 +477,7 @@ The contract appends commitments to the tree in sequential order (each new commi
 2. User gives the prover per-input: `(nk_spend_j, auth_root_j, pub_seed_j, auth_sig_i, auth_tree_path_i, d_j, v, rseed, commitment_tree_path, pos)`, plus output data including `auth_root`, `pub_seed`, and `nk_tag` for output notes.
 3. Prover generates the STARK proof. The LMS signature is verified inside the circuit.
 4. Prover returns proof to user. Public outputs contain only `[auth_domain, root, nullifiers, fee, cm_1..cm_4, memo_ct_hash_1..memo_ct_hash_4]` for transfer (Phase C 4-output layout), or `[auth_domain, root, nullifiers, v_pub, asset_pub, fee, recipient_id, cm_change, memo_ct_hash_change, cm_change_2, memo_ct_hash_change_2, cm_fee, memo_ct_hash_fee]` for unshield — no auth leaves, public keys, or signatures.
-5. Transaction (proof + note data) submitted on-chain. No separate signatures or public keys needed.
+5. The user, or an aggregator it hands the proof and notes to, publishes the payload on the DAL and submits the operation. No separate signatures or public keys needed. A remote prover learns the witness (privacy), so the reference wallet verifies the returned proof locally, against its own pinned program hashes and the statement it built, before publishing it.
 
 ## Detection (Fuzzy Message Detection)
 
@@ -550,10 +516,10 @@ Detection and successful memo decryption are only candidate filters. A wallet MU
 2. Decrypt the note to obtain `(v, rseed, memo)`.
 3. Recompute `rcm = H_rcm(rseed)`.
 4. Recompute `owner_tag = H_owner(auth_root_j, nk_tag_j, I_j)`.
-5. Iterate the wallet's registered-asset list (tez first, then each compile-time FA2 entry) and recompute `cm_expected = H_commit(d_j, v, asset, rcm, owner_tag)` for each candidate `asset`. The asset that yields `cm_expected == cm` is the asset this note carries.
+5. Iterate the wallet's candidate-asset list (tez first, then each token it knows) and recompute `cm_expected = H_commit(d_j, asset, rcm, owner_tag; v)` for each candidate `asset`. The asset that yields `cm_expected == cm` is the asset this note carries.
 6. Accept the note only if some candidate asset makes `cm_expected == cm`. Otherwise reject it as malformed, non-local, or unspendable.
 
-**Multiasset note**: the encrypted note payload does NOT carry `asset_id` — that would force a wire-format bump and a circuit change that re-bound `mh` to `asset`. Instead the wallet re-derives `cm` against each registered asset and picks whichever matches. Cost is O(|registry|) hashes per candidate decrypt; for single-digit registries this is negligible.
+**Multiasset note**: the encrypted note payload does NOT carry `asset_id` — that would force a wire-format bump and a circuit change that re-bound `mh` to `asset`. Instead the wallet re-derives `cm` against each candidate asset and picks whichever matches. Cost is one hash per candidate asset per decrypted note; for a handful of assets this is negligible.
 
 ## User Memo
 
@@ -571,7 +537,7 @@ The memo is end-to-end encrypted — only the recipient (with `dk_v`) can read i
 
 Each circuit includes a `memo_ct_hash` per output note in its public outputs. This is a hash of ALL on-chain note data (`H(ct_d || tag || ct_v || nonce || encrypted_data || outgoing_ct)`), computed **client-side** before proving. The circuit does not compute it — it simply passes it through as a public output. Including the detection ciphertext, tag, and outgoing-recovery ciphertext prevents a relayer from swapping discovery or sender-recovery data.
 
-The on-chain contract verifies `H(posted_calldata) == memo_ct_hash` for each output note. If a malicious relayer or sequencer swaps the encrypted memo data in transit, the hash won't match and the contract rejects the transaction.
+The zone verifies `H(posted_calldata) == memo_ct_hash` for each output note. If a malicious relayer, aggregator or sequencer swaps the encrypted memo data in transit, the hash won't match and the zone rejects the transaction.
 
 ## On-Chain Note Data
 
@@ -591,39 +557,33 @@ outgoing_ct     —   185 bytes   ChaCha20-Poly1305(role:1 || v:8 || rseed:32 ||
 
 ## Transaction Format
 
+A TzEL operation is two parts (`specs/tezosx-detailed.md` §1): the Tezos X transaction, which carries the public outputs (as below) and a reference to a DAL payload (its pages, length and hash), a few hundred bytes; and the payload, published on the DAL, which carries the proof and the output notes. In a batch, the members' proofs are replaced by one aggregate root of about 232 to 253 KB for the whole batch. Proof sizes are those of zk proofs at rate 1/16 (`circuit/BENCH.md`), compressed.
+
 ### Shield
 
 ```
-proof             — ~295 KB    circuit proof (LMS sig verified inside STARK)
-public_outputs    —  320 B     [auth_domain, pubkey_hash, v, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new] (10 x 32 bytes — multiasset)
-note_data         —  6.8 KB    2 output notes
-                  ----------
-                  ~302 KB total (in-circuit LMS signature under the recipient's auth tree binds the entire request payload)
+proof             — ~140 KiB   circuit proof (LMS sig verified inside STARK)
+public_outputs    —  320 B     [auth_domain, pubkey_hash, v, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new] (10 x 32 bytes)
+note_data         —  65.8 KB   2 output notes
 ```
 
 ### Transfer (N->recipient + up to two change notes + producer fee)
 
 ```
-proof             — ~295 KB    circuit proof (LMS sig verified inside STARK)
+proof             — ~141-162 KiB circuit proof (LMS sig verified inside STARK)
 public_outputs    — (N+11)*32 B [auth_domain, root, nf_0..nf_{N-1}, fee, cm_1, cm_2, cm_3, cm_4, mh_1, mh_2, mh_3, mh_4]
-note_data         — 13.6 KB    up to 4 output notes (recipient + up to two change + producer fee)
-                  ----------
-                  ~309 KB + 32N B  (no signatures — LMS verified inside STARK)
+note_data         — 131.6 KB   4 output notes (recipient + two change slots + producer fee)
 ```
-
-For a typical N=2 transfer: ~306 KB total.
 
 ### Unshield (N->withdrawal + up to two change notes + producer fee)
 
 ```
-proof             — ~295 KB    circuit proof (LMS sig verified inside STARK)
+proof             — ~140-162 KiB circuit proof (LMS sig verified inside STARK)
 public_outputs    — (N+12)*32 B [auth_domain, root, nf_0..nf_{N-1}, v_pub, asset_pub, fee, recipient_id, cm_change, mh_change, cm_change_2, mh_change_2, cm_fee, mh_fee]
-note_data         — 3.4-10.2 KB up to 3 output notes (producer fee plus up to two change notes)
-                  ----------
-                  ~299-306 KB + 32N B  (no signatures — LMS verified inside STARK)
+note_data         — 32.9-98.7 KB 1 to 3 output notes (producer fee plus up to two change notes)
 ```
 
-For a typical N=2 unshield: ~300-306 KB total.
+The operation also carries the unshield's recipient string, which the zone hashes and compares to `recipient_id`.
 
 For transfer and unshield public-output parsing, the verifier infers the input count as:
 - Transfer: `N = total_public_output_felts - 11` (subtract `auth_domain + root + fee + 4 cms + 4 mhs`).
@@ -643,6 +603,7 @@ Client-side hashing uses BLAKE2s-256 truncated to 251 bits, with domain separati
 | LM-OTS private elements `x_q[i]` | (none, full output) | RFC 8554 Appendix A |
 | LM-OTS signer randomizer | `lmsCSP__` | -- |
 | Memo hash | `memoSP__` | `memo_ct_hash` |
+| Asset identifiers, unshield `recipient_id` | (none) | `derive_asset_id`, `hash` |
 | Outgoing recovery key | `ovkKSP__` | -- (sender recovery) |
 | Outgoing recovery nonce | `ovkNSP__` | -- (sender recovery) |
 
@@ -742,13 +703,13 @@ Notes:
 
 - `PaymentAddress` and `EncryptedNote` are consensus-relevant application objects and MUST decode exactly as above in interoperable implementations.
 - `PublishedNote` is the canonical binary form of posted note data (`cm` plus memo/detection ciphertexts).
-- `NoteMemo` is the canonical binary form of the reference ledger's notes feed item.
-- The STARK proof envelope carries `proof_bytes` and `output_preimage` outside this canonical core schema. Proof-system verifier metadata is not caller-supplied on the consensus path; the verifier uses the guest ELF compiled into it and derives the expected proof output from the verified output preimage (see [Verification](#verification)).
+- `NoteMemo` is the canonical binary form of a notes feed item: a note with its tree position.
+- The STARK proof envelope carries `proof_bytes` and `output_preimage` outside this canonical core schema. Proof-system verifier metadata is not caller-supplied on the consensus path; the verifier uses the programs compiled into it and rebuilds the public input (the sighash) from the output preimage, which the zone itself builds from the operation's public values (see [Verification](#verification)).
 - The repository includes deterministic reference vectors for this schema in `specs/test_vectors/canonical_wire_v1.json`.
 
 ### Reference JSON Mapping
 
-The reference CLI currently exposes JSON over HTTP. That JSON must map losslessly to the canonical binary objects above:
+The reference tools (proof bundles, the wallet's files, the proving service) exchange JSON. That JSON must map losslessly to the canonical binary objects above:
 
 - `felt` fields are serialized as lowercase hex strings of exactly 64 hex characters, no `0x` prefix, representing the 32 raw little-endian bytes
 - raw byte fields are serialized as lowercase hex strings, no `0x` prefix
@@ -761,61 +722,58 @@ This JSON mapping is a convenience API, not the normative interoperability forma
 
 ### Deposit-Pool Identifiers
 
-The bridge receiver for a shield deposit is a namespaced pubkey-hash recipient string:
+A deposit names its pool by its pubkey hash, in the deposit route:
 
 ```text
-pubkey_hash         = H_pubkey(auth_domain, auth_root, I, blind)
-deposit_recipient   = "deposit:" || lowercase_hex_32(pubkey_hash)
+pubkey_hash   = H_pkh(auth_domain, auth_root, I, blind)
+deposit_route = "POST http://tzel/deposit/" || lowercase_hex_32(pubkey_hash)
 ```
 
-`H_pubkey` is the Keccak-256 role with tag `tzelPKH_` (`circuit/HASHES.md`); its tag separates it from the sighashes.
+`H_pkh` is the Keccak-256 role with tag `tzelPKH_` (`circuit/HASHES.md`); its tag separates it from the sighashes. The route takes exactly 64 lowercase hex characters, any 32-byte value; the zone refuses any other spelling, a deposit of zero, and an amount that is not a whole number of mutez (an EVM caller sends wei).
 
-`auth_domain` is the deployment's frozen authentication domain. `auth_root` and `auth_pub_seed` together name a specific LMS key tree that the wallet controls; only the holder of that tree's signing material can later produce a valid shield. `blind` is a per-deposit randomness the wallet derives deterministically from `master_sk` so each pool gets its own unlinkable identifier even when the same auth tree is reused.
-
-The `deposit:` namespace is the canonical L1-bridge recipient string. It prevents a raw 64-character hex pubkey hash from being confused with hex-encoded durable bytes by rollup RPC clients. The bridge MUST reject non-canonical deposit recipients, including missing prefixes, mixed-case hex, and malformed lengths.
+`auth_domain` is the zone's fixed authorization domain. `auth_root` and `I` together name a specific LMS key tree that the wallet controls; only the holder of that tree's signing material can later produce a valid shield. `blind` is a per-deposit randomness the wallet derives deterministically from `master_sk` so each pool gets its own unlinkable identifier even when the same auth tree is reused.
 
 #### Aggregated Deposit Pools
 
-The kernel maintains one aggregated balance per pool, keyed by `(asset_id, pubkey_hash)`:
+The zone maintains one aggregated balance per pool, keyed by `(asset_id, pubkey_hash)` (durable path `/tzel/state/pool/<hex(asset_id)>/<hex(pubkey_hash)>`, see [Deposit pool keying](#deposit-pool-keying)). A pool with zero balance is removed from storage to bound the durable footprint.
 
-- `deposit_balances: HashMap<asset_id, HashMap<pubkey_hash, u64>>` — open pool balances (`core::Ledger::deposit_balances`; durable path `/tzel/v1/state/deposits/balance/<hex(asset_id)>/<hex(pubkey_hash)>`, see [Deposit pool keying](#deposit-pool-keying)). A pool with zero balance is removed from storage to bound durable footprint.
+Each deposit naming a `pubkey_hash` increments the balance of `(asset_id, pubkey_hash)`, `asset_id` being tez for a tez deposit and the token's for a vault's credit. Multiple deposits to the same pool aggregate; this is how top-ups work.
 
-Each L1 ticket addressed to `deposit:<hex(pubkey_hash)>` increments `deposit_balances[asset_id][pubkey_hash]`, where `asset_id` is determined by the ticketer that minted the ticket. Multiple tickets to the same recipient string aggregate; this is how top-ups work.
-
-This scheme is robust against the dust-bricking attack that motivated the original per-slot scheme. Under the slot scheme, an attacker depositing 1 mutez to a victim's `deposit:<hex(intent)>` string created an "orphan slot" because the intent committed to a specific debit and the kernel demanded an exact match. Under aggregated pools, the dust just adds to the victim's pool balance — the victim drains whatever they want at shield time, and any extra mutez in the pool is the user's to drain in a follow-up shield. **Mirror-depositing is therefore a donation to the victim**, not a brick.
+This scheme is robust against dust bricking. Under a per-slot scheme, where a deposit committed to a specific debit and the shield demanded an exact match, an attacker depositing 1 mutez to a victim's slot created an orphan slot. Under aggregated pools, the dust just adds to the victim's pool balance — the victim drains whatever they want at shield time, and any extra in the pool is the user's to drain in a follow-up shield. **Mirror-depositing is therefore a donation to the victim**, not a brick.
 
 #### Shield Authorization (in-circuit LMS sig)
 
-A shield proof verifies an in-circuit LMS signature under the recipient's auth tree, mirroring the structure used by transfer and unshield. The signature signs `fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee, asset_new, asset_producer, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash)`, so it binds the entire request payload including the chosen asset. A delegated prover with the witness still cannot redirect funds, change values, swap recipients, or change the asset because they don't have access to the wallet's LMS signing material.
+A shield proof verifies an in-circuit LMS signature under the recipient's auth tree, mirroring the structure used by transfer and unshield. The signature signs the shield sighash `H_sigh(auth_domain, pubkey_hash, v_pub, fee, producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash, asset_new; 3, 0)`, so it binds the entire request payload including the chosen asset. A delegated prover with the witness still cannot redirect funds, change values, swap recipients, or change the asset because they don't have access to the wallet's LMS signing material.
 
 This makes the wallet **not stateless**: each shield consumes one LM-OTS key index from the recipient's auth tree (the same index management used for transfer and unshield).
 
 Top-ups, partial drains, and abandoned deposits are all natural under this scheme:
 
-- **Top-up**: send another L1 ticket to the same `deposit:<hex(pubkey_hash)>` recipient. The pool's balance increments. No new pool record is allocated.
-- **Partial drain**: the user picks `(v, fee, producer_fee)` at shield time. The kernel debits exactly that, leaves the rest. The same pool can be drained by multiple shields.
-- **Abandoned deposits**: a user whose wallet is offline indefinitely can never sign a shield, so the funds remain locked. There is no protocol-level recall mechanism in this version of the design — abandonment is the user's responsibility. (Future versions may add an L1-recall escape hatch.)
+- **Top-up**: deposit again to the same `pubkey_hash`. The pool's balance increments. No new pool record is allocated.
+- **Partial drain**: the user picks `(v, fee, producer_fee)` at shield time. The zone debits exactly that, leaves the rest. The same pool can be drained by multiple shields.
+- **Abandoned deposits**: a user whose wallet is offline indefinitely can never sign a shield, so the funds remain locked. There is no protocol-level recall mechanism in this version of the design — abandonment is the user's responsibility.
 
 #### Privacy of Aggregation
 
-Multiple L1 deposits to the same `deposit:<hex(pubkey_hash)>` recipient are publicly correlatable on L1 (they share the same recipient string). Whether a deposit reuses an existing pool or creates a fresh one is the wallet's choice. The reference wallet's `tzel-wallet deposit --amount <v>` always allocates a fresh pool (a new auth-tree address plus a new `deposit_nonce`-derived blind), so deposits are unlinkable by default. Wallets that want top-up convenience can pin to a previously-used pool, but the reference CLI doesn't expose a flag for that yet.
+A deposit is a public transaction of the depositor's account, so multiple deposits to the same `pubkey_hash` are publicly correlatable, and each links its account to the pool. Whether a deposit reuses an existing pool or creates a fresh one is the wallet's choice. The reference wallet allocates a fresh pool per deposit (a new auth-tree address plus a new `deposit_nonce`-derived blind), so deposits are unlinkable to each other by default.
 
-### L1 Withdrawal Recipient Encoding
+### Unshield Recipient Encoding
 
-The reference clients represent unshield recipients as canonical Tezos L1 account
-or contract strings outside the circuit and hash them into felt public outputs:
+An unshield's recipient is a runtime-qualified account string, outside the circuit, hashed into a felt public output:
 
 ```text
-canonical_recipient = trim(recipient_string)
-recipient_id        = H(UTF8(canonical_recipient))
+recipient    = "tezos:" || <tz1 | tz2 | tz3 | tz4 | KT1 address, Base58Check>
+             | "ethereum:0x" || <40 lowercase hex digits>
+recipient_id = H(UTF8(recipient))
 ```
 
-using unpersonalized BLAKE2s-256 truncated to 251 bits.
+using unpersonalized BLAKE2s-256 truncated to 251 bits (`tzel_core::hash`).
 
-- Unshield proves `recipient_id = H(UTF8(canonical_recipient))`
-- The submitted string is trimmed, validated as a canonical `tz1` / `tz2` / `tz3` / `KT1` Base58Check value, then re-hashed and compared to the proved felt
+- Unshield proves `recipient_id = H(UTF8(recipient))`.
+- The operation carries the string; the zone parses it with no trimming or case folding (at most 64 bytes), refuses non-canonical spellings, re-hashes it and compares the hash to the proved felt (`tezosx-tzel-runtime`, `recipient.rs`).
+- A tez payout credits the account's balance in its runtime with no code execution; payouts to Michelson contracts (`KT1`) and to addresses the zone cannot credit are refused for now (`specs/tezosx-detailed.md` §7).
 
-This string serialization is part of the consensus binding. Any deployment that changes accepted recipient types or canonicalization rules MUST version that rule explicitly.
+This string serialization is part of the consensus binding. Any change to the accepted recipient types or canonicalization rules MUST be versioned explicitly.
 
 ### Merkle Tree Structure
 
@@ -851,4 +809,4 @@ where:
 - `outgoing_ct` is the ChaCha20-Poly1305 sender-recovery ciphertext (185 bytes)
 - `H_memo` uses the `memoSP__` personalization, truncated to 251 bits
 
-The on-chain contract verifies that hashing the posted note data (exactly these six fields in this order) produces the `memo_ct_hash` from the proof's public outputs. The commitment (`cm`) is NOT included in this hash — it is verified separately via the commitment binding check.
+The zone verifies that hashing the posted note data (exactly these six fields in this order) produces the `memo_ct_hash` from the proof's public outputs. The commitment (`cm`) is NOT included in this hash — it is verified separately via the commitment binding check.
