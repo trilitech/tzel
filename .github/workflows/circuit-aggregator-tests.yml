@@ -1,0 +1,96 @@
+name: Circuit and Aggregator Tests
+
+# The zkDSL guest's and the aggregator's test suites prove real leanVM
+# statements (zk transaction proofs at rate 1/16, aggregation trees), which
+# takes minutes. To keep CI usage low they do not run on every push:
+#
+#   - `quick` runs on pushes and pull requests that touch the circuit, the
+#     hash layer, the verifier or the aggregator (path filters): it builds
+#     every test target and runs the fast native checks (the hash layer's
+#     vectors and the argument parsing).
+#   - `full` runs both suites in full, weekly and on demand
+#     (workflow_dispatch).
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "circuit/**"
+      - "hashes/**"
+      - "verifier/**"
+      - "aggregator/**"
+      - "core/src/batch_wire.rs"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/circuit-aggregator-tests.yml"
+  pull_request:
+    paths:
+      - "circuit/**"
+      - "hashes/**"
+      - "verifier/**"
+      - "aggregator/**"
+      - "core/src/batch_wire.rs"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/circuit-aggregator-tests.yml"
+  schedule:
+    # Mondays, 05:00 UTC.
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quick:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+
+      - name: Set up Rust (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable @ 2026-04-30
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6  # v2.7.8
+        with:
+          shared-key: circuit-aggregator
+
+      - name: Build the test targets
+        run: cargo test --release -p tzel-circuit -p tzel-aggregator --no-run
+
+      - name: Run the fast native checks
+        run: |
+          cargo test --release -p tzel-circuit --test hashes
+          cargo test --release -p tzel-circuit --test args
+          cargo test --release -p tzel-aggregator --lib
+
+  full:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+
+      - name: Set up Rust (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8  # stable @ 2026-04-30
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6  # v2.7.8
+        with:
+          shared-key: circuit-aggregator
+
+      - name: Run the circuit test suite
+        run: cargo test --release -p tzel-circuit
+
+      - name: Run the aggregator test suite
+        run: cargo test --release -p tzel-aggregator

@@ -18,7 +18,9 @@
 
 # ---- Stage 1: cargo build (workspace) ---------------------------------
 
-FROM rust:1.93 AS rust-builder
+# The toolchain rust-toolchain.toml pins (rustup would install it on
+# top of any other image's toolchain anyway).
+FROM rust:1.99 AS rust-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config libssl-dev build-essential ca-certificates \
@@ -28,8 +30,9 @@ WORKDIR /src
 COPY . .
 
 # Workspace binaries — single cargo invocation so the dep graph is
-# resolved once. The leanVM guest ELF (`tzel.elf`) is compiled into
-# `tzel-host`, so `reprove` is completely self-contained.
+# resolved once. The zkDSL guest (`circuit/guests/tzel.py`) is compiled
+# into its leanVM programs at build time and embedded, so `reprove` is
+# completely self-contained.
 RUN cargo build --release \
         -p tzel-services --bin gen-proof-bench-args \
         -p tzel-wallet-app --bin tzel-wallet --bin tzel-detect \
