@@ -60,6 +60,7 @@ pub enum Invalid {
     PrimaryIsTez,
     Asset,
     MerkleRoot,
+    MerklePathLength,
     PositionOutOfRange,
     KeyIndexOutOfRange,
     Signature,
@@ -149,6 +150,10 @@ impl Input {
     pub fn check_spend(&self, root: &Value, sighash: &Value) -> Result<(), Invalid> {
         if self.pos >= 1 << TREE_DEPTH {
             return Err(Invalid::PositionOutOfRange);
+        }
+        // The guest walks exactly `TREE_DEPTH` levels: a shorter or longer path is no path of the tree.
+        if self.cm_siblings.len() != TREE_DEPTH {
+            return Err(Invalid::MerklePathLength);
         }
         if &hashes::merkle_root(&self.cm(), self.pos, &self.cm_siblings) != root {
             return Err(Invalid::MerkleRoot);

@@ -37,7 +37,7 @@ status = "pending"
 # check until its pin is bumped, as for a mirrored source.
 [[pending]]
 source = "circuit/guests/tzel.py"
-sha256 = "31fac2977b72493d326f33241e9762d201ed589ea6c9f0b35faf0074f9f92e25"
+sha256 = "e91e28b78f3a0cbbc8d3f23c8e851e9bf818d3cf89adac0ed329561c896f1922"
 
 [[pending]]
 source = "circuit/HASHES.md"

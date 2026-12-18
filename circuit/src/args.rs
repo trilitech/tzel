@@ -1,6 +1,7 @@
-//! The prover's argument files: the felt lists the wallet writes for the Cairo-era `run_{shield,transfer,unshield}`
-//! executables, which the RISC-V guest's host parsed as well. Each felt is a hex string, big-endian, of a 32-byte
-//! little-endian value. The layouts are unchanged; this module reads them into the zkDSL guest's witnesses.
+//! The prover's argument files: the felt lists the wallet writes for the prover (`reprove`, apps/prover), one layout
+//! per kind (`shield`, `transfer`, `unshield`; the layouts and the `run_*` names date from the Cairo circuits). Each
+//! felt is a hex string, big-endian, of a 32-byte little-endian value. This module reads them into the zkDSL guest's
+//! witnesses.
 //!
 //! A 32-byte `auth_pub_seed` must be a 16-byte LMS identifier `I` padded with zeros. A primary non-tez asset of zero
 //! (the wallet's "no primary asset") is replaced by [`NO_PRIMARY_ASSET`]: the statement requires a primary asset
@@ -13,8 +14,10 @@ use crate::shield::Shield;
 use crate::transfer::Transfer;
 use crate::unshield::{ChangeSlot, Unshield};
 
-/// The primary asset a transaction without one names: no asset id is this value (asset ids are 251-bit BLAKE2s
-/// digests, so their last byte is below 8).
+/// The primary asset a transaction without one names. No asset id is this value: tez is zero, and every other asset
+/// id is `tzel_core::derive_asset_id`'s, a BLAKE2s digest truncated to 251 bits (host-side, not the proved Keccak
+/// layer), whose last byte is below 8. The guest requires only that the primary asset is not tez's; in a tez-only
+/// transaction no note names it.
 pub const NO_PRIMARY_ASSET: Value = [0xff; 32];
 
 /// A signature's felts: the randomizer `C`, then the 133 chain values.

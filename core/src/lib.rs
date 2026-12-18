@@ -1151,6 +1151,10 @@ pub fn detect(enc: &EncryptedNote, dk_d: &Dk) -> bool {
 }
 
 pub fn decrypt_memo(enc: &EncryptedNote, dk_v: &Dk) -> Option<(u64, F, Vec<u8>)> {
+    // A note from the wire may carry a nonce of any length; `Nonce::from_slice` panics on a wrong one.
+    if enc.nonce.len() != NOTE_AEAD_NONCE_BYTES {
+        return None;
+    }
     let ss = dk_v.decapsulate(&enc.ct_v)?;
     let key = hash(&ss);
     let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
@@ -3412,6 +3416,25 @@ mod tests {
         assert_eq!(value, 77);
         assert_eq!(decrypted_rseed, rseed);
         assert_eq!(&memo[..8], b"det-root");
+    }
+
+    /// A note from the wire with a nonce of the wrong length does not decrypt, and does not panic.
+    #[test]
+    fn test_decrypt_memo_refuses_a_bad_nonce_length_without_panicking() {
+        let (_acc, addr, dk_v, _dk_d, _nk_spend) = sample_address_bundle(0x31, 0);
+        let (enc, _cm) = deterministic_note(&addr, 10, u(3), Some(b"nonce"));
+        assert!(decrypt_memo(&enc, &dk_v).is_some());
+        for len in [
+            0,
+            1,
+            NOTE_AEAD_NONCE_BYTES - 1,
+            NOTE_AEAD_NONCE_BYTES + 1,
+            64,
+        ] {
+            let mut bad = enc.clone();
+            bad.nonce = vec![0; len];
+            assert!(decrypt_memo(&bad, &dk_v).is_none(), "{len}");
+        }
     }
 
     #[test]

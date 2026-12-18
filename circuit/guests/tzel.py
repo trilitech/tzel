@@ -195,6 +195,14 @@ def shield(tabs):
     # No balance in the guest: the deposit's amounts are public. The note's value and asset are its public fields,
     # the producer's note is tez and positive, and the depositor's key, which pubkey_hash names with the blind,
     # signs the sighash.
+    #
+    # The three amounts (v_note, fee, producer_fee) are hinted public cells with no range check here, unlike a
+    # Transfer's or an Unshield's (balance). Each is a u64 only because the sighash binds it: the cell is hashed as its
+    # 16 bytes (KECCAK reads c2 = 0), and a verifier rebuilds the sighash from u64 amounts (8 bytes, then 8 zero bytes),
+    # so a proof whose amount cell has a nonzero c1 is a proof of a sighash no verifier computes. Any verifier of a
+    # Shield must therefore rebuild its sighash from u64 amounts, never from cells it is given. An explicit range check
+    # (as in balance) would change the Shield's program and so its pinned hash, the batch program table and every
+    # fixture; it is left for the next program change.
     pub = StackBuf(S_TRAILER + 1)
     sh = sighash(pub, S_TRAILER)
     n = StackBuf(13)

@@ -179,6 +179,28 @@ fn mutations_are_rejected() {
     }
 }
 
+/// The native check walks exactly `TREE_DEPTH` levels, as the guest does: a commitment path of another length is
+/// refused, before its root is computed.
+#[test]
+fn a_commitment_path_of_another_length_is_refused() {
+    let mut rng = Seeded::new(5);
+    let a = sample::owned(&mut rng, 50_000, TEZ);
+    let outputs = [
+        sample::output(&mut rng, 40_000, TEZ),
+        sample::output(&mut rng, 8_999, TEZ),
+        sample::output(&mut rng, 0, TEZ),
+        sample::output(&mut rng, 1, TEZ),
+    ];
+    let valid = sample::transfer(rng.value(), 1000, rng.value(), vec![a], outputs, []);
+    valid.check().expect("valid");
+    let mut shorter = valid.clone();
+    shorter.inputs[0].cm_siblings.pop();
+    assert_eq!(shorter.check().err(), Some(Invalid::MerklePathLength));
+    let mut longer = valid.clone();
+    longer.inputs[0].cm_siblings.push([0; 32]);
+    assert_eq!(longer.check().err(), Some(Invalid::MerklePathLength));
+}
+
 /// Sets the route of entry `k` of stream `name` (a note's last cell) to the primary asset's.
 fn route_as_primary(s: &mut Streams, name: &str, k: usize) {
     let (_, entries) = s.0.iter_mut().find(|(n, _)| n == name).expect("the stream");
