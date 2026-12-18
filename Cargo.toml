@@ -3,7 +3,6 @@ resolver = "2"
 members = [
   "aggregator",
   "apps/demo",
-  "apps/ledger",
   "apps/prover",
   "apps/wallet",
   "circuit",

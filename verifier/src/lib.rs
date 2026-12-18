@@ -10,34 +10,27 @@ use tzel_core::{
 pub use bundle::{announced_log_inv_rate, ProofBundle, LEANVM_PROOF_MAGIC, ZERO_KNOWLEDGE};
 pub use programs::{output_preimage, statement_of_preimage, Statement};
 
+/// A verifier of TzEL proofs: real leanVM zk proofs only, of the programs `program_hashes` names. There is no
+/// unverified mode.
 #[derive(Debug, Clone)]
 pub struct DirectProofVerifier {
-    allow_trust_me_bro: bool,
-    verified_mode: Option<VerifiedProofConfig>,
-}
-
-#[derive(Debug, Clone)]
-struct VerifiedProofConfig {
     program_hashes: ProgramHashes,
 }
 
 impl DirectProofVerifier {
-    pub fn trust_me_bro_only() -> Self {
-        Self {
-            allow_trust_me_bro: true,
-            verified_mode: None,
-        }
+    /// A verifier of the programs `program_hashes` names.
+    ///
+    /// `allow_unverified` is a leftover of the trust-me-bro proofs, which no longer exist: it must be `false`, and
+    /// is otherwise ignored (no proof is ever accepted unverified). Kept so that callers such as the Tezos X runtime
+    /// (`verified_leanvm(false)`) keep compiling.
+    pub fn verified(allow_unverified: bool, program_hashes: ProgramHashes) -> Self {
+        debug_assert!(!allow_unverified, "TzEL has no unverified proofs");
+        Self { program_hashes }
     }
 
-    pub fn verified(allow_trust_me_bro: bool, program_hashes: ProgramHashes) -> Self {
-        Self {
-            allow_trust_me_bro,
-            verified_mode: Some(VerifiedProofConfig { program_hashes }),
-        }
-    }
-
-    pub fn verified_leanvm(allow_trust_me_bro: bool) -> Self {
-        Self::verified(allow_trust_me_bro, leanvm_program_hashes())
+    /// A verifier of the canonical programs ([`leanvm_program_hashes`]); see [`Self::verified`] for the flag.
+    pub fn verified_leanvm(allow_unverified: bool) -> Self {
+        Self::verified(allow_unverified, leanvm_program_hashes())
     }
 
     pub fn from_kernel_config(config: &KernelVerifierConfig) -> Result<Self, String> {
@@ -53,14 +46,9 @@ impl DirectProofVerifier {
     }
 
     pub fn validate(&self, proof: &Proof, circuit: CircuitKind) -> Result<(), String> {
-        check_proof_shape(proof, self.allow_trust_me_bro, self.verified_mode.is_some())?;
-        match (&self.verified_mode, proof) {
-            (Some(cfg), Proof::Stark { .. }) => {
-                validate_stark_circuit(proof, circuit, &cfg.program_hashes)?;
-                verify_stark_bundle(proof)
-            }
-            _ => Ok(()),
-        }
+        check_proof_shape(proof)?;
+        validate_stark_circuit(proof, circuit, &self.program_hashes)?;
+        verify_stark_bundle(proof)
     }
 
     pub fn validate_kernel(
@@ -79,17 +67,13 @@ impl DirectProofVerifier {
     /// (`batch::verify_aggregate_batch`). Returns each member's statement, in order.
     ///
     /// Nothing about the members is taken from the batch: a root over other statements, or the same in another
-    /// order, is refused. Verified mode only: a batch has no unverified form.
+    /// order, is refused.
     pub fn validate_aggregate_batch(
         &self,
         expected: &[Vec<tzel_core::F>],
         circuits: &[CircuitKind],
         root: &tzel_core::batch_wire::BatchRoot,
     ) -> Result<Vec<Statement>, String> {
-        let cfg = self
-            .verified_mode
-            .as_ref()
-            .ok_or_else(|| "batches require a verified proof verifier".to_string())?;
         if circuits.len() != expected.len() {
             return Err(format!(
                 "{} circuits for a batch of {} members",
@@ -100,7 +84,7 @@ impl DirectProofVerifier {
         for (preimage, circuit) in expected.iter().zip(circuits) {
             validate_single_task_program_hash(
                 preimage,
-                circuit.expected_program_hash(&cfg.program_hashes),
+                circuit.expected_program_hash(&self.program_hashes),
             )
             .map_err(|e| {
                 format!(
@@ -113,37 +97,19 @@ impl DirectProofVerifier {
     }
 }
 
-pub fn check_proof_shape(
-    proof: &Proof,
-    allow_trust_me_bro: bool,
-    verified_mode: bool,
-) -> Result<(), String> {
-    match proof {
-        Proof::TrustMeBro => {
-            if allow_trust_me_bro {
-                Ok(())
-            } else {
-                Err("TrustMeBro proofs rejected. Verified mode requires real STARK proofs.".into())
-            }
-        }
-        Proof::Stark {
-            proof_bytes,
-            output_preimage,
-        } => {
-            if !verified_mode {
-                return Err(
-                    "Stark proofs rejected: verifier is not configured for verified mode.".into(),
-                );
-            }
-            if proof_bytes.is_empty() {
-                return Err("empty proof".into());
-            }
-            if output_preimage.is_empty() {
-                return Err("empty output_preimage".into());
-            }
-            Ok(())
-        }
+/// A proof's shape: non-empty proof bytes and output preimage.
+pub fn check_proof_shape(proof: &Proof) -> Result<(), String> {
+    let Proof::Stark {
+        proof_bytes,
+        output_preimage,
+    } = proof;
+    if proof_bytes.is_empty() {
+        return Err("empty proof".into());
     }
+    if output_preimage.is_empty() {
+        return Err("empty output_preimage".into());
+    }
+    Ok(())
 }
 
 pub fn validate_stark_circuit(
@@ -153,10 +119,7 @@ pub fn validate_stark_circuit(
 ) -> Result<(), String> {
     let Proof::Stark {
         output_preimage, ..
-    } = proof
-    else {
-        return Ok(());
-    };
+    } = proof;
     validate_single_task_program_hash(output_preimage, circuit.expected_program_hash(hashes))
         .map(|_| ())
         .map_err(|e| {
@@ -172,10 +135,7 @@ fn verify_stark_bundle(proof: &Proof) -> Result<(), String> {
     let Proof::Stark {
         proof_bytes,
         output_preimage,
-    } = proof
-    else {
-        return Ok(());
-    };
+    } = proof;
 
     let bundle = ProofBundle {
         proof_bytes: proof_bytes.clone(),
@@ -276,44 +236,24 @@ mod tests {
     }
 
     #[test]
-    fn test_check_proof_shape_rejects_disallowed_trust_me_bro() {
-        let err = check_proof_shape(&Proof::TrustMeBro, false, false).unwrap_err();
-        assert!(err.contains("TrustMeBro proofs rejected"));
-        check_proof_shape(&Proof::TrustMeBro, true, false).unwrap();
-    }
-
-    #[test]
     fn test_check_proof_shape_rejects_malformed_stark_proofs() {
-        let err = check_proof_shape(
-            &Proof::Stark {
-                proof_bytes: vec![1],
-                output_preimage: vec![f(1), f(2), f(3)],
-            },
-            false,
-            false,
-        )
-        .unwrap_err();
-        assert!(err.contains("verifier is not configured for verified mode"));
+        check_proof_shape(&Proof::Stark {
+            proof_bytes: vec![1],
+            output_preimage: vec![f(1), f(2), f(3)],
+        })
+        .unwrap();
 
-        let err = check_proof_shape(
-            &Proof::Stark {
-                proof_bytes: vec![],
-                output_preimage: vec![f(1), f(2), f(3)],
-            },
-            false,
-            true,
-        )
+        let err = check_proof_shape(&Proof::Stark {
+            proof_bytes: vec![],
+            output_preimage: vec![f(1), f(2), f(3)],
+        })
         .unwrap_err();
         assert!(err.contains("empty proof"));
 
-        let err = check_proof_shape(
-            &Proof::Stark {
-                proof_bytes: vec![1],
-                output_preimage: vec![],
-            },
-            false,
-            true,
-        )
+        let err = check_proof_shape(&Proof::Stark {
+            proof_bytes: vec![1],
+            output_preimage: vec![],
+        })
         .unwrap_err();
         assert!(err.contains("empty output_preimage"));
     }
@@ -337,28 +277,19 @@ mod tests {
     }
 
     #[test]
-    fn test_direct_verifier_validate_respects_mode_and_shape() {
-        let trust_only = DirectProofVerifier::trust_me_bro_only();
-        trust_only
-            .validate(&Proof::TrustMeBro, CircuitKind::Shield)
-            .unwrap();
-
-        let err = trust_only
+    fn test_direct_verifier_validate_checks_shape_then_program() {
+        let verified = DirectProofVerifier::verified(false, sample_hashes());
+        let err = verified
+            .validate(&sample_stark_proof(vec![]), CircuitKind::Shield)
+            .unwrap_err();
+        assert!(err.contains("empty output_preimage"), "{err}");
+        let err = verified
             .validate(
-                &Proof::Stark {
-                    proof_bytes: vec![1],
-                    output_preimage: vec![f(1), f(4), f(11), f(99), f(100)],
-                },
+                &sample_stark_proof(vec![f(1), f(4), sample_hashes().transfer, f(99), f(100)]),
                 CircuitKind::Shield,
             )
             .unwrap_err();
-        assert!(err.contains("not configured for verified mode"));
-
-        let verified = DirectProofVerifier::verified(false, sample_hashes());
-        let err = verified
-            .validate(&Proof::TrustMeBro, CircuitKind::Shield)
-            .unwrap_err();
-        assert!(err.contains("TrustMeBro proofs rejected"));
+        assert!(err.contains("unexpected circuit program hash"), "{err}");
     }
 
     #[test]
@@ -380,20 +311,6 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("not a standard zstd frame"), "{err}");
-    }
-
-    #[test]
-    fn test_from_kernel_config_disables_trust_me_bro() {
-        let verifier = DirectProofVerifier::from_kernel_config(&KernelVerifierConfig {
-            auth_domain: f(77),
-            verified_program_hashes: leanvm_program_hashes(),
-        })
-        .unwrap();
-
-        let err = verifier
-            .validate(&Proof::TrustMeBro, CircuitKind::Shield)
-            .unwrap_err();
-        assert!(err.contains("TrustMeBro proofs rejected"));
     }
 
     #[test]
@@ -470,10 +387,7 @@ mod tests {
         let Proof::Stark {
             proof_bytes,
             output_preimage,
-        } = &fixture.transfer.proof
-        else {
-            panic!("fixture transfer proof should be Stark");
-        };
+        } = &fixture.transfer.proof;
         let json = serde_json::json!({
             "proof_bytes": hex::encode(proof_bytes),
             "output_preimage": output_preimage.iter().map(hex::encode).collect::<Vec<_>>(),
@@ -492,10 +406,7 @@ mod tests {
 
         let Proof::Stark {
             output_preimage, ..
-        } = &mut proof
-        else {
-            panic!("checked-in verified bridge fixture should contain a Stark proof");
-        };
+        } = &mut proof;
         output_preimage[0] = f(999);
 
         let err = verify_stark_bundle(&proof).unwrap_err();
@@ -568,10 +479,7 @@ mod tests {
         .unwrap();
         let Proof::Stark {
             output_preimage, ..
-        } = &transfer
-        else {
-            unreachable!()
-        };
+        } = &transfer;
         let err = verifier
             .validate(
                 &Proof::Stark {
@@ -598,9 +506,7 @@ mod tests {
         .unwrap();
         // Its header announces its rate, as the verified summary does, and so does a proof at the protocol's rate.
         let raw = |proof: &Proof| {
-            let Proof::Stark { proof_bytes, .. } = proof else {
-                unreachable!()
-            };
+            let Proof::Stark { proof_bytes, .. } = proof;
             crate::bundle::decompress_leanvm_proof(proof_bytes).unwrap()
         };
         assert_eq!(announced_log_inv_rate(&other_rate), Some(1));
@@ -640,10 +546,7 @@ mod tests {
         let Proof::Stark {
             proof_bytes,
             output_preimage,
-        } = &transfer
-        else {
-            unreachable!()
-        };
+        } = &transfer;
         for at in 4..output_preimage.len() {
             let mut tampered = output_preimage.clone();
             tampered[at][0] ^= 1;

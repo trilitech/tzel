@@ -41,7 +41,6 @@ jobs:
           cargo test --lib -p tzel-services
           cargo test --test integration -p tzel-services
           cargo test -p tzel-wallet-app --lib
-          cargo test -p tzel-ledger-app --bin sp-ledger
           cargo test -p tzel-demo
 
       - name: Check deployment script syntax

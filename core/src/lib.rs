@@ -1318,7 +1318,6 @@ pub struct Note {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Proof {
-    TrustMeBro,
     Stark {
         /// Hex-encoded zstd-compressed circuit proof bytes.
         #[serde(with = "hex_bytes")]
@@ -2314,11 +2313,11 @@ pub fn prepare_shield<S: LedgerState>(
         }
     }
 
-    if let Proof::Stark {
-        proof_bytes: _,
-        output_preimage,
-    } = &req.proof
     {
+        let Proof::Stark {
+            proof_bytes: _,
+            output_preimage,
+        } = &req.proof;
         // Phase E.3: shield outputs now include `asset_new` at index
         // 9 (the recipient note's asset) so the kernel can validate
         // it against the registered bridge ticketers. Length is now
@@ -2450,7 +2449,6 @@ pub fn apply_transfer<S: LedgerState>(
     }
 
     match &req.proof {
-        Proof::TrustMeBro => {}
         Proof::Stark {
             proof_bytes: _,
             output_preimage,
@@ -2587,9 +2585,8 @@ pub fn prepare_unshield<S: LedgerState>(
         }
     }
 
-    let mut asset_id_from_proof = ASSET_TEZ;
+    let asset_id_from_proof;
     match &req.proof {
-        Proof::TrustMeBro => {}
         Proof::Stark {
             proof_bytes: _,
             output_preimage,
@@ -2755,6 +2752,60 @@ pub fn apply_unshield<S: LedgerState>(
 // ═══════════════════════════════════════════════════════════════════════
 // Tests — cross-implementation verification against Cairo
 // ═══════════════════════════════════════════════════════════════════════
+
+/// The public outputs a proof of `req` must carry, in the layout `prepare_shield` checks, under `auth_domain`: what
+/// a prover's output preimage holds after its header.
+pub fn shield_public_outputs(auth_domain: &F, req: &ShieldReq) -> Vec<F> {
+    vec![
+        *auth_domain,
+        req.pubkey_hash,
+        u64_to_felt(req.v),
+        u64_to_felt(req.fee),
+        u64_to_felt(req.producer_fee),
+        req.client_cm,
+        req.producer_cm,
+        memo_ct_hash(&req.client_enc),
+        memo_ct_hash(&req.producer_enc),
+        req.asset_id,
+    ]
+}
+
+/// The public outputs a proof of `req` must carry, in the layout `apply_transfer` checks, under `auth_domain`.
+pub fn transfer_public_outputs(auth_domain: &F, req: &TransferReq) -> Vec<F> {
+    let mut out = vec![*auth_domain, req.root];
+    out.extend(&req.nullifiers);
+    out.push(u64_to_felt(req.fee));
+    out.extend([req.cm_1, req.cm_2, req.cm_3, req.cm_4]);
+    out.extend([&req.enc_1, &req.enc_2, &req.enc_3, &req.enc_4].map(memo_ct_hash));
+    out
+}
+
+/// The public outputs a proof of `req` must carry, in the layout `prepare_unshield` checks, under `auth_domain`:
+/// `recipient` is the request's canonical recipient (`LedgerState::validate_withdrawal_recipient`), `asset_pub` the
+/// withdrawn asset.
+pub fn unshield_public_outputs(
+    auth_domain: &F,
+    req: &UnshieldReq,
+    recipient: &str,
+    asset_pub: &F,
+) -> Vec<F> {
+    let mh = |enc: &Option<EncryptedNote>| enc.as_ref().map_or(ZERO, memo_ct_hash);
+    let mut out = vec![*auth_domain, req.root];
+    out.extend(&req.nullifiers);
+    out.extend([
+        u64_to_felt(req.v_pub),
+        *asset_pub,
+        u64_to_felt(req.fee),
+        hash(recipient.as_bytes()),
+        req.cm_change,
+        mh(&req.enc_change),
+        req.cm_change_2,
+        mh(&req.enc_change_2),
+        req.cm_fee,
+        memo_ct_hash(&req.enc_fee),
+    ]);
+    out
+}
 
 #[cfg(test)]
 mod tests {
@@ -3196,10 +3247,90 @@ mod tests {
         }
     }
 
+    /// A proof whose public outputs nothing checked yet: for requests refused before their proof's outputs are
+    /// compared, or proved later (`prove_*`).
+    fn unproved() -> Proof {
+        fake_stark(Vec::new())
+    }
+
     fn fake_stark(output_preimage: Vec<F>) -> Proof {
         Proof::Stark {
             proof_bytes: vec![1],
             output_preimage,
+        }
+    }
+
+    fn is_unproved(proof: &Proof) -> bool {
+        matches!(proof, Proof::Stark { output_preimage, .. } if output_preimage.is_empty())
+    }
+
+    /// `req` with an [`unproved`] proof replaced by one carrying the public outputs it must carry under `state`'s
+    /// auth domain (as a prover's would), so that the ledger's output checks run; any other proof is kept.
+    fn proved_shield<S: LedgerState>(state: &S, req: &ShieldReq) -> ShieldReq {
+        let mut req = req.clone();
+        if is_unproved(&req.proof) {
+            if let Ok(domain) = state.auth_domain() {
+                req.proof = fake_stark(super::shield_public_outputs(&domain, &req));
+            }
+        }
+        req
+    }
+
+    fn proved_transfer<S: LedgerState>(state: &S, req: &TransferReq) -> TransferReq {
+        let mut req = req.clone();
+        if is_unproved(&req.proof) {
+            if let Ok(domain) = state.auth_domain() {
+                req.proof = fake_stark(super::transfer_public_outputs(&domain, &req));
+            }
+        }
+        req
+    }
+
+    fn proved_unshield<S: LedgerState>(state: &S, req: &UnshieldReq) -> UnshieldReq {
+        let mut req = req.clone();
+        if is_unproved(&req.proof) {
+            if let (Ok(domain), Ok(recipient)) = (
+                state.auth_domain(),
+                state.validate_withdrawal_recipient(&req.recipient),
+            ) {
+                req.proof = fake_stark(super::unshield_public_outputs(
+                    &domain, &req, &recipient, &ASSET_TEZ,
+                ));
+            }
+        }
+        req
+    }
+
+    // The tests' `apply_*` and `prepare_*`: the real ones, on requests [`proved_shield`] and its siblings complete.
+    fn apply_shield<S: LedgerState>(state: &mut S, req: &ShieldReq) -> Result<ShieldResp, String> {
+        let req = proved_shield(state, req);
+        super::apply_shield(state, &req)
+    }
+
+    fn apply_transfer<S: LedgerState>(
+        state: &mut S,
+        req: &TransferReq,
+    ) -> Result<TransferResp, String> {
+        let req = proved_transfer(state, req);
+        super::apply_transfer(state, &req)
+    }
+
+    fn apply_unshield<S: LedgerState>(
+        state: &mut S,
+        req: &UnshieldReq,
+    ) -> Result<UnshieldResp, String> {
+        let req = proved_unshield(state, req);
+        super::apply_unshield(state, &req)
+    }
+
+    /// [`Ledger::shield`], on a completed request.
+    trait ProvedLedger {
+        fn shield_proved(&mut self, req: &ShieldReq) -> Result<ShieldResp, String>;
+    }
+
+    impl ProvedLedger for Ledger {
+        fn shield_proved(&mut self, req: &ShieldReq) -> Result<ShieldResp, String> {
+            apply_shield(self, req)
         }
     }
 
@@ -3237,13 +3368,13 @@ mod tests {
             .deposit(&deposit_recipient_string(&pubkey_hash), debit)
             .unwrap();
         let resp = ledger
-            .shield(&ShieldReq {
+            .shield_proved(&ShieldReq {
                 asset_id: ASSET_TEZ,
                 pubkey_hash,
                 fee: MIN_TX_FEE,
                 v: amount,
                 producer_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm,
                 client_enc,
                 producer_cm,
@@ -4540,7 +4671,7 @@ mod tests {
             producer_cm: producer_cm_a,
             producer_enc: producer_enc_a,
         };
-        ledger.shield(&req_a).expect("first shield");
+        ledger.shield_proved(&req_a).expect("first shield");
 
         let req_b = ShieldReq {
             asset_id: ASSET_TEZ,
@@ -4565,7 +4696,9 @@ mod tests {
             producer_cm: producer_cm_b,
             producer_enc: producer_enc_b,
         };
-        ledger.shield(&req_b).expect("second distinct shield");
+        ledger
+            .shield_proved(&req_b)
+            .expect("second distinct shield");
 
         // Both client cms are recorded, both notes are in the tree,
         // pool is drained.
@@ -4626,7 +4759,9 @@ mod tests {
         ledger
             .deposit(&deposit_recipient_string(&pubkey_hash), debit)
             .unwrap();
-        ledger.shield(&req).expect("first shield must succeed");
+        ledger
+            .shield_proved(&req)
+            .expect("first shield must succeed");
         let memos_after_first = ledger.memos.len();
         let tree_size_after_first = ledger.tree.leaves.len();
 
@@ -4635,7 +4770,9 @@ mod tests {
         ledger
             .deposit(&deposit_recipient_string(&pubkey_hash), debit)
             .unwrap();
-        let err = ledger.shield(&req).expect_err("replay must be rejected");
+        let err = ledger
+            .shield_proved(&req)
+            .expect_err("replay must be rejected");
         assert!(
             err.contains("shield replay") || err.contains("already applied"),
             "expected replay error, got: {}",
@@ -4756,7 +4893,7 @@ mod tests {
                 fee,
                 v,
                 producer_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm: cm,
                 client_enc: enc,
                 producer_cm,
@@ -4798,7 +4935,7 @@ mod tests {
                 fee,
                 v,
                 producer_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm: cm,
                 client_enc: enc,
                 producer_cm,
@@ -4860,7 +4997,7 @@ mod tests {
                 fee,
                 v,
                 producer_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm: cm,
                 client_enc: enc,
                 producer_cm,
@@ -4937,7 +5074,7 @@ mod tests {
                 fee,
                 v,
                 producer_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm: cm,
                 client_enc: enc,
                 producer_cm,
@@ -5010,7 +5147,7 @@ mod tests {
                 fee,
                 v,
                 producer_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm: cm,
                 client_enc: enc,
                 producer_cm,
@@ -5123,7 +5260,7 @@ mod tests {
         bogus_pubkey_hash[0] ^= 0x01;
 
         let err = ledger
-            .shield(&ShieldReq {
+            .shield_proved(&ShieldReq {
                 asset_id: ASSET_TEZ,
                 pubkey_hash,
                 fee,
@@ -5189,15 +5326,15 @@ mod tests {
             .deposit(&deposit_recipient_string(&pubkey_hash_b), debit)
             .unwrap();
 
-        // Drain ledger A succeeds (TrustMeBro skips proof public-output check).
+        // Drain ledger A succeeds.
         ledger_a
-            .shield(&ShieldReq {
+            .shield_proved(&ShieldReq {
                 asset_id: ASSET_TEZ,
                 pubkey_hash: pubkey_hash_a,
                 fee,
                 v,
                 producer_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm: cm,
                 client_enc: enc.clone(),
                 producer_cm,
@@ -5208,7 +5345,7 @@ mod tests {
         // A proof that bound deployment A's auth_domain is rejected on
         // deployment B because output[0] disagrees.
         let err = ledger_b
-            .shield(&ShieldReq {
+            .shield_proved(&ShieldReq {
                 asset_id: ASSET_TEZ,
                 pubkey_hash: pubkey_hash_b,
                 fee,
@@ -5641,7 +5778,7 @@ mod tests {
                 enc_change_2: None,
                 cm_fee,
                 enc_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             },
         )
         .unwrap();
@@ -5683,7 +5820,7 @@ mod tests {
                 enc_change_2: None,
                 cm_fee,
                 enc_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             },
         )
         .unwrap_err();
@@ -5718,7 +5855,7 @@ mod tests {
                 enc_change_2: None,
                 cm_fee,
                 enc_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             },
         )
         .unwrap();
@@ -5758,7 +5895,7 @@ mod tests {
                 fee: MIN_TX_FEE - 1,
                 v: 125,
                 producer_fee: 1,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm,
                 client_enc,
                 producer_cm,
@@ -5808,7 +5945,7 @@ mod tests {
                 fee: MIN_TX_FEE,
                 v: 125,
                 producer_fee: 1,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm,
                 client_enc,
                 producer_cm,
@@ -5847,7 +5984,7 @@ mod tests {
                 fee: MIN_TX_FEE,
                 v: 125,
                 producer_fee: 1,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm,
                 client_enc,
                 producer_cm,
@@ -5888,7 +6025,7 @@ mod tests {
                 enc_3: enc_3.clone(),
                 cm_4: ZERO, // Phase C placeholder
                 enc_4: enc_3.clone(),
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             },
         )
         .unwrap_err();
@@ -5926,7 +6063,7 @@ mod tests {
                 enc_3: enc_3.clone(),
                 cm_4: ZERO, // Phase C placeholder
                 enc_4: enc_3.clone(),
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             },
         )
         .unwrap_err();
@@ -5966,7 +6103,7 @@ mod tests {
                 enc_3: enc_3.clone(),
                 cm_4: ZERO, // Phase C placeholder
                 enc_4: enc_3.clone(),
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             },
         )
         .unwrap_err();
@@ -6000,7 +6137,7 @@ mod tests {
                 enc_change_2: None,
                 cm_fee,
                 enc_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             },
         )
         .unwrap_err();
@@ -6036,7 +6173,7 @@ mod tests {
                 enc_change_2: None,
                 cm_fee,
                 enc_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             },
         )
         .unwrap_err();
@@ -6076,7 +6213,7 @@ mod tests {
                 enc_change_2: None,
                 cm_fee,
                 enc_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             },
         )
         .unwrap_err();
@@ -6116,7 +6253,7 @@ mod tests {
                 enc_change_2: None,
                 cm_fee,
                 enc_fee,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             },
         )
         .unwrap_err();

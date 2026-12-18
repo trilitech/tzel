@@ -5,7 +5,6 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${PREFIX:-/usr/local}"
 SKIP_BUILD=0
 BUILD_ONLY=0
-INSTALL_SP_CLIENT=1
 PROVER_TOOLCHAIN="${PROVER_TOOLCHAIN:-}"
 
 usage() {
@@ -21,7 +20,6 @@ Options:
   --prover-toolchain NAME   Optional toolchain prefix for cargo builds
   --build-only              Build artifacts but do not install them
   --skip-build              Reuse existing build artifacts instead of rebuilding them
-  --no-sp-client            Do not install the developer sp-client binary
   --help                    Show this help
 USAGE
 }
@@ -48,10 +46,6 @@ while [[ $# -gt 0 ]]; do
       SKIP_BUILD=1
       shift
       ;;
-    --no-sp-client)
-      INSTALL_SP_CLIENT=0
-      shift
-      ;;
     --help|-h)
       usage
       exit 0
@@ -65,9 +59,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 BINS=(tzel-wallet tzel-detect reprove)
-if [[ $INSTALL_SP_CLIENT -eq 1 ]]; then
-  BINS+=(sp-client)
-fi
 
 build_cargo() {
   local cmd=(cargo)
@@ -84,9 +75,6 @@ if [[ $SKIP_BUILD -eq 0 ]]; then
     exit 1
   fi
   build_cargo build --release -p tzel-wallet-app --bin tzel-wallet --bin tzel-detect
-  if [[ $INSTALL_SP_CLIENT -eq 1 ]]; then
-    build_cargo build --release -p tzel-wallet-app --bin sp-client
-  fi
   build_cargo build --release -p tzel-prover-app --bin reprove
 fi
 

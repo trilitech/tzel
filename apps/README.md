@@ -3,10 +3,8 @@
 This directory contains the thin user-facing shells:
 
 - `wallet/` for:
-  - `sp-client`, the developer/test wallet that talks to `sp-ledger`
   - `tzel-wallet`, the wallet of the Tezos X zone
   - `tzel-detect`, the watch-only detection service companion
-- `ledger/` for `sp-ledger`
 - `prover/` for `reprove`
 - `demo/` for the standalone demo binary
 

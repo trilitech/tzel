@@ -1,14 +1,11 @@
 //! Integration tests covering the bootloader output-preimage shape and
 //! the slow N=7 transfer real-proof guard.
 
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::process::Command;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tzel_services::*;
 use tzel_verifier::{DirectProofVerifier, ProofBundle as VerifyProofBundle};
 
-static SP_LEDGER_BIN: OnceLock<String> = OnceLock::new();
 static REPROVE_BIN: OnceLock<String> = OnceLock::new();
 static INTEGRATION_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -19,47 +16,12 @@ fn integration_test_guard() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-fn free_port() -> u16 {
-    static NEXT_PORT: OnceLock<AtomicU16> = OnceLock::new();
-    let counter = NEXT_PORT.get_or_init(|| {
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .subsec_nanos() as u16;
-        AtomicU16::new(30000 + (seed % 20000))
-    });
-    counter.fetch_add(1, Ordering::Relaxed)
-}
-
 fn workspace_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .unwrap()
         .to_path_buf()
-}
-
-fn ensure_app_bin(package: &str, bin: &str) -> String {
-    let path = workspace_root().join("target/debug").join(bin);
-    let out = Command::new("cargo")
-        .current_dir(workspace_root())
-        .args(["build", "-p", package, "--bin", bin])
-        .output()
-        .expect("failed to build app binary");
-    assert!(
-        out.status.success(),
-        "failed to build {}:\nstdout:\n{}\nstderr:\n{}",
-        bin,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    path.to_str().unwrap().to_string()
-}
-
-fn sp_ledger() -> String {
-    SP_LEDGER_BIN
-        .get_or_init(|| ensure_app_bin("tzel-ledger-app", "sp-ledger"))
-        .clone()
 }
 
 /// Path to the reprove binary in the workspace target dir.
@@ -96,10 +58,6 @@ fn build_reprove_bin() -> String {
             path.to_str().unwrap().to_string()
         })
         .clone()
-}
-
-fn executables_dir() -> String {
-    workspace_root().to_str().unwrap().to_string()
 }
 
 fn has_reprover() -> bool {
@@ -160,29 +118,6 @@ fn bootloader_public_outputs_strip_cairo_array_length_prefix() {
     assert_eq!(
         bootloader_cairo_array_public_outputs(&output_preimage),
         expected_public_outputs.as_slice(),
-    );
-}
-
-/// Test that the ledger refuses to start in the insecure no-verifier / no-trust mode.
-#[test]
-fn test_ledger_refuses_insecure_startup() {
-    let _guard = integration_test_guard();
-    let port = free_port();
-    let out = Command::new(sp_ledger())
-        .args(["--port", &port.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("failed to start ledger");
-    assert!(
-        !out.status.success(),
-        "ledger startup should fail without verifier or trust mode"
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("refusing to start without proof verification"),
-        "unexpected stderr: {}",
-        stderr
     );
 }
 

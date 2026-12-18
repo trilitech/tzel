@@ -6,20 +6,17 @@ This directory is the entry point for the project documentation.
 
 - [../README.md](../README.md)
   - project overview, local quick start, workspace layout
-  - also explains the split between the local developer wallet stack
-    (`sp-client` + `sp-ledger`) and the zone wallet (`tzel-wallet`)
 - [../specs/spec.md](../specs/spec.md)
   - protocol definition
 - [../specs/tezosx-detailed.md](../specs/tezosx-detailed.md)
   - TzEL as a zone of Tezos X: wire format, durable layout, fees, RPCs
 - [../specs/aggregation.md](../specs/aggregation.md)
-  - aggregating zk user proofs into one proof per batch (in progress)
+  - aggregating zk user proofs into one mixed root per batch
 - [../specs/security.md](../specs/security.md)
   - security notes and known limitations
 - [whitepaper.tex](./whitepaper.tex)
   - lite whitepaper for readers who want the motivation, architecture, and
-    security model without the full normative encoding spec; it still
-    describes the earlier standalone smart-rollup deployment
+    security model without the full normative encoding spec
 
 ## Guides
 
@@ -32,8 +29,6 @@ This directory is the entry point for the project documentation.
 
 ## Wallets
 
-- `sp-client`
-  - local developer/test wallet that talks to `sp-ledger`
 - `tzel-wallet`
   - the zone's wallet: reads the zone through a node's JSON-RPC,
     publishes payloads on the DAL, submits operations to the sequencer

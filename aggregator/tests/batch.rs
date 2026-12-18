@@ -197,8 +197,14 @@ fn a_mixed_batch_round_trips() {
                 .validate_aggregate_batch(&batch.members, &circuits[1..], &batch.root)
                 .is_err()
         );
+        // A verifier of other programs.
+        let other = tzel_core::ProgramHashes {
+            shield: [1; 32],
+            transfer: [2; 32],
+            unshield: [3; 32],
+        };
         assert!(
-            DirectProofVerifier::trust_me_bro_only()
+            DirectProofVerifier::verified(false, other)
                 .validate_aggregate_batch(&batch.members, &circuits, &batch.root)
                 .is_err()
         );

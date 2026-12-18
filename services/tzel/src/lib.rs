@@ -1,4 +1,5 @@
-//! TzEL shared library — verifier helpers, vectors, and host-side glue.
+//! TzEL shared library: protocol vectors, interop scenarios, proof-bench arguments, and host-side glue over
+//! `tzel_core`.
 
 pub mod canonical_wire;
 pub mod interop_scenario;
@@ -6,205 +7,6 @@ pub mod proof_bench;
 pub mod protocol_vectors;
 
 pub use tzel_core::*;
-use tzel_verifier::ProofBundle as VerifyProofBundle;
-
-use std::path::{Path, PathBuf};
-
-#[derive(Debug, Clone)]
-pub struct LedgerProofVerifier {
-    allow_trust_me_bro: bool,
-    verified_mode: Option<VerifiedProofConfig>,
-}
-
-#[derive(Debug, Clone)]
-struct VerifiedProofConfig {
-    reprove_bin: String,
-    program_hashes: ProgramHashes,
-    executable_paths: Option<VerifiedExecutablePaths>,
-}
-
-#[derive(Debug, Clone)]
-struct VerifiedExecutablePaths {
-    shield: PathBuf,
-    transfer: PathBuf,
-    unshield: PathBuf,
-}
-
-impl VerifiedExecutablePaths {
-    fn from_dir(executables_dir: &str) -> Self {
-        let base = PathBuf::from(executables_dir);
-        Self {
-            shield: base.join(CircuitKind::Shield.executable_filename()),
-            transfer: base.join(CircuitKind::Transfer.executable_filename()),
-            unshield: base.join(CircuitKind::Unshield.executable_filename()),
-        }
-    }
-
-    fn path_for(&self, circuit: CircuitKind) -> &Path {
-        match circuit {
-            CircuitKind::Shield => &self.shield,
-            CircuitKind::Transfer => &self.transfer,
-            CircuitKind::Unshield => &self.unshield,
-        }
-    }
-}
-
-impl LedgerProofVerifier {
-    pub fn trust_me_bro_only() -> Self {
-        Self {
-            allow_trust_me_bro: true,
-            verified_mode: None,
-        }
-    }
-
-    pub fn verified(
-        allow_trust_me_bro: bool,
-        reprove_bin: String,
-        program_hashes: ProgramHashes,
-    ) -> Self {
-        Self {
-            allow_trust_me_bro,
-            verified_mode: Some(VerifiedProofConfig {
-                reprove_bin,
-                program_hashes,
-                executable_paths: None,
-            }),
-        }
-    }
-
-    pub fn from_reprove_bin(
-        allow_trust_me_bro: bool,
-        reprove_bin: String,
-        executables_dir: &str,
-    ) -> Result<Self, String> {
-        let program_hashes = load_program_hashes(&reprove_bin, executables_dir)?;
-        Ok(Self {
-            allow_trust_me_bro,
-            verified_mode: Some(VerifiedProofConfig {
-                reprove_bin,
-                program_hashes,
-                executable_paths: Some(VerifiedExecutablePaths::from_dir(executables_dir)),
-            }),
-        })
-    }
-
-    pub fn validate(&self, proof: &Proof, circuit: CircuitKind) -> Result<(), String> {
-        self.check_proof(proof)?;
-        if let Some(ref verified_mode) = self.verified_mode {
-            validate_stark_circuit(proof, circuit, &verified_mode.program_hashes)?;
-            let executable = verified_mode
-                .executable_paths
-                .as_ref()
-                .map(|paths| paths.path_for(circuit))
-                .unwrap_or_else(|| Path::new("dummy"));
-            verify_stark_proof(&verified_mode.reprove_bin, executable, proof)?;
-        }
-        Ok(())
-    }
-
-    fn check_proof(&self, proof: &Proof) -> Result<(), String> {
-        match proof {
-            Proof::TrustMeBro => {
-                if !self.allow_trust_me_bro {
-                    return Err("TrustMeBro proofs rejected. Ledger requires real STARK proofs. (Start ledger with --trust-me-bro to allow.)".into());
-                }
-                Ok(())
-            }
-            Proof::Stark {
-                proof_bytes,
-                output_preimage,
-            } => {
-                if self.verified_mode.is_none() {
-                    return Err(
-                        "Stark proofs rejected: ledger is not configured with --reprove-bin. Start the ledger with --reprove-bin for verified proofs or use --trust-me-bro for development.".into(),
-                    );
-                }
-                if proof_bytes.is_empty() {
-                    return Err("empty proof".into());
-                }
-                if output_preimage.is_empty() {
-                    return Err("empty output_preimage".into());
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-fn verify_stark_proof(reprove_bin: &str, executable: &Path, proof: &Proof) -> Result<(), String> {
-    let Proof::Stark {
-        proof_bytes,
-        output_preimage,
-    } = proof
-    else {
-        return Ok(());
-    };
-
-    let bundle_file = tempfile::NamedTempFile::new().map_err(|e| format!("tempfile: {}", e))?;
-    let encoded = encode_verify_bundle_json(proof_bytes, output_preimage)
-        .map_err(|e| format!("encode bundle: {}", e))?;
-    std::fs::write(bundle_file.path(), encoded).map_err(|e| format!("write bundle: {}", e))?;
-
-    let output = std::process::Command::new(reprove_bin)
-        .arg(executable)
-        .arg("--verify")
-        .arg(bundle_file.path())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .map_err(|e| format!("reprove failed to start: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "STARK proof verification FAILED: {}",
-            stderr.trim()
-        ));
-    }
-
-    Ok(())
-}
-
-fn encode_verify_bundle_json(
-    proof_bytes: &Vec<u8>,
-    output_preimage: &Vec<F>,
-) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(&VerifyProofBundle {
-        proof_bytes: proof_bytes.clone(),
-        output_preimage: output_preimage.clone(),
-    })
-    .map_err(|e| e.to_string())
-}
-
-fn load_program_hashes(
-    _reprove_bin: &str,
-    _executables_dir: &str,
-) -> Result<ProgramHashes, String> {
-    Ok(ProgramHashes::leanvm())
-}
-
-fn validate_stark_circuit(
-    proof: &Proof,
-    circuit: CircuitKind,
-    hashes: &ProgramHashes,
-) -> Result<(), String> {
-    let Proof::Stark {
-        output_preimage, ..
-    } = proof
-    else {
-        return Ok(());
-    };
-
-    validate_single_task_program_hash(output_preimage, circuit.expected_program_hash(hashes))
-        .map(|_| ())
-        .map_err(|e| {
-            format!(
-                "invalid output_preimage for {} circuit: {}",
-                circuit.name(),
-                e
-            )
-        })
-}
 
 #[cfg(test)]
 mod tests {
@@ -312,24 +114,6 @@ mod tests {
         assert_ne!(nf, ZERO, "nf must not be zero");
     }
 
-    #[test]
-    fn test_verify_bundle_json_uses_explicit_byte_strings_without_metadata() {
-        let proof_bytes = vec![0xAB, 0xCD];
-        let output_preimage = vec![u(7), u(9)];
-
-        let encoded = encode_verify_bundle_json(&proof_bytes, &output_preimage)
-            .expect("bundle encoding should succeed");
-        let json: serde_json::Value =
-            serde_json::from_slice(&encoded).expect("encoded bundle should be valid JSON");
-
-        assert_eq!(json["proof_bytes"], serde_json::json!("abcd"));
-        assert_eq!(
-            json["output_preimage"],
-            serde_json::json!([hex::encode(u(7)), hex::encode(u(9)),])
-        );
-        assert!(json.get("verify_meta").is_none());
-    }
-
     /// auth_leaf_hash is the LMS leaf over the LM-OTS public key hash.
     #[test]
     fn test_auth_leaf_lms() {
@@ -382,13 +166,89 @@ mod tests {
         }
     }
 
+    /// A proof whose public outputs are filled in when the request is applied (`apply_*` below).
+    fn unproved() -> Proof {
+        Proof::Stark {
+            proof_bytes: vec![0xDE; 128],
+            output_preimage: Vec::new(),
+        }
+    }
+
+    fn is_unproved(proof: &Proof) -> bool {
+        matches!(proof, Proof::Stark { output_preimage, .. } if output_preimage.is_empty())
+    }
+
+    fn with_outputs(outputs: Vec<F>) -> Proof {
+        Proof::Stark {
+            proof_bytes: vec![0xDE; 128],
+            output_preimage: outputs,
+        }
+    }
+
+    // The tests' `apply_*`: the real ones (`tzel_core`), each [`unproved`] proof replaced by one carrying the public
+    // outputs the request must carry under the ledger's auth domain, so that the ledger's output checks run.
+    fn apply_shield<S: LedgerState>(state: &mut S, req: &ShieldReq) -> Result<ShieldResp, String> {
+        let mut req = req.clone();
+        if is_unproved(&req.proof) {
+            req.proof = with_outputs(shield_public_outputs(&state.auth_domain()?, &req));
+        }
+        tzel_core::apply_shield(state, &req)
+    }
+
+    fn apply_transfer<S: LedgerState>(
+        state: &mut S,
+        req: &TransferReq,
+    ) -> Result<TransferResp, String> {
+        let mut req = req.clone();
+        if is_unproved(&req.proof) {
+            req.proof = with_outputs(transfer_public_outputs(&state.auth_domain()?, &req));
+        }
+        tzel_core::apply_transfer(state, &req)
+    }
+
+    fn apply_unshield<S: LedgerState>(
+        state: &mut S,
+        req: &UnshieldReq,
+    ) -> Result<UnshieldResp, String> {
+        let mut req = req.clone();
+        if is_unproved(&req.proof) {
+            if let Ok(recipient) = state.validate_withdrawal_recipient(&req.recipient) {
+                req.proof = with_outputs(unshield_public_outputs(
+                    &state.auth_domain()?,
+                    &req,
+                    &recipient,
+                    &ASSET_TEZ,
+                ));
+            }
+        }
+        tzel_core::apply_unshield(state, &req)
+    }
+
+    /// [`Ledger`]'s methods, through the `apply_*` above.
+    trait ProvedLedger {
+        fn shield_proved(&mut self, req: &ShieldReq) -> Result<ShieldResp, String>;
+        fn transfer_proved(&mut self, req: &TransferReq) -> Result<TransferResp, String>;
+        fn unshield_proved(&mut self, req: &UnshieldReq) -> Result<UnshieldResp, String>;
+    }
+
+    impl ProvedLedger for Ledger {
+        fn shield_proved(&mut self, req: &ShieldReq) -> Result<ShieldResp, String> {
+            apply_shield(self, req)
+        }
+        fn transfer_proved(&mut self, req: &TransferReq) -> Result<TransferResp, String> {
+            apply_transfer(self, req)
+        }
+        fn unshield_proved(&mut self, req: &UnshieldReq) -> Result<UnshieldResp, String> {
+            apply_unshield(self, req)
+        }
+    }
+
     fn stark_output_preimage(proof: &Proof) -> &[F] {
         match proof {
             Proof::Stark {
                 proof_bytes: _,
                 output_preimage,
             } => output_preimage,
-            Proof::TrustMeBro => panic!("expected Stark proof"),
         }
     }
 
@@ -472,13 +332,13 @@ mod tests {
             .deposit(&deposit_recipient_string(&pubkey_hash), debit)
             .unwrap();
         ledger
-            .shield(&ShieldReq {
+            .shield_proved(&ShieldReq {
                 asset_id: ASSET_TEZ,
                 pubkey_hash,
                 v,
                 fee: TEST_FEE,
                 producer_fee: 1,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm: cm_recipient,
                 client_enc: enc_recipient,
                 producer_cm,
@@ -523,7 +383,7 @@ mod tests {
             ZERO,
         ];
 
-        let result = ledger.transfer(&TransferReq {
+        let result = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![nf],
             fee: TEST_FEE,
@@ -578,7 +438,7 @@ mod tests {
             ZERO,
         ];
 
-        let result = ledger.transfer(&TransferReq {
+        let result = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![nf],
             fee: TEST_FEE,
@@ -628,7 +488,7 @@ mod tests {
             mh_fee,
         ];
 
-        let result = ledger.unshield(&UnshieldReq {
+        let result = ledger.unshield_proved(&UnshieldReq {
             root,
             nullifiers: vec![nf],
             v_pub: 1000,
@@ -675,7 +535,7 @@ mod tests {
             mh_fee,
         ];
 
-        let result = ledger.unshield(&UnshieldReq {
+        let result = ledger.unshield_proved(&UnshieldReq {
             root,
             nullifiers: vec![nf],
             v_pub: 1000000, // attacker claims 1000000
@@ -729,7 +589,7 @@ mod tests {
             ZERO,
         ];
 
-        let result = ledger.transfer(&TransferReq {
+        let result = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![fake_nf], // attacker substitutes a DIFFERENT nullifier
             fee: TEST_FEE,
@@ -762,7 +622,7 @@ mod tests {
     fn test_transfer_zero_inputs_rejected() {
         let (mut ledger, _, _, root, enc) = setup_with_note();
         let (cm_3, enc_3, _mh_3) = test_output_note(0x21);
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![], // zero inputs
             fee: TEST_FEE,
@@ -774,7 +634,7 @@ mod tests {
             enc_3: enc_3.clone(),
             cm_4: ZERO, // Phase C placeholder
             enc_4: enc_3.clone(),
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("bad nullifier count"));
@@ -786,7 +646,7 @@ mod tests {
         let (mut ledger, _, nf, _, enc) = setup_with_note();
         let fake_root = random_felt(); // not in valid_roots
         let (cm_3, enc_3, _mh_3) = test_output_note(0x22);
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root: fake_root,
             nullifiers: vec![nf],
             fee: TEST_FEE,
@@ -798,7 +658,7 @@ mod tests {
             enc_3: enc_3.clone(),
             cm_4: ZERO, // Phase C placeholder
             enc_4: enc_3.clone(),
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("invalid root"));
@@ -811,7 +671,7 @@ mod tests {
         let (cm_3a, enc_3a, _mh_3a) = test_output_note(0x23);
         // First spend succeeds
         ledger
-            .transfer(&TransferReq {
+            .transfer_proved(&TransferReq {
                 root,
                 nullifiers: vec![nf],
                 fee: TEST_FEE,
@@ -823,12 +683,12 @@ mod tests {
                 enc_3: enc_3a.clone(),
                 cm_4: ZERO, // Phase C placeholder
                 enc_4: enc_3a.clone(),
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             })
             .unwrap();
         let (cm_3b, enc_3b, _mh_3b) = test_output_note(0x24);
         // Second spend with same nullifier fails
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![nf],
             fee: TEST_FEE,
@@ -840,7 +700,7 @@ mod tests {
             enc_3: enc_3b.clone(),
             cm_4: ZERO, // Phase C placeholder
             enc_4: enc_3b.clone(),
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("already spent"));
@@ -851,7 +711,7 @@ mod tests {
     fn test_transfer_duplicate_nullifier_rejected() {
         let (mut ledger, _, nf, root, enc) = setup_with_note();
         let (cm_3, enc_3, _mh_3) = test_output_note(0x25);
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![nf, nf], // same nf twice
             fee: TEST_FEE,
@@ -863,7 +723,7 @@ mod tests {
             enc_3: enc_3.clone(),
             cm_4: ZERO, // Phase C placeholder
             enc_4: enc_3.clone(),
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("duplicate"));
@@ -874,7 +734,7 @@ mod tests {
     fn test_unshield_invalid_root_rejected() {
         let (mut ledger, _, nf, _, _) = setup_with_note();
         let (cm_fee, enc_fee, _mh_fee) = test_output_note(0x26);
-        let r = ledger.unshield(&UnshieldReq {
+        let r = ledger.unshield_proved(&UnshieldReq {
             root: random_felt(),
             nullifiers: vec![nf],
             v_pub: 1000,
@@ -886,7 +746,7 @@ mod tests {
             enc_change_2: None,
             cm_fee,
             enc_fee,
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("invalid root"));
@@ -898,7 +758,7 @@ mod tests {
         let (mut ledger, _, nf, root, _) = setup_with_note();
         let (cm_fee_a, enc_fee_a, _mh_fee_a) = test_output_note(0x27);
         ledger
-            .unshield(&UnshieldReq {
+            .unshield_proved(&UnshieldReq {
                 root,
                 nullifiers: vec![nf],
                 v_pub: 1000,
@@ -910,11 +770,11 @@ mod tests {
                 enc_change_2: None,
                 cm_fee: cm_fee_a,
                 enc_fee: enc_fee_a,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             })
             .unwrap();
         let (cm_fee_b, enc_fee_b, _mh_fee_b) = test_output_note(0x28);
-        let r = ledger.unshield(&UnshieldReq {
+        let r = ledger.unshield_proved(&UnshieldReq {
             root,
             nullifiers: vec![nf],
             v_pub: 1000,
@@ -926,7 +786,7 @@ mod tests {
             enc_change_2: None,
             cm_fee: cm_fee_b,
             enc_fee: enc_fee_b,
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("already spent"));
@@ -937,7 +797,7 @@ mod tests {
     fn test_unshield_duplicate_nullifier_rejected() {
         let (mut ledger, _, nf, root, _) = setup_with_note();
         let (cm_fee, enc_fee, _mh_fee) = test_output_note(0x29);
-        let r = ledger.unshield(&UnshieldReq {
+        let r = ledger.unshield_proved(&UnshieldReq {
             root,
             nullifiers: vec![nf, nf],
             v_pub: 1000,
@@ -949,7 +809,7 @@ mod tests {
             enc_change_2: None,
             cm_fee,
             enc_fee,
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("duplicate"));
@@ -985,7 +845,7 @@ mod tests {
             ZERO,
         ];
 
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root, // request uses the REAL root
             nullifiers: vec![nf],
             fee: TEST_FEE,
@@ -1030,7 +890,7 @@ mod tests {
             ],
         };
 
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![nf],
             fee: TEST_FEE,
@@ -1073,7 +933,7 @@ mod tests {
             ZERO,
         ];
 
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![nf],
             fee: TEST_FEE,
@@ -1115,7 +975,7 @@ mod tests {
             mh_fee,
         ];
 
-        let r = ledger.unshield(&UnshieldReq {
+        let r = ledger.unshield_proved(&UnshieldReq {
             root, // request uses the REAL root
             nullifiers: vec![nf],
             v_pub: 1000,
@@ -1159,7 +1019,7 @@ mod tests {
             mh_fee,
         ];
 
-        let result = ledger.unshield(&UnshieldReq {
+        let result = ledger.unshield_proved(&UnshieldReq {
             root,
             nullifiers: vec![nf],
             v_pub: 500,
@@ -1289,7 +1149,7 @@ mod tests {
             ZERO,
         ];
 
-        let r = ledger.unshield(&UnshieldReq {
+        let r = ledger.unshield_proved(&UnshieldReq {
             root,
             nullifiers: vec![nf],
             v_pub: 1000,
@@ -1567,7 +1427,7 @@ mod tests {
                 encrypted_data: vec![0; 1080],
                 outgoing_ct: empty_outgoing_recovery_ct(),
             },
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: TransferReq = serde_json::from_str(&json).unwrap();
@@ -1705,13 +1565,13 @@ mod tests {
         client_cm[0] = 1;
 
         let err = ledger
-            .shield(&ShieldReq {
+            .shield_proved(&ShieldReq {
                 asset_id: ASSET_TEZ,
                 pubkey_hash: test_pubkey_hash("alice"),
                 v: 100,
                 fee: TEST_FEE,
                 producer_fee: 1,
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
                 client_cm,
                 client_enc: bad_enc,
                 producer_cm: random_nonzero_felt(),
@@ -1728,7 +1588,7 @@ mod tests {
         bad_enc.ct_d.pop();
 
         let err = ledger
-            .transfer(&TransferReq {
+            .transfer_proved(&TransferReq {
                 root,
                 nullifiers: vec![nf],
                 fee: TEST_FEE,
@@ -1740,7 +1600,7 @@ mod tests {
                 enc_3: test_encrypted_note(0x41).clone(),
                 cm_4: ZERO, // Phase C placeholder
                 enc_4: test_encrypted_note(0x41).clone(),
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             })
             .unwrap_err();
         assert!(err.contains("invalid output note 1"));
@@ -1751,7 +1611,7 @@ mod tests {
         let (mut ledger, _cm, nf, root, enc) = setup_with_note();
 
         let err = ledger
-            .unshield(&UnshieldReq {
+            .unshield_proved(&UnshieldReq {
                 root,
                 nullifiers: vec![nf],
                 v_pub: 1000,
@@ -1763,7 +1623,7 @@ mod tests {
                 enc_change_2: None,
                 cm_fee: random_nonzero_felt(),
                 enc_fee: test_encrypted_note(0x42),
-                proof: Proof::TrustMeBro,
+                proof: unproved(),
             })
             .unwrap_err();
         assert!(err.contains("change note data provided with zero cm_change"));
@@ -1798,7 +1658,7 @@ mod tests {
             mh_3,
             ZERO,
         ];
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![nf],
             fee: TEST_FEE,
@@ -1821,7 +1681,7 @@ mod tests {
     fn test_unshield_zero_inputs_rejected() {
         let (mut ledger, _, _, root, _) = setup_with_note();
         let (cm_fee, enc_fee, _mh_fee) = test_output_note(0x44);
-        let r = ledger.unshield(&UnshieldReq {
+        let r = ledger.unshield_proved(&UnshieldReq {
             root,
             nullifiers: vec![],
             v_pub: 100,
@@ -1833,7 +1693,7 @@ mod tests {
             enc_change_2: None,
             cm_fee,
             enc_fee,
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("bad nullifier count"));
@@ -1844,7 +1704,7 @@ mod tests {
     fn test_transfer_public_output_length_mismatch_rejected() {
         let (mut ledger, _, nf, root, enc) = setup_with_note();
         let (cm_3, enc_3, _mh_3) = test_output_note(0x45);
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![nf],
             fee: TEST_FEE,
@@ -2097,7 +1957,7 @@ mod tests {
     /// Group 5a-extra: shield output_preimage length boundary.
     /// Kills: replace < with ==/<=  in output_preimage.len() < 4
 
-    /// Group 5b: shield with client_cm but no client_enc (TrustMeBro path).
+    /// Group 5b: shield with client_cm but no client_enc.
     /// Kills: replace && with || in client_cm/client_enc check at line 932.
     /// With ||, cm!=ZERO alone would enter the client path and unwrap() None → panic.
 
@@ -2110,7 +1970,7 @@ mod tests {
         // N=6 must be rejected
         let nfs: Vec<F> = (0..6).map(|_| random_felt()).collect();
         let (cm_3a, enc_3a, _mh_3a) = test_output_note(0x4C);
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: nfs,
             fee: TEST_FEE,
@@ -2122,7 +1982,7 @@ mod tests {
             enc_3: enc_3a.clone(),
             cm_4: ZERO, // Phase C placeholder
             enc_4: enc_3a.clone(),
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         assert!(r.is_err(), "N=6 transfer must be rejected");
         assert!(r.unwrap_err().contains("bad nullifier count"));
@@ -2130,7 +1990,7 @@ mod tests {
         // N=5 should pass the count check (may fail on nullifier/root, that's fine)
         let nfs5: Vec<F> = (0..5).map(|_| random_felt()).collect();
         let (cm_3b, enc_3b, _mh_3b) = test_output_note(0x4D);
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: nfs5,
             fee: TEST_FEE,
@@ -2142,7 +2002,7 @@ mod tests {
             enc_3: enc_3b.clone(),
             cm_4: ZERO, // Phase C placeholder
             enc_4: enc_3b.clone(),
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         // Should NOT fail with "bad nullifier count" — may fail with "nullifier spent" or "invalid root"
         if let Err(e) = &r {
@@ -2161,7 +2021,7 @@ mod tests {
 
         let nfs6: Vec<F> = (0..6).map(|_| random_felt()).collect();
         let (cm_fee_a, enc_fee_a, _mh_fee_a) = test_output_note(0x4E);
-        let r = ledger.unshield(&UnshieldReq {
+        let r = ledger.unshield_proved(&UnshieldReq {
             root,
             nullifiers: nfs6,
             v_pub: 100,
@@ -2173,14 +2033,14 @@ mod tests {
             enc_change_2: None,
             cm_fee: cm_fee_a,
             enc_fee: enc_fee_a,
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("bad nullifier count"));
 
         let nfs5: Vec<F> = (0..5).map(|_| random_felt()).collect();
         let (cm_fee_b, enc_fee_b, _mh_fee_b) = test_output_note(0x4F);
-        let r = ledger.unshield(&UnshieldReq {
+        let r = ledger.unshield_proved(&UnshieldReq {
             root,
             nullifiers: nfs5,
             v_pub: 100,
@@ -2192,7 +2052,7 @@ mod tests {
             enc_change_2: None,
             cm_fee: cm_fee_b,
             enc_fee: enc_fee_b,
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         });
         if let Err(e) = &r {
             assert!(
@@ -2236,7 +2096,7 @@ mod tests {
         ];
 
         // This should succeed — all fields at correct positions
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![nf],
             fee: TEST_FEE,
@@ -2270,7 +2130,7 @@ mod tests {
             mh_3,
             mh_3,
         ];
-        let r = ledger.transfer(&TransferReq {
+        let r = ledger.transfer_proved(&TransferReq {
             root,
             nullifiers: vec![nf],
             fee: TEST_FEE,
@@ -2457,173 +2317,6 @@ mod tests {
         );
     }
 
-    fn fake_stark_with_program_hash(program_hash: F) -> Proof {
-        Proof::Stark {
-            proof_bytes: vec![0],
-            output_preimage: vec![u(1), u(5), program_hash, u(11), u(22), u(33)],
-        }
-    }
-
-    #[test]
-    fn test_ledger_proof_verifier_accepts_expected_program_hash() {
-        let proof = fake_stark_with_program_hash(u(12345));
-        let hashes = ProgramHashes {
-            shield: u(111),
-            transfer: u(12345),
-            unshield: u(333),
-        };
-
-        let result = validate_stark_circuit(&proof, CircuitKind::Transfer, &hashes);
-        assert!(result.is_ok(), "expected matching program hash to verify");
-    }
-
-    #[test]
-    fn test_ledger_proof_verifier_rejects_unexpected_program_hash() {
-        let proof = fake_stark_with_program_hash(u(12345));
-        let hashes = ProgramHashes {
-            shield: u(111),
-            transfer: u(99999),
-            unshield: u(333),
-        };
-
-        let err = validate_stark_circuit(&proof, CircuitKind::Transfer, &hashes).unwrap_err();
-        assert!(
-            err.contains("unexpected circuit program hash"),
-            "unexpected error: {}",
-            err
-        );
-        assert!(
-            err.contains("transfer"),
-            "expected circuit name in error: {}",
-            err
-        );
-    }
-
-    #[test]
-    fn test_ledger_proof_verifier_rejects_unexpected_program_hash_before_external_verify() {
-        let temp = tempfile::tempdir().unwrap();
-        let marker = temp.path().join("external-verifier-ran");
-        let script = temp.path().join("fake-reprove");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf ran > '{}'\necho external verifier should not run >&2\nexit 42\n",
-                marker.display()
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-
-        let proof = fake_stark_with_program_hash(u(12345));
-        let verifier = LedgerProofVerifier::verified(
-            false,
-            script.display().to_string(),
-            ProgramHashes {
-                shield: u(111),
-                transfer: u(99999),
-                unshield: u(333),
-            },
-        );
-
-        let err = verifier
-            .validate(&proof, CircuitKind::Transfer)
-            .unwrap_err();
-
-        assert!(
-            err.contains("unexpected circuit program hash"),
-            "wrong circuit should be rejected by public output preflight, got: {err}"
-        );
-        assert!(
-            !marker.exists(),
-            "external verifier must not run for a proof whose public program hash is already wrong"
-        );
-    }
-
-    #[test]
-    fn test_ledger_proof_verifier_passes_operation_executable_to_external_verify() {
-        let temp = tempfile::tempdir().unwrap();
-        let executables_dir = temp.path().join("executables");
-        std::fs::create_dir(&executables_dir).unwrap();
-        for name in [
-            CircuitKind::Shield.executable_filename(),
-            CircuitKind::Transfer.executable_filename(),
-            CircuitKind::Unshield.executable_filename(),
-        ] {
-            std::fs::write(executables_dir.join(name), "{}").unwrap();
-        }
-
-        let marker = temp.path().join("verify-executable-arg");
-        let script = temp.path().join("fake-reprove");
-        let transfer_hash = ProgramHashes::leanvm().transfer;
-        std::fs::write(
-            &script,
-            format!(
-                r#"#!/bin/sh
-if [ "$2" = "--program-hash" ]; then
-  case "$1" in
-    *run_shield.executable.json) printf '{}\n' ;;
-    *run_transfer.executable.json) printf '{}\n' ;;
-    *run_unshield.executable.json) printf '{}\n' ;;
-    *) echo "unknown executable: $1" >&2; exit 2 ;;
-  esac
-  exit 0
-fi
-if [ "$2" = "--verify" ]; then
-  printf '%s' "$1" > '{}'
-  exit 0
-fi
-echo "unexpected invocation" >&2
-exit 2
-"#,
-                hex::encode(u(111)),
-                hex::encode(transfer_hash),
-                hex::encode(u(333)),
-                marker.display()
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-
-        let verifier = LedgerProofVerifier::from_reprove_bin(
-            false,
-            script.display().to_string(),
-            executables_dir.to_str().unwrap(),
-        )
-        .unwrap();
-        let proof = fake_stark_with_program_hash(transfer_hash);
-
-        verifier.validate(&proof, CircuitKind::Transfer).unwrap();
-
-        let invoked_executable = std::fs::read_to_string(marker).unwrap();
-        assert!(
-            invoked_executable.ends_with(CircuitKind::Transfer.executable_filename()),
-            "external verifier should receive the operation executable, got: {invoked_executable}"
-        );
-    }
-
-    #[test]
-    fn test_ledger_proof_verifier_rejects_stark_without_verified_mode() {
-        let verifier = LedgerProofVerifier::trust_me_bro_only();
-        let proof = fake_stark_with_program_hash(u(12345));
-
-        let err = verifier
-            .validate(&proof, CircuitKind::Transfer)
-            .unwrap_err();
-        assert!(
-            err.contains("not configured with --reprove-bin"),
-            "unexpected error: {}",
-            err
-        );
-    }
-
     #[test]
     fn test_parse_single_task_output_preimage_rejects_bad_length() {
         let output_preimage = vec![u(1), u(7), u(12345), u(11), u(22), u(33)];
@@ -2649,10 +2342,10 @@ exit 2
             enc_change_2: None,
             cm_fee,
             enc_fee,
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         };
 
-        let resp = ledger.unshield(&req).unwrap();
+        let resp = ledger.unshield_proved(&req).unwrap();
         assert_eq!(resp.change_index, None);
         assert_eq!(resp.producer_index, 0);
         assert_eq!(
@@ -2692,10 +2385,10 @@ exit 2
             enc_change_2: None,
             cm_fee,
             enc_fee,
-            proof: Proof::TrustMeBro,
+            proof: unproved(),
         };
 
-        let resp = ledger.unshield(&req).unwrap();
+        let resp = ledger.unshield_proved(&req).unwrap();
         assert_eq!(resp.change_index, Some(tree_size_before));
         assert_eq!(resp.producer_index, tree_size_before + 1);
         assert_eq!(ledger.tree.leaves.len(), tree_size_before + 2);

@@ -36,20 +36,12 @@ A UTXO-based private transaction system where:
 
 ```bash
 # Build everything
-cargo build --release -p tzel-wallet-app -p tzel-ledger-app -p tzel-prover-app
+cargo build --release -p tzel-wallet-app -p tzel-prover-app
 
-# Run the ledger with proof verification (verified mode)
-target/release/sp-ledger --port 8080 --reprove-bin target/release/reprove &
-
-# Run the developer/test wallet harness. The shield path is zone-only
-# (see `tzel-wallet shield --pubkey-hash <hex> --amount <v>` against a
-# configured zone profile); the demo `sp-client` exposes scan, balance,
-# transfer, and unshield against the standalone `sp-ledger`.
-target/release/sp-client -w alice.json keygen
-target/release/sp-client -w producer.json keygen
-target/release/sp-client -w producer.json address | sed -n '2,$p' > producer-address.json
-target/release/sp-client -w alice.json scan -l http://localhost:8080
-target/release/sp-client -w alice.json balance
+# The zone wallet: keys, a zone profile (see apps/README.md), sync and balance.
+target/release/tzel-wallet -w alice.json init
+target/release/tzel-wallet -w alice.json sync
+target/release/tzel-wallet -w alice.json balance
 
 # Run the STARK proofs
 ./apps/prover/bench.sh
@@ -63,13 +55,7 @@ For deployment-oriented installs with standard paths instead of a workspace chec
 - watch-only detection service: `docs/wallet_detection_service.md`
 - shared binary installer: `./scripts/install_tzel_binaries.sh --prefix /usr/local`
 
-> **WARNING:** The ledger refuses to start unless you pass either `--reprove-bin` (verified STARK proofs) or `--trust-me-bro` (development only, no cryptographic verification). In verified mode it verifies each proof with the `reprove` binary (the leanVM prover and verifier from `apps/prover`; the binary and flag names predate leanVM) and checks that the proof's output preimage carries the expected `shield` / `transfer` / `unshield` program hash. `--trust-me-bro` is never appropriate for real value.
->
-> **REFERENCE IMPLEMENTATION NOTE:** `sp-ledger` is a localhost demo / reference implementation of the proof, nullifier, root, commitment, pubkey_hash binding, deposit-pool, and memo-hash checks. Its `/deposit` endpoint credits an aggregated pool keyed by `pubkey_hash` and `/shield` debits one — both demo-only and unauthenticated, not appropriate for a real public endpoint. The wallet's primary shield path is `tzel-wallet shield --pubkey-hash <hex> --amount <v>` against a configured zone profile.
->
-> **DEVELOPER WALLET NOTE:** `sp-client` is a developer/reference CLI used for local testing, demos, and integration flows. It persists plaintext secrets and wallet state in local JSON files and is not intended to be a hardened end-user wallet.
-
-For local testing and fast integration loops, `--trust-me-bro` is useful: `sp-client` skips STARK proving and `sp-ledger` accepts unverified bundles so you can exercise the state-transition checks quickly. Keep that mode on localhost only and switch back to `--reprove-bin` for any path where proof verification actually matters.
+> **WARNING:** `tzel-wallet` persists plaintext secrets and wallet state in local JSON files. It is a reference wallet, not a hardened end-user wallet. Every proof it publishes is a real leanVM zk proof; there is no unverified mode.
 
 ## Architecture
 
@@ -222,8 +208,7 @@ the git tag `standalone-rollup-final`.
 See `specs/security.md` for the full security notes and operational caveats. Key items:
 
 - **Active development** -- protocol and implementation are not audited for production use
-- **Reference ledger is localhost-only** -- `sp-ledger` is a demo/reference verifier for the protocol checks, not a real authenticated server
-- **`sp-client` is a developer/test harness** -- it is useful for local testing and fixtures, not as a hardened end-user wallet
+- **`tzel-wallet` is a reference wallet** -- it keeps plaintext secrets in local files and is not a hardened end-user wallet
 - **One-time key reuse compromises funds** -- unlike multi-use signature schemes, reusing an LM-OTS key lets an attacker forge signatures and steal funds
 - **One-time key exhaustion** -- each address has 32768 signing keys; rotate addresses before exhaustion
 - **N is not private** -- nullifier count reveals input count

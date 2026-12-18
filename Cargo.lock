@@ -2329,19 +2329,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tzel-ledger-app"
-version = "0.1.0"
-dependencies = [
- "axum",
- "clap",
- "hex",
- "serde",
- "serde_json",
- "tokio",
- "tzel-services",
-]
-
-[[package]]
 name = "tzel-prover-app"
 version = "0.1.0"
 dependencies = [

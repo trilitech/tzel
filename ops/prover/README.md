@@ -18,8 +18,7 @@ The simplest standard layout is:
 - `prover.env.example`
   - standard installed paths for prover-related binaries
 - `../../scripts/install_tzel_binaries.sh`
-  - builds and installs `tzel-wallet`, `tzel-detect`, `sp-client` and
-    `reprove`
+  - builds and installs `tzel-wallet`, `tzel-detect` and `reprove`
 - `../../scripts/prover_preflight.sh`
   - verifies the installed prover layout and checks that `reprove` can compute
     program hashes for all three deployed circuits
