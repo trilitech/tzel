@@ -7,7 +7,7 @@ use tzel_core::{
     validate_single_task_program_hash, CircuitKind, ProgramHashes, Proof,
 };
 
-pub use bundle::{ProofBundle, LEANVM_PROOF_MAGIC, ZERO_KNOWLEDGE};
+pub use bundle::{announced_log_inv_rate, ProofBundle, LEANVM_PROOF_MAGIC, ZERO_KNOWLEDGE};
 pub use programs::{output_preimage, statement_of_preimage, Statement};
 
 #[derive(Debug, Clone)]
@@ -592,6 +592,24 @@ mod tests {
             1,
         )
         .unwrap();
+        // Its header announces its rate, as the verified summary does, and so does a proof at the protocol's rate.
+        let raw = |proof: &Proof| {
+            let Proof::Stark { proof_bytes, .. } = proof else {
+                unreachable!()
+            };
+            crate::bundle::decompress_leanvm_proof(proof_bytes).unwrap()
+        };
+        assert_eq!(announced_log_inv_rate(&other_rate), Some(1));
+        assert_eq!(announced_log_inv_rate(&raw(&transfer)), Some(4));
+        let summary = tzel_circuit::verify_zk(
+            &tzel_circuit::program(public.kind, public.n_inputs),
+            &public.public_input(),
+            &other_rate,
+        )
+        .unwrap();
+        assert_eq!(summary.log_inv_rate, 1);
+        // It is refused from that header, before verification: the error is the header check's.
+        let started = std::time::Instant::now();
         let err = verifier
             .validate(
                 &Proof::Stark {
@@ -601,10 +619,18 @@ mod tests {
                 CircuitKind::Transfer,
             )
             .unwrap_err();
+        eprintln!("a 1/2 proof refused in {:.2?}", started.elapsed());
         assert!(
-            err.contains("circuit verification FAILED: proof at rate 2^-1, not 2^-4"),
+            err.contains(
+                "circuit verification FAILED: proof announces rate 2^-1, not 2^-4: refused before verification"
+            ),
             "{err}"
         );
+        // A header cut short, or announcing a rate that is not a small integer, announces none.
+        assert_eq!(announced_log_inv_rate(&other_rate[..191]), None);
+        let mut wide = other_rate.clone();
+        wide[176] = 1;
+        assert_eq!(announced_log_inv_rate(&wide), None);
 
         // Any changed public output changes the sighash: rejected.
         let Proof::Stark {

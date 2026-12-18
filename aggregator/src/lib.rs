@@ -1,19 +1,22 @@
 //! The TzEL aggregator: zk TzEL transaction proofs in, one batch out (`tzel_core::batch_wire`).
 //!
-//! Each transaction is checked as the zone would check it alone (`ProofBundle::verify`), then the transactions are
-//! grouped by program, in batch order, and each group is proved as one leanVM aggregation tree of the batch's fixed
-//! shape (`batch_wire::BATCH_*`): zk leaves over the transactions' proofs (`aggregation::tree::prove_leaf_zk`),
-//! internal nodes over them (`prove_node_zk`), the root at the root's rate. The batch carries the members' output
-//! preimages and the groups' roots; `tzel_verifier::batch::verify_aggregate_batch` checks it.
+//! Each transaction is checked as the zone would check it alone (`ProofBundle::verify`), then the transactions, in
+//! batch order and whatever their programs, are proved as one leanVM mixed aggregation tree of the batch's fixed
+//! shape (`batch_wire::BATCH_*`) over TzEL's program table (`aggregation::tree::mixed::ProgramTable`, the verifier's
+//! programs in its order): mixed leaves over the transactions' proofs (`prove_leaf_mixed`, each child its program's
+//! slot), internal nodes over them (`prove_node_mixed`), the root at the root's rate. The batch carries the members'
+//! output preimages and the root; `tzel_verifier::batch::verify_aggregate_batch` checks it.
 //!
 //! Every hint the trees take is a function of the transactions' proofs, which are public, so the roots reveal nothing
 //! the proofs do not. The members' proofs must be at `BATCH_USER_LOG_INV_RATE` (1/16), the only rate the leaf admits.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use isa::{Program, Prover as _};
-use lean_aggregation::tree::{Claim, TreeProof, prove_leaf_zk, prove_node_zk};
+use lean_aggregation::tree::mixed::{MixedChild, ProgramTable, prove_leaf_mixed, prove_node_mixed};
+use lean_aggregation::tree::{Claim, TreeProof};
 use lean_aggregation::zk_child::ZkShapes;
 use lean_primitives::field::F192;
 use lean_vm_core::StableProver;
@@ -76,11 +79,33 @@ pub fn program(kind: u8, n_inputs: usize) -> Result<Program> {
     Ok(program)
 }
 
+/// Every program, compiled once per process and checked against the verifier's, in the verifier's table order: a
+/// program's index is its slot.
+pub fn programs() -> Result<&'static [Program]> {
+    static PROGRAMS: OnceLock<Vec<Program>> = OnceLock::new();
+    if let Some(programs) = PROGRAMS.get() {
+        return Ok(programs);
+    }
+    let programs = tzel_verifier::programs::program_table()
+        .map(|(kind, n)| program(kind, n))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(PROGRAMS.get_or_init(|| programs))
+}
+
+/// TzEL's program table: every program, slot `j` the verifier's `j`-th (`programs::program_table`).
+pub fn program_table() -> Result<ProgramTable<'static>> {
+    let programs: Vec<&Program> = programs()?.iter().collect();
+    ProgramTable::new(&programs).map_err(|e| anyhow!("the program table: {e:?}"))
+}
+
+// The programs are of the size leanVM's TzEL entries are for.
+const _: () =
+    assert!(tzel_circuit::PROGRAM_LOG_SIZE == lean_aggregation::zk_child::entries::TZEL_KBC);
+
 /// One proof the aggregator made.
 #[derive(Clone, Debug)]
 pub struct Proved {
-    /// The group's program, the proof's level (0 for a leaf) and its children.
-    pub program: (u8, usize),
+    /// The proof's level (0 for a leaf) and its children.
     pub level: usize,
     pub children: usize,
     pub cycles: usize,
@@ -116,11 +141,11 @@ impl Shape {
     };
 }
 
-/// One group's tree over `children` (public inputs and zk proofs of `program`, in order) under `shape`: its root.
+/// The mixed tree over `children` (each its program's slot in `table`, its public input and its zk proof, in batch
+/// order) under `shape`: its root.
 pub fn prove_tree(
-    program: &Program,
-    label: (u8, usize),
-    children: &[([F192; 2], Vec<u8>)],
+    table: &ProgramTable,
+    children: &[MixedChild],
     shape: Shape,
     report: &mut Report,
 ) -> Result<TreeProof> {
@@ -138,7 +163,6 @@ pub fn prove_tree(
     let mut record =
         |level: usize, children: usize, node: &TreeProof, cycles: usize, time: Duration| {
             report.proofs.push(Proved {
-                program: label,
                 level,
                 children,
                 cycles,
@@ -150,14 +174,14 @@ pub fn prove_tree(
     let (mut h, mut at) = ([F192::ZERO; 2], 0);
     for &size in &chunks {
         let start = Instant::now();
-        let (leaf, stats) = prove_leaf_zk::<StableProver>(
-            program,
+        let (leaf, stats) = prove_leaf_mixed::<StableProver>(
+            table,
             h,
             &children[at..at + size],
             rate(chunks.len()),
             shapes,
         )
-        .map_err(|e| anyhow!("proving a leaf of program {label:?}: {e:?}"))?;
+        .map_err(|e| anyhow!("proving a leaf: {e:?}"))?;
         record(0, size, &leaf, stats.cycles, start.elapsed());
         h = leaf.h_out;
         at += size;
@@ -171,13 +195,13 @@ pub fn prove_tree(
         let mut at = 0;
         for &size in &chunks {
             let start = Instant::now();
-            let (node, stats) = prove_node_zk::<StableProver>(
-                program,
+            let (node, stats) = prove_node_mixed::<StableProver>(
+                table,
                 &level[at..at + size],
                 rate(chunks.len()),
                 shapes,
             )
-            .map_err(|e| anyhow!("proving a node of program {label:?}: {e:?}"))?;
+            .map_err(|e| anyhow!("proving a node: {e:?}"))?;
             record(depth, size, &node, stats.cycles, start.elapsed());
             at += size;
             next.push(node);
@@ -188,20 +212,31 @@ pub fn prove_tree(
 }
 
 /// A tree's root as the batch carries it.
-pub fn batch_root(kind: u8, n_inputs: usize, root: &TreeProof) -> BatchRoot {
+pub fn batch_root(root: &TreeProof) -> BatchRoot {
     let mut claims = vec![claim(&root.foreign)];
     if let Some([leaf, node]) = &root.bytecodes {
         claims.extend([claim(leaf), claim(node)]);
     }
     BatchRoot {
-        kind,
-        n_inputs: n_inputs as u8,
         claims,
         proof: root.proof.clone(),
     }
 }
 
-/// The batch of `transactions`, in order, under `shape`: one tree per program, in the verifier's program order.
+/// The mixed tree's children for `transactions`, in order: each its program's slot (from its statement), its public
+/// input and its proof.
+pub fn children(transactions: &[Transaction]) -> Result<Vec<MixedChild>> {
+    transactions
+        .iter()
+        .map(|tx| {
+            let s = tx.statement()?;
+            let slot = tzel_verifier::programs::slot(s.kind, s.n_inputs).map_err(|e| anyhow!(e))?;
+            Ok((slot, public_input(&s.sighash), tx.proof.clone()))
+        })
+        .collect()
+}
+
+/// The batch of `transactions`, in order, under `shape`: one mixed tree over all of them.
 pub fn aggregate_with_shape(
     transactions: &[Transaction],
     shape: Shape,
@@ -212,32 +247,18 @@ pub fn aggregate_with_shape(
         transactions.len()
     );
     StableProver::init();
+    let table = program_table()?;
     let start = Instant::now();
-    let statements = transactions
-        .iter()
-        .map(Transaction::statement)
-        .collect::<Result<Vec<_>>>()?;
+    let children = children(transactions)?;
     let mut report = Report::default();
-    let mut roots = Vec::new();
-    for (kind, n_inputs) in tzel_verifier::programs::program_table() {
-        let children: Vec<([F192; 2], Vec<u8>)> = (statements.iter().zip(transactions))
-            .filter(|(s, _)| (s.kind, s.n_inputs) == (kind, n_inputs))
-            .map(|(s, tx)| (public_input(&s.sighash), tx.proof.clone()))
-            .collect();
-        if children.is_empty() {
-            continue;
-        }
-        let program = program(kind, n_inputs)?;
-        let root = prove_tree(&program, (kind, n_inputs), &children, shape, &mut report)?;
-        roots.push(batch_root(kind, n_inputs, &root));
-    }
+    let root = prove_tree(&table, &children, shape, &mut report)?;
     report.total = start.elapsed();
     let batch = AggregateBatch {
         members: transactions
             .iter()
             .map(|tx| tx.output_preimage.clone())
             .collect(),
-        roots,
+        root: batch_root(&root),
     };
     Ok((batch, report))
 }

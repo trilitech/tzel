@@ -396,11 +396,11 @@ A proof bundle carries `proof_bytes` and `output_preimage`. The reference verifi
 2. parses `output_preimage`: the framing, the operation named by `program_hash`, `N` from `k`, integer outputs below `2^64`;
 3. rebuilds the sighash from the public outputs;
 4. verifies the zk-mode leanVM proof against the program of that operation and `N` (compiled into the verifier at build time from `circuit/guests/tzel.py`; its bytecode seeds the transcript), with the sighash as public input;
-5. requires the proof to be at rate 1/16 (`batch_wire::BATCH_USER_LOG_INV_RATE`), so that a proof accepted alone can always be aggregated.
+5. requires the proof to be at rate 1/16 (`batch_wire::BATCH_USER_LOG_INV_RATE`), so that a proof accepted alone can always be aggregated: the rate the proof's header announces is checked before step 4, so a proof at another rate is refused unverified, and the verified rate after it.
 
 The verifier then checks the program hash for the operation type ([Program binding](#program-binding-all-proof-verified-transactions)) and the ledger checks the public outputs against the request.
 
-**Aggregation** (`specs/aggregation.md`): an aggregator proves leanVM trees over a batch of zk transaction proofs, one root per program, and a verifier checks the roots instead of each proof (`tzel_verifier::batch`). The zone does not take batches yet: every proof is published and verified alone.
+**Aggregation** (`specs/aggregation.md`): an aggregator proves one leanVM mixed tree over a batch of zk transaction proofs of any of the programs, and a verifier checks its one root instead of each proof (`tzel_verifier::batch`). The zone does not take batches yet: every proof is published and verified alone.
 
 ## Contract Consensus Rules
 

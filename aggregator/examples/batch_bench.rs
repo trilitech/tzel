@@ -1,7 +1,7 @@
 //! What a batch costs, against verifying its members one by one: for each batch size in `SIZES` (default 4,16,64)
-//! and two compositions, all 2-input transfers (one tree) and mixed (half 2-input transfers, a quarter 1-input
-//! unshields, a quarter shields: three trees), the aggregator's prove time, the roots' and the message's sizes, the
-//! batch's native verification, and the members' single-proof verifications.
+//! and two compositions, all 2-input transfers and mixed (half 2-input transfers, a quarter 1-input unshields, a
+//! quarter shields, interleaved), the aggregator's prove time, the root's and the message's sizes, the batch's native
+//! verification, and the members' single-proof verifications. Either composition is one mixed tree, one root.
 //!
 //! The members repeat a few distinct proofs per program (`DISTINCT`, default 4): a tree's cost does not depend on
 //! which proofs it carries. Each batch message is written to `OUT` (default `target/tmp/batch-bench`) for the WASM
@@ -106,18 +106,8 @@ fn main() -> anyhow::Result<()> {
             let (batch, report) = aggregate(&members)?;
             let bytes = encode_aggregate_batch(&batch).map_err(anyhow::Error::msg)?;
             std::fs::write(out.join(format!("{composition}_{n}.batch")), &bytes)?;
-            let root_bytes: usize = report
-                .proofs
-                .iter()
-                .filter(|p| {
-                    // A root: the last proof of its program.
-                    !report
-                        .proofs
-                        .iter()
-                        .any(|q| q.program == p.program && q.level > p.level)
-                })
-                .map(|p| p.bytes)
-                .sum();
+            // The root: the last proof.
+            let root_bytes = report.proofs.last().map_or(0, |p| p.bytes);
             let (warm, cold) = timed(4, || {
                 tzel_verifier::batch::verify_aggregate_batch_bytes(&bytes).unwrap();
             });
@@ -137,9 +127,8 @@ fn main() -> anyhow::Result<()> {
                 .sum();
             let prove_cycles: usize = report.proofs.iter().map(|p| p.cycles).sum();
             println!(
-                "{composition} {n}: {} roots; prove {:.1} s ({:.3} s/tx, {} proofs, {:.2}M cycles); roots {} B, \
+                "{composition} {n}: prove {:.1} s ({:.3} s/tx, {} proofs, {:.2}M cycles); root {} B, \
                  message {} B ({} B/tx); batch verify {:.1} ms warm, {:.1} ms first; singles {:.1} ms",
-                batch.roots.len(),
                 report.total.as_secs_f64(),
                 report.total.as_secs_f64() / n as f64,
                 report.proofs.len(),
@@ -153,8 +142,8 @@ fn main() -> anyhow::Result<()> {
             );
             for p in &report.proofs {
                 println!(
-                    "    program {:?} level {} over {}: {} cycles, {:.2?}, {} B",
-                    p.program, p.level, p.children, p.cycles, p.time, p.bytes
+                    "    level {} over {}: {} cycles, {:.2?}, {} B",
+                    p.level, p.children, p.cycles, p.time, p.bytes
                 );
             }
         }

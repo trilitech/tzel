@@ -47,10 +47,18 @@ fn index(kind: u8, n_inputs: usize) -> Result<usize, String> {
 }
 
 /// The programs, (kind, input count), in the table's order: transfers of 1 to 5 inputs, unshields of 1 to 5, the
-/// shield. A batch's roots follow this order (`batch`).
+/// shield. A program's place in it is its slot in a batch's program table (`batch`).
 pub fn program_table() -> impl Iterator<Item = (u8, usize)> {
     PROGRAMS.iter().map(|&(kind, n, _, _)| (kind, n))
 }
+
+/// The slot of program (`kind`, `n_inputs`): its place in [`program_table`].
+pub fn slot(kind: u8, n_inputs: usize) -> Result<usize, String> {
+    index(kind, n_inputs)
+}
+
+/// The number of programs.
+pub const N_PROGRAMS: usize = PROGRAMS.len();
 
 /// The Fiat-Shamir IV of program (`kind`, `n_inputs`).
 pub fn fiat_shamir_iv(kind: u8, n_inputs: usize) -> Result<[u8; 32], String> {
@@ -60,8 +68,16 @@ pub fn fiat_shamir_iv(kind: u8, n_inputs: usize) -> Result<[u8; 32], String> {
 /// The bytecode of program (`kind`, `n_inputs`), decompressed and prepared
 /// once per process.
 pub fn bytecode(kind: u8, n_inputs: usize) -> Result<&'static lean_verifier::Bytecode, String> {
-    static BYTECODES: [OnceLock<lean_verifier::Bytecode>; 11] = [const { OnceLock::new() }; 11];
-    let i = index(kind, n_inputs)?;
+    bytecode_of_slot(index(kind, n_inputs)?)
+}
+
+/// The bytecode of the program in slot `i` of [`program_table`], decompressed and prepared once per process.
+pub fn bytecode_of_slot(i: usize) -> Result<&'static lean_verifier::Bytecode, String> {
+    static BYTECODES: [OnceLock<lean_verifier::Bytecode>; N_PROGRAMS] =
+        [const { OnceLock::new() }; N_PROGRAMS];
+    if i >= N_PROGRAMS {
+        return Err(format!("no TzEL program in slot {i}"));
+    }
     if let Some(b) = BYTECODES[i].get() {
         return Ok(b);
     }

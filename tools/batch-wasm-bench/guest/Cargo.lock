@@ -15,7 +15,7 @@ dependencies = [
 [[package]]
 name = "aggregation"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "claims",
  "fiat_shamir_prover",
@@ -174,7 +174,7 @@ dependencies = [
 [[package]]
 name = "claims"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "lean_sphincs",
  "lean_xmss",
@@ -254,7 +254,7 @@ dependencies = [
 [[package]]
 name = "fiat_shamir_prover"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "keccak256",
  "verifier",
@@ -346,7 +346,7 @@ dependencies = [
 [[package]]
 name = "isa"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "verifier",
 ]
@@ -380,7 +380,7 @@ dependencies = [
 [[package]]
 name = "keccak256"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 
 [[package]]
 name = "lazy_static"
@@ -391,7 +391,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "lean_da"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "keccak256",
  "stable_pcs",
@@ -403,7 +403,7 @@ dependencies = [
 [[package]]
 name = "lean_sphincs"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "keccak256",
 ]
@@ -411,7 +411,7 @@ dependencies = [
 [[package]]
 name = "lean_xmss"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "keccak256",
 ]
@@ -734,7 +734,7 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 [[package]]
 name = "stable_keccak_gkr"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "stable_parallel",
  "stable_pcs",
@@ -746,7 +746,7 @@ dependencies = [
 [[package]]
 name = "stable_lean_vm_core"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "isa",
  "rand",
@@ -761,12 +761,12 @@ dependencies = [
 [[package]]
 name = "stable_parallel"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 
 [[package]]
 name = "stable_pcs"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "fiat_shamir_prover",
  "stable_parallel",
@@ -778,7 +778,7 @@ dependencies = [
 [[package]]
 name = "stable_primitives"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "fiat_shamir_prover",
  "keccak256",
@@ -999,7 +999,7 @@ dependencies = [
 [[package]]
 name = "verifier"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 
 [[package]]
 name = "version_check"
@@ -1066,7 +1066,7 @@ checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
 [[package]]
 name = "zkdsl_compiler"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"
 dependencies = [
  "isa",
  "keccak256",
@@ -1110,4 +1110,4 @@ dependencies = [
 [[patch.unused]]
 name = "experimental_dispatch"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=98654f9565e3cd4fea57f33c8b96845f9c339f10#98654f9565e3cd4fea57f33c8b96845f9c339f10"
+source = "git+https://github.com/trilitech/leanVM?rev=1f341ba8780d6f2e2b4af3342280bf307ca69609#1f341ba8780d6f2e2b4af3342280bf307ca69609"

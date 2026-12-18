@@ -63,11 +63,22 @@ pub fn gpow(n: usize) -> F192 {
     F192::from(g_pow(n))
 }
 
-/// Compile a guest, its placeholders filled.
+/// `log_2` of every program's instructions: each is padded to `2^PROGRAM_LOG_SIZE` (the shield's own size), so that
+/// one mixed aggregation tree (leanVM's `aggregation::tree::mixed`), whose leaf verifies programs of one size, takes
+/// all of them.
+pub const PROGRAM_LOG_SIZE: usize = 15;
+
+/// Compile a guest, its placeholders filled, padded to `2^PROGRAM_LOG_SIZE` instructions.
 pub fn compile(src: &str, replacements: &[(&str, String)]) -> Program {
     let map: BTreeMap<String, String> = replacements.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     let ast = zkdsl_compiler::parse_with_replacements(src, &map).unwrap_or_else(|e| panic!("parse: {e}"));
-    Program::from(zkdsl_compiler::compile(&ast))
+    let program = Program::from(zkdsl_compiler::compile_padded(&ast, PROGRAM_LOG_SIZE));
+    assert_eq!(
+        program.prog.len(),
+        1 << PROGRAM_LOG_SIZE,
+        "a program fits 2^PROGRAM_LOG_SIZE instructions"
+    );
+    program
 }
 
 /// The program of statement `kind` (`hashes::kind`) over `n_inputs` inputs (0 for a shield): the guest compiled

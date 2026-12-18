@@ -8,13 +8,13 @@ batches yet: its TzEL runtime verifies each transaction's proof alone
 ## Idea
 
 Users prove their transactions in leanVM's zk mode, as for the single-proof
-path. An aggregator collects such transactions and proves leanVM aggregation
-trees over their proofs. It publishes a batch: the transactions' statements
-and the trees' roots. A verifier checks the roots once for the whole batch,
-instead of one zk proof per transaction, then applies each member as it
-applies a proved transaction alone.
+path. An aggregator collects such transactions and proves one leanVM mixed
+aggregation tree over their proofs, whatever their programs. It publishes a
+batch: the transactions' statements and the tree's root. A verifier checks the
+root once for the whole batch, instead of one zk proof per transaction, then
+applies each member as it applies a proved transaction alone.
 
-The roots are plain leanVM proofs, not zk: their witness is the users' proofs,
+The root is a plain leanVM proof, not zk: their witness is the users' proofs,
 which are public already, and every hint a tree takes is a function of them.
 Only the users' proofs are zero-knowledge (`tzel_verifier::ZERO_KNOWLEDGE`).
 
@@ -22,9 +22,9 @@ The code:
 
 | Part | Where |
 |---|---|
-| Wire format, tree shape, rates, pinned guest IVs | `core/src/batch_wire.rs` |
+| Wire format, tree shape, rates, program table size, pinned guest IVs | `core/src/batch_wire.rs` |
 | Batch verifier | `verifier/src/batch.rs`, and `DirectProofVerifier::validate_aggregate_batch` in `verifier/src/lib.rs` |
-| Aggregation guests, compiled and embedded | `verifier/build.rs` |
+| Programs padded to `2^15`, aggregation guests, compiled and embedded | `verifier/build.rs`, `circuit::compile` |
 | Aggregator (library, `tzel-aggregate` binary, examples, tests) | `aggregator/` |
 | WASM cost of verifying a batch | `tools/batch-wasm-bench` |
 
@@ -40,21 +40,47 @@ accepts alone can therefore always be aggregated.
 The tree's own proofs are at rate 1/2 (`BATCH_NODE_LOG_INV_RATE`), except the
 root, which is at 1/4 (`BATCH_ROOT_LOG_INV_RATE`) to keep it smaller.
 
-## One root per program
+A leanVM proof announces its rate in its header (its eighth scalar, after the
+memory's log size and the six tables' row counts), which both verifiers read
+before running leanVM's verifier (`tzel_verifier::announced_log_inv_rate`): a
+user proof or a root at another rate is refused without being verified, in
+well under a millisecond. The rate in the verified summary is checked again
+after verification.
 
-leanVM's trees aggregate proofs of one foreign program: each node's
-statement pins that program's IV. TzEL has 11 programs (transfers and
-unshields of 1 to 5 inputs, and the shield). So a batch groups its members by
-program, in batch order, and carries one root per program its members use, in
-the program table's order (`tzel_verifier::programs`): at most 11 roots.
+## One root per batch
 
-A single root over several programs is in progress in leanVM. When it lands,
-a batch will carry one root whatever its mix of programs, and the format's
-version will change.
+leanVM's mixed trees (`aggregation::tree::mixed`, its `doc/zk-aggregation.md`
+section 2.1) aggregate zk proofs of up to 16 programs of one bytecode size in
+one tree. A batch carries one root over all its members, in batch order,
+whatever its mix of programs.
+
+**Padding.** A mixed leaf verifies children of one bytecode size, so every
+TzEL program is compiled padded to `2^15` instructions, the shield's own size
+(`zkdsl_compiler::compile_padded`, in `circuit::compile` and in
+`verifier/build.rs`; `tzel_circuit::PROGRAM_LOG_SIZE`, leanVM's `TZEL_KBC`).
+The padding changes the transfers' and unshields' bytecodes and so their IVs,
+and with them the program hashes `ProgramHashes::leanvm` pins (the shield's is
+unchanged). Their in-guest cost and their zk proofs' sizes stay as they were.
+
+**The program table.** The tree's statements carry a fixed table of 16 slots
+(`batch_wire::BATCH_TABLE_SLOTS`): slot `j < 11` holds the zk IV of the
+verifier's `j`-th program (`tzel_verifier::programs::program_table`: transfers
+of 1 to 5 inputs in slots 0 to 4, unshields of 1 to 5 in slots 5 to 9, the
+shield in slot 10), the other slots zero. The build checks the 11 programs'
+IVs are distinct. The aggregator builds the same table
+(`ProgramTable::new` over the programs in that order) and gives each child its
+program's slot; the verifier takes each member's slot from the program its
+preimage names, never from the aggregator.
+
+**One claim on a table polynomial.** A child of slot `j` defers a claim on its
+program's stacked bytecode `B_j`; the mixed leaf restates it as a claim on
+`P(b, x) = Σ_j eq(b, j) B_j(x)` (`b` the slot's 4 bits, `B_j = 0` for an unused
+slot), so the claims of every program batch into one. The root carries one
+claim on `P`, of `4 + 15 + 4 = 23` variables, whatever the mix.
 
 ## Tree shape
 
-The shape is fixed (`batch_wire::BATCH_*`). A group of `n` members is cut into
+The shape is fixed (`batch_wire::BATCH_*`). A batch of `n` members is cut into
 `ceil(n / 16)` leaves of consecutive members, their sizes differing by at
 most one (`balanced_chunks`). While a level has more than one proof, it is cut
 the same way into nodes of at most 16 children. The last level's one proof is
@@ -68,76 +94,94 @@ rate.
 
 ## Statement
 
-A group's root is a plain leanVM proof of the tree's leaf or node guest, on
+The root is a plain leanVM proof of the mixed tree's leaf or node guest, on
 the 32-byte public input
 
 ```text
-leaf: H(iv_F ‖ h_in ‖ h_out ‖ F)
-node: H(iv_F ‖ iv_L ‖ iv_I ‖ h_in ‖ h_out ‖ F ‖ L ‖ I)
+leaf: H(T ‖ h_in ‖ h_out ‖ F)
+node: H(T ‖ iv_L ‖ iv_I ‖ h_in ‖ h_out ‖ F ‖ L ‖ I)
 ```
 
 where `H` is Keccak-256, and:
 
-- `iv_F = Keccak(ZK_TAG ‖ iv)` is the zk IV of the group's program;
-- `iv_L` and `iv_I` are the leaf's and the node's IVs, pinned in
-  `batch_wire::BATCH_GUEST_PINS` for programs of `2^14` instructions
-  (transfers, unshields) and of `2^15` (the shield);
-- `h_in = 0`, and `h_out` is the chain `h_{i+1} = H(h_i ‖ pi_i)` over the
-  group's members' public inputs (their sighashes), in order;
-- `F`, `L`, `I` are the root's deferred claims on the program's, the leaf's
-  and the node's stacked bytecodes: a point and a value, each word 24 bytes,
-  zero-padded to a multiple of 16 bytes.
+- `T = H(zkiv_0 ‖ … ‖ zkiv_15)` is the program table's digest, `zkiv_j =
+  Keccak(ZK_TAG ‖ iv_j)` the zk IV of slot `j`'s program and 32 zero bytes for
+  an unused slot;
+- `iv_L` and `iv_I` are the mixed leaf's and node's IVs, pinned in
+  `batch_wire::BATCH_GUEST_PINS` (one pair, for programs of `2^15`
+  instructions);
+- `h_in = 0`, and `h_out` is the chain `h_{i+1} = H(h_i ‖ zkiv_{s_i} ‖ pi_i)`
+  over all the members in batch order, `s_i` the slot of member `i`'s program
+  and `pi_i` its sighash;
+- `F` is the root's deferred claim on `P`, and `L`, `I` its claims on the
+  leaf's and the node's stacked bytecodes: a point and a value, each word 24
+  bytes, zero-padded to a multiple of 16 bytes.
 
-The guests give: every leaf verified its children, zk proofs of the program
-named by `iv_F` on the public inputs it chains; every node verified its
-children, leaves or nodes of the same guests, chaining them end to end. No
-guest checks the value of a deferred claim, so the verifier evaluates each of
-the root's claims on its bytecode. A root is accepted only with all of them
-evaluated (leanVM's `doc/zk-aggregation.md`, section 2). Without that check a
-root is forgeable.
+The guests give: every leaf verified each child, a zk proof of the program in
+the slot its bits name, under that slot's IV, on the public input it chains
+with that IV; every node verified its children, leaves or nodes of the same
+guests under the same table, chaining them end to end. So the chain binds each
+member's program as well as its sighash and its place: swapping two members,
+of one program or of two, or relabelling one, changes `h_out`. No guest checks
+the value of a deferred claim, so the verifier evaluates each of the root's
+claims. A root is accepted only with all of them evaluated (leanVM's
+`doc/zk-aggregation.md`, sections 2 and 2.1). Without that check a root is
+forgeable.
 
 ## Wire format
 
-`batch_wire` (magic `TZAB`, version 1), little-endian, every length bounded,
+`batch_wire` (magic `TZAB`, version 2), little-endian, every length bounded,
 no trailing bytes:
 
 ```text
-batch   = magic "TZAB" ‖ version u8 (= 1) ‖ n_members u16 ‖ member{n_members} ‖ n_roots u8 ‖ root{n_roots}
+batch   = magic "TZAB" ‖ version u8 (= 2) ‖ n_members u16 ‖ member{n_members} ‖ root
 member  = n_felts u8 ‖ felt{n_felts}                       felt = 32 bytes
-root    = kind u8 ‖ n_inputs u8 ‖ n_claims u8 ‖ claim{n_claims} ‖ proof_len u32 ‖ proof bytes
+root    = claim{n_claims} ‖ proof_len u32 ‖ proof bytes
 claim   = n_vars u8 ‖ word{n_vars} (the point) ‖ word (the value)
 word    = c0 u64 ‖ c1 u64 ‖ c2 u64                         an element of leanVM's field E
 ```
 
 A member is a transaction's bootloader-framed output preimage, the statement
 the single-proof path parses: `[1, 3 + k, program_hash, k, outputs…]`. It
-carries no proof bytes. A root has one claim (a leaf) or three (a node). The
-bounds: at most 256 members (`MAX_BATCH_MEMBERS`), 21 felts per member, 11
-roots, 32 variables per claim and 1 MiB per root proof. Each value has one
-encoding. The decoder checks the format alone; what the values mean is the
-verifier's business.
+carries no proof bytes and no slot: its program is the one its preimage names.
+`n_claims` is not on the wire: the tree's shape fixes it, 1 (a leaf root) if
+`n_members <= 16` and 3 (a node root) otherwise. The bounds: at most 256
+members (`MAX_BATCH_MEMBERS`), 21 felts per member, 32 variables per claim and
+1 MiB for the root proof. Each value has one encoding. The decoder checks the
+format alone; what the values mean is the verifier's business.
+
+Version 1 carried one root per program, each prefixed by its program
+(`kind ‖ n_inputs`) and its claim count, after an `n_roots` byte.
 
 ## Verification
 
 `batch::verify_aggregate_batch`:
 
 1. The batch has 1 to 256 members, and each member's preimage parses to a
-   statement (program and sighash), as in the single-proof path.
-2. The members are grouped by program. The batch must carry exactly one root
-   per group, in the program table's order, each naming its group's program.
-3. For each group, the root must have 1 claim if the group has at most 16
-   members and 3 otherwise; it must verify (`verify_execution`, plain)
-   against the leaf or node guest on the statement above; it must be at rate
-   1/4; and each deferred claim must hold on its bytecode.
-4. It returns each member's statement, in batch order.
+   statement (program and sighash), as in the single-proof path. Each member's
+   slot is its program's place in the table.
+2. The root must have 1 claim if the batch has at most 16 members and 3
+   otherwise.
+3. The root's header must announce rate 1/4 (checked before the guests are
+   loaded); the root must verify (`verify_execution`, plain) against the leaf
+   or node guest on the statement above, and its summary's rate be 1/4.
+4. Then the deferred claims: `F` must have 23 variables, the slot's 4 bits `b`
+   then `x`, and its value must be `Σ_j eq(b, j)·B_j(x)` over the 11 programs
+   (`Bytecode::evaluate_many`, every program at `x` at once; `eq(b, j) =
+   Π_k (b_k if bit k of j is set, else 1 + b_k)`); `L` and `I` must hold on the
+   guests' bytecodes.
+5. It returns each member's statement, in batch order.
 
 `DirectProofVerifier::validate_aggregate_batch` adds the per-member check the
 single-proof path makes: each member's preimage names the program hash of
 the circuit its operation is for. Batches have no trust-me-bro form.
 
 The guests are compiled at build time (`verifier/build.rs`, through leanVM's
-`aggregation::tree::zk_guests`), checked against the pinned IVs, and embedded
-prepared and zstd-compressed. The verify path uses leanVM's portable verifier
+`aggregation::tree::mixed::mixed_guests`), checked against the pinned IVs, and
+embedded prepared and zstd-compressed. Each embedded bytecode, the programs'
+and the guests', is read back at build time and checked against the compiled
+one: its IV recomputed from the bytecode, and its value at a point, since
+`Bytecode::from_prepared` trusts the IV stored beside the blocks. The verify path uses leanVM's portable verifier
 and `sha3` only, so a wasm32 build pulls in no prover crate.
 
 ## Aggregator
@@ -146,8 +190,9 @@ and `sha3` only, so a wasm32 build pulls in no prover crate.
 
 - `Transaction::from_bundle` takes a proof bundle (the prover app's output)
   and checks it as the zone checks a single proof, rate included.
-- `aggregate` groups the transactions by program and proves each group's tree
-  (`prove_leaf_zk`, `prove_node_zk`) in the canonical shape;
+- `aggregate` proves one mixed tree over the transactions in batch order
+  (`program_table`, then `prove_leaf_mixed` with each child's slot,
+  `prove_node_mixed`) in the canonical shape;
   `aggregate_to_wire` also encodes the batch.
 - `tzel-aggregate aggregate <dir> <out>` aggregates a directory of bundles,
   and `tzel-aggregate verify <batch>` verifies a batch message as the zone
@@ -176,23 +221,35 @@ These design points carry over from the single-proof path:
 
 ## Tests
 
-`aggregator/tests/batch.rs` (about 5 minutes): a mixed batch of 20 (17
-two-input transfers under a node root, two unshields and a shield under leaf
-roots) round-trips through the wire and `validate_aggregate_batch`. These
-are refused: reordered, dropped or added members, altered statements, a
-member or root of another program, wrong deferred values and points,
-tampered or resized root proofs, swapped roots, roots of another shape or
-rate, trailing bytes, and too many or no members. The verifier is checked
-against leanVM's `TreeProof::verify_zk`. `core/src/batch_wire.rs` tests the
-format's round trip and bounds and the tree's cut.
+`aggregator/tests/batch.rs` (about 6 minutes on a loaded box): a mixed batch of 20 of four
+programs, interleaved (16 two-input transfers, two unshields, a shield, a
+one-input transfer: a node root over two leaves), and one of 4 (a leaf root),
+round-trip through the wire and `validate_aggregate_batch`. These are refused:
+members of one program or of two swapped, dropped or added members, altered
+statements, each member relabelled to every other slot (used, unused and past
+the table), a member of another program, each claim's value and coordinates
+(the slot bits included) and length, tampered or resized root proofs, a leaf's
+claims on a node root and a node's on a leaf, a root over a prefix of its
+members, roots of another shape, rate or table (the programs reordered; ten
+programs only), trailing bytes, and too many or no members. The verifier is
+checked against leanVM's `TreeProof::verify_mixed`, table digest and slot IVs
+included. `verifier/src/batch.rs` checks the table, the slots' bytecodes
+against the compiled programs and claims of any length;
+`core/src/batch_wire.rs` the format's round trip and bounds and the tree's
+cut.
 
 ## Open points
 
 - **The zone does not take batches.** The TzEL runtime has no batch
   operation yet. It needs a message kind, a fee rule for a batch's members,
   and a publisher role (or a sequencer that aggregates).
-- **One root per program.** A mixed batch carries up to 11 roots, each
-  verified separately, until leanVM's single cross-program root lands.
+- **The table is fixed.** Adding a program, or changing one, changes the
+  table's digest, the pinned program hashes and the batch format's meaning: a
+  version bump. The table has 5 free slots.
 - **Verification cost.** A batch verifier decompresses and prepares the
-  guests' bytecodes (about 5.7 MB each, prepared) on first use.
-  `tools/batch-wasm-bench` measures the cold and warm costs in WASM.
+  guests' bytecodes (about 5.7 MB each, prepared) and the 11 programs' on
+  first use. `tools/batch-wasm-bench` measures the cold and warm costs in
+  WASM (December 2026, leanVM 1f341ba878): a mixed batch of 4 or 16 (a leaf
+  root) takes 1.76e9 / 1.79e9 instructions cold and 9.0e8 / 9.2e8 warm; of 64
+  (a node root) 2.15e9 cold and 1.29e9 warm, whatever its mix of programs.
+  A single proof takes about 5.5e8. The root is about 232 to 253 KB.

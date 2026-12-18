@@ -33,6 +33,38 @@ pub const MAX_DECOMPRESSED_PROOF_BYTES: usize = 2 * 1024 * 1024;
 /// refuses any other.
 pub const ZERO_KNOWLEDGE: bool = true;
 
+/// `log_2` of the inverse rate a raw leanVM proof announces, read from its header without verifying it: `None` if the
+/// proof is too short or the announcement is not a small integer.
+///
+/// A leanVM proof, plain or zk, opens with its announced sizes, each an element of `E` (three little-endian `u64`
+/// words): the memory's log size, the `N_TABLES` tables' row counts, then the rate (`walk_core`'s first read). A
+/// verifier refuses a proof at a rate other than the one it admits before running leanVM's verifier, which would
+/// otherwise verify it in full first. The check after verification (`Summary::log_inv_rate`) stays: this one only
+/// refuses early, and the verifier itself checks the announcement it reads.
+pub fn announced_log_inv_rate(raw_leanvm_proof: &[u8]) -> Option<usize> {
+    const WORD: usize = 24;
+    let at = (1 + lean_verifier::layout::N_TABLES) * WORD;
+    let scalar = raw_leanvm_proof.get(at..at + WORD)?;
+    let limb = |i: usize| u64::from_le_bytes(scalar[8 * i..8 * i + 8].try_into().unwrap());
+    if limb(1) != 0 || limb(2) != 0 {
+        return None;
+    }
+    usize::try_from(limb(0)).ok()
+}
+
+/// Refuse a raw leanVM proof whose header announces a rate other than `2^-log_inv_rate`, before verifying it.
+pub(crate) fn require_announced_rate(raw_leanvm_proof: &[u8], log_inv_rate: usize) -> Result<()> {
+    match announced_log_inv_rate(raw_leanvm_proof) {
+        Some(rate) if rate == log_inv_rate => Ok(()),
+        Some(rate) => Err(anyhow!(
+            "proof announces rate 2^-{rate}, not 2^-{log_inv_rate}: refused before verification"
+        )),
+        None => Err(anyhow!(
+            "proof announces no rate: refused before verification"
+        )),
+    }
+}
+
 /// Magic number of a standard (zstd 1.x) frame.
 const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
@@ -76,10 +108,13 @@ impl ProofBundle {
         let statement = self.statement()?;
         let bytecode = programs::bytecode(statement.kind, statement.n_inputs)
             .map_err(|e| anyhow!("circuit verification FAILED: {e}"))?;
+        // One rate only, the one a batch's leaf admits: refused from the proof's header first, without verifying it.
+        require_announced_rate(raw_leanvm_proof, BATCH_USER_LOG_INV_RATE)
+            .map_err(|e| anyhow!("circuit verification FAILED: {e}"))?;
         let summary =
             lean_verifier::verify_execution_zk(bytecode, &statement.sighash, raw_leanvm_proof)
                 .map_err(|e| anyhow!("circuit verification FAILED: {e:?}"))?;
-        // One rate only, the one a batch's leaf admits: a proof accepted alone can always be aggregated.
+        // And from the verified summary: a proof accepted alone can always be aggregated.
         if summary.log_inv_rate != BATCH_USER_LOG_INV_RATE {
             return Err(anyhow!(
                 "circuit verification FAILED: proof at rate 2^-{}, not 2^-{BATCH_USER_LOG_INV_RATE}",

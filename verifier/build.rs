@@ -1,5 +1,6 @@
 //! Compiles the TzEL guest (`circuit/guests/tzel.py`) into the fixed table of programs the verifier accepts: one per
-//! statement kind and input count. Each program is written to `OUT_DIR` in leanVM's prepared form
+//! statement kind and input count, each padded to `2^PROGRAM_LOG_SIZE` instructions as `tzel_circuit::compile` pads
+//! it. Each program is written to `OUT_DIR` in leanVM's prepared form
 //! (`Bytecode::to_prepared`: its Fiat-Shamir IV and grouped values), zstd-compressed, which the verifier reads back
 //! without hashing the bytecode; `programs.rs` lists them with their IVs.
 //!
@@ -9,6 +10,47 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+
+/// `log_2` of every program's instructions: each is padded to the shield's `2^15`, so that one mixed aggregation tree
+/// (leanVM's `aggregation::tree::mixed`, whose leaf verifies programs of one size) takes all of them. leanVM's TzEL
+/// entries (`zk_child::entries::TZEL_KBC`) are for this size; `tzel_circuit::PROGRAM_LOG_SIZE` is the same.
+const PROGRAM_LOG_SIZE: usize = 15;
+const _: () = assert!(PROGRAM_LOG_SIZE == lean_aggregation::zk_child::entries::TZEL_KBC);
+const _: () = assert!(
+    tzel_core::batch_wire::BATCH_TABLE_SLOT_BITS == lean_aggregation::tree::mixed::MIXED_PROG_BITS
+);
+
+/// The prepared form of `program`'s bytecode, checked to be that bytecode: `Bytecode::from_prepared` trusts the IV
+/// stored beside the blocks, and a batch's program table relies on each slot's IV and bytecode being one program. So
+/// the IV is recomputed from the stacked bytecode (`Bytecode::new` hashes it), and the prepared form, read back, must
+/// carry that IV and evaluate as the bytecode at a point.
+fn prepared(program: &isa::Program, what: &str) -> Vec<u8> {
+    use lean_verifier::{Bytecode, E};
+    let bytecode = program.bytecode();
+    let rehashed = Bytecode::new(program.stacked_bytecode()).expect("a valid bytecode");
+    assert_eq!(
+        rehashed.fiat_shamir_iv(),
+        bytecode.fiat_shamir_iv(),
+        "{what}: its IV"
+    );
+    let prepared = bytecode.to_prepared();
+    let back = Bytecode::from_prepared(&prepared).expect("a prepared bytecode");
+    assert_eq!(
+        back.fiat_shamir_iv(),
+        bytecode.fiat_shamir_iv(),
+        "{what}: the prepared IV"
+    );
+    let vars = bytecode.len().trailing_zeros() as u64;
+    let point: Vec<E> = (0..vars)
+        .map(|i| E::new(0x9e37_79b9_7f4a_7c15 ^ i, i * 0x1234_5679 + 11, 3 * i + 1))
+        .collect();
+    assert_eq!(
+        back.evaluate(&point).expect("evaluate"),
+        rehashed.evaluate(&point).expect("evaluate"),
+        "{what}: the prepared form evaluates as the bytecode"
+    );
+    prepared
+}
 
 /// (kind, input count): transfers and unshields of 1 to 5 inputs, the shield.
 const PROGRAMS: [(u8, usize); 11] = [
@@ -43,9 +85,14 @@ fn main() {
         ]
         .into();
         let ast = zkdsl_compiler::parse_with_replacements(&guest, &map).expect("parse the guest");
-        let program = isa::Program::from(zkdsl_compiler::compile(&ast));
+        let program = isa::Program::from(zkdsl_compiler::compile_padded(&ast, PROGRAM_LOG_SIZE));
+        assert_eq!(
+            program.prog.len(),
+            1 << PROGRAM_LOG_SIZE,
+            "program ({kind}, {n}) fits 2^PROGRAM_LOG_SIZE instructions"
+        );
         let bytecode = program.bytecode();
-        let prepared = bytecode.to_prepared();
+        let prepared = prepared(&program, &format!("program ({kind}, {n})"));
         let compressed = zstd::encode_all(&prepared[..], 19).expect("zstd");
         let file = format!("program_{kind}_{n}.zst");
         std::fs::write(out.join(&file), compressed).expect("write program");
@@ -58,6 +105,15 @@ fn main() {
         .unwrap();
     }
     table.push_str("];\n");
+    // A batch's program table holds each program once (`batch.rs`): their IVs, and so their zk IVs, are distinct.
+    let all: Vec<[u8; 32]> = ivs.values().flatten().copied().collect();
+    assert!(
+        all.len() <= tzel_core::batch_wire::BATCH_TABLE_SLOTS,
+        "the programs fit the table"
+    );
+    for (j, iv) in all.iter().enumerate() {
+        assert!(!all[..j].contains(iv), "two programs of one IV");
+    }
     // The pinned program hashes (`programs::program_hash`): a kind's hash over its programs' IVs.
     let pinned = tzel_core::ProgramHashes::leanvm();
     for (kind, pin) in [
@@ -77,9 +133,9 @@ fn main() {
     batch_guests(&out);
 }
 
-/// The aggregation guests a batch root may be of (`batch.rs`): leanVM's zk tree leaf and node for TzEL's children
-/// (`aggregation::tree::zk_guests` over `ZkShapes::TZEL`), one pair per bytecode size the programs have, in prepared
-/// form and zstd-compressed, checked against the pinned `tzel_core::batch_wire::BATCH_GUEST_PINS`.
+/// The aggregation guests a batch root may be of (`batch.rs`): leanVM's mixed tree leaf and node for TzEL's children
+/// (`aggregation::tree::mixed::mixed_guests` over `ZkShapes::TZEL`, programs of `2^PROGRAM_LOG_SIZE` instructions),
+/// in prepared form and zstd-compressed, checked against the pinned `tzel_core::batch_wire::BATCH_GUEST_PINS`.
 fn batch_guests(out: &std::path::Path) {
     use tzel_core::batch_wire::BATCH_GUEST_PINS;
     let mut table = String::from(
@@ -92,8 +148,14 @@ fn batch_guests(out: &std::path::Path) {
     )
     .unwrap();
     for pin in BATCH_GUEST_PINS {
-        let guests =
-            lean_aggregation::tree::zk_guests(pin.kbc, &lean_aggregation::zk_child::ZkShapes::TZEL);
+        assert_eq!(
+            pin.kbc, PROGRAM_LOG_SIZE,
+            "a guest pair for the programs' size"
+        );
+        let guests = lean_aggregation::tree::mixed::mixed_guests(
+            pin.kbc,
+            &lean_aggregation::zk_child::ZkShapes::TZEL,
+        );
         let mut entry = format!("    ({}, ", pin.kbc);
         for (name, program, pinned) in [
             ("leaf", &guests.leaf, pin.leaf_iv),
@@ -111,8 +173,7 @@ fn batch_guests(out: &std::path::Path) {
         }
         for (name, program) in [("leaf", &guests.leaf), ("node", &guests.node)] {
             let file = format!("batch_{name}_{}.zst", pin.kbc);
-            let compressed =
-                zstd::encode_all(&program.bytecode().to_prepared()[..], 19).expect("zstd");
+            let compressed = zstd::encode_all(&prepared(program, name)[..], 19).expect("zstd");
             std::fs::write(out.join(&file), compressed).expect("write guest");
             write!(
                 entry,

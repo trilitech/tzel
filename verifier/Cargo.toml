@@ -23,6 +23,8 @@ zstd = { version = "0.13", default-features = false }
 [build-dependencies]
 # The guest is compiled into the program table at build time, on the host.
 isa.workspace = true
+# The prepared bytecodes are read back and checked against the compiled ones.
+lean-verifier.workspace = true
 # The batch tree's guests, compiled on the host only: the prover crates it pulls in never reach the verifier's build.
 lean-aggregation.workspace = true
 tzel-core = { path = "../core" }

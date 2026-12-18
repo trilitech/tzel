@@ -42,8 +42,8 @@ fn main() -> Result<()> {
             let (bytes, report) = aggregate_to_wire(&txs)?;
             for p in &report.proofs {
                 eprintln!(
-                    "program {:?} level {} over {}: {} cycles, {:.2?}, {} B",
-                    p.program, p.level, p.children, p.cycles, p.time, p.bytes
+                    "level {} over {}: {} cycles, {:.2?}, {} B",
+                    p.level, p.children, p.cycles, p.time, p.bytes
                 );
             }
             std::fs::write(out, &bytes)?;
