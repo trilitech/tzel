@@ -36,6 +36,10 @@ references to the old guest.
 
 ## 0. Findings that shape this document
 
+Citations of `tezos/rollup-kernel/...` and of the operator refer to the
+standalone smart-rollup kernel, removed from this repository; read them at
+the git tag `standalone-rollup-final`.
+
 | # | Finding | Source | Consequence |
 |---|---|---|---|
 | F1 | The circuits take `recipient`, `asset_new`, `asset_pub` and `auth_domain` as **opaque public felts**. They are only folded into the sighash or a commitment. The guest never hashes a recipient string, a ticketer or a token reference. | guest `lib.rs:626-700` (shield), `:899-987` (unshield), `main.rs:20-79` | **Confirmed:** the new `asset_id` derivation (§6.2) and the recipient grammar (§7) are host-side rules. No new program hashes. |

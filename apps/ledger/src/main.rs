@@ -7,8 +7,8 @@ use axum::{
 use clap::Parser;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
-use tzel_services::*;
 use tzel_services::LedgerState as _;
+use tzel_services::*;
 
 struct LedgerState {
     ledger: Mutex<Ledger>,
@@ -241,7 +241,6 @@ async fn nullifiers_handler(State(st): State<AppState>) -> Json<NullifiersResp> 
         nullifiers: ledger.nullifiers.iter().cloned().collect(),
     })
 }
-
 
 async fn config_handler(State(st): State<AppState>) -> Json<ConfigResp> {
     let ledger = st.ledger.lock().unwrap();
