@@ -779,9 +779,6 @@ pub(crate) mod path {
     pub fn leaf(index: u64) -> String {
         format!("/tzel/state/tree/leaf/{:016x}", index)
     }
-    pub fn nullifier(nf: &F) -> String {
-        format!("/tzel/state/nf/{}", hex::encode(nf))
-    }
     pub fn pool(asset: &F, pkh: &F) -> String {
         format!(
             "/tzel/state/pool/{}/{}",
@@ -881,6 +878,24 @@ fn u128_value(bytes: Option<Vec<u8>>, what: &str) -> Result<Option<u128>, String
         .transpose()
 }
 
+/// A page of the note feed, and the nullifiers the operations of the blocks
+/// read for it spent.
+pub(crate) struct ZoneFeed {
+    pub feed: NotesFeedResp,
+    /// Every nullifier in the receipts of the blocks this page read, in
+    /// order, possibly with repeats.
+    ///
+    /// Every TzEL operation appends notes, so each operation applied at or
+    /// before the pinned block is in the receipts of a block that grew the
+    /// tree, and a sync, which reads every such block once its cursor passes
+    /// their notes, sees every nullifier spent since the wallet's cursor. A
+    /// note is spent after it is created, so a note the wallet holds is
+    /// spent, if at all, in a block a later sync reads. Reading spends from
+    /// the receipts tells the node nothing about which notes are the
+    /// wallet's, unlike asking it about each nullifier.
+    pub nullifiers: Vec<F>,
+}
+
 /// The pool state the wallet proves against.
 #[derive(Clone)]
 pub(crate) struct ZoneSnapshot {
@@ -915,11 +930,9 @@ pub(crate) trait ZoneState {
     /// The tree's leaves, in order.
     fn leaves(&self, block: u64, count: u64) -> Result<Vec<F>, String>;
     /// The notes of indices `cursor..`, up to the tree size at `block` and
-    /// at most `limit` of them; `next_cursor` follows the last one.
-    fn notes_since(&self, block: u64, cursor: usize, limit: usize)
-        -> Result<NotesFeedResp, String>;
-    /// Which of `nullifiers` are spent.
-    fn spent(&self, block: u64, nullifiers: &[F]) -> Result<Vec<bool>, String>;
+    /// at most `limit` of them; `next_cursor` follows the last one. With
+    /// them, the nullifiers spent by the operations of the blocks read.
+    fn notes_since(&self, block: u64, cursor: usize, limit: usize) -> Result<ZoneFeed, String>;
     /// A deposit pool's balance; `None` when empty.
     fn pool_balance(&self, block: u64, asset: &F, pubkey_hash: &F) -> Result<Option<u64>, String>;
     /// The registered non-tez assets.
@@ -952,7 +965,7 @@ pub(crate) struct DurableZone<S> {
     pub source: S,
 }
 
-/// Leaves and nullifiers are read this many per batch request.
+/// Leaves are read this many per batch request.
 const READ_BATCH: usize = 256;
 
 /// Most leaves reserved up front when reading the tree. The count comes from
@@ -1031,12 +1044,7 @@ impl<S: DurableSource> ZoneState for DurableZone<S> {
         Ok(out)
     }
 
-    fn notes_since(
-        &self,
-        block: u64,
-        cursor: usize,
-        limit: usize,
-    ) -> Result<NotesFeedResp, String> {
+    fn notes_since(&self, block: u64, cursor: usize, limit: usize) -> Result<ZoneFeed, String> {
         let size = self.tree_size_or_zero(block)?;
         let cursor_u64 = cursor as u64;
         if cursor_u64 > size {
@@ -1046,6 +1054,7 @@ impl<S: DurableSource> ZoneState for DurableZone<S> {
             ));
         }
         let mut notes: Vec<NoteMemo> = Vec::new();
+        let mut nullifiers: Vec<F> = Vec::new();
         let mut next = cursor_u64;
         // Block 0 holds no TzEL operation (the runtime is activated by a
         // later block), so its size is a lower bound to search from.
@@ -1062,7 +1071,11 @@ impl<S: DurableSource> ZoneState for DurableZone<S> {
                     b
                 )
             })?;
-            for r in decode_receipts(&raw)? {
+            let receipts = decode_receipts(&raw)?;
+            // All of the block's spends, even of operations whose notes the
+            // page stops before: they were applied at or before `block`.
+            nullifiers.extend(receipts.iter().flat_map(|r| r.nullifiers.iter().copied()));
+            for r in receipts {
                 for (k, bytes) in r.notes.iter().enumerate() {
                     let index = r.first_leaf.checked_add(k as u64).ok_or_else(|| {
                         format!(
@@ -1101,25 +1114,14 @@ impl<S: DurableSource> ZoneState for DurableZone<S> {
             }
             lo = b;
         }
-        Ok(NotesFeedResp {
-            notes,
-            next_cursor: usize::try_from(next)
-                .map_err(|_| "tree size does not fit in usize".to_string())?,
+        Ok(ZoneFeed {
+            feed: NotesFeedResp {
+                notes,
+                next_cursor: usize::try_from(next)
+                    .map_err(|_| "tree size does not fit in usize".to_string())?,
+            },
+            nullifiers,
         })
-    }
-
-    fn spent(&self, block: u64, nullifiers: &[F]) -> Result<Vec<bool>, String> {
-        let mut out = Vec::with_capacity(nullifiers.len());
-        for chunk in nullifiers.chunks(READ_BATCH) {
-            let paths: Vec<String> = chunk.iter().map(path::nullifier).collect();
-            out.extend(
-                self.source
-                    .values(&paths, block)?
-                    .into_iter()
-                    .map(|v| v.is_some()),
-            );
-        }
-        Ok(out)
     }
 
     fn pool_balance(&self, block: u64, asset: &F, pubkey_hash: &F) -> Result<Option<u64>, String> {
@@ -2117,31 +2119,37 @@ mod tests {
     fn notes_since_follows_the_blocks_that_grew_the_tree() {
         let z = zone();
         let head = z.head().unwrap();
-        let feed = z.notes_since(head, 0, usize::MAX).unwrap();
+        let page = z.notes_since(head, 0, usize::MAX).unwrap();
+        // One nullifier per operation, from every block read.
+        assert_eq!(page.nullifiers, vec![[0xee; 32]; 4]);
+        let feed = page.feed;
         assert_eq!(feed.next_cursor, 7);
         let indices: Vec<usize> = feed.notes.iter().map(|n| n.index).collect();
         assert_eq!(indices, (0..7).collect::<Vec<_>>());
         for n in &feed.notes {
             assert_eq!(n.cm, [(n.index + 1) as u8; 32]);
         }
-        // From the middle of block 9's notes.
-        let feed = z.notes_since(head, 3, usize::MAX).unwrap();
+        // From the middle of block 9's notes: its spends are all read again.
+        let page = z.notes_since(head, 3, usize::MAX).unwrap();
+        assert_eq!(page.nullifiers.len(), 3);
+        let feed = page.feed;
         assert_eq!(
             feed.notes.iter().map(|n| n.index).collect::<Vec<_>>(),
             vec![3, 4, 5, 6]
         );
         // Pinned before block 17.
-        let feed = z.notes_since(12, 0, usize::MAX).unwrap();
+        let feed = z.notes_since(12, 0, usize::MAX).unwrap().feed;
         assert_eq!(feed.next_cursor, 6);
         assert_eq!(feed.notes.len(), 6);
         // Up to date: nothing read past the size.
-        let feed = z.notes_since(head, 7, usize::MAX).unwrap();
-        assert!(feed.notes.is_empty());
+        let page = z.notes_since(head, 7, usize::MAX).unwrap();
+        assert!(page.feed.notes.is_empty());
+        assert!(page.nullifiers.is_empty());
         assert!(z.notes_since(head, 8, usize::MAX).is_err());
         // In pages of three, across the middle of block 9.
-        let page = z.notes_since(head, 0, 3).unwrap();
+        let page = z.notes_since(head, 0, 3).unwrap().feed;
         assert_eq!(page.next_cursor, 3);
-        let page = z.notes_since(head, 3, 3).unwrap();
+        let page = z.notes_since(head, 3, 3).unwrap().feed;
         assert_eq!(
             page.notes.iter().map(|n| n.index).collect::<Vec<_>>(),
             vec![3, 4, 5]
@@ -2161,12 +2169,11 @@ mod tests {
     }
 
     #[test]
-    fn pools_nullifiers_and_assets_are_read_from_state() {
+    fn pools_and_assets_are_read_from_state() {
         let mut node = FakeNode::default();
         let pool = path::pool(&ZERO, &[1; 32]);
         node.push_block(&[
             (pool.clone(), Some(1_500_000u128.to_le_bytes().to_vec())),
-            (path::nullifier(&[2; 32]), Some(vec![])),
             (
                 format!("{}/{}", path::ASSETS, "03".repeat(32)),
                 Some(vec![1]),
@@ -2175,7 +2182,6 @@ mod tests {
         let z = DurableZone { source: node };
         assert_eq!(z.pool_balance(0, &ZERO, &[1; 32]).unwrap(), Some(1_500_000));
         assert_eq!(z.pool_balance(0, &ZERO, &[2; 32]).unwrap(), None);
-        assert_eq!(z.spent(0, &[[2; 32], [3; 32]]).unwrap(), vec![true, false]);
         assert_eq!(z.assets(0).unwrap(), vec![[3; 32]]);
     }
 

@@ -476,6 +476,11 @@ struct WalletFile {
     /// which always equals the address's BDS state.
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     ots_skip_to: std::collections::HashMap<u32, u32>,
+    /// Notes a sync saw spent, archived rather than deleted: the spends come
+    /// from the node's receipts, and a node that lied about them only hides
+    /// notes until `tzel-wallet rescan` against an honest node restores them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    spent_notes: Vec<Note>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2602,7 +2607,8 @@ enum UserCmd {
     ///   { addresses: [{ index, address, balance, available, notes }],
     ///     total, total_available }
     Addresses,
-    /// Sync notes, spent nullifiers and deposit pools from the zone's state.
+    /// Sync notes, spends (from the zone's receipts) and deposit pools from
+    /// the zone's state. Spent notes are archived, not deleted.
     Sync {
         /// Keep polling until interrupted.
         #[arg(long)]
@@ -2648,6 +2654,22 @@ enum UserCmd {
         ///
         /// Env var: `TZEL_SYNC_CHECKPOINT_EVERY` overrides the default
         /// (the explicit CLI flag wins over the env if both are set).
+        #[arg(
+            long,
+            env = "TZEL_SYNC_CHECKPOINT_EVERY",
+            default_value_t = DEFAULT_CHECKPOINT_EVERY as u64,
+        )]
+        checkpoint_every: u64,
+    },
+    /// Rebuild the wallet's notes from the zone: reset the sync cursor to
+    /// note 0 and sync again. Spends are read from the zone's receipts, so a
+    /// node that lied about them can only hide notes: the wallet archives
+    /// spent notes instead of deleting them, and a rescan against a node you
+    /// trust restores every archived note its receipts show unspent (and
+    /// archives active notes they show spent). If the rescan yields before
+    /// the end, rerun `sync` to finish it.
+    Rescan {
+        /// As for `sync`.
         #[arg(
             long,
             env = "TZEL_SYNC_CHECKPOINT_EVERY",
@@ -3040,6 +3062,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         UserCmd::Init { .. }
         | UserCmd::Receive
         | UserCmd::Sync { .. }
+        | UserCmd::Rescan { .. }
         | UserCmd::Deposit { .. }
         | UserCmd::RecoverDeposits { .. }
         | UserCmd::Shield { .. }
@@ -3082,6 +3105,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         UserCmd::Receive => "receive",
         UserCmd::Addresses => "addresses",
         UserCmd::Sync { .. } => "sync",
+        UserCmd::Rescan { .. } => "rescan",
         UserCmd::Balance => "balance",
         UserCmd::Check => "check",
         UserCmd::CheckNetwork => "check-network",
@@ -3117,6 +3141,10 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             } else {
                 cmd_sync(&cli.wallet, &profile, checkpoint_every)
             }
+        }
+        UserCmd::Rescan { checkpoint_every } => {
+            let profile = load_required_network_profile(&cli.wallet)?;
+            cmd_rescan(&cli.wallet, &profile, checkpoint_every as usize)
         }
         UserCmd::Balance => cmd_user_balance(&cli.wallet),
         UserCmd::Check => {
@@ -3851,6 +3879,7 @@ fn cmd_keygen(path: &str, at_tree_size: Option<u64>) -> Result<(), String> {
         pending_deposits: vec![],
         deposit_nonce: 0,
         ots_skip_to: std::collections::HashMap::new(),
+        spent_notes: vec![],
     };
     save_wallet(path, &w)?;
     // Upstream patch ①.
@@ -4128,7 +4157,7 @@ fn sync_watch_wallet_once(path: &str, profile: &ZoneProfile) -> Result<WatchSync
     let feed = (|| {
         let block = zone.head()?;
         set_known_assets(&zone.assets(block)?);
-        zone.notes_since(block, cursor, usize::MAX)
+        zone.notes_since(block, cursor, usize::MAX).map(|page| page.feed)
     })()
     .map_err(|e| {
         format!(
@@ -4313,29 +4342,46 @@ fn apply_scan_feed(
     pool_balances: &std::collections::HashMap<(F, F), u64>,
 ) -> ScanSummary {
     let mut seen_cms = Vec::new();
-    let found = apply_scan_feed_recover_batch(w, feed, &mut seen_cms);
-    let mut summary = apply_scan_feed_finalize(w, &seen_cms, nullifiers, pool_balances);
-    summary.found = found;
+    let nullifiers: Vec<F> = nullifiers.into_iter().collect();
+    let batch = apply_scan_feed_recover_batch(w, feed, &nullifiers, &mut seen_cms);
+    let mut summary = apply_scan_feed_finalize(w, &seen_cms, pool_balances);
+    summary.found = batch.found;
+    summary.spent = batch.spent;
+    summary.confirmed_pending = batch.confirmed_pending;
     summary
 }
 
-/// Cooperative-yield sync: process the feed for one batch of commits
-/// (recover-only, no nullifier prune, no pending-pool prune). Pushes any
-/// newly-recovered notes into `w.notes` and advances `w.scanned` to
-/// `feed.next_cursor`. The full prune step is deferred to
-/// `apply_scan_feed_finalize` after the loop completes — that way each
-/// intermediate `save_wallet` lands a self-consistent file the next sync
-/// resumes from, while the prune still sees the cumulative cm set.
+/// What one batch of a sync changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BatchSummary {
+    found: usize,
+    spent: usize,
+    confirmed_pending: usize,
+}
+
+/// Cooperative-yield sync: process the feed for one batch of commits.
+/// Pushes any newly-recovered notes into `w.notes`, archives the notes whose
+/// nullifier the batch's blocks spent (`nullifiers`, from their receipts),
+/// drops the pending spends they confirm, and advances `w.scanned` to
+/// `feed.next_cursor`. Spends are applied at every batch, before the
+/// checkpoint that moves the cursor past their blocks: a later sync does not
+/// read those blocks again. The pending-pool prune is deferred to
+/// `apply_scan_feed_finalize` after the loop completes, so it sees the
+/// cumulative cm set.
 ///
-/// Returns the number of newly-recovered notes for the running tally and
-/// extends `seen_cms` with every cm in this batch (including unrecovered
+/// A recovered note that is in the archive (a `rescan` reading it again) is
+/// restored: if it is spent after all, a block the rescan reads later
+/// archives it again.
+///
+/// Extends `seen_cms` with every cm in this batch (including unrecovered
 /// ones — see `apply_scan_feed_finalize` for why that defensive cm set
 /// matters).
 fn apply_scan_feed_recover_batch(
     w: &mut WalletFile,
     feed: &NotesFeedResp,
+    nullifiers: &[F],
     seen_cms: &mut Vec<F>,
-) -> usize {
+) -> BatchSummary {
     use rayon::prelude::*;
 
     // Extend `seen_cms` with every cm in this batch (recoverable or not).
@@ -4363,54 +4409,88 @@ fn apply_scan_feed_recover_batch(
     let mut found = 0usize;
     for note in recovered.into_iter().flatten() {
         if known_notes.insert((note.index, note.cm)) {
-            println!(
-                "  found: v={} cm={} index={}",
-                note.v,
-                short(&note.cm),
-                note.index
-            );
+            let archived = w
+                .spent_notes
+                .iter()
+                .position(|n| n.index == note.index && n.cm == note.cm);
+            if let Some(pos) = archived {
+                w.spent_notes.remove(pos);
+                println!(
+                    "  restored: v={} cm={} index={} (archived as spent, read again)",
+                    note.v,
+                    short(&note.cm),
+                    note.index
+                );
+            } else {
+                println!(
+                    "  found: v={} cm={} index={}",
+                    note.v,
+                    short(&note.cm),
+                    note.index
+                );
+            }
             w.notes.push(note);
             found += 1;
         }
     }
+
+    let nf_set: std::collections::HashSet<F> = nullifiers.iter().copied().collect();
+    let (spent, kept): (Vec<Note>, Vec<Note>) = std::mem::take(&mut w.notes)
+        .into_iter()
+        .partition(|n| nf_set.contains(&note_nullifier(n)));
+    w.notes = kept;
+    let spent_count = spent.len();
+    for note in spent {
+        if !w
+            .spent_notes
+            .iter()
+            .any(|n| n.index == note.index && n.cm == note.cm)
+        {
+            w.spent_notes.push(note);
+        }
+    }
+    let before_pending = w.pending_spends.len();
+    w.pending_spends
+        .retain(|pending| !pending.nullifiers.iter().all(|nf| nf_set.contains(nf)));
+
     w.scanned = feed.next_cursor;
-    found
+    BatchSummary {
+        found,
+        spent: spent_count,
+        confirmed_pending: before_pending - w.pending_spends.len(),
+    }
 }
 
-/// Final pass after batched scanning: applies the nullifier prune and the
-/// pending-pool prune using the cumulative `seen_cms` accumulated across
-/// every batch, plus the wallet's own running `w.notes` set.
+/// Final pass after batched scanning: applies the pending-pool prune using
+/// the cumulative `seen_cms` accumulated across every batch, plus the
+/// wallet's own notes, spent ones included.
 ///
-/// The known-cm set merges two sources, built BEFORE the nullifier prune:
-///   * `w.notes` — every shield/transfer/unshield output cm the wallet has
-///     ever recovered. Cumulative across syncs, which handles "user runs
-///     sync twice and only the first contained the cm" and "user
-///     multi-stage drains a pool, sync 2 only contains cm2 but cm1 was
-///     absorbed in sync 1".
+/// The known-cm set merges two sources:
+///   * `w.notes` and `w.spent_notes` — every shield/transfer/unshield output
+///     cm the wallet has ever recovered. Cumulative across syncs, which
+///     handles "user runs sync twice and only the first contained the cm"
+///     and "user multi-stage drains a pool, sync 2 only contains cm2 but
+///     cm1 was absorbed in sync 1".
 ///   * `seen_cms` — defensively covers cms in this run's feed that the
 ///     wallet didn't recover (e.g., wallet restored without the kem keys
 ///     for the recipient address).
 ///
-/// Building it before the nullifier prune matters because a shielded cm
-/// that has since been spent would otherwise drop out of `w.notes` and
-/// leave the `PendingDeposit` pinned forever. A `PendingDeposit` is pruned
-/// once its recipient cm is known AND its pool reads zero balance.
+/// Counting the archived notes matters because a shielded cm that has
+/// since been spent would otherwise be unknown and leave the
+/// `PendingDeposit` pinned forever. A `PendingDeposit` is pruned once its
+/// recipient cm is known AND its pool reads zero balance.
 fn apply_scan_feed_finalize(
     w: &mut WalletFile,
     seen_cms: &[F],
-    nullifiers: impl IntoIterator<Item = F>,
     pool_balances: &std::collections::HashMap<(F, F), u64>,
 ) -> ScanSummary {
-    let mut known_cms: std::collections::HashSet<F> = w.notes.iter().map(|n| n.cm).collect();
+    let mut known_cms: std::collections::HashSet<F> = w
+        .notes
+        .iter()
+        .chain(w.spent_notes.iter())
+        .map(|n| n.cm)
+        .collect();
     known_cms.extend(seen_cms.iter().copied());
-
-    let nf_set: std::collections::HashSet<F> = nullifiers.into_iter().collect();
-    let before = w.notes.len();
-    w.notes.retain(|n| !nf_set.contains(&note_nullifier(n)));
-    let spent = before - w.notes.len();
-    let before_pending = w.pending_spends.len();
-    w.pending_spends
-        .retain(|pending| !pending.nullifiers.iter().all(|nf| nf_set.contains(nf)));
 
     let before_pools = w.pending_deposits.len();
     w.pending_deposits.retain(|p| {
@@ -4429,10 +4509,10 @@ fn apply_scan_feed_finalize(
     let pruned_drained_pools = before_pools - w.pending_deposits.len();
 
     ScanSummary {
-        // `found` is tallied by the caller across all batches.
+        // The batch counts are tallied by the caller across all batches.
         found: 0,
-        spent,
-        confirmed_pending: before_pending - w.pending_spends.len(),
+        spent: 0,
+        confirmed_pending: 0,
         pool_balances: pool_balances.clone(),
         pruned_drained_pools,
     }
@@ -4469,7 +4549,8 @@ mod tests {
         pub cms: Vec<F>,
         /// Blocks whose receipts cannot be read.
         pub failing_blocks: std::collections::HashSet<u64>,
-        pub nullifiers: std::collections::HashSet<F>,
+        /// The nullifiers the operation that appended note `i` spent.
+        pub spends: HashMap<usize, Vec<F>>,
         pub pools: HashMap<(F, F), u64>,
         pub assets: Vec<F>,
         pub auth_domain: F,
@@ -4507,7 +4588,8 @@ mod tests {
                 }
                 let receipts = if block >= 1 && block <= n {
                     let i = (block - 1) as usize;
-                    vec![(block - 1, vec![self.notes[i].clone()], vec![])]
+                    let spends = self.spends.get(&i).cloned().unwrap_or_default();
+                    vec![(block - 1, vec![self.notes[i].clone()], spends)]
                 } else {
                     vec![]
                 };
@@ -4516,11 +4598,6 @@ mod tests {
             for i in 0..size {
                 if key == zone::path::leaf(i) {
                     return Ok(Some(self.cms[i as usize].to_vec()));
-                }
-            }
-            for nf in &self.nullifiers {
-                if key == zone::path::nullifier(nf) {
-                    return Ok(Some(vec![]));
                 }
             }
             for ((asset, pkh), balance) in &self.pools {
@@ -4687,6 +4764,7 @@ mod tests {
             pending_deposits: vec![],
             deposit_nonce: 0,
             ots_skip_to: std::collections::HashMap::new(),
+            spent_notes: vec![],
         };
         if std::env::var_os("TZEL_WRITE_WALLET_FIXTURE").is_some() {
             let mut json = serde_json::to_string_pretty(&rebuilt).expect("fixture encode");
@@ -4736,6 +4814,7 @@ mod tests {
             pending_deposits: vec![],
             deposit_nonce: 0,
             ots_skip_to: std::collections::HashMap::new(),
+            spent_notes: vec![],
         };
         if addr_counter as usize > cached {
             wallet
@@ -6578,6 +6657,7 @@ mod tests {
             pending_deposits: vec![],
             deposit_nonce: 0,
             ots_skip_to: std::collections::HashMap::new(),
+            spent_notes: vec![],
         };
 
         let (state0, addr0) = wallet.next_address().expect("first fixture address");
@@ -6605,6 +6685,7 @@ mod tests {
             pending_deposits: vec![],
             deposit_nonce: 0,
             ots_skip_to: std::collections::HashMap::new(),
+            spent_notes: vec![],
         };
 
         wallet
@@ -7904,9 +7985,9 @@ fn cmd_sync(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Resul
     };
 
     // Pin one block: every batch reads it, so the zone's progress does not
-    // race the cursor past the tree size we're scanning to. Nullifier and
-    // pool-balance reads use this block too, so the finalize prune sees a
-    // consistent view.
+    // race the cursor past the tree size we're scanning to. The spends come
+    // from the receipts of the blocks read up to it, and pool-balance reads
+    // use it too, so the finalize prune sees a consistent view.
     let block = zone.head().map_err(diagnose)?;
     // Notes do not name their asset: the scan tries every registered one.
     set_known_assets(&zone.assets(block).map_err(diagnose)?);
@@ -7924,22 +8005,26 @@ fn cmd_sync(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Resul
     }
 
     let yield_path = wallet_yield_path(path);
-    let mut total_found = 0usize;
+    let mut totals = BatchSummary::default();
     let mut seen_cms: Vec<F> = Vec::new();
     let mut yielded = false;
 
     while w.scanned < tree_size {
         // At most `checkpoint_every` notes per batch, then a checkpoint.
-        let batch_feed = zone
+        let page = zone
             .notes_since(block, w.scanned, checkpoint_every)
             .map_err(diagnose)?;
-        if batch_feed.next_cursor <= w.scanned {
+        if page.feed.next_cursor <= w.scanned {
             return Err(diagnose(format!(
                 "the zone returned no note at index {}",
                 w.scanned
             )));
         }
-        total_found += apply_scan_feed_recover_batch(&mut w, &batch_feed, &mut seen_cms);
+        let batch =
+            apply_scan_feed_recover_batch(&mut w, &page.feed, &page.nullifiers, &mut seen_cms);
+        totals.found += batch.found;
+        totals.spent += batch.spent;
+        totals.confirmed_pending += batch.confirmed_pending;
         save_wallet(path, &w)?;
 
         // Cooperative-yield sentinel check. Stat() is sub-ms; transient fs
@@ -7995,36 +8080,22 @@ fn cmd_sync(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Resul
         }
     }
 
-    // Final flush: even when we yielded, the prune is best-effort against
-    // whatever we did scan — running it once at the end (rather than every
-    // batch) keeps the overhead sub-1% on long initial syncs. If no batches
-    // were processed at all because tree_size==w.scanned, this still produces
-    // a coherent ScanSummary for the printed banner.
-    //
-    // The zone answers nullifier lookups one by one, so ask only about the
-    // nullifiers of the wallet's notes and pending spends.
-    let mut candidates: Vec<F> = w.notes.iter().map(note_nullifier).collect();
-    candidates.extend(
-        w.pending_spends
-            .iter()
-            .flat_map(|p| p.nullifiers.iter().copied()),
-    );
-    candidates.sort();
-    candidates.dedup();
-    let spent = zone.spent(block, &candidates).map_err(diagnose)?;
-    let nullifiers: Vec<F> = candidates
-        .into_iter()
-        .zip(spent)
-        .filter_map(|(nf, spent)| spent.then_some(nf))
-        .collect();
+    // Final flush: even when we yielded, the pool prune is best-effort
+    // against whatever we did scan — running it once at the end (rather than
+    // every batch) keeps the overhead sub-1% on long initial syncs. If no
+    // batches were processed at all because tree_size==w.scanned, this still
+    // produces a coherent ScanSummary for the printed banner. Spends were
+    // applied batch by batch, from the receipts.
     // Pool balances must read at the SAME pinned block as the note slice
     // and the nullifier set; otherwise an operation that drains a pool
     // between the note scan and the finalize would silently evict a
     // `pending_deposit` whose `shielded_cm` was never observed in this
     // run's `seen_cms`.
     let pool_balances = load_pool_balances(&zone, block, &w.pending_deposits).map_err(diagnose)?;
-    let mut summary = apply_scan_feed_finalize(&mut w, &seen_cms, nullifiers, &pool_balances);
-    summary.found = total_found;
+    let mut summary = apply_scan_feed_finalize(&mut w, &seen_cms, &pool_balances);
+    summary.found = totals.found;
+    summary.spent = totals.spent;
+    summary.confirmed_pending = totals.confirmed_pending;
     save_wallet(path, &w)?;
 
     let total_funded: u64 = summary
@@ -8049,7 +8120,7 @@ fn cmd_sync(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Resul
         }
     }
     println!(
-        "Synced: {} new notes, {} spent removed, {} pending confirmed, {} drained-pool entries pruned, private_available={}, pool_funded_total={}, pools_awaiting_credit={}, pools_drained_pending_scan={}{}",
+        "Synced: {} new notes, {} spent archived, {} pending confirmed, {} drained-pool entries pruned, private_available={}, pool_funded_total={}, pools_awaiting_credit={}, pools_drained_pending_scan={}{}",
         summary.found,
         summary.spent,
         summary.confirmed_pending,
@@ -8065,6 +8136,27 @@ fn cmd_sync(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Resul
         },
     );
     Ok(())
+}
+
+/// `rescan`: sync again from note 0, which rebuilds the note set from the
+/// zone (see `apply_scan_feed_recover_batch`: archived notes read again are
+/// restored, and archived again only if a receipt spends them).
+fn cmd_rescan(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Result<(), String> {
+    if checkpoint_every == 0 {
+        return Err(
+            "--checkpoint-every must be > 0 (0 would loop forever without progress)".to_string(),
+        );
+    }
+    let mut w = load_wallet(path)?;
+    eprintln!(
+        "Rescanning from note 0 (was at {}; {} notes active, {} archived as spent)",
+        w.scanned,
+        w.notes.len(),
+        w.spent_notes.len()
+    );
+    w.scanned = 0;
+    save_wallet(path, &w)?;
+    cmd_sync(path, profile, checkpoint_every)
 }
 
 fn cmd_sync_watch(
@@ -9805,8 +9897,9 @@ mod network_profile_tests {
     }
 
     /// Sync with a zone where the wallet's note was spent and its deposit
-    /// pool drained: the finalize step asks the zone about the wallet's
-    /// own nullifiers and pools, and prunes both.
+    /// pool drained: the spend is read from the receipts and the note
+    /// archived; the finalize step asks the zone about the wallet's pools
+    /// and prunes the drained one.
     #[test]
     #[serial_test::serial(sync_checkpoint_hook)]
     fn sync_prunes_spent_notes_and_drained_pools() {
@@ -9854,14 +9947,14 @@ mod network_profile_tests {
         assert_eq!(synced.pending_deposits.len(), 1);
         assert_eq!(synced.pending_deposits[0].pubkey_hash, pkh_funded);
 
-        // Second sync: note 0 is spent.
+        // Second sync: an operation (appending note 3) spends note 0.
         let spent = synced
             .notes
             .iter()
             .find(|n| n.index == 0)
             .map(note_nullifier)
             .expect("note 0");
-        zone.nullifiers.insert(spent);
+        spend_in_new_note(&mut zone, vec![spent]);
         let url = super::tests::spawn_mock_zone(zone);
         cmd_sync(
             wallet_path_str,
@@ -9872,6 +9965,80 @@ mod network_profile_tests {
         let synced = load_wallet(wallet_path_str).expect("reload");
         assert_eq!(synced.notes.len(), 1);
         assert_eq!(synced.notes[0].index, 1);
+        // Archived, not deleted.
+        assert_eq!(synced.spent_notes.len(), 1);
+        assert_eq!(synced.spent_notes[0].index, 0);
+    }
+
+    /// Append an operation's note (a copy of a note that is not the
+    /// wallet's) whose receipt spends `nullifiers`.
+    fn spend_in_new_note(zone: &mut super::tests::MockZone, nullifiers: Vec<F>) {
+        let i = zone.notes.len();
+        zone.notes.push(zone.notes[i - 1].clone());
+        zone.cms.push(zone.cms[i - 1]);
+        zone.spends.insert(i, nullifiers);
+    }
+
+    /// A node that lies about a spend only hides the note until a rescan
+    /// against an honest node, which also archives what is really spent.
+    #[test]
+    #[serial_test::serial(sync_checkpoint_hook)]
+    fn a_lying_node_hides_a_note_until_a_rescan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+        let mut wallet = super::tests::test_wallet(1);
+        wallet.scanned = 0;
+        let mut recoverable = std::collections::HashMap::new();
+        recoverable.insert(0u64, (40u64, felt_tag(b"rescan-note-0")));
+        recoverable.insert(1u64, (60u64, felt_tag(b"rescan-note-1")));
+        let zone = sync_zone_for_window(&wallet, 3, &recoverable);
+        save_wallet(wallet_path_str, &wallet).expect("save wallet");
+        let url = super::tests::spawn_mock_zone(zone.clone());
+        cmd_sync(wallet_path_str, &super::tests::zone_profile_for_url(&url), 2).expect("sync");
+        let synced = load_wallet(wallet_path_str).expect("reload");
+        let nf = |index: usize| {
+            synced
+                .notes
+                .iter()
+                .find(|n| n.index == index)
+                .map(note_nullifier)
+                .expect("note")
+        };
+        let (nf0, nf1) = (nf(0), nf(1));
+
+        // The liar's receipts say note 1 was spent; the honest node's say
+        // note 0 was, by the same operation.
+        let mut liar = zone.clone();
+        spend_in_new_note(&mut liar, vec![nf1]);
+        let mut honest = zone;
+        spend_in_new_note(&mut honest, vec![nf0]);
+
+        let url = super::tests::spawn_mock_zone(liar);
+        cmd_sync(wallet_path_str, &super::tests::zone_profile_for_url(&url), 2).expect("sync");
+        let lied_to = load_wallet(wallet_path_str).expect("reload");
+        assert_eq!(lied_to.notes.iter().map(|n| n.index).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(lied_to.spent_notes.len(), 1);
+        assert_eq!(lied_to.scanned, 4);
+
+        let url = super::tests::spawn_mock_zone(honest);
+        cmd_rescan(wallet_path_str, &super::tests::zone_profile_for_url(&url), 2)
+            .expect("rescan");
+        let rescanned = load_wallet(wallet_path_str).expect("reload");
+        assert_eq!(rescanned.scanned, 4);
+        assert_eq!(
+            rescanned.notes.iter().map(|n| n.index).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            rescanned
+                .spent_notes
+                .iter()
+                .map(|n| n.index)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert!(cmd_rescan(wallet_path_str, &super::tests::zone_profile_for_url(&url), 0).is_err());
     }
 
     #[cfg(unix)]
@@ -11060,11 +11227,15 @@ mod network_profile_tests {
             .expect("rayon single-thread pool");
         let mut seen_cms_seq: Vec<F> = Vec::new();
         let found_seq = pool_seq
-            .install(|| apply_scan_feed_recover_batch(&mut wallet_seq, &feed, &mut seen_cms_seq));
+            .install(|| {
+                apply_scan_feed_recover_batch(&mut wallet_seq, &feed, &[], &mut seen_cms_seq)
+            })
+            .found;
 
         // Parallel branch: default global rayon pool.
         let mut seen_cms_par: Vec<F> = Vec::new();
-        let found_par = apply_scan_feed_recover_batch(&mut wallet_par, &feed, &mut seen_cms_par);
+        let found_par =
+            apply_scan_feed_recover_batch(&mut wallet_par, &feed, &[], &mut seen_cms_par).found;
 
         // Each branch matches the independently-computed oracle.
         assert_eq!(
