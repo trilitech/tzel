@@ -209,7 +209,6 @@ fn assert_final_state(what: &str, ledger: &Ledger, expected: &InteropExpected) {
 /// OCaml and Rust must compute the same sighash for the same public
 /// outputs (the value the in-circuit LM-OTS signature binds).
 #[test]
-#[ignore = "the OCaml port is not migrated to the Keccak hash layer"]
 fn test_ocaml_and_rust_sighashes_agree() {
     let scenario = ocaml_scenario();
     let auth_domain = scenario.auth_domain;
@@ -233,7 +232,6 @@ fn test_ocaml_and_rust_sighashes_agree() {
 }
 
 #[test]
-#[ignore = "the OCaml port is not migrated to the Keccak hash layer"]
 fn test_ocaml_wallet_scenario_applies_on_rust_ledger() {
     let scenario = ocaml_scenario();
     let mut ledger = Ledger::with_auth_domain(scenario.auth_domain);
@@ -285,7 +283,6 @@ fn test_ocaml_wallet_scenario_applies_on_rust_ledger() {
 /// resulting WithdrawalRecord carries the FA2 asset_id (asset-routed exit)
 /// rather than tez.
 #[test]
-#[ignore = "the OCaml port is not migrated to the Keccak hash layer"]
 fn test_ocaml_fa2_flow_applies_on_rust_ledger() {
     let scenario = ocaml_scenario();
     let fa2 = scenario.fa2.clone().expect("scenario carries an FA2 flow");
@@ -439,7 +436,6 @@ fn test_ocaml_scenario_negative_shields_rejected_by_rust_ledger() {
 }
 
 #[test]
-#[ignore = "the OCaml port is not migrated to the Keccak hash layer"]
 fn test_ocaml_scenario_negative_spends_rejected_by_rust_ledger() {
     let scenario = ocaml_scenario();
     // Ledger state after the valid shield (+ transfer for the unshield

@@ -207,7 +207,7 @@ let gen_memo_ct_hash () =
     ct_d = Bytes.init Tzel.Encoding.kem_ct_size (fun i -> Char.chr (i mod 256));
     tag = 42;
     ct_v = Bytes.init Tzel.Encoding.kem_ct_size (fun i -> Char.chr ((i + 100) mod 256));
-    nonce = Bytes.make 12 '\x44';
+    nonce = Bytes.make 12 '\xCC';
     encrypted_data = Bytes.init 1080 (fun i -> Char.chr ((i + 200) mod 256));
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\xDD';
   } in
@@ -352,25 +352,73 @@ let gen_notes () =
 
 (* ── Sighash ── *)
 
+(* One hash of the public outputs per kind (circuit/HASHES.md); the same
+   cases as services/tzel/src/protocol_vectors.rs. *)
 let gen_sighash () =
-  let items_list = [
-    [Tzel.Felt.of_u64 1; Tzel.Felt.of_u64 2; Tzel.Felt.of_u64 3];
-    (* Simulated transfer sighash: type_tag=0x01, domain, root, nf, cm1, cm2, mh1, mh2 *)
-    [Tzel.Felt.of_u64 0x01; Tzel.Hash.hash_tag "domain"; Tzel.Hash.hash_tag "root";
-     Tzel.Hash.hash_tag "nf0"; Tzel.Hash.hash_tag "cm1"; Tzel.Hash.hash_tag "cm2";
-     Tzel.Felt.zero; Tzel.Felt.zero];
-    (* Simulated unshield sighash: type_tag=0x02, domain, root, nf, v_pub, recip, cm_c, mh_c *)
-    [Tzel.Felt.of_u64 0x02; Tzel.Hash.hash_tag "domain"; Tzel.Hash.hash_tag "root";
-     Tzel.Hash.hash_tag "nf0"; Tzel.Felt.of_u64 5000;
-     Tzel.Hash.account_id "bob"; Tzel.Felt.zero; Tzel.Felt.zero];
-  ] in
-  `List (List.map (fun items ->
-    let result = Tzel.Hash.sighash_fold items in
+  let h = Tzel.Hash.hash_tag in
+  let domain = h "domain" and root = h "root" and nf0 = h "nf0" in
+  let cm1 = h "cm1" and cm2 = h "cm2" and bob = h "bob" in
+  let pkh = h "pubkey_hash" in
+  let z = Tzel.Felt.zero in
+  let transfer : Tzel.Transaction.transfer_public = {
+    auth_domain = domain; root; nullifiers = [nf0]; fee = 100_000L;
+    cm_1 = cm1; cm_2 = cm2; cm_3 = z; cm_4 = z;
+    memo_ct_hash_1 = z; memo_ct_hash_2 = z; memo_ct_hash_3 = z; memo_ct_hash_4 = z;
+  } in
+  let unshield : Tzel.Transaction.unshield_public = {
+    auth_domain = domain; root; nullifiers = [nf0]; v_pub = 5000L;
+    asset_pub = Tzel.Asset_registry.asset_tez; fee = 100_000L; recipient_id = bob;
+    cm_change = cm1; memo_ct_hash_change = z;
+    cm_change_2 = z; memo_ct_hash_change_2 = z;
+    cm_fee = cm2; memo_ct_hash_fee = z;
+  } in
+  `List [
     `Assoc [
-      "items", `List (List.map jhex items);
-      "result", jhex result;
-    ]
-  ) items_list)
+      "kind", jstr "transfer";
+      "auth_domain", jhex domain;
+      "root", jhex root;
+      "nullifiers", `List [jhex nf0];
+      "fee", jint 100_000;
+      "cms", `List [jhex cm1; jhex cm2; jhex z; jhex z];
+      "memo_ct_hashes", `List [jhex z; jhex z; jhex z; jhex z];
+      "result", jhex (Tzel.Transaction.transfer_sighash transfer);
+    ];
+    `Assoc [
+      "kind", jstr "unshield";
+      "auth_domain", jhex domain;
+      "root", jhex root;
+      "nullifiers", `List [jhex nf0];
+      "v_pub", jint 5000;
+      "asset_pub", jhex unshield.asset_pub;
+      "fee", jint 100_000;
+      "recipient", jhex bob;
+      "cm_change", jhex cm1;
+      "memo_ct_hash_change", jhex z;
+      "cm_change_2", jhex z;
+      "memo_ct_hash_change_2", jhex z;
+      "cm_fee", jhex cm2;
+      "memo_ct_hash_fee", jhex z;
+      "result", jhex (Tzel.Transaction.unshield_sighash unshield);
+    ];
+    `Assoc [
+      "kind", jstr "shield";
+      "auth_domain", jhex domain;
+      "pubkey_hash", jhex pkh;
+      "v_note", jint 7000;
+      "fee", jint 100_000;
+      "producer_fee", jint 1;
+      "cm_note", jhex cm1;
+      "cm_producer", jhex cm2;
+      "memo_ct_hash_note", jhex z;
+      "memo_ct_hash_producer", jhex z;
+      "asset_new", jhex Tzel.Asset_registry.asset_tez;
+      "result", jhex (Tzel.Transaction.shield_sighash ~auth_domain:domain
+                        ~pubkey_hash:pkh ~v_pub:7000L ~fee:100_000L
+                        ~producer_fee:1L ~cm_new:cm1 ~cm_producer:cm2
+                        ~memo_ct_hash:z ~producer_memo_ct_hash:z
+                        ~asset_new:Tzel.Asset_registry.asset_tez);
+    ];
+  ]
 
 (* ── Account IDs ── *)
 

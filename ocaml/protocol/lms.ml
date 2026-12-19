@@ -1,6 +1,16 @@
 (* Spend-authorization signatures: LMS / LM-OTS (RFC 8554, NIST SP 800-208)
-   with SHA-256 replaced by BLAKE2s-256. Mirrors core/src/lms.rs byte for
-   byte.
+   over TzEL's Keccak-256 hash layer (circuit/HASHES.md). Mirrors
+   core/src/lms.rs (the [Tzel] scheme) and hashes/src/lib.rs byte for byte.
+
+   The structure (chains, checksum, digit extraction, node numbering, the
+   verification algorithm) follows RFC 8554 exactly; each hash's input
+   layout is HASHES.md's: the fields, then I, then a 16-byte trailer of the
+   role's integers and its tag (Hash.keccak_tagged):
+     Q       = H(C || msg || I || T_LMOM(q))
+     chain   = H(tmp || I || T_LMOC(q | i << 32 | j << 48))
+     K       = H(y[0] || ... || y[p-1] || I || T_LMOP(q))
+     leaf    = H(K || I || T_LMSL(2^h + q))
+     interior = H(left || right || I || T_LMSI(r))
 
    Parameters:
    - LM-OTS: n = 32, w = 2: p = 133 chains of length 2^w - 1 = 3,
@@ -8,10 +18,9 @@
      (most significant bits first).
    - LMS: m = 32, h = 15: 32,768 one-time keys per address.
    - Private elements use the RFC 8554 Appendix A derivation
-     x_q[i] = H(I || u32be(q) || u16be(i) || 0xff || SEED).
-
-   H is plain (unkeyed, unpersonalized) BLAKE2s-256 with the FULL 256-bit
-   output — no 251-bit truncation, unlike the other TzEL hashes.
+     x_q[i] = H(I || u32be(q) || u16be(i) || 0xff || SEED) with H plain
+     BLAKE2s-256 (full 256-bit output): it is the signer's alone, never
+     verified. The identifier and the secret SEED are BLAKE2s too.
 
    TzEL conventions on top of RFC 8554:
    - The 16-byte LMS identifier I travels in the 32-byte [auth_pub_seed]
@@ -35,11 +44,6 @@ let auth_sig_felts = 1 + p
 let i_bytes = 16
 let target_sum = 180
 
-let d_pblc = Bytes.of_string "\x80\x80"
-let d_mesg = Bytes.of_string "\x81\x81"
-let d_leaf = Bytes.of_string "\x82\x82"
-let d_intr = Bytes.of_string "\x83\x83"
-
 (* ── Encoding helpers ── *)
 
 let u32be v =
@@ -52,7 +56,8 @@ let u16be v =
   Bytes.set_uint16_be b 0 (v land 0xFFFF);
   b
 
-(* H: plain BLAKE2s-256 over the concatenation of [parts]. *)
+(* Plain BLAKE2s-256 over the concatenation of [parts]: the signer's own
+   derivations (identifier, SEED, private elements). *)
 let digest parts = Blake2s.hash (Bytes.concat Bytes.empty parts)
 
 (* ── Identifier and secret seed ── *)
@@ -112,18 +117,21 @@ let digits_of q_digest =
 let verifier_chain_steps digits =
   Array.fold_left (fun acc a -> acc + (chain_len - a)) 0 digits
 
-(* Q = H(I || u32be(q) || D_MESG || C || message) *)
-let message_digest id q c msg = digest [id; u32be q; d_mesg; c; msg]
+(* Q = H(C || message || I || T_LMOM(q)). The message is the 32-byte
+   sighash. *)
+let message_digest id q c msg =
+  Hash.keccak_tagged [c; msg; id] Hash.tag_lmots_mesg (Int64.of_int q)
 
-(* x_q[i] = H(I || u32be(q) || u16be(i) || 0xff || SEED) *)
+(* x_q[i] = BLAKE2s(I || u32be(q) || u16be(i) || 0xff || SEED) *)
 let ots_private_element id seed q i =
   digest [id; u32be q; u16be i; Bytes.make 1 '\xff'; seed]
 
+(* One chain step: H(tmp || I || T_LMOC(q | i << 32 | j << 48)). *)
 let chain_step_id id q i j tmp =
-  digest [id; u32be q; u16be i; Bytes.make 1 (Char.chr (j land 0xFF)); tmp]
+  Hash.keccak_tagged [tmp; id] Hash.tag_lmots_chain
+    (Int64.of_int (q lor (i lsl 32) lor (j lsl 48)))
 
-(* One chain step: H(I || u32be(q) || u16be(i) || u8(j) || tmp), where I is
-   the first 16 bytes of [auth_pub_seed]. *)
+(* One chain step, where I is the first 16 bytes of [auth_pub_seed]. *)
 let chain_step (auth_pub_seed : Felt.t) (q : int) (i : int) (j : int)
     (tmp : Felt.t) : Felt.t =
   chain_step_id (id_of_pub_seed auth_pub_seed) q i j tmp
@@ -136,9 +144,10 @@ let chain id q i x from to_ =
   done;
   !r
 
-(* K = H(I || u32be(q) || D_PBLC || y[0] || ... || y[p-1]) *)
+(* K = H(y[0] || ... || y[p-1] || I || T_LMOP(q)) *)
 let ots_public_key_hash_from_ends id q ends =
-  digest (id :: u32be q :: d_pblc :: Array.to_list ends)
+  Hash.keccak_tagged (Array.to_list ends @ [id]) Hash.tag_lmots_pblc
+    (Int64.of_int q)
 
 let ots_public_key_hash id seed q =
   let ends =
@@ -164,11 +173,14 @@ let ots_recover_public_key_hash id q c y msg =
     let ends = Array.mapi (fun i a -> chain id q i y.(i) a chain_len) digits in
     Ok (ots_public_key_hash_from_ends id q ends)
 
-(* T[r] = H(I || u32be(r) || D_LEAF || K), r = 2^h + q *)
-let leaf_hash id q k = digest [id; u32be (auth_tree_size + q); d_leaf; k]
+(* T[r] = H(K || I || T_LMSL(r)), r = 2^h + q *)
+let leaf_hash id q k =
+  Hash.keccak_tagged [k; id] Hash.tag_lms_leaf
+    (Int64.of_int (auth_tree_size + q))
 
-(* T[r] = H(I || u32be(r) || D_INTR || left || right) *)
-let interior_hash id r left right = digest [id; u32be r; d_intr; left; right]
+(* T[r] = H(left || right || I || T_LMSI(r)) *)
+let interior_hash id r left right =
+  Hash.keccak_tagged [left; right; id] Hash.tag_lms_intr (Int64.of_int r)
 
 (* Node number of the parent of a level-[level] pair whose parent has index
    [parent_idx] within level [level + 1] (leaves are level 0). *)

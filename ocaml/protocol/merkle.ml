@@ -1,14 +1,15 @@
-(* Binary Merkle tree with mrklSP__ personalization.
-   Used for the note commitment tree (depth 48).
+(* Binary Merkle tree of the note commitments (depth 48). Nodes are
+   level-tagged Keccak hashes, Hash.hash_merkle level left right, with
+   level 0 for the parent of two leaves (tzel-hashes merkle_node).
 
    The append-only tree uses an incremental algorithm that stores only
    O(depth) nodes, not the full 2^depth leaf array. *)
 
-(* Compute zero nodes: zero[0] = [0u8;32], zero[d+1] = H_merkle(zero[d], zero[d]) *)
+(* Compute zero nodes: zero[0] = [0u8;32], zero[d+1] = H_merkle(d, zero[d], zero[d]) *)
 let zero_nodes max_depth =
   let nodes = Array.make (max_depth + 1) Felt.zero in
   for d = 0 to max_depth - 1 do
-    nodes.(d + 1) <- Hash.hash_merkle nodes.(d) nodes.(d)
+    nodes.(d + 1) <- Hash.hash_merkle d nodes.(d) nodes.(d)
   done;
   nodes
 
@@ -24,11 +25,11 @@ let root_of_leaves ~depth leaves =
     layer.(i) <- zeros.(0)
   done;
   let current = ref layer in
-  for _d = 0 to depth - 1 do
+  for d = 0 to depth - 1 do
     let size = Array.length !current / 2 in
     let next = Array.make size Felt.zero in
     for i = 0 to size - 1 do
-      next.(i) <- Hash.hash_merkle (!current).(2*i) (!current).(2*i+1)
+      next.(i) <- Hash.hash_merkle d (!current).(2*i) (!current).(2*i+1)
     done;
     current := next
   done;
@@ -53,7 +54,7 @@ let auth_path ~depth leaves pos =
     let size = Array.length !current / 2 in
     let next = Array.make size Felt.zero in
     for i = 0 to size - 1 do
-      next.(i) <- Hash.hash_merkle (!current).(2*i) (!current).(2*i+1)
+      next.(i) <- Hash.hash_merkle d (!current).(2*i) (!current).(2*i+1)
     done;
     current := next
   done;
@@ -65,9 +66,9 @@ let verify_path ~depth leaf pos path root =
   for d = 0 to depth - 1 do
     let bit = (pos lsr d) land 1 in
     if bit = 0 then
-      node := Hash.hash_merkle !node path.(d)
+      node := Hash.hash_merkle d !node path.(d)
     else
-      node := Hash.hash_merkle path.(d) !node
+      node := Hash.hash_merkle d path.(d) !node
   done;
   Felt.equal !node root
 
@@ -77,9 +78,9 @@ let root_from_path ~depth leaf pos path =
   for d = 0 to depth - 1 do
     let bit = (pos lsr d) land 1 in
     if bit = 0 then
-      node := Hash.hash_merkle !node path.(d)
+      node := Hash.hash_merkle d !node path.(d)
     else
-      node := Hash.hash_merkle path.(d) !node
+      node := Hash.hash_merkle d path.(d) !node
   done;
   !node
 
@@ -115,13 +116,13 @@ let append t leaf =
       (* This is a left child; save the current hash as the filled subtree *)
       t.filled.(d) <- Some !node;
       (* Combine with zero on the right for root computation *)
-      node := Hash.hash_merkle !node t.zeros.(d)
+      node := Hash.hash_merkle d !node t.zeros.(d)
     end else begin
       (* This is a right child; combine with the saved left *)
       let left = match t.filled.(d) with
         | Some h -> h
         | None -> t.zeros.(d) in
-      node := Hash.hash_merkle left !node
+      node := Hash.hash_merkle d left !node
     end
   done;
   t.size <- t.size + 1;
@@ -147,9 +148,9 @@ let root t =
         let left = match t.filled.(d) with
           | Some h -> h
           | None -> t.zeros.(d) in
-        node := Hash.hash_merkle left !node
+        node := Hash.hash_merkle d left !node
       end else begin
-        node := Hash.hash_merkle !node t.zeros.(d)
+        node := Hash.hash_merkle d !node t.zeros.(d)
       end
     done;
     ignore pos;
@@ -209,13 +210,13 @@ let path_with_leaves t pos =
         let right = match Hashtbl.find_opt !layer_ref (idx + 1) with
           | Some h -> h
           | None -> t.tr.zeros.(d) in
-        Hashtbl.replace next parent (Hash.hash_merkle v right)
+        Hashtbl.replace next parent (Hash.hash_merkle d v right)
       end else begin
         let left = match Hashtbl.find_opt !layer_ref (idx - 1) with
           | Some h -> h
           | None -> t.tr.zeros.(d) in
         if not (Hashtbl.mem next parent) then
-          Hashtbl.replace next parent (Hash.hash_merkle left v)
+          Hashtbl.replace next parent (Hash.hash_merkle d left v)
       end
     ) !layer_ref;
     layer_ref := next

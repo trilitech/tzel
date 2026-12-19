@@ -186,8 +186,8 @@ let test_hash2 () =
 let test_hash_personalized_distinct () =
   let data = Bytes.make 32 '\x01' in
   let h1 = Tzel.Hash.hash_bytes data in
-  let h2 = Tzel.Hash.hash_merkle data data in  (* uses personalization *)
-  Alcotest.(check bool) "personalized differs from unpersonalized" false
+  let h2 = Tzel.Hash.hash_merkle 0 data data in  (* Keccak, tagged *)
+  Alcotest.(check bool) "statement hash differs from BLAKE2s" false
     (Tzel.Felt.equal h1 h2)
 
 let test_hash_nk_spend () =
@@ -213,8 +213,58 @@ let test_hash_owner () =
 let test_hash_sighash () =
   let a = Tzel.Felt.of_u64 1 in
   let b = Tzel.Felt.of_u64 2 in
-  let h = Tzel.Hash.hash_sighash a b in
-  Alcotest.(check bool) "non-zero" true (not (Tzel.Felt.is_zero h))
+  let h = Tzel.Hash.sighash ~kind:Tzel.Hash.kind_transfer ~n_inputs:1 [a; b] in
+  Alcotest.(check bool) "non-zero" true (not (Tzel.Felt.is_zero h));
+  (* The kind and the input count are bound by the trailer. *)
+  Alcotest.(check bool) "kind bound" false
+    (Tzel.Felt.equal h
+       (Tzel.Hash.sighash ~kind:Tzel.Hash.kind_unshield ~n_inputs:1 [a; b]));
+  Alcotest.(check bool) "input count bound" false
+    (Tzel.Felt.equal h
+       (Tzel.Hash.sighash ~kind:Tzel.Hash.kind_transfer ~n_inputs:2 [a; b]))
+
+(* Keccak-256 known answers (the original Keccak padding, as Ethereum and
+   the Rust side's sha3::Keccak256; not FIPS 202 SHA3-256). *)
+let test_keccak256_known_answers () =
+  let check name input expected =
+    Alcotest.(check string) name expected
+      (hex_of_bytes (Tzel.Keccak.keccak256 (Bytes.of_string input))) in
+  check "empty" "" "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470";
+  check "abc" "abc" "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45";
+  (* The pure-OCaml sponge agrees with digestif's Keccak-256 (which the
+     statement hashes use) across the rate-block boundaries. *)
+  List.iter (fun n ->
+    let input = Bytes.init n (fun i -> Char.chr ((i * 7 + 3) land 0xFF)) in
+    Alcotest.(check string) (Printf.sprintf "len %d vs digestif" n)
+      (Digestif.KECCAK_256.(to_hex (digest_bytes input)))
+      (hex_of_bytes (Tzel.Keccak.keccak256 input)))
+    [0; 1; 64; 135; 136; 137; 271; 272; 273; 1000]
+
+(* The statement-hash layout of circuit/HASHES.md: fields, then a 16-byte
+   trailer, the role's integers little-endian then its 8-byte tag. *)
+let test_statement_hash_layout () =
+  let a = Tzel.Hash.hash_tag "layout-a" and b = Tzel.Hash.hash_tag "layout-b" in
+  let trailer low tag =
+    let t = Bytes.create 16 in
+    Bytes.set_int64_le t 0 low;
+    Bytes.blit_string tag 0 t 8 8;
+    t in
+  let k parts = Tzel.Keccak.keccak256 (Bytes.concat Bytes.empty parts) in
+  Alcotest.(check string) "merkle level 7"
+    (hex_of_bytes (k [a; b; trailer 7L "tzelMRKL"]))
+    (hex_of_bytes (Tzel.Hash.hash_merkle 7 a b));
+  Alcotest.(check string) "nullifier"
+    (hex_of_bytes (k [a; b; trailer 99L "tzelNULF"]))
+    (hex_of_bytes (Tzel.Hash.nullifier a b 99));
+  Alcotest.(check string) "rcm"
+    (hex_of_bytes (k [a; trailer 0L "tzelRCM_"]))
+    (hex_of_bytes (Tzel.Hash.derive_rcm a));
+  Alcotest.(check string) "owner tag reads I only"
+    (hex_of_bytes (k [a; b; Bytes.sub a 0 16; trailer 0L "tzelOWNR"]))
+    (hex_of_bytes (Tzel.Hash.hash_owner a a b));
+  Alcotest.(check string) "u64 field"
+    "efcdab89674523010000000000000000"
+    (hex_of_bytes (Tzel.Hash.u64_field 0x0123456789abcdefL))
 
 let test_hash_memo () =
   let data = Bytes.make 100 '\xAA' in
@@ -229,50 +279,31 @@ let test_derive_rcm () =
   let rcm2 = Tzel.Hash.derive_rcm rseed in
   Alcotest.(check bool) "deterministic" true (Tzel.Felt.equal rcm rcm2)
 
-let test_sighash_fold_single () =
-  let x = Tzel.Felt.of_u64 42 in
-  let result = Tzel.Hash.sighash_fold [x] in
-  Alcotest.(check bool) "single element returns itself" true (Tzel.Felt.equal x result)
-
-let test_sighash_fold_empty () =
-  let raised = ref false in
-  (try ignore (Tzel.Hash.sighash_fold []) with Failure _ -> raised := true);
-  Alcotest.(check bool) "empty list raises" true !raised
-
 let test_hash_commit () =
   let d = Tzel.Felt.of_u64 1 in
-  let v = Tzel.Felt.of_u64 1000 in
   let rcm = Tzel.Felt.of_u64 42 in
   let ot = Tzel.Felt.of_u64 99 in
-  let cm = Tzel.Hash.hash_commit d v Tzel.Felt.zero rcm ot in
+  let cm = Tzel.Hash.hash_commit d 1000L Tzel.Felt.zero rcm ot in
   Alcotest.(check bool) "non-zero" true (not (Tzel.Felt.is_zero cm))
 
-let test_hash_commit_uses_only_low_u64_bytes () =
+let test_hash_commit_layout () =
   let d = Tzel.Felt.of_u64 1 in
   let rcm = Tzel.Felt.of_u64 42 in
   let ot = Tzel.Felt.of_u64 99 in
-  let canonical_v = Bytes.make 32 '\x00' in
-  for i = 0 to 7 do
-    Bytes.set_uint8 canonical_v i (0xA0 + i)
-  done;
-  let noisy_v = Bytes.copy canonical_v in
-  for i = 8 to 31 do
-    Bytes.set_uint8 noisy_v i 0xFF
-  done;
-  let cm_canonical = Tzel.Hash.hash_commit d canonical_v Tzel.Felt.zero rcm ot in
-  let cm_noisy = Tzel.Hash.hash_commit d noisy_v Tzel.Felt.zero rcm ot in
-  Alcotest.(check bool) "high bytes ignored" true
-    (Bytes.equal cm_canonical cm_noisy);
-
-  let buf = Bytes.make 160 '\x00' in
-  Bytes.blit d 0 buf 0 32;
-  Bytes.blit canonical_v 0 buf 32 8;
-  (* [64..96) asset slot stays zero: ASSET_TEZ *)
-  Bytes.blit rcm 0 buf 96 32;
-  Bytes.blit ot 0 buf 128 32;
-  let expected = Tzel.Hash.hash_personalized "cmmtSP__" buf in
-  Alcotest.(check bool) "matches canonical rust layout" true
-    (Bytes.equal cm_canonical expected)
+  let asset = Tzel.Hash.hash_tag "layout-asset" in
+  let v = 0xA7A6A5A4A3A2A1A0L in
+  (* H(d_j || asset || rcm || otag || T(v)): v sits in the trailer's low
+     eight bytes, little-endian, then the tag. *)
+  let trailer = Bytes.create 16 in
+  Bytes.set_int64_le trailer 0 v;
+  Bytes.blit_string "tzelCMMT" 0 trailer 8 8;
+  let expected =
+    Tzel.Keccak.keccak256 (Bytes.concat Bytes.empty [d; asset; rcm; ot; trailer]) in
+  Alcotest.(check string) "matches the HASHES.md layout"
+    (hex_of_bytes expected)
+    (hex_of_bytes (Tzel.Hash.hash_commit d v asset rcm ot));
+  Alcotest.(check bool) "asset bound" false
+    (Bytes.equal expected (Tzel.Hash.hash_commit d v Tzel.Felt.zero rcm ot))
 
 let rec find_upwards_for_path start_dir relative remaining =
   let candidate = Filename.concat start_dir relative in
@@ -324,7 +355,9 @@ let test_hash_commit_u64_max_cross_impl_fixture () =
     (Bytes.equal value_felt expected_v);
   (* asset = Felt.zero (ASSET_TEZ), mirroring the Rust fixture test
      which passes &ASSET_TEZ explicitly. *)
-  let actual = Tzel.Hash.hash_commit d_j value_felt Tzel.Felt.zero rcm owner_tag in
+  let v = Bytes.get_int64_le value_felt 0 in
+  Alcotest.(check int64) "fixture value is u64::MAX" (-1L) v;
+  let actual = Tzel.Hash.hash_commit d_j v Tzel.Felt.zero rcm owner_tag in
   Alcotest.(check bool) "u64::MAX commitment matches shared fixture" true
     (Bytes.equal actual expected_cm)
 
@@ -336,7 +369,7 @@ let test_account_id () =
   Alcotest.(check bool) "different" false (Tzel.Felt.equal id1 id3)
 
 (* ══════════════════════════════════════════════════════════════════════
-   LMS / LM-OTS (RFC 8554 with BLAKE2s-256), mirroring core/src/lms.rs
+   LMS / LM-OTS (RFC 8554 over the Keccak hash layer), mirroring core/src/lms.rs
    ══════════════════════════════════════════════════════════════════════ *)
 
 let lms_ask n = Tzel.Felt.of_u64 n
@@ -389,16 +422,16 @@ let test_lms_pub_seed_shape () =
     (Bytes.equal ps (Tzel.Lms.derive_auth_secret_seed (lms_ask 7)))
 
 let test_lms_chain_step_layout () =
-  (* chain_step pub_seed q i j tmp = H(I || u32be q || u16be i || u8 j || tmp) *)
+  (* chain_step pub_seed q i j tmp
+       = Keccak(tmp || I || u64le(q | i << 32 | j << 48) || "tzelLMOC") *)
   let ps = Tzel.Lms.derive_auth_pub_seed (lms_ask 3) in
   let tmp = Tzel.Hash.hash_tag "chain-tmp" in
-  let buf = Buffer.create 55 in
-  Buffer.add_bytes buf (Bytes.sub ps 0 16);
-  Buffer.add_string buf "\x00\x01\x02\x03";
-  Buffer.add_string buf "\x00\x84";
-  Buffer.add_char buf '\x02';
+  let buf = Buffer.create 64 in
   Buffer.add_bytes buf tmp;
-  let expected = Tzel.Blake2s.hash (Buffer.to_bytes buf) in
+  Buffer.add_bytes buf (Bytes.sub ps 0 16);
+  Buffer.add_string buf "\x03\x02\x01\x00\x84\x00\x02\x00";
+  Buffer.add_string buf "tzelLMOC";
+  let expected = Tzel.Keccak.keccak256 (Buffer.to_bytes buf) in
   Alcotest.(check string) "chain_step"
     (hex_of_bytes expected)
     (hex_of_bytes (Tzel.Lms.chain_step ps 0x010203 132 2 tmp));
@@ -977,18 +1010,17 @@ let test_note_determinism () =
     (Tzel.Felt.equal expected_rcm n1.rcm);
   Alcotest.(check bool) "note stores owner_tag" true
     (Tzel.Felt.equal owner_tag1 n1.owner_tag);
-  let explicit_buf = Bytes.make 160 '\x00' in
-  let explicit_v = Tzel.Felt.of_u64 1000 in
-  Bytes.blit addr.d_j 0 explicit_buf 0 32;
-  Bytes.blit explicit_v 0 explicit_buf 32 8;
-  (* [64..96) asset slot stays zero: ASSET_TEZ *)
-  Bytes.blit n1.rcm 0 explicit_buf 96 32;
-  Bytes.blit owner_tag1 0 explicit_buf 128 32;
-  let explicit_cm = Tzel.Hash.hash_personalized "cmmtSP__" explicit_buf in
+  let trailer = Bytes.create 16 in
+  Bytes.set_int64_le trailer 0 1000L;
+  Bytes.blit_string "tzelCMMT" 0 trailer 8 8;
+  let explicit_cm =
+    Tzel.Keccak.keccak256
+      (Bytes.concat Bytes.empty
+         [addr.d_j; Tzel.Felt.zero (* ASSET_TEZ *); n1.rcm; owner_tag1; trailer]) in
   Alcotest.(check bool) "explicit current-layout cm matches note" true
     (Tzel.Felt.equal explicit_cm n1.cm);
   let manual_cm =
-    Tzel.Hash.hash_commit addr.d_j (Tzel.Felt.of_u64 1000) Tzel.Felt.zero n1.rcm owner_tag1
+    Tzel.Hash.hash_commit addr.d_j 1000L Tzel.Felt.zero n1.rcm owner_tag1
   in
   Alcotest.(check bool) "manual cm matches note" true
     (Tzel.Felt.equal manual_cm n1.cm);
@@ -1113,20 +1145,20 @@ let test_sighash_transfer_unshield_distinct () =
 
 (* Cross-impl conformance: the OCaml port's per-flow sighashes must be
    byte-identical to the Rust kernel's core::{shield,transfer,unshield}_sighash.
-   These three golden constants are the SAME ones asserted in
+   These golden constants are the SAME ones asserted in
    services/tzel/src/interop_scenario.rs::test_sighash_golden_matches_core
-   (computed from the Rust). A dropped or reordered field on the OCaml side
-   -- exactly the multiasset staleness this fixes -- changes the fold and
-   fails here. (The accounting-only cross-impl interop cannot catch a
+   (computed from the Rust, over the Keccak hash layer of
+   circuit/HASHES.md). A dropped or reordered field on the OCaml side
+   changes the hash and fails here. (The accounting-only cross-impl interop cannot catch a
    sighash field-set drift, which is why this dedicated test exists.) *)
 let test_sighash_matches_rust_core_golden () =
   let f n = Tzel.Felt.of_u64 n in
   let sh = Tzel.Transaction.shield_sighash
     ~auth_domain:(f 1) ~pubkey_hash:(f 2) ~v_pub:10L ~fee:3L ~producer_fee:4L
-    ~asset_new:(f 0) ~asset_producer:(f 0) ~cm_new:(f 5) ~cm_producer:(f 6)
-    ~memo_ct_hash:(f 7) ~producer_memo_ct_hash:(f 8) in
+    ~cm_new:(f 5) ~cm_producer:(f 6)
+    ~memo_ct_hash:(f 7) ~producer_memo_ct_hash:(f 8) ~asset_new:(f 0) in
   Alcotest.(check string) "shield sighash == Rust core golden"
-    "fbd968dd9f9d00603a75c08046c200d3d8d6fb7e7119187c84e37837585f4b04"
+    "2d94dbd7cd99d7135304f62ae79989f346dc4a4cd64bc9020b55a7e9573425fc"
     (Tzel.Felt.to_hex sh);
   let tr = Tzel.Transaction.transfer_sighash {
     auth_domain = f 1; root = f 2; nullifiers = [f 3]; fee = 4L;
@@ -1135,7 +1167,7 @@ let test_sighash_matches_rust_core_golden () =
     memo_ct_hash_3 = f 0; memo_ct_hash_4 = f 10;
   } in
   Alcotest.(check string) "transfer sighash == Rust core golden"
-    "cb2f332c6f6047f457a611cab39719e3378f864124504d6334ae70536a2f0401"
+    "68a1b766f86ca4dea8677ff5b222767af02fe8ed3b555608553670cef57d6456"
     (Tzel.Felt.to_hex tr);
   let un = Tzel.Transaction.unshield_sighash {
     auth_domain = f 1; root = f 2; nullifiers = [f 3]; v_pub = 10L;
@@ -1145,25 +1177,25 @@ let test_sighash_matches_rust_core_golden () =
     cm_fee = f 8; memo_ct_hash_fee = f 9;
   } in
   Alcotest.(check string) "unshield sighash == Rust core golden"
-    "360b52a6051b21dbe78b12baf6a933f769b9a4b081481e9186c78aeaa07ca507"
+    "ab1f2f0af32e116b96b770e012bfe4bfd08da634e2eb3e3db1a211da40304c47"
     (Tzel.Felt.to_hex un);
   (* Multiasset: a shield whose recipient note carries a real FA2 asset_id
-     (asset_producer stays ASSET_TEZ). Pins the nonzero asset_new fold so
+     (the producer's note is always tez). Pins the nonzero asset_new so
      the FA2 shield sighash is byte-identical to Rust core. *)
   let fa2 = Tzel.Asset_registry.derive_asset_id "KT1BuEZtb68c1Q4yjtckcNjGELqWt56Xyesc" in
   let sh_fa2 = Tzel.Transaction.shield_sighash
     ~auth_domain:(f 1) ~pubkey_hash:(f 2) ~v_pub:10L ~fee:3L ~producer_fee:4L
-    ~asset_new:fa2 ~asset_producer:(f 0) ~cm_new:(f 5) ~cm_producer:(f 6)
-    ~memo_ct_hash:(f 7) ~producer_memo_ct_hash:(f 8) in
+    ~cm_new:(f 5) ~cm_producer:(f 6)
+    ~memo_ct_hash:(f 7) ~producer_memo_ct_hash:(f 8) ~asset_new:fa2 in
   Alcotest.(check string) "FA2 shield sighash == Rust core golden"
-    "bcc633ff2b15f460d810b0e307a6ab6e0001521645bc7c404eb1071a5e75b603"
+    "0a227610b232c287bd8f57ac92e2daf853cd4fde718e091ee81693b0d4295148"
     (Tzel.Felt.to_hex sh_fa2);
   (* A note commitment binding a nonzero FA2 asset tag. The tez protocol
      vectors only cover asset = ASSET_TEZ (zero); this pins the FA2
      commitment so hash_commit is verified byte-identical for FA2 notes. *)
-  let cm_fa2 = Tzel.Hash.hash_commit (f 1) (Tzel.Felt.of_u64 10) fa2 (f 2) (f 3) in
+  let cm_fa2 = Tzel.Hash.hash_commit (f 1) 10L fa2 (f 2) (f 3) in
   Alcotest.(check string) "FA2 commitment == Rust core golden"
-    "fce43f618a4cb4dfcabb5a7d1b472125d025f98899c4c2a350b0c7c8a65b3807"
+    "d24fec445f7ddeec486a37c7e4e3c93cc45ad8fd5cbef7f2ddab125afd8d9a03"
     (Tzel.Felt.to_hex cm_fa2)
 
 let test_build_shield () =
@@ -2248,9 +2280,8 @@ let test_fa2_shield_dual_pool () =
       ~v_pub:5000L ~fee:100_000L ~producer_fee:3L
   in
   (* The recipient note commits to the FA2 asset; the producer-fee note
-     stays tez (asset_producer pinned to ASSET_TEZ). *)
+     stays tez (the statement fixes it). *)
   Alcotest.(check bool) "pub.asset_new = fa2" true (Tzel.Felt.equal pub.asset_new fa2);
-  Alcotest.(check bool) "pub.asset_producer = tez" true (Tzel.Felt.is_zero pub.asset_producer);
   Alcotest.(check bool) "recipient note carries fa2" true (Tzel.Felt.equal recipient_note.asset fa2);
   Alcotest.(check bool) "producer note carries tez" true (Tzel.Felt.is_zero producer_note.asset);
   (* Fund the FA2 pool with v=5000 and the tez pool with fee+producer_fee=100_003. *)
@@ -2746,10 +2777,10 @@ let () =
       Alcotest.test_case "sighash" `Quick test_hash_sighash;
       Alcotest.test_case "memo" `Quick test_hash_memo;
       Alcotest.test_case "derive_rcm" `Quick test_derive_rcm;
-      Alcotest.test_case "sighash_fold single" `Quick test_sighash_fold_single;
-      Alcotest.test_case "sighash_fold empty" `Quick test_sighash_fold_empty;
+      Alcotest.test_case "keccak256 known answers" `Quick test_keccak256_known_answers;
+      Alcotest.test_case "statement hash layout" `Quick test_statement_hash_layout;
       Alcotest.test_case "hash_commit" `Quick test_hash_commit;
-      Alcotest.test_case "hash_commit canonical u64 layout" `Quick test_hash_commit_uses_only_low_u64_bytes;
+      Alcotest.test_case "hash_commit HASHES.md layout" `Quick test_hash_commit_layout;
       Alcotest.test_case "hash_commit u64::MAX fixture" `Quick test_hash_commit_u64_max_cross_impl_fixture;
       Alcotest.test_case "account_id" `Quick test_account_id;
     ];

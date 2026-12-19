@@ -1,5 +1,6 @@
-(* Keccak-f[1600] and the SHAKE128 / SHAKE256 extendable-output functions
-   (FIPS 202), in pure OCaml. Only what FrodoKEM needs: one-shot
+(* Keccak-f[1600], the SHAKE128 / SHAKE256 extendable-output functions
+   (FIPS 202) FrodoKEM needs, and the original (pre-FIPS 202) Keccak-256
+   TzEL's statement hashes use (circuit/HASHES.md), in pure OCaml: one-shot
    absorb-then-squeeze over byte strings.
 
    The 25 x 64-bit lane state lives in a 200-byte buffer accessed with
@@ -70,8 +71,9 @@ let permute st bc =
     set st 0 (Int64.logxor (get st 0) round_constants.(round))
   done
 
-(* Sponge with the SHAKE domain-separation suffix (0x1F). *)
-let shake ~rate (input : bytes) (outlen : int) : bytes =
+(* Sponge with domain-separation suffix [suffix]: 0x1F for SHAKE, 0x01 for
+   the original Keccak padding. *)
+let sponge ~rate ~suffix (input : bytes) (outlen : int) : bytes =
   let st = Bytes.make 200 '\x00' in
   let bc = Bytes.make 40 '\x00' in
   let xor_byte pos v =
@@ -86,7 +88,7 @@ let shake ~rate (input : bytes) (outlen : int) : bytes =
   done;
   let rem = len - !off in
   for i = 0 to rem - 1 do xor_byte i (Bytes.get_uint8 input (!off + i)) done;
-  xor_byte rem 0x1F;
+  xor_byte rem suffix;
   xor_byte (rate - 1) 0x80;
   let out = Bytes.create outlen in
   let produced = ref 0 in
@@ -98,5 +100,9 @@ let shake ~rate (input : bytes) (outlen : int) : bytes =
   done;
   out
 
-let shake128 input outlen = shake ~rate:168 input outlen
-let shake256 input outlen = shake ~rate:136 input outlen
+let shake128 input outlen = sponge ~rate:168 ~suffix:0x1F input outlen
+let shake256 input outlen = sponge ~rate:136 ~suffix:0x1F input outlen
+
+(* Keccak-256 (rate 136, padding 0x01 ... 0x80), as Ethereum and the Rust
+   side's [sha3::Keccak256] compute it; not FIPS 202 SHA3-256. *)
+let keccak256 input = sponge ~rate:136 ~suffix:0x01 input 32

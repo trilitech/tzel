@@ -12,6 +12,12 @@ let json_list = function `List l -> l | _ -> failwith "expected list"
 let json_assoc = function `Assoc a -> a | _ -> failwith "expected assoc"
 let json_field key j = List.assoc key (json_assoc j)
 
+(* The scenario carries no (blind, auth tree) for the deposit pool; any
+   deterministic pool id works for the ledger transition. This is the one
+   cross_impl_interop.rs synthesizes, hash(auth_domain || cm || producer_cm). *)
+let synthetic_pubkey_hash ~auth_domain cm producer_cm =
+  Tzel.Hash.hash_bytes (Bytes.concat Bytes.empty [auth_domain; cm; producer_cm])
+
 let withdrawal_list =
   Alcotest.(list (pair string int64))
 
@@ -112,13 +118,9 @@ let test_rust_wallet_scenario_applies_on_ocaml_ledger () =
   let shield_producer_cm = felt_of_hex (json_string (json_field "producer_cm" shield)) in
   let shield_mch = felt_of_hex (json_string (json_field "memo_ct_hash" shield)) in
   let shield_prod_mch = felt_of_hex (json_string (json_field "producer_memo_ct_hash" shield)) in
-  let shield_pubkey_hash =
-    Tzel.Hash.sighash_fold [
-      auth_domain; shield_cm; shield_producer_cm;
-    ]
-  in
+  let shield_pubkey_hash = synthetic_pubkey_hash ~auth_domain shield_cm shield_producer_cm in
   let shield_pub : Tzel.Transaction.shield_public = {
-    asset_new = Tzel.Felt.zero; asset_producer = Tzel.Felt.zero;
+    asset_new = Tzel.Felt.zero;
     auth_domain;
     pubkey_hash = shield_pubkey_hash;
     v_pub = shield_v; fee = shield_fee; producer_fee = shield_producer_fee;
@@ -228,11 +230,9 @@ let test_rust_fa2_flow_applies_on_ocaml_ledger () =
   let shield_producer_cm = felt_of_hex (json_string (json_field "producer_cm" shield)) in
   let shield_mch = felt_of_hex (json_string (json_field "memo_ct_hash" shield)) in
   let shield_prod_mch = felt_of_hex (json_string (json_field "producer_memo_ct_hash" shield)) in
-  let shield_pubkey_hash =
-    Tzel.Hash.sighash_fold [auth_domain; shield_cm; shield_producer_cm]
-  in
+  let shield_pubkey_hash = synthetic_pubkey_hash ~auth_domain shield_cm shield_producer_cm in
   let shield_pub : Tzel.Transaction.shield_public = {
-    asset_new = asset_id; asset_producer = Tzel.Felt.zero;
+    asset_new = asset_id;
     auth_domain; pubkey_hash = shield_pubkey_hash;
     v_pub = shield_v; fee = shield_fee; producer_fee = shield_producer_fee;
     cm_new = shield_cm; cm_producer = shield_producer_cm;
@@ -330,8 +330,8 @@ let shield_pub_of_json ~auth_domain shield : Tzel.Transaction.shield_public =
   let cm = felt_of_hex (json_string (json_field "cm" shield)) in
   let producer_cm = felt_of_hex (json_string (json_field "producer_cm" shield)) in
   {
-    asset_new = Tzel.Felt.zero; asset_producer = Tzel.Felt.zero; auth_domain;
-    pubkey_hash = Tzel.Hash.sighash_fold [auth_domain; cm; producer_cm];
+    asset_new = Tzel.Felt.zero; auth_domain;
+    pubkey_hash = synthetic_pubkey_hash ~auth_domain cm producer_cm;
     v_pub = Int64.of_int (json_int (json_field "v" shield));
     fee = Int64.of_int (json_int (json_field "fee" shield));
     producer_fee = Int64.of_int (json_int (json_field "producer_fee" shield));

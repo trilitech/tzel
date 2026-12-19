@@ -5,6 +5,8 @@
 
    Deterministic (tested via byte-exact comparison):
    - BLAKE2s with the active protocol personalizations
+   - The Keccak-256 statement hashes (circuit/HASHES.md), through the
+     outputs below
    - Full key hierarchy from master_sk
    - Per-address: d_j, nk_spend, nk_tag, auth_root/auth_pub_seed (height-15 LMS tree), owner_tag
    - KEM 64-byte seed derivation
@@ -17,7 +19,7 @@
      deterministic signatures, interior node hashing
    - Merkle roots from leaves
    - Note commitments, nullifiers
-   - Sighash fold
+   - Transfer / unshield / shield sighashes
    - Account IDs
    - Canonical wire encoding byte layout
    - Cross-implementation encrypt: full pipeline with derand encaps
@@ -59,6 +61,19 @@ let json_list j = match j with `List l -> l | _ -> failwith "expected list"
 let json_assoc j = match j with `Assoc a -> a | _ -> failwith "expected assoc"
 let json_field key j = List.assoc key (json_assoc j)
 
+(* Deriving an address builds its full depth-15 LMS tree (millions of
+   Keccak hashes); several sections use the same address, so build each
+   once. *)
+let address_cache = Hashtbl.create 4
+let derive_address master_sk j =
+  let key = (Bytes.to_string master_sk, j) in
+  match Hashtbl.find_opt address_cache key with
+  | Some a -> a
+  | None ->
+    let a = Tzel.Keys.derive_address (Tzel.Keys.derive master_sk) j in
+    Hashtbl.replace address_cache key a;
+    a
+
 let check_hex msg expected actual_bytes =
   Alcotest.(check string) msg expected (hex_of_bytes actual_bytes)
 
@@ -95,11 +110,10 @@ let test_key_hierarchy_vectors json =
 let test_address_vectors json =
   let kh = json_field "key_hierarchy" json in
   let master_sk = felt_of_hex (json_string (json_field "master_sk" kh)) in
-  let keys = Tzel.Keys.derive master_sk in
   let addrs = json_list (json_field "addresses" json) in
   List.iteri (fun i v ->
     let j = json_int (json_field "j" v) in
-    let addr = Tzel.Keys.derive_address keys j in
+    let addr = derive_address master_sk j in
     let prefix = Printf.sprintf "addr[%d]" i in
     check_hex (prefix ^ ".d_j") (json_string (json_field "d_j" v)) addr.d_j;
     check_hex (prefix ^ ".nk_spend") (json_string (json_field "nk_spend" v)) addr.nk_spend;
@@ -308,12 +322,51 @@ let test_note_vectors json =
 
 let test_sighash_vectors json =
   let vectors = json_list (json_field "sighash" json) in
+  Alcotest.(check bool) "sighash vectors present" true (vectors <> []);
   List.iteri (fun i v ->
-    let items = List.map (fun j -> felt_of_hex (json_string j))
-      (json_list (json_field "items" v)) in
-    let expected = json_string (json_field "result" v) in
-    let result = Tzel.Hash.sighash_fold items in
-    check_hex (Printf.sprintf "sighash[%d]" i) expected result
+    let felt k = felt_of_hex (json_string (json_field k v)) in
+    let felts k = List.map (fun j -> felt_of_hex (json_string j))
+        (json_list (json_field k v)) in
+    let amount k = Int64.of_int (json_int (json_field k v)) in
+    let nth4 k = match felts k with
+      | [a; b; c; d] -> (a, b, c, d)
+      | _ -> failwith (k ^ ": expected 4 values") in
+    let result =
+      match json_string (json_field "kind" v) with
+      | "transfer" ->
+        let (cm_1, cm_2, cm_3, cm_4) = nth4 "cms" in
+        let (memo_ct_hash_1, memo_ct_hash_2, memo_ct_hash_3, memo_ct_hash_4) =
+          nth4 "memo_ct_hashes" in
+        Tzel.Transaction.transfer_sighash {
+          auth_domain = felt "auth_domain"; root = felt "root";
+          nullifiers = felts "nullifiers"; fee = amount "fee";
+          cm_1; cm_2; cm_3; cm_4;
+          memo_ct_hash_1; memo_ct_hash_2; memo_ct_hash_3; memo_ct_hash_4;
+        }
+      | "unshield" ->
+        Tzel.Transaction.unshield_sighash {
+          auth_domain = felt "auth_domain"; root = felt "root";
+          nullifiers = felts "nullifiers"; v_pub = amount "v_pub";
+          asset_pub = felt "asset_pub"; fee = amount "fee";
+          recipient_id = felt "recipient";
+          cm_change = felt "cm_change";
+          memo_ct_hash_change = felt "memo_ct_hash_change";
+          cm_change_2 = felt "cm_change_2";
+          memo_ct_hash_change_2 = felt "memo_ct_hash_change_2";
+          cm_fee = felt "cm_fee"; memo_ct_hash_fee = felt "memo_ct_hash_fee";
+        }
+      | "shield" ->
+        Tzel.Transaction.shield_sighash ~auth_domain:(felt "auth_domain")
+          ~pubkey_hash:(felt "pubkey_hash") ~v_pub:(amount "v_note")
+          ~fee:(amount "fee") ~producer_fee:(amount "producer_fee")
+          ~cm_new:(felt "cm_note") ~cm_producer:(felt "cm_producer")
+          ~memo_ct_hash:(felt "memo_ct_hash_note")
+          ~producer_memo_ct_hash:(felt "memo_ct_hash_producer")
+          ~asset_new:(felt "asset_new")
+      | k -> failwith ("unknown sighash kind: " ^ k)
+    in
+    check_hex (Printf.sprintf "sighash[%d]" i)
+      (json_string (json_field "result" v)) result
   ) vectors
 
 (* ── Account IDs ── *)
@@ -341,8 +394,7 @@ let test_wire_encoding_vectors json =
   let expected_nm = json_string (json_field "note_memo" v) in
   (* Reconstruct from the same master_sk *)
   let master_sk = Tzel.Felt.of_u64 12345 in
-  let keys = Tzel.Keys.derive master_sk in
-  let addr = Tzel.Keys.derive_address keys 0 in
+  let addr = derive_address master_sk 0 in
   let pa_wire : Tzel.Encoding.payment_address_wire = {
     d_j = addr.d_j; auth_root = addr.auth_root; auth_pub_seed = addr.auth_pub_seed; nk_tag = addr.nk_tag;
     ek_v = addr.ek_v; ek_d = addr.ek_d;

@@ -768,9 +768,8 @@ mod tests {
     }
 
     // Golden per-flow sighash values on fixed inputs, over the Keccak hash
-    // layer (circuit/HASHES.md). The OCaml port is NOT yet migrated to it:
-    // ocaml/test/test_main.ml still pins the BLAKE2s values. Once migrated,
-    // these are again the SHARED cross-impl reference: test_main.ml pins
+    // layer (circuit/HASHES.md). These are the SHARED cross-impl reference:
+    // ocaml/test/test_main.ml pins
     // Transaction.{shield,transfer,unshield}_sighash to the SAME three
     // constants, so the OCaml port's sighash field-sets/order stay
     // byte-identical to the kernel's core::*_sighash.  If either side's
