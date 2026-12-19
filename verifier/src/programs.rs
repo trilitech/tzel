@@ -231,3 +231,29 @@ pub fn output_preimage(kind: u8, public_outputs: &[F]) -> Vec<F> {
     pre.extend_from_slice(public_outputs);
     pre
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shield's three amounts are public outputs the guest does not range-check: the verifier refuses any that does
+    /// not fit in a u64 before it builds the sighash, so an operation can only name amounts the kernel can debit.
+    #[test]
+    fn a_shield_amount_beyond_u64_is_refused() {
+        let mut outputs = vec![[0u8; 32]; fixed_outputs(kind::SHIELD)];
+        for (i, v) in [(2, 5u64), (3, 1), (4, 1)] {
+            outputs[i] = tzel_core::u64_to_felt(v);
+        }
+        let ok = statement_of_preimage(&output_preimage(kind::SHIELD, &outputs))
+            .expect("in-range amounts");
+        assert_eq!((ok.kind, ok.n_inputs), (kind::SHIELD, 0));
+        for (i, name) in [(2, "v_note"), (3, "fee"), (4, "producer_fee")] {
+            for byte in [8, 15, 16, 31] {
+                let mut bad = outputs.clone();
+                bad[i][byte] = 1;
+                let err = statement_of_preimage(&output_preimage(kind::SHIELD, &bad)).unwrap_err();
+                assert_eq!(err, format!("{name} does not fit in u64"), "byte {byte}");
+            }
+        }
+    }
+}
