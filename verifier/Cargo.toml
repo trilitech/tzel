@@ -2,6 +2,7 @@
 name = "tzel-verifier"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.97"
 
 [lib]
 name = "tzel_verifier"
@@ -10,24 +11,28 @@ path = "src/lib.rs"
 [dependencies]
 anyhow = "1"
 hex = "0.4"
-indexmap = { version = "2.13.1", default-features = false, features = ["std"] }
+# Upstream leanVM's portable verifier: std only, no SIMD, no unsafe (wasm32 builds it).
+lean-verifier.workspace = true
 serde = { version = "1", features = ["derive"] }
-starknet-types-core = { version = "=0.2.4", default-features = false, features = ["hash"] }
+# Keccak-256, the hash of the batch tree's statements (leanVM's `keccak_hash` is not exported).
+sha3 = "0.11"
 tzel-core = { path = "../core" }
-zstd = "0.13"
+# No `legacy`: pre-1.0 frames ignore the window limit.
+zstd = { version = "0.13", default-features = false }
 
-stwo = { git = "https://github.com/starkware-libs/stwo", rev = "aeceb74c", default-features = false }
-stwo-constraint-framework = { git = "https://github.com/starkware-libs/stwo", rev = "aeceb74c", default-features = false }
-circuit-air = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuit-serialize = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuits = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-circuits-stark-verifier = { git = "https://github.com/starkware-libs/stwo-circuits", rev = "2591775" }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cairo-program-runner-lib = { git = "https://github.com/starkware-libs/proving-utils", tag = "v1.2.2" }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2.17", features = ["custom"] }
+[build-dependencies]
+# The guest is compiled into the program table at build time, on the host.
+isa.workspace = true
+# The prepared bytecodes are read back and checked against the compiled ones.
+lean-verifier.workspace = true
+# The batch tree's guests, compiled on the host only: the prover crates it pulls in never reach the verifier's build.
+lean-aggregation.workspace = true
+tzel-core = { path = "../core" }
+zkdsl_compiler.workspace = true
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
+# Witnesses and proofs for tests only: the prover must not reach verifier builds (wasm32).
+tzel-circuit = { path = "../circuit" }
+lean-vm-core.workspace = true
 serde_json = "1"

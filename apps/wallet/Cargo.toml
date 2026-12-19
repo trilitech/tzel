@@ -4,10 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "sp-client"
-path = "src/bin/sp-client.rs"
-
-[[bin]]
 name = "tzel-wallet"
 path = "src/bin/tzel-wallet.rs"
 
@@ -17,17 +13,14 @@ path = "src/bin/tzel-detect.rs"
 
 [dependencies]
 axum = "0.8"
+blake2b_simd = "1"
 clap = { version = "4", features = ["derive", "env"] }
-futures-util = "0.3"
 hex = "0.4"
-ml-kem = { version = "=0.3.2", features = ["getrandom"] }
 rayon = "1.10"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rlp = "0.5.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-tezos-smart-rollup-encoding = "0.2.2"
-tezos_data_encoding_05 = { package = "tezos_data_encoding", version = "0.5" }
 tokio = { version = "1", features = ["full"] }
 tzel-services = { path = "../../services/tzel" }
 tzel-verifier = { path = "../../verifier" }

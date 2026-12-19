@@ -2,8 +2,7 @@
 name = "tzel-prover-app"
 version = "0.1.0"
 edition = "2021"
-
-[workspace]
+rust-version = "1.97"
 
 [[bin]]
 name = "reprove"
@@ -19,9 +18,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tzel_insecure_sandbox)'] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+lean-vm-core.workspace = true
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tzel-verifier = { path = "../../verifier" }
-tzel-reprover = { path = "../../services/reprover" }
 tzel-core = { path = "../../core" }
+tzel-circuit = { path = "../../circuit" }
+tzel-verifier = { path = "../../verifier" }

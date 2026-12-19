@@ -1,0 +1,14 @@
+# Host side of the batch benchmark: runs the guest's exports under wasmtime with fuel, one unit per WASM
+# instruction (as `specs/tezosx-detailed.md` measures the single-proof verifier).
+#   cargo +1.97.1 run --release -- <guest.wasm> batch|single <input>...
+[package]
+name = "tzel-batch-wasm-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wasmtime = { version = "=29.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
+anyhow = "1"
+
+[workspace]

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TzEL — Tezos Encrypted Ledger</title>
-  <meta name="description" content="Post-quantum private transactions for Tezos. Experimental smart rollup with open wallet, prover, and rollup-node tooling.">
+  <meta name="description" content="Post-quantum private transactions for Tezos. Research and development code, being built as a Tezos X zone; not yet deployed.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
@@ -657,6 +657,7 @@
       .btn { width: 100%; }
       .cta-inner { padding: 28px 22px; }
     }
+
   </style>
 </head>
 <body>
@@ -664,7 +665,7 @@
     <nav>
       <div class="nav-inner">
         <a href="#" class="logo">
-          <div class="logo-icon"><svg viewBox="0 0 47 64" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="tz-grad" x1="0" y1="0" x2="47" y2="64" gradientUnits="userSpaceOnUse"><stop stop-color="#0D61FF"/><stop offset="1" stop-color="#24D0C4"/></linearGradient></defs><path fill="url(#tz-grad)" d="M30.252 63.441c-4.55 0-7.864-1.089-9.946-3.267-2.08-2.177-3.121-4.525-3.121-7.041 0-.92.181-1.694.544-2.323a3.993 3.993 0 0 1 1.489-1.489c.629-.363 1.403-.544 2.323-.544.92 0 1.693.181 2.323.544.629.363 1.125.86 1.488 1.489.363.629.544 1.403.544 2.323 0 1.113-.266 2.02-.798 2.722-.533.702-1.162 1.161-1.888 1.38.63.87 1.622 1.487 2.977 1.85 1.355.388 2.71.581 4.065.581 1.887 0 3.593-.508 5.118-1.524 1.524-1.017 2.65-2.517 3.376-4.501.726-1.984 1.089-4.235 1.089-6.752 0-2.734-.4-5.07-1.198-7.005-.775-1.96-1.924-3.412-3.449-4.356a9.21 9.21 0 0 0-4.936-1.415c-1.162 0-2.613.484-4.356 1.452l-3.194 1.597v-1.597L37.076 16.4H17.185v19.89c0 1.646.363 3.001 1.089 4.066s1.839 1.597 3.34 1.597c1.16 0 2.274-.387 3.339-1.162a11.803 11.803 0 0 0 2.758-2.83c.097-.219.218-.376.363-.473a.723.723 0 0 1 .472-.181c.266 0 .58.133.944.4.339.386.508.834.508 1.342a9.243 9.243 0 0 1-.182 1.017c-.822 1.839-1.96 3.242-3.412 4.21a8.457 8.457 0 0 1-4.79 1.452c-4.308 0-7.285-.847-8.93-2.54-1.645-1.695-2.468-3.994-2.468-6.897V16.4H.052v-3.703h10.164v-8.42L7.893 1.952V.066h6.751l2.54 1.306v11.325l26.28-.072 2.614 2.613-16.116 16.116a10.807 10.807 0 0 1 3.049-.726c1.742 0 3.702.557 5.88 1.67 2.202 1.089 3.896 2.59 5.081 4.5 1.186 1.888 1.948 3.703 2.287 5.445.363 1.743.545 3.291.545 4.646 0 3.098-.654 5.977-1.96 8.64-1.307 2.661-3.291 4.645-5.953 5.952-2.662 1.307-5.542 1.96-8.639 1.96z"/></svg></div>
+          <div class="logo-icon"><svg viewBox="0 0 193 237" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs><linearGradient id="tz-grad" x1="0" y1="0" x2="193" y2="237" gradientUnits="userSpaceOnUse"><stop stop-color="#0D61FF"/><stop offset="1" stop-color="#24D0C4"/></linearGradient></defs><path fill="url(#tz-grad)" d="M175.8,171.2c-2.3-40.7-53.5-59.2-58.4-61.1c-0.2-0.1-0.2-0.3-0.1-0.5l52.8-53v-5.7c0-0.9-0.8-1.7-1.7-1.7H71.1V17.3l0,0V7.7l-35.9,7.5v5.4h2c0,0,8.8,0,8.8,8.8v19.7H18.2c-0.5,0-1,0.5-1,1v12.5h28.9c0,0,0,13.3,0,28.8v39.1c0,21.3,13.7,36.1,37.7,34.1c5.1-0.4,9.8-2.4,13.8-5c1.8-1.2,2.9-3.1,2.9-5.3v-6.7c-7.8,5.2-14.4,4.9-14.4,4.9c-15.2,0-14.9-19.3-14.9-19.3V62.6h70l-50.4,50.8c-0.1,6.7-0.2,11.9-0.2,12c0,0.2,0.1,0.3,0.3,0.3c46.2,7.8,58.7,37.7,58.7,46.4c0,0,5,42.3-37.3,45.2c0,0-27.7,1.2-32.6-9.9c-0.2-0.4,0-0.8,0.4-1c4.6-2.1,7.7-6.2,7.7-11.7c0-8.2-5-14.9-15.5-14.9c-8.5,0-15.5,6.7-15.5,14.9c0,0-4,35.6,55.4,34.6C180,228.1,175.8,171.2,175.8,171.2z"/></svg></div>
           TzEL
         </a>
         <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="nav-menu" aria-label="Toggle navigation menu">
@@ -677,7 +678,6 @@
           <a href="#live">Status</a>
           <a href="https://github.com/trilitech/tzel/tree/main/docs" target="_blank" rel="noreferrer">Docs</a>
           <a href="whitepaper.pdf" target="_blank" rel="noreferrer">Whitepaper</a>
-          <a href="wallet.html" class="btn btn-primary">Try the wallet</a>
         </div>
       </div>
     </nav>
@@ -686,11 +686,11 @@
       <div class="hero-content">
         <h1>Tezos Encrypted Ledger.<br><span class="gradient-text">Private. Post-quantum. Now.</span></h1>
         <p class="hero-sub">
-          TzEL is an experimental Tezos smart rollup for private, post-quantum transactions. It replaces elliptic-curve cryptography with hashes, ML-KEM, and STARK proofs.
+          TzEL is a research project for private, post-quantum transactions on Tezos, being built as a Tezos X zone. It replaces elliptic-curve cryptography with hashes, FrodoKEM, and STARK proofs.
         </p>
         <div class="hero-actions">
-          <a href="wallet.html" class="btn btn-primary">Try the wallet</a>
-          <a href="https://github.com/trilitech/tzel/blob/main/docs/ushuaianet_tutorial.md" class="btn btn-outline" target="_blank" rel="noreferrer">Open the tutorial</a>
+          <a href="whitepaper.pdf" class="btn btn-primary" target="_blank" rel="noreferrer">Read the whitepaper</a>
+          <a href="https://github.com/trilitech/tzel" class="btn btn-outline" target="_blank" rel="noreferrer">View the code</a>
         </div>
       </div>
     </section>
@@ -749,8 +749,8 @@
               <path d="M17 14v6"></path>
             </svg>
           </div>
-          <div class="stat-value">Live on Ushuaianet</div>
-          <div class="stat-label">Shield and private-send transactions already execute on a public Tezos test network.</div>
+          <div class="stat-value">A Tezos X zone</div>
+          <div class="stat-label">Being built as a zone of Tezos X, next to its Michelson and EVM runtimes. Not yet deployed.</div>
         </div>
         <div class="stat">
           <div class="stat-icon" aria-hidden="true">
@@ -762,7 +762,7 @@
             </svg>
           </div>
           <div class="stat-value">No elliptic curves</div>
-          <div class="stat-label">The privacy stack uses hashes, ML-KEM, and STARK proofs instead of elliptic-curve cryptography.</div>
+          <div class="stat-label">The privacy stack uses hashes, FrodoKEM, and STARK proofs instead of elliptic-curve cryptography.</div>
         </div>
         <div class="stat">
           <div class="stat-icon" aria-hidden="true">
@@ -784,7 +784,7 @@
             </svg>
           </div>
           <div class="stat-value">Open stack</div>
-          <div class="stat-label">Wallet, prover, and rollup-node code are all developed in the open.</div>
+          <div class="stat-label">Protocol, circuits, verifier, wallet, and specs are all developed in the open.</div>
         </div>
       </div>
     </section>
@@ -792,36 +792,34 @@
     <div class="features" id="live">
       <div class="feature">
         <div>
-          <h3>How far along is it?<br>Experimental, but already running.</h3>
-          <p>TzEL is still R&amp;D code and not suitable for real value. It already runs as a Tezos smart rollup on Ushuaianet, with proof-bearing shield and private-send transactions going through the DAL.</p>
-          <p>Today there is a real testnet path from wallet to rollup execution, not just isolated proofs or local demos.</p>
+          <h3>How far along is it?<br>Research and development.</h3>
+          <p>TzEL is R&amp;D code. Neither the cryptographic scheme nor the implementation should be assumed secure, and it is not suitable for real value.</p>
+          <p>It is being built as a zone of Tezos X. It is not yet deployed on any network.</p>
         </div>
         <div class="feature-visual">
-          <span class="dim">live shield:</span><br>
-          <a href="https://shadownet.tzkt.io/ooAbD9iupmH8daZW9t31s5FzpmiYMiYoU6FzPXAPHuyGXQqhPBH" target="_blank" rel="noreferrer"><span class="hl">ooAbD9...QqhPBH</span></a><br>
-          <br>
-          <span class="dim">live private send:</span><br>
-          <a href="https://shadownet.tzkt.io/ooTMBvzqUY1mkjNoLK2VVqY1r6Z47qf4UDbN2ivg22xeSTTFs4j" target="_blank" rel="noreferrer"><span class="hl">ooTMBv...TTFs4j</span></a><br>
-          <br>
           <span class="dim">status:</span><br>
-          experimental rollup<br>
-          <span class="hl">working testnet path</span><br>
-          not production-ready
+          research and development<br>
+          <span class="hl">being built as a Tezos X zone</span><br>
+          not yet deployed<br>
+          <br>
+          <span class="dim">use:</span><br>
+          <span class="hl">not for real value</span>
         </div>
       </div>
 
       <div class="feature">
         <div>
-          <h3>How the stack runs.<br>Smart rollup plus DAL.</h3>
-          <p>TzEL runs as a Tezos smart rollup. Shielded transactions carry STARK proofs, and those proofs are large enough that Tezos's data availability layer is a natural place to post them.</p>
+          <h3>How the stack runs.<br>A Tezos X zone plus DAL.</h3>
+          <p>TzEL is designed as a zone of Tezos X: a runtime of the Tezos X kernel next to its Michelson and EVM runtimes. Users deposit from a public account, transact privately inside the zone, and unshield to a Tezos or EVM account.</p>
+          <p>Shielded transactions carry zero-knowledge STARK proofs, and those proofs are large enough that Tezos's data availability layer is a natural place to post them.</p>
         </div>
         <div class="feature-visual">
-          <span class="dim">execution:</span> <span class="hl">Tezos smart rollup</span><br>
-          <span class="dim">proof system:</span> <span class="hl">recursive STARKs</span><br>
+          <span class="dim">execution:</span> <span class="hl">Tezos X zone</span><br>
+          <span class="dim">proof system:</span> <span class="hl">zk STARKs (leanVM)</span><br>
           <span class="dim">availability:</span> <span class="hl">Tezos DAL</span><br>
-          <span class="dim">transactions:</span> <span class="hl">shielded rollup txs</span><br>
+          <span class="dim">transactions:</span> <span class="hl">shielded zone txs</span><br>
           <br>
-          <span class="hl">large proofs, live rollup execution</span>
+          <span class="hl">large proofs, posted on the DAL</span>
         </div>
       </div>
 
@@ -831,15 +829,15 @@
       <div class="feature">
         <div>
           <h3>No elliptic curves.<br>Anywhere.</h3>
-          <p>TzEL does not add a post-quantum wrapper around a curve-based privacy system. It removes elliptic curves from the privacy stack entirely: BLAKE2s for hashing, ML-KEM-768 for encryption, hash-based one-time signatures for spend authorization, and STARKs for proofs.</p>
-          <p>Fund safety relies on hash collision resistance and STARK soundness. Note confidentiality relies on ML-KEM (NIST FIPS 203) and authenticated encryption. No component depends on the hardness of discrete log or factoring.</p>
+          <p>TzEL does not add a post-quantum wrapper around a curve-based privacy system. It removes elliptic curves from the privacy stack entirely: Keccak-256 for hashing in the circuits, FrodoKEM-976 for encryption, hash-based one-time signatures for spend authorization, and STARKs for proofs.</p>
+          <p>Fund safety relies on hash collision resistance and STARK soundness. Note confidentiality relies on FrodoKEM (plain learning with errors) and authenticated encryption. No component depends on the hardness of discrete log or factoring.</p>
         </div>
         <div class="feature-visual">
-          <span class="dim">commitment</span>&nbsp; = <span class="hl">BLAKE2s</span>(d, v, rcm, tag)<br>
-          <span class="dim">nullifier</span>&nbsp;&nbsp; = <span class="hl">BLAKE2s</span>(nk, cm, pos)<br>
-          <span class="dim">memo</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = <span class="hl">ML-KEM-768</span> + ChaCha20<br>
-          <span class="dim">spend auth</span> = <span class="hl">hash-based OTS</span> verified in-STARK<br>
-          <span class="dim">proof</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = <span class="hl">recursive STARK</span> (Cairo + Stwo)
+          <span class="dim">commitment</span>&nbsp; = <span class="hl">Keccak-256</span><br>
+          <span class="dim">nullifier</span>&nbsp;&nbsp; = <span class="hl">Keccak-256</span><br>
+          <span class="dim">memo</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = <span class="hl">FrodoKEM-976</span> + ChaCha20<br>
+          <span class="dim">spend auth</span> = <span class="hl">LMS one-time signature</span> verified in-STARK<br>
+          <span class="dim">proof</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; = <span class="hl">zk STARK</span> (leanVM)
         </div>
         </div>
 
@@ -848,7 +846,7 @@
           <h3>Authorize locally.<br>Prove elsewhere.</h3>
           <p>TzEL separates spending authority from proving. A wallet authorizes a transaction locally with a hash-based signature, while proof generation can run on a larger machine.</p>
           <p>The signature is checked <em>inside</em> the STARK itself. An untrusted prover can help produce the proof, but it cannot change the transaction or gain spend authority.</p>
-          <p>That makes the system easier to operate: wallets stay small, proving can be delegated, and the rollup still verifies the exact transaction the wallet approved.</p>
+          <p>That makes the system easier to operate: wallets stay small, proving can be delegated, and the zone still verifies the exact transaction the wallet approved.</p>
         </div>
         <div class="feature-visual">
           <span class="dim">wallet:</span><br>
@@ -858,7 +856,7 @@
           <span class="dim">prover:</span><br>
           &nbsp;&nbsp;build <span class="hl">STARK proof</span><br>
           <br>
-          <span class="dim">rollup:</span><br>
+          <span class="dim">zone:</span><br>
           &nbsp;&nbsp;verify proof and transaction<br>
           <br>
           <span class="hl">no spend key leaves the wallet</span>

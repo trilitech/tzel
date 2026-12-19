@@ -16,32 +16,24 @@ name = "gen-interop-scenario"
 path = "src/bin/gen_interop_scenario.rs"
 
 [[bin]]
-name = "tzel-operator"
-path = "src/bin/tzel_operator.rs"
-
-[[bin]]
 name = "derive_asset_id_cli"
 path = "src/bin/derive_asset_id_cli.rs"
+
+[[bin]]
+name = "gen-proof-bench-args"
+path = "src/bin/gen_proof_bench_args.rs"
+
+[[bin]]
+name = "gen_rollup_verified_bridge_fixture"
+path = "src/bin/gen_rollup_verified_bridge_fixture.rs"
 
 [dependencies]
 tzel-core = { path = "../../core" }
 tzel-verifier = { path = "../../verifier" }
 blake2s_simd = "1.0"
-rand = "0.9"
 hex = "0.4"
 chacha20poly1305 = "0.10"
-ml-kem = { version = "=0.3.2", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
-axum = "0.8"
-tokio = { version = "1", features = ["full"] }
-ureq = { version = "3", features = ["json"] }
-
 tempfile = "3"
-tezos_data_encoding = "0.6"
-tezos_data_encoding_05 = { package = "tezos_data_encoding", version = "0.5" }
-tezos-smart-rollup-encoding = "0.2.2"
-nom = "7"
-
-[dev-dependencies]

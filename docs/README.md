@@ -6,53 +6,39 @@ This directory is the entry point for the project documentation.
 
 - [../README.md](../README.md)
   - project overview, local quick start, workspace layout
-  - also explains the split between the local developer wallet stack
-    (`sp-client` + `sp-ledger`) and the rollup wallet stack (`tzel-wallet`)
 - [../specs/spec.md](../specs/spec.md)
   - protocol definition
+- [../specs/tezosx-detailed.md](../specs/tezosx-detailed.md)
+  - TzEL as a zone of Tezos X: wire format, durable layout, fees, RPCs
+- [../specs/aggregation.md](../specs/aggregation.md)
+  - aggregating zk user proofs into one mixed root per batch
 - [../specs/security.md](../specs/security.md)
   - security notes and known limitations
 - [whitepaper.tex](./whitepaper.tex)
   - lite whitepaper for readers who want the motivation, architecture, and
     security model without the full normative encoding spec
 
-## Tutorials And Guides
+## Guides
 
-- [ushuaianet_tutorial.md](./ushuaianet_tutorial.md)
-  - step-by-step `tzel-wallet` tutorial for the Ushuaianet
-    `deposit -> shield -> send -> unshield` flow, with the current burned
-    `100000` mutez rollup fee plus a private DAL-producer fee note;
-    includes a `Multiasset / FA2 Flows` section covering the `--asset`
-    CLI flag and the FA2-shield-requires-tez-pool rule
+- [../apps/README.md](../apps/README.md)
+  - the wallets, and how `tzel-wallet` reaches the zone
 - [wallet_detection_service.md](./wallet_detection_service.md)
   - watch-only `tzel-wallet` flow and `tzel-detect`, including
-    multiasset note recovery (view + outgoing watch modes iterate
-    the candidate-asset registry)
-- [multiasset_deployment.md](./multiasset_deployment.md)
-  - operator-side runbook for deploying / registering / removing FA2
-    bridge ticketers and the `COMPILE_TIME_FA2_BRIDGES` kernel constant
+    multiasset note recovery (view + outgoing watch modes try every
+    asset the zone registers)
 
 ## Wallets
 
-- `sp-client`
-  - local developer/test wallet that talks to `sp-ledger`
 - `tzel-wallet`
-  - rollup-backed wallet that talks to a rollup node, an optional
-    `tzel-operator` HTTP submission broker, and L1 tooling
+  - the zone's wallet: reads the zone through a node's JSON-RPC,
+    publishes payloads on the DAL, submits operations to the sequencer
 - `tzel-detect`
-  - watch-only service built on the same rollup-backed wallet model
+  - watch-only service built on the same wallet model
 
 ## Deployment Docs
 
-- [../ops/shadownet/README.md](../ops/shadownet/README.md)
-  - public ops host setup (rollup node + DAL node + `tzel-operator`)
 - [../ops/prover/README.md](../ops/prover/README.md)
   - prover deployment layout
-
-## Component Docs
-
-- [../tezos/rollup-kernel/README.md](../tezos/rollup-kernel/README.md)
-  - rollup kernel build, storage layout, and local sandbox smokes
 
 ## Website Assets
 
@@ -61,10 +47,16 @@ This directory is the entry point for the project documentation.
 - [pq.png](./pq.png)
   - landing page image asset
 
+## History
+
+The standalone smart-rollup deployment (its kernel, operator, bridge
+contracts, Shadownet and PQPark runbooks, and tutorial) is preserved at the
+git tag `standalone-rollup-final`.
+
 ## Suggested Reading Order
 
 1. [../README.md](../README.md)
 2. [../specs/spec.md](../specs/spec.md)
-3. [ushuaianet_tutorial.md](./ushuaianet_tutorial.md)
-4. [../ops/shadownet/README.md](../ops/shadownet/README.md)
+3. [../specs/tezosx-detailed.md](../specs/tezosx-detailed.md)
+4. [../apps/README.md](../apps/README.md)
 5. [wallet_detection_service.md](./wallet_detection_service.md)

@@ -1,8 +1,6 @@
-name: site (landing page + whitepaper + wallet)
+name: site (landing page + whitepaper)
 
-# Builds the site bundle: landing page, whitepaper PDF (xelatex),
-# wallet page (docs/wallet.html), and wallet install script
-# (docs/wallet-install.sh).
+# Builds the site bundle: landing page and whitepaper PDF (xelatex).
 #
 # Two-environment publishing model:
 #   1. Staging  — https://trilitech.github.io/tzel/   (auto, every push to main)
@@ -41,8 +39,6 @@ on:
     paths:
       - "docs/index.html"
       - "docs/whitepaper.tex"
-      - "docs/wallet.html"
-      - "docs/wallet-install.sh"
       - ".github/workflows/whitepaper.yml"
   workflow_dispatch:
 
@@ -88,15 +84,13 @@ jobs:
         run: latexmk -xelatex -interaction=nonstopmode -halt-on-error whitepaper.tex
 
       - name: Stage Pages bundle
-        # Bundle: landing page, whitepaper PDF, wallet page, install script.
+        # Bundle: landing page and whitepaper PDF.
         # The rest of docs/ stays out of the published site — readers
         # reach those files via the public repo on github.com.
         run: |
           mkdir -p _site
           cp docs/index.html _site/index.html
           cp docs/whitepaper.pdf _site/whitepaper.pdf
-          cp docs/wallet.html _site/wallet.html
-          cp docs/wallet-install.sh _site/wallet-install.sh
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9  # v5.0.0
@@ -200,26 +194,6 @@ jobs:
           aws s3 cp _site/whitepaper.pdf \
             s3://${{ secrets.AWS_S3_BUCKET }}/whitepaper.pdf \
             --content-type "application/pdf"
-
-      - name: Upload wallet page
-        # Uploaded as `wallet.html` (with extension) so the canonical
-        # URL is https://tzel.tezos.com/wallet.html.
-        run: |
-          aws s3 cp _site/wallet.html \
-            s3://${{ secrets.AWS_S3_BUCKET }}/wallet.html \
-            --cache-control "no-cache" \
-            --content-type "text/html"
-
-      - name: Upload wallet-install.sh
-        # no-cache so every `curl | sh` fetches the latest version.
-        # Content-type must be set explicitly; S3 cannot infer it from
-        # the file extension when the key has no extension (not the case
-        # here, but good practice regardless).
-        run: |
-          aws s3 cp _site/wallet-install.sh \
-            s3://${{ secrets.AWS_S3_BUCKET }}/wallet-install.sh \
-            --cache-control "no-cache" \
-            --content-type "text/x-shellscript; charset=utf-8"
 
       - name: Invalidate CloudFront cache
         # Optional: only runs when AWS_CLOUDFRONT_DISTRIBUTION_ID is

@@ -5,7 +5,7 @@ and a small HTTP detection service in `tzel-detect`.
 
 The intended separation is:
 
-- the spending wallet keeps `master_sk`, XMSS state, and spend authority
+- the spending wallet keeps `master_sk`, LMS auth-tree state, and spend authority
 - exported watch material feeds a separate watch wallet file
 - `tzel-detect` owns only that watch wallet file and exposes sanitized status
 
@@ -48,21 +48,21 @@ Create a watch-only state file from exported material:
 tzel-wallet --wallet alice.watch.json watch init --material alice.view.json
 ```
 
-Save a network profile against that watch wallet:
+Save a zone profile against that watch wallet. A watch wallet only reads, so
+it needs no DAL publisher:
 
 ```bash
-tzel-wallet --wallet alice.watch.json profile init-shadownet \
-  --rollup-node-url http://127.0.0.1:28946 \
-  --rollup-address sr1... \
-  --bridge-ticketer KT1... \
-  --dal-fee 1 \
-  --dal-fee-address producer-address.json \
-  --source-alias alice \
-  --public-account alice
+tzel-wallet --wallet alice.watch.json profile init \
+  --rpc-url http://127.0.0.1:8545 \
+  --state-rpc-url http://127.0.0.1:8546 \
+  --producer-fee 1 \
+  --producer-address producer-address.json
 ```
 
-`public-account` is only used for non-shielded balance reporting. Shield
-deposits are pool-keyed: each deposit pool is identified by
+`--state-rpc-url` is the private endpoint of a node of the zone, which
+serves `stateValue`; the sync reads the receipts of past blocks, so that node
+must keep their state (see `apps/README.md`). Shield deposits are
+pool-keyed: each deposit pool is identified by
 `pubkey_hash = H(auth_domain, auth_root, auth_pub_seed, blind)` and the
 wallet stores `(blind, address_index)` so it can re-derive the
 `pubkey_hash` and prove ownership at shield time. Watch-only material
@@ -103,25 +103,8 @@ TzEL binaries:
 
 ```bash
 ./scripts/install_tzel_binaries.sh --build-only
-sudo ./scripts/install_tzel_binaries.sh --skip-build --prefix /usr/local --executables-dir /opt/tzel/cairo/target/dev
+sudo ./scripts/install_tzel_binaries.sh --skip-build --prefix /usr/local
 ```
-
-On the public Ushuaianet ops host, the optional systemd unit is:
-
-- `ops/shadownet/systemd/tzel-detect.service`
-
-That unit expects:
-
-- `TZEL_DETECT_ENABLE=1`
-- `TZEL_DETECT_BIN=/usr/local/bin/tzel-detect`
-- `TZEL_DETECT_WALLET=/var/lib/tzel/watch/alice.watch.json`
-- `TZEL_DETECT_LISTEN=127.0.0.1:8789`
-- `TZEL_DETECT_INTERVAL_SECS=15`
-
-See also:
-
-- `ops/shadownet/README.md`
-- `scripts/shadownet_operator_preflight.sh`
 
 ## Operational Notes
 
@@ -138,8 +121,9 @@ See also:
 Watch wallets are multi-asset-aware as of the Phase E multiasset upgrade:
 
 - The encrypted note payload does NOT carry `asset_id` — that would force a
-  wire-format bump and a Cairo change. Instead, recovery iterates the registered
-  candidate-asset list (tez first, then each compile-time FA2 entry) and recomputes
+  wire-format bump and a circuit change. Instead, recovery iterates the candidate
+  assets (tez first, then each asset the zone registers under `/tzel/state/asset/`,
+  read at every sync) and recomputes
   the note commitment under each candidate `asset_id`. The asset whose commitment
   matches the on-chain `cm` is the asset that note carries.
 - Both view-mode and outgoing-mode watchers do this iteration (`view_record_for_note`
@@ -160,8 +144,8 @@ Watch wallets are multi-asset-aware as of the Phase E multiasset upgrade:
 
 ### Watcher resource limits
 
-The daemon caps HTTP JSON response bodies at 64 MiB (`HTTP_JSON_MAX_BYTES`) so a
-malicious operator returning a multi-GB feed cannot OOM the watcher. The
+The wallet caps JSON-RPC answers from the zone's node at 16 MiB so a malicious
+node returning a multi-GB answer cannot OOM the watcher. The
 background scan tick logs errors via stderr instead of swallowing them silently,
 so a misconfigured daemon surfaces failures rather than spinning indefinitely
 in a broken state.

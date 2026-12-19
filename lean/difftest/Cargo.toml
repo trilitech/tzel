@@ -1,0 +1,12 @@
+[package]
+name = "tzel-lean-difftest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Differential test: the Lean Impl model (lake exe tzel-conformance) vs the leanVM TzEL guest"
+
+[dependencies]
+tzel-guest = { git = "https://github.com/trilitech/leanVM", rev = "5be051f947ec6199a5a59128c9322e97161e18fb" }
+
+# Standalone: not a member of the repository's root workspace.
+[workspace]
