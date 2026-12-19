@@ -282,7 +282,8 @@ cut.
 - **Verification cost.** A batch verifier decompresses and prepares the
   guests' bytecodes (about 5.7 MB each, prepared) and the 11 programs' on
   first use. `tools/batch-wasm-bench` measures the cold and warm costs in
-  WASM (December 2026, leanVM 1f341ba878): a mixed batch of 4 or 16 (a leaf
-  root) takes 1.76e9 / 1.79e9 instructions cold and 9.0e8 / 9.2e8 warm; of 64
-  (a node root) 2.15e9 cold and 1.29e9 warm, whatever its mix of programs.
-  A single proof takes about 5.5e8. The root is about 232 to 253 KB.
+  WASM (December 2026, leanVM 1f341ba878, and the same on 5306b7e6e2 on
+  upstream ce9d18fe26): a mixed batch of 4 or 16 (a leaf root) takes 1.77e9 /
+  1.79e9 instructions cold and 9.0e8 / 9.2e8 warm; of 64 (a node root) 2.15e9
+  cold and 1.29e9 warm, whatever its mix of programs. A single proof takes
+  about 5.4e8 to 5.6e8. The root is about 233 to 255 KB.
