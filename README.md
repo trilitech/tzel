@@ -4,11 +4,13 @@
 
 **Post-quantum private transactions with STARK proofs.**
 
+> **TzEL is now being developed as a zone of Tezos X**, a runtime of the Tezos X kernel, instead of the standalone smart rollup this repository used to ship (kept at the tag `standalone-rollup-final`). This repository holds the protocol, circuits, verifier, aggregator, wallet and specs the zone builds on. Stay tuned.
+
 > **WARNING: This project is under active development. Neither the cryptographic scheme nor the implementation should be assumed secure. Do not use for real value. See `specs/spec.md` for the protocol definition used by the code in this repository.**
 
 Privacy on blockchains today relies on elliptic curve cryptography that quantum computers will break. TzEL replaces every elliptic curve with post-quantum alternatives — Keccak-256 hashing in the circuits (BLAKE2s client-side), FrodoKEM-976 unstructured-lattice encryption, LMS hash-based one-time spend authorization (RFC 8554 structure) verified inside the STARK, and STARK proofs from leanVM. Proofs are zero-knowledge (leanVM's zk mode, rate 1/16) and about 140 to 162 KiB.
 
-TzEL is deployed as a **zone of Tezos X**: a runtime of the Tezos X kernel (`tezosx-tzel-runtime`, in the Tezos X repository) next to its Michelson and EVM runtimes. Users deposit tez from a public account of either runtime, transact privately inside the zone, and unshield to a Tezos or EVM account. This repository holds the protocol, the circuits, the proof verifier, the shared state-transition library the runtime links (`tzel-core`, `tzel-verifier`), the wallet, and the specs.
+TzEL is being built as a **zone of Tezos X**: a runtime of the Tezos X kernel (`tezosx-tzel-runtime`, in the Tezos X repository) next to its Michelson and EVM runtimes. Users deposit tez from a public account of either runtime, transact privately inside the zone, and unshield to a Tezos or EVM account. This repository holds the protocol, the circuits, the proof verifier, the shared state-transition library the runtime links (`tzel-core`, `tzel-verifier`), the wallet, and the specs.
 
 ### Features
 
