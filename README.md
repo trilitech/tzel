@@ -20,7 +20,7 @@ TzEL is deployed as a **zone of Tezos X**: a runtime of the Tezos X kernel (`tez
 - **1 KB encrypted memos.** End-to-end encrypted with FrodoKEM-976 + ChaCha20-Poly1305.
 - **Flexible N->4 transfers.** Spend up to 5 notes in a single proof and produce a recipient, up to two change notes (one per asset under the multiasset 2-accumulator design), and a DAL-producer fee note without dummy notes.
 - **Multiasset.** Notes carry an `asset_id`; the protocol, circuits and state transitions handle any number of assets, with fees always in tez. The on-chain commitment hides which asset a note carries, so rare-asset transactions blend with the common-asset crowd. The zone registers assets under `/tzel/state/asset/`; today only tez can be deposited, and token deposits are future work.
-- **Aggregated batches (in progress).** User proofs are zero-knowledge, at rate 1/16; an aggregator folds a batch of them into plain leanVM proofs, one root per program, so the kernel verifies the roots instead of every proof (`specs/aggregation.md`, `aggregator/`). The zone does not take batches yet.
+- **Aggregated batches.** User proofs are zero-knowledge, at rate 1/16. An aggregator (`aggregator/`, CLI `tzel-aggregate`) folds a batch of them, any mix of shields, transfers and unshields, into one plain leanVM root proof, so the zone verifies one root per batch instead of every proof (`specs/aggregation.md`). The zone takes batches of 16 operations: it verifies the root in the batch's own run and applies the members in the following runs.
 
 ### How it works
 
@@ -185,12 +185,13 @@ Known figures for the current stack (zkDSL guest on upstream leanVM, plain proof
 | Proof size (zstd-compressed `proof_bytes`, zk, rate 1/16) | about 140 KiB (`N=1`) to 162 KiB (`N=3..5`) | `circuit/BENCH.md` |
 | Note data per output | 32,895 bytes | `specs/spec.md`, "On-Chain Note Data" |
 | Verification, WASM verifier (wasmtime fuel) | 2.9e8 to 3.2e8 instructions; heap peak 9.5 MB | `specs/tezosx-detailed.md` §9.1 |
-| Verification in the WASM PVM | 2.68e9 ticks (transfer `N=1`), 2.83e9 (shield), 3.08e9 (transfer `N=5`) | `specs/tezosx-detailed.md` §9.1 |
+| Verification in the WASM PVM, one proof | 4.20e9 to 4.33e9 ticks (full execution, worst-case bound 4.9e9) | measured in the Tezos X kernel |
+| Verification in the WASM PVM, one batch root | 1.27e10 (4 members) to 1.51e10 ticks (64 members), cold | measured in the Tezos X kernel |
 
 ## The Tezos X zone
 
-The zone's runtime, `tezosx-tzel-runtime`, lives in the Tezos X repository
-and links `tzel-core` (state transitions) and `tzel-verifier` (proof
+The zone's runtime, `tezosx-tzel-runtime`, is developed on top of Tezos X
+master, in the Tezos X repository. It links `tzel-core` (state transitions) and `tzel-verifier` (proof
 verification) from this one. Its wire format, durable layout, fees and RPCs
 are specified in `specs/tezosx-detailed.md`.
 

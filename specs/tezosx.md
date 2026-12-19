@@ -1,8 +1,9 @@
 # TzEL as a Tezos X runtime (draft)
 
-Status: high-level design, decisions recorded below (2026-12-03). A detailed
-design (wire formats, storage paths, gas numbers, upstream change list) comes
-next. No implementation yet.
+Status: high-level design, decisions recorded below (2026-12-03). The detailed
+design is `tezosx-detailed.md`. The runtime is implemented on top of Tezos X
+master in the Tezos X repository; where the two differ, the implementation and
+`aggregation.md` are current.
 
 ## Summary
 
