@@ -281,7 +281,7 @@ proof alone.
 
 ## Implementation status (2026-12-03)
 
-Branch `murbard@tzel-runtime` of `nomadic-labs/private/tezos` (not pushed):
+The runtime is implemented on top of Tezos X master:
 
 - **Kernel:** `tezosx-tzel-runtime` (pool state, wire format, apply),
   `RuntimeId::Tzel` with its NAC routes and journal, blueprint tag 2,

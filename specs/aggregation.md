@@ -269,12 +269,13 @@ cut.
 
 ## Open points
 
-- **The zone's batch operation is in progress.** The Tezos X runtime
-  (`tezosx-tzel-runtime`) is being extended with a batch operation whose
-  payload carries the root section and each member's notes. It rebuilds each
-  member's statement from the member's operation and calls
-  `validate_aggregate_batch` with those; it still needs a fee rule for a
-  batch's members and a publisher role (or a sequencer that aggregates).
+- **Batches in the zone.** The Tezos X runtime (`tezosx-tzel-runtime`) takes a
+  batch operation whose payload carries the root section and each member's
+  notes. It rebuilds each member's statement from the member's operation and
+  calls `validate_aggregate_batch` with those. A batch has 16 members, each
+  paying a sixteenth of the root's verification; the root is verified in the
+  batch's own run and the members are applied in the following runs. Who
+  aggregates (a publisher role, or the sequencer) is still open.
 - **The table is fixed.** Adding a program, or changing one, changes the
   table's digest, the pinned program hashes and the batch format's meaning: a
   version bump. The table has 5 free slots.
