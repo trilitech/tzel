@@ -1,12 +1,14 @@
 //! TzEL's circuits as zkDSL guests over the Keccak hash layer (`HASHES.md`), with the hosts that build their
-//! witnesses and prove them on the stable prover.
+//! witnesses and prove them on leanVM's prover (`dispatch::TieredProver`).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use dispatch::TieredProver;
 use isa::{Program, Stats};
 pub use lean_primitives::field::F192;
 use lean_primitives::field::g_pow;
+use lean_vm_core::cpu::to_scalar;
 
 pub use tzel_hashes as hashes;
 pub mod args;
@@ -128,33 +130,42 @@ impl std::fmt::Display for Measured {
     }
 }
 
-/// A proof of `program` on `streams` and `public_input` at rate `2^-log_inv_rate` by prover `P`, with the run's
-/// statistics.
-pub fn prove<P: isa::Prover>(
+/// A proof of `program` on `streams` and `public_input` at rate `2^-log_inv_rate`, by leanVM's prover in the fastest
+/// CPU tier the build holds (`dispatch::TieredProver`), with the run's statistics.
+pub fn prove(
     program: &Program,
     streams: &Streams,
     public_input: [F192; 2],
     log_inv_rate: usize,
 ) -> Result<(Vec<u8>, Stats), String> {
-    P::init();
-    let witness: Vec<(String, Vec<Vec<lean_verifier::E>>)> = (streams.0.iter())
+    TieredProver::init();
+    TieredProver::prove(
+        program,
+        &witness(streams),
+        public_input.map(|x| to_scalar(&x)),
+        log_inv_rate,
+    )
+}
+
+/// The streams as the prover takes them, each cell an `E` element.
+fn witness(streams: &Streams) -> Vec<(String, Vec<Vec<lean_verifier::E>>)> {
+    (streams.0.iter())
         .map(|(name, entries)| {
-            let entries = entries.iter().map(|e| e.iter().map(|&x| x.into()).collect()).collect();
+            let entries = entries.iter().map(|e| e.iter().map(to_scalar).collect()).collect();
             (name.clone(), entries)
         })
-        .collect();
-    P::prove(program, &witness, public_input.map(Into::into), log_inv_rate)
+        .collect()
 }
 
 /// [`prove`], then verify the proof, and measure both.
-pub fn prove_and_verify<P: isa::Prover>(
+pub fn prove_and_verify(
     program: &Program,
     streams: &Streams,
     public_input: [F192; 2],
     log_inv_rate: usize,
 ) -> Result<Measured, String> {
     let t = Instant::now();
-    let (proof, stats) = prove::<P>(program, streams, public_input, log_inv_rate)?;
+    let (proof, stats) = prove(program, streams, public_input, log_inv_rate)?;
     let prove = t.elapsed();
     let t = Instant::now();
     verify(program, &public_input, &proof).map_err(|e| format!("verify: {e:?}"))?;
@@ -188,17 +199,23 @@ pub fn prove_and_verify_zk(
     })
 }
 
-/// A zk-mode proof of `program` on `streams` and `public_input` (leanVM's `prove_zk`, the stable prover), its
-/// randomness drawn from a fresh OS-seeded stream ([`lean_vm_core::cpu::os_zk_stream`]), with the run's statistics.
+/// A zk-mode proof of `program` on `streams` and `public_input` (leanVM's `prove_zk`, in the prover's fastest CPU tier),
+/// its randomness drawn from a fresh OS-seeded stream ([`dispatch::os_zk_stream`]), with the run's statistics.
 pub fn prove_zk(
     program: &Program,
     streams: &Streams,
     public_input: [F192; 2],
     log_inv_rate: usize,
 ) -> Result<(Vec<u8>, Stats), String> {
-    <lean_vm_core::StableProver as isa::Prover>::init();
-    let mut rng = lean_vm_core::cpu::os_zk_stream();
-    lean_vm_core::cpu::prove_zk(program, &streams.0, public_input, log_inv_rate, &mut rng).map_err(|e| format!("{e:?}"))
+    TieredProver::init();
+    let mut rng = dispatch::os_zk_stream();
+    TieredProver::prove_zk(
+        program,
+        &witness(streams),
+        public_input.map(|x| to_scalar(&x)),
+        log_inv_rate,
+        &mut rng,
+    )
 }
 
 /// The 32 bytes the verifier takes for a public input: each cell's two low limbs, little-endian. Panics on a cell

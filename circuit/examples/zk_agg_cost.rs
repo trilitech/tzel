@@ -81,12 +81,8 @@ fn main() {
             }
             "node" => {
                 let cycles = |n: usize| {
-                    lean_aggregation::tree::zk_leaf_cycles::<lean_vm_core::StableProver>(
-                        &program,
-                        &children[..n],
-                        &ZkShapes::TZEL,
-                    )
-                    .expect("the zk leaf accepts")
+                    lean_aggregation::tree::zk_leaf_cycles(&program, &children[..n], &ZkShapes::TZEL)
+                        .expect("the zk leaf accepts")
                 };
                 let (one, two) = (cycles(1), cycles(2));
                 println!(

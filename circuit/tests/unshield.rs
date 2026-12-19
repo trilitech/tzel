@@ -1,6 +1,5 @@
 //! The Unshield guest against the native check (`Unshield::check`).
 
-use lean_vm_core::StableProver;
 use tzel_circuit::notes::{GUEST, Invalid, MAX_INPUTS, Statement, TEZ};
 use tzel_circuit::sample::{self, Seeded};
 use tzel_circuit::signer::OneTimeKey;
@@ -9,7 +8,7 @@ use tzel_circuit::{Measured, compile, prove_and_verify};
 
 fn prove(tx: &impl Statement) -> Result<Measured, String> {
     let program = compile(GUEST, &tx.replacements());
-    prove_and_verify::<StableProver>(&program, &tx.streams(), tx.public_outputs().public_input(), 1)
+    prove_and_verify(&program, &tx.streams(), tx.public_outputs().public_input(), 1)
 }
 
 fn resign(tx: &mut Unshield, keys: &[OneTimeKey]) {

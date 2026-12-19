@@ -17,8 +17,8 @@ lean-verifier.workspace = true
 zkdsl_compiler.workspace = true
 lean-primitives.workspace = true
 lean-vm-core.workspace = true
+dispatch.workspace = true
 
 [dev-dependencies]
-experimental_dispatch.workspace = true
 lean-aggregation.workspace = true
 keccak256.workspace = true

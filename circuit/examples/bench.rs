@@ -1,5 +1,4 @@
-//! Proving cost of the guest per statement, input count and rate: `PROVER=stable|experimental`, `ZK=1` (zk mode,
-//! stable prover only), `REPEAT` (default
+//! Proving cost of the guest per statement, input count and rate: `ZK=1` (zk mode), `REPEAT` (default
 //! 3, the median kept), `RATES` (default `1,2,3,4`), `INPUTS` (default `1,2,3,4,5`), `KINDS` (default
 //! `transfer,unshield,shield`).
 
@@ -17,9 +16,7 @@ where
 
 fn bench(label: &str, tx: &impl Statement) {
     let repeat: usize = list("REPEAT", "3")[0];
-    let experimental = std::env::var("PROVER").is_ok_and(|p| p == "experimental");
     let zk = std::env::var("ZK").is_ok_and(|z| z == "1");
-    assert!(!(zk && experimental), "zk mode runs on the stable prover only");
     tx.check().expect("a valid statement");
     let program = compile(GUEST, &tx.replacements());
     let (streams, pi) = (tx.streams(), tx.public_outputs().public_input());
@@ -28,10 +25,8 @@ fn bench(label: &str, tx: &impl Statement) {
             .map(|_| {
                 if zk {
                     prove_and_verify_zk(&program, &streams, pi, rate)
-                } else if experimental {
-                    prove_and_verify::<experimental_dispatch::ExperimentalProver>(&program, &streams, pi, rate)
                 } else {
-                    prove_and_verify::<lean_vm_core::StableProver>(&program, &streams, pi, rate)
+                    prove_and_verify(&program, &streams, pi, rate)
                 }
             })
             .collect::<Result<_, _>>()

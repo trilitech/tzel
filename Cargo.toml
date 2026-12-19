@@ -35,14 +35,14 @@ cognitive_complexity = "allow"
 # Upstream leanVM (leanEthereum/leanVM), as a library: the zkDSL compiler, the ISA, the portable verifier and the
 # provers. The TzEL guest and its host code live in `circuit/`. Bumping the rev can change the compiled programs and
 # so their Fiat-Shamir IVs; the pinned program-hash tests in tzel-verifier catch that.
-isa = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
-lean-verifier = { package = "verifier", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
-zkdsl_compiler = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
-keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
-lean-primitives = { package = "stable_primitives", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
-lean-vm-core = { package = "stable_lean_vm_core", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
-experimental_dispatch = { git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
-lean-aggregation = { package = "aggregation", git = "https://github.com/leanEthereum/leanVM", rev = "317edd7e45181a6ff693a623ffe190eb69729d9b" }
+isa = { git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+lean-verifier = { package = "verifier", git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+zkdsl_compiler = { git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+lean-primitives = { package = "primitives", git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+lean-vm-core = { package = "lean_vm_core", git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+dispatch = { git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+lean-aggregation = { package = "aggregation", git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
 libc = "0.2"
 proptest = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
@@ -83,16 +83,18 @@ opt-level = 3
 opt-level = 3
 
 # leanVM in zk mode with the aggregation of zk proofs, at F192 (upstream #1160: E = K[y]/(y^3 + y + 1) over
-# K = GF(2^64), plain WHIR, the WHIR query grind alone): the fork's branch `zk-agg` at 1f341ba878, with the mixed
-# aggregation trees (one root over every TzEL program, `aggregation::tree::mixed`). Every leanVM crate comes from it,
-# so the prover, the compiler and the verifier agree. The F128 series is tagged `zk-agg-f128-final` (in TzEL too, at
-# b8cb8bd).
+# K = GF(2^64), plain WHIR, the WHIR query grind alone): the fork's branch `zk-agg` at 5306b7e6e2 (tag
+# `zk-agg-2026-12-19`), on upstream ce9d18fe26, with the mixed aggregation trees (one root over every TzEL program,
+# `aggregation::tree::mixed`). Every leanVM crate comes from it, so the prover, the compiler and the verifier agree.
+# The prover is upstream's one prover (`dispatch::TieredProver`); this build does not enable its `cpu_tiers`, so it
+# proves in the base tier, without the CPU's carry-less multiply. The series before the rebase is tagged
+# `zk-agg-pre-2026-12-19` (1f341ba878); the F128 series `zk-agg-f128-final` (in TzEL too, at b8cb8bd).
 [patch."https://github.com/leanEthereum/leanVM"]
-isa = { git = "https://github.com/trilitech/leanVM", rev = "1f341ba8780d6f2e2b4af3342280bf307ca69609" }
-verifier = { git = "https://github.com/trilitech/leanVM", rev = "1f341ba8780d6f2e2b4af3342280bf307ca69609" }
-zkdsl_compiler = { git = "https://github.com/trilitech/leanVM", rev = "1f341ba8780d6f2e2b4af3342280bf307ca69609" }
-keccak256 = { git = "https://github.com/trilitech/leanVM", rev = "1f341ba8780d6f2e2b4af3342280bf307ca69609" }
-stable_primitives = { git = "https://github.com/trilitech/leanVM", rev = "1f341ba8780d6f2e2b4af3342280bf307ca69609" }
-stable_lean_vm_core = { git = "https://github.com/trilitech/leanVM", rev = "1f341ba8780d6f2e2b4af3342280bf307ca69609" }
-experimental_dispatch = { git = "https://github.com/trilitech/leanVM", rev = "1f341ba8780d6f2e2b4af3342280bf307ca69609" }
-aggregation = { git = "https://github.com/trilitech/leanVM", rev = "1f341ba8780d6f2e2b4af3342280bf307ca69609" }
+isa = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
+verifier = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
+zkdsl_compiler = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
+keccak256 = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
+primitives = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
+lean_vm_core = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
+dispatch = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
+aggregation = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }

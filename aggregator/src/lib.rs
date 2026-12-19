@@ -16,12 +16,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use isa::{Program, Prover as _};
+use isa::Program;
 use lean_aggregation::tree::mixed::{MixedChild, ProgramTable, prove_leaf_mixed, prove_node_mixed};
 use lean_aggregation::tree::{Claim, TreeProof};
 use lean_aggregation::zk_child::ZkShapes;
 use lean_primitives::field::F192;
-use lean_vm_core::StableProver;
 use tzel_core::F;
 use tzel_core::batch_wire::{
     BATCH_LEAF_ARITY, BATCH_NODE_ARITY, BATCH_NODE_LOG_INV_RATE, BATCH_ROOT_LOG_INV_RATE,
@@ -176,7 +175,7 @@ pub fn prove_tree(
     let (mut h, mut at) = ([F192::ZERO; 2], 0);
     for &size in &chunks {
         let start = Instant::now();
-        let (leaf, stats) = prove_leaf_mixed::<StableProver>(
+        let (leaf, stats) = prove_leaf_mixed(
             table,
             h,
             &children[at..at + size],
@@ -197,13 +196,9 @@ pub fn prove_tree(
         let mut at = 0;
         for &size in &chunks {
             let start = Instant::now();
-            let (node, stats) = prove_node_mixed::<StableProver>(
-                table,
-                &level[at..at + size],
-                rate(chunks.len()),
-                shapes,
-            )
-            .map_err(|e| anyhow!("proving a node: {e:?}"))?;
+            let (node, stats) =
+                prove_node_mixed(table, &level[at..at + size], rate(chunks.len()), shapes)
+                    .map_err(|e| anyhow!("proving a node: {e:?}"))?;
             record(depth, size, &node, stats.cycles, start.elapsed());
             at += size;
             next.push(node);
@@ -267,7 +262,7 @@ pub fn aggregate_with_shape(transactions: &[Transaction], shape: Shape) -> Resul
         "a batch has 1 to {MAX_BATCH_MEMBERS} transactions, not {}",
         transactions.len()
     );
-    StableProver::init();
+    dispatch::TieredProver::init();
     let table = program_table()?;
     let start = Instant::now();
     let children = children(transactions)?;

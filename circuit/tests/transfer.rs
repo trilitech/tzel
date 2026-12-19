@@ -2,7 +2,6 @@
 //! check rejects fails to prove.
 
 use lean_primitives::field::F192;
-use lean_vm_core::StableProver;
 use tzel_circuit::notes::{self, Field, GUEST, Invalid, MAX_INPUTS, Statement, TEZ};
 use tzel_circuit::sample::{self, Seeded};
 use tzel_circuit::signer::OneTimeKey;
@@ -12,7 +11,7 @@ use tzel_circuit::{Measured, Streams, compile, prove_and_verify};
 fn prove(tx: &impl Statement) -> Result<Measured, String> {
     let program = compile(GUEST, &tx.replacements());
     let public = tx.public_outputs().public_input();
-    prove_and_verify::<StableProver>(&program, &tx.streams(), public, 1)
+    prove_and_verify(&program, &tx.streams(), public, 1)
 }
 
 /// Re-sign `tx` after a change to what the sighash covers, as an honest spender would: each input with the key of
@@ -236,7 +235,7 @@ fn a_tez_note_is_never_counted_as_the_primary_asset() {
     let public = tx.public_outputs().public_input();
     let run = |guest: &str| {
         let program = compile(guest, &tx.replacements());
-        prove_and_verify::<StableProver>(&program, &streams, public, 1)
+        prove_and_verify(&program, &streams, public, 1)
     };
     assert!(run(GUEST).is_err(), "the guest counts a tez note as the primary asset");
     let check = "    assert primary[0] + s * (primary[0] + primary[1]) != 0\n";
@@ -276,7 +275,7 @@ fn fixture_transfer() {
     let public = tx.check().expect("valid");
     let program = compile(GUEST, &tx.replacements());
     let pi = public.public_input();
-    let (proof, _) = tzel_circuit::prove::<StableProver>(&program, &tx.streams(), pi, 1).unwrap();
+    let (proof, _) = tzel_circuit::prove(&program, &tx.streams(), pi, 1).unwrap();
     tzel_circuit::verify(&program, &pi, &proof).expect("the proof verifies");
     // The proof binds the public outputs: another fee is another sighash.
     let mut other = public.clone();

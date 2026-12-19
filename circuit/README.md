@@ -61,7 +61,7 @@ The workspace's `rust-toolchain.toml` pins Rust 1.99 (upstream leanVM needs 1.97
 
 ```
 cargo test --release -p tzel-circuit                      # hashes, transfer, unshield, shield
-cargo run --release -p tzel-circuit --example bench       # KINDS, INPUTS, RATES, REPEAT, PROVER=stable|experimental
+cargo run --release -p tzel-circuit --example bench       # KINDS, INPUTS, RATES, REPEAT, ZK=1
 ```
 
 - `tests/hashes.rs` checks the reference against an independent Keccak-256 with each role's bytes written out, checks RFC 8554's digit rules, and pins the known answers of HASHES.md.

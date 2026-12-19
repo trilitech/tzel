@@ -9,12 +9,10 @@
 //!
 //! Run it in release: `cargo test --release -p tzel-circuit --test zk_leaf_programs -- --include-ignored`.
 
-use isa::Prover;
 use lean_aggregation::tree::prove_leaf_zk;
 use lean_aggregation::zk_child::ZkShapes;
 use lean_aggregation::zk_child::check::{entry_is_native, rows_agree};
 use lean_primitives::field::F192;
-use lean_vm_core::StableProver;
 use std::time::Instant;
 use tzel_circuit::notes::{GUEST, Statement};
 use tzel_circuit::sample::{self, Seeded};
@@ -28,7 +26,7 @@ const LEAF_RATE: usize = 1;
 
 /// One program's zk proof checked against the native verifier, and, if `prove`, a leaf proved over it.
 fn check(label: &str, tx: &dyn Statement, prove: bool) {
-    StableProver::init();
+    dispatch::TieredProver::init();
     tx.check().expect("a valid statement");
     let program = compile(GUEST, &tx.replacements());
     let (streams, pi) = (tx.streams(), tx.public_outputs().public_input());
@@ -36,13 +34,12 @@ fn check(label: &str, tx: &dyn Statement, prove: bool) {
     let shapes = ZkShapes::TZEL;
     let start = Instant::now();
     entry_is_native(&program, &pi, &proof, &shapes).unwrap_or_else(|e| panic!("{label}: {e}"));
-    let report = rows_agree::<StableProver>(&program, &pi, &proof, &shapes).unwrap_or_else(|e| panic!("{label}: {e}"));
+    let report = rows_agree(&program, &pi, &proof, &shapes).unwrap_or_else(|e| panic!("{label}: {e}"));
     println!("{label}: {report:?}, checked in {:.1?}", start.elapsed());
     if prove {
         let start = Instant::now();
-        let (leaf, stats) =
-            prove_leaf_zk::<StableProver>(&program, [F192::ZERO; 2], &[(pi, proof)], LEAF_RATE, &shapes)
-                .unwrap_or_else(|e| panic!("{label}: the leaf: {e:?}"));
+        let (leaf, stats) = prove_leaf_zk(&program, [F192::ZERO; 2], &[(pi, proof)], LEAF_RATE, &shapes)
+            .unwrap_or_else(|e| panic!("{label}: the leaf: {e:?}"));
         assert!(leaf.verify_zk(&program, &[pi], &shapes), "{label}: the leaf as a root");
         let mut other = pi;
         other[0] += F192::ONE;

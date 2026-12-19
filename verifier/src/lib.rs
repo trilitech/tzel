@@ -470,7 +470,7 @@ mod tests {
         use tzel_circuit::notes::Statement as _;
         let witness = tzel_circuit::sample::random_transfer(7, 2);
         let public = witness.public_outputs();
-        let (plain, _) = tzel_circuit::prove::<lean_vm_core::StableProver>(
+        let (plain, _) = tzel_circuit::prove(
             &tzel_circuit::program(public.kind, public.n_inputs),
             &witness.streams(),
             public.public_input(),

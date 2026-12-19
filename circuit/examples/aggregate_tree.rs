@@ -10,10 +10,8 @@
 //! Prints each node's cycles, prove time and proof size, and the aggregator's seconds per transaction for a full tree
 //! of arity `ARITY`: `t_leaf / A + t_node / A^2 (1 + 1/A + ...)`, a node over nodes priced as one over leaves.
 
-use isa::Prover;
 use lean_aggregation::tree::{TreeProof, prove_leaf, prove_leaf_zk, prove_node, prove_node_zk};
 use lean_aggregation::zk_child::ZkShapes;
-use lean_vm_core::StableProver;
 use std::time::{Duration, Instant};
 use tzel_circuit::notes::{GUEST, Statement};
 use tzel_circuit::{compile, prove, prove_zk, sample};
@@ -32,7 +30,7 @@ fn main() {
     let (arity, rate, node_rate, distinct) = (env("ARITY", 2), env("RATE", 4), env("NODE_RATE", 1), env("DISTINCT", 2));
     let zk = env("ZK", 1) == 1;
     let shapes = &ZkShapes::TZEL;
-    StableProver::init();
+    dispatch::TieredProver::init();
     let txs: Vec<_> = (0..distinct as u64)
         .map(|seed| sample::random_transfer(seed + 1, 2))
         .collect();
@@ -66,9 +64,7 @@ fn main() {
             let proof = if zk {
                 prove_zk(&program, &tx.streams(), pi, rate).expect("zk proof").0
             } else {
-                prove::<StableProver>(&program, &tx.streams(), pi, rate)
-                    .expect("plain proof")
-                    .0
+                prove(&program, &tx.streams(), pi, rate).expect("plain proof").0
             };
             (pi, proof)
         })
@@ -79,16 +75,16 @@ fn main() {
 
     let leaf_of = |h, chunk: &[_]| {
         if zk {
-            prove_leaf_zk::<StableProver>(&program, h, chunk, node_rate, shapes)
+            prove_leaf_zk(&program, h, chunk, node_rate, shapes)
         } else {
-            prove_leaf::<StableProver>(&program, h, chunk, node_rate)
+            prove_leaf(&program, h, chunk, node_rate)
         }
     };
     let node_of = |chunk: &[TreeProof]| {
         if zk {
-            prove_node_zk::<StableProver>(&program, chunk, node_rate, shapes)
+            prove_node_zk(&program, chunk, node_rate, shapes)
         } else {
-            prove_node::<StableProver>(&program, chunk, node_rate)
+            prove_node(&program, chunk, node_rate)
         }
     };
     let verify = |node: &TreeProof, statements: &[_]| {
