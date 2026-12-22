@@ -563,6 +563,7 @@ bytes. Integers are little-endian.
 |---|---|---|
 | `/config/version` | u16 = 1 | |
 | `/config/auth_domain` | felt | Written at activation, immutable (§10.3) |
+| `/config/vaults` | marker | Written when the vaults are installed, so they are installed once (§6.1) |
 | `/tree/size` | u64 | |
 | `/tree/root` | felt | |
 | `/tree/frontier/<lvl:02x>` | felt | 0 ≤ lvl < 48 |
@@ -573,11 +574,11 @@ bytes. Integers are little-endian.
 | `/nf/<felt>` | `[0x01]` | Presence = spent |
 | `/nf_count` | u64 | |
 | `/shield_applied/<felt cm_new>` | `[0x01]` | |
-| `/pool/<asset felt>/<pkh felt>` | u128 | Same shape as `deposit_balance_path` (`tezos/rollup-kernel/src/lib.rs:590-597`). Deleted at 0. |
-| `/claim/<asset felt>/<recipient_id felt>` | u128 | Deleted at 0 |
-| `/asset/<asset felt>` | RLP `[home_runtime:u8, token_ref:bytes]` | Written on the first vault deposit (§6.2). Never deleted. |
-| `/supply/<asset felt>` | u128 | Value held inside TzEL: pools plus notes. Tez is `asset = 0`. |
-| `/claims_total/<asset felt>` | u128 | Outstanding claims, for the vault-solvency audit |
+| `/pool/<asset felt>/<pkh felt>` | u128 | Same shape as `deposit_balance_path` (`tezos/rollup-kernel/src/lib.rs:590-597`). Deleted at 0. A token pool counts units of `10^k` base units (§6.2). |
+| `/claim/<asset felt>/<recipient_id felt>` | u128 | Units; at most `2^64 - 1` per `(asset, recipient)` (§7.4). Deleted at 0. |
+| `/asset/<asset felt>` | RLP `[home:u8 (0 tezos, 1 ethereum), token_ref:bytes, k:u8]` | Written by the first vault `register` or `deposit` of the asset (§6.2). Never deleted. |
+| `/supply/<asset felt>` | u128 | Value held inside TzEL: pools plus notes, in units. Tez is `asset = 0`. |
+| `/claims_total/<asset felt>` | u128 | Outstanding claims, in units, for the vault-solvency audit (§6.7) |
 
 `/tzel/world_state`:
 
@@ -705,22 +706,25 @@ All routes require these headers. A missing or malformed header is
 | Method, path | Caller | Body in | 200 body | Gas (EVM gas) |
 |---|---|---|---|---|
 | `POST /deposit/<pkh felt hex>` | any | empty | new pool balance, uint256 BE (32 B) | `TZEL_NAC_DEPOSIT_GAS` |
-| `POST /vault/deposit` | EVM vault or FA2 vault | §5.3 | new pool balance, uint256 BE | `TZEL_NAC_VAULT_DEPOSIT_GAS` (+ `TZEL_NAC_ASSET_REGISTER_GAS` on first use) |
-| `POST /vault/claim` | EVM vault or FA2 vault | §5.3 | released amount, uint256 BE | `TZEL_NAC_CLAIM_GAS` |
+| `POST /vault/register` | ERC-20 vault or FA2 vault | §6.3 | the 32-byte `asset_id` | `TZEL_NAC_ASSET_REGISTER_GAS` |
+| `POST /vault/deposit` | ERC-20 vault or FA2 vault | §6.3 | `r`, the base units to refund, uint256 BE | `TZEL_NAC_VAULT_DEPOSIT_GAS` (+ `TZEL_NAC_ASSET_REGISTER_GAS` on first use) |
+| `POST /vault/claim` | ERC-20 vault or FA2 vault | §6.3 | `amt · 10^k`, the base units to pay, uint256 BE; 404 if no claim | `TZEL_NAC_CLAIM_GAS` |
 | `GET /root` | any | — | felt (32 B LE) | `TZEL_NAC_READ_GAS` |
 | `GET /root/<felt>` | any | — | uint256 BE: 1 valid, 0 not | read |
 | `GET /nullifier/<felt>` | any | — | uint256 BE: 1 spent, 0 not | read |
 | `GET /pool/<asset felt>/<pkh felt>` | any | — | uint256 BE | read |
 | `GET /claim/<asset felt>/<recipient_id felt>` | any | — | uint256 BE | read |
 | `GET /tree_size` | any | — | uint256 BE | read |
-| `GET /asset/<asset felt>` | any | — | `token_ref` UTF-8; 404 if unknown | read |
+| `GET /asset/<asset felt>` | any | — | `asset_ref` (`token_ref ";k=" k`) UTF-8; 404 if unknown | read |
+| `GET /supply/<asset felt>` | any | — | uint256 BE, units | read |
+| `GET /claims_total/<asset felt>` | any | — | uint256 BE, units | read |
 
 **Body encoding.** Integers are 32-byte big-endian words, so EVM callers
 can `abi.decode(..., (uint256))` and Michelson callers can use `NAT`.
 
 **Mapping to tezosx.md §4.** `/deposit/<pkh>/<asset>` and `/claim/...`
-became `/vault/deposit` and `/vault/claim` with binary bodies (F7). The
-semantics are unchanged.
+became `/vault/deposit` and `/vault/claim` with binary bodies (F7), and
+`/vault/register` was added. The bodies and answers are those of §6.3.
 
 ### 5.3 Route semantics
 
@@ -744,43 +748,49 @@ semantics are unchanged.
   fee just leaves `supply`. The earlier decision (an `EvmHolder::TzelPool`
   holder) assumed a single cross-runtime ledger that does not exist.
 
-**`POST /vault/deposit`:**
+**`/vault/*`, common rules** (normative detail in §6.3):
 
 - **Caller.** `X-Tezos-Sender` must equal `"ethereum:" + lower(TZEL_ERC20_VAULT)`
   or `"tezos:" + TZEL_FA2_VAULT`. Otherwise **403**.
 - **Amount header.** `X-Tezos-Amount` must be 0. Otherwise 400.
-- **Body:**
-  - from the ERC-20 vault: `abi.encode(address token, uint256 amount, bytes32 pkh)`,
-    96 bytes;
-  - from the FA2 vault: `PACK(Pair (address token) (Pair (nat token_id) (Pair (nat amount) (bytes pkh))))`.
-    TzEL decodes the Micheline with the kernel's Micheline codec
-    **(inferred available to the runtime crate)**.
-- **Checks:**
-  - `0 < amount <= u64::MAX`, else 400;
-  - `pkh` is a canonical felt;
-  - an FA2 `token` is a KT1 (a `tz` address gives 400);
-  - `token_id < 2^256`.
+- **Bodies.** From the ERC-20 vault, the exact-length ABI encoding of the
+  route's arguments; from the FA2 vault, the strict `PACK` of nested pairs.
+  Both name the token, the exponent `k` (`k <= 57`) and the route's
+  arguments; an FA2 token is a KT1 without entrypoint and a `token_id <
+  2^256`. Anything else is 400.
+- **Asset.** TzEL builds `token_ref` from the body **and the calling
+  vault** (`ethereum:` references from the ERC-20 vault only, `tezos:` from
+  the FA2 vault only), then `asset_ref = token_ref ";k=" k` and `asset_id =
+  H("tzel:asset:" ‖ asset_ref)` (§6.2).
+
+**`POST /vault/register`:** body `(token, k)`. Registers `/asset/<asset_id>`
+if absent (idempotent; a different record at the id, `asset_id = 0` and the
+reserved all-`0xff` id are refused) and answers the 32-byte `asset_id`.
+
+**`POST /vault/deposit`:** body `(token, k, amount, pkh)`, `amount` being
+what the vault actually received, in base units.
+
+- **Checks:** `amount < 2^256`; `pkh` is a 32-byte canonical felt.
 - **Effect:**
-  - `ref = canonical_token_ref(...)` (§6.2), `asset_id = H("tzel:asset:" ‖ ref)`;
-  - register `/asset/<asset_id>` if absent;
-  - `pool[(asset_id, pkh)] += amount`; `supply[asset_id] += amount`;
+  - register the asset if absent;
+  - split `amount = v · 10^k + r` with `r < 10^k`, and require
+    `1 <= v <= 2^64 - 1`, else 400;
+  - `pool[(asset_id, pkh)] += v`; `supply[asset_id] += v`;
   - `Deposit` event.
+- **Answer.** `r`, the base units the vault refunds to the depositor in the
+  same operation: dust below one unit never enters the zone.
 
-**`POST /vault/claim`:**
+**`POST /vault/claim`:** body `(token, k, recipient)`. From the ERC-20
+vault the recipient string is `"ethereum:" + lower(recipient)`, from the FA2
+vault `"tezos:" + b58(recipient)` (an address without entrypoint).
 
-- **Caller and amount.** Same vault check and zero-amount rule.
-- **Body:**
-  - ERC-20 vault: `abi.encode(address token, address recipient)`, so the
-    recipient string is `"ethereum:" + lower(recipient)`;
-  - FA2 vault: `PACK(Pair (address token) (Pair (nat token_id) (address recipient)))`,
-    so the recipient string is `"tezos:" + b58(recipient)`.
 - **Effect.** `recipient_id = H(recipient_string)`. If
   `claim[(asset_id, recipient_id)]` is 0 or absent, return 404. Otherwise
   set the claim to 0, `claims_total[asset_id] -= amt`, emit
-  `ClaimReleased`, and return `amt`.
-- **Atomicity.** The vault transfers `amt` in the **same** operation. If
-  that transfer fails, the caller's frame reverts and `TzelJournal`
-  restores the claim (§4.4).
+  `ClaimReleased`, and answer `amt · 10^k`, the base units to pay.
+- **Atomicity.** The vault transfers exactly that in the **same**
+  operation. If that transfer fails, the caller's frame reverts and
+  `TzelJournal` restores the claim (§4.4).
 
 ### 5.4 Status codes and gas
 
@@ -825,10 +835,8 @@ to a claim, claim payout, and the hostile-token cases of §6.6). Only FA2
 tokens are supported on the Michelson side (no FA1.2), and only ERC-20
 tokens on the EVM side. Registration is permissionless.
 
-This section is normative for the vault routes. Where §4.2 and §5.2–5.3
-still describe the earlier draft (`/asset/<id>` holding no exponent,
-`/vault/deposit` answering the pool balance, no `/vault/register`), this
-section supersedes them.
+This section is normative for the vault routes; §4.2 and §5.2–5.3 summarize
+it.
 
 ### 6.1 Placement
 
@@ -1124,7 +1132,8 @@ recipient_id = H(UTF8(recipient))                ; core::hash (BLAKE2s-256, 251-
   avoids stranding claims of contracts that cannot call the vault.
 - **Wallets.** A wallet must derive `asset_id` from `asset_ref` (with `k`),
   allow non-tez unshields, and offer vault `register`/`deposit`/`claim`
-  calls; the end-to-end tests drive these through fixtures until it does.
+  calls. `tzel-wallet` does (`apps/README.md`, "Tokens"); the end-to-end
+  tests of the Tezos X repository drive the zone through fixtures.
 
 ---
 
@@ -1664,5 +1673,6 @@ as bulk copies stay rare.
 | `TZEL_ROOT_WINDOW_BLOCKS`, `TZEL_ROOT_RING` | TBD | §3.4 |
 | `TZEL_GAS_*`, `TZEL_NAC_*_GAS` | TBD (phase 0) | §9.1, §5.2 |
 | `TZEL_FEE_MARGIN`, `TZEL_RPC_RATE`, `TZEL_MAX_BAD_PROOFS_PER_PUBLISHER` | TBD (node policy) | §9.3 |
-| `TZEL_ERC20_VAULT`, `TZEL_FA2_VAULT` | TBD fixed addresses | §6.1 |
+| `TZEL_ERC20_VAULT`, `TZEL_FA2_VAULT` | `0xff00000000000000000000000000000000000020`, `KT1TFoKCSiXprwLDx6cSsvtZmzuADgbkpkUP` | §6.1 |
+| `K_MAX` | 57 | §6.2 |
 | `TZEL_DEPLOYMENT_SALT` | per network | §10.3 |
