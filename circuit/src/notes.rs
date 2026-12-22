@@ -167,6 +167,11 @@ pub fn check_signature(auth_root: &Value, id: &LmsId, sig: &LmsSignature, sighas
     if sig.q >= 1 << AUTH_DEPTH {
         return Err(Invalid::KeyIndexOutOfRange);
     }
+    // The guest reads exactly `LMOTS_P` chain values and `AUTH_DEPTH` siblings: any other shape is no signature, and
+    // must be refused here rather than reach the hashing, which indexes them.
+    if sig.y.len() != LMOTS_P || sig.siblings.len() != AUTH_DEPTH {
+        return Err(Invalid::Signature);
+    }
     if !hashes::lms_verify(auth_root, id, sig.q, sighash, &sig.c, &sig.y, &sig.siblings) {
         return Err(Invalid::Signature);
     }

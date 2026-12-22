@@ -51,3 +51,31 @@ fn mutations_are_rejected() {
         assert!(prove(&tx).is_err(), "{name}: the guest accepts what the check rejects");
     }
 }
+
+type Shape = (&'static str, fn(&mut Shield));
+
+/// A signature of the wrong shape is refused by the native check, not a panic in the hashing.
+#[test]
+fn malformed_signature_shapes_are_rejected() {
+    let mut rng = Seeded::new(3);
+    let domain = rng.value();
+    let valid = sample::shield(&mut rng, domain, 400_000, TEZ, 100_000, 1);
+    valid.check().expect("a valid shield");
+    let shapes: &[Shape] = &[
+        ("no chain values", |tx| tx.sig.y.clear()),
+        ("one chain value short", |tx| {
+            tx.sig.y.pop();
+        }),
+        ("one chain value extra", |tx| tx.sig.y.push(tx.sig.y[0])),
+        ("no siblings", |tx| tx.sig.siblings.clear()),
+        ("one sibling short", |tx| {
+            tx.sig.siblings.pop();
+        }),
+        ("one sibling extra", |tx| tx.sig.siblings.push(tx.sig.siblings[0])),
+    ];
+    for (name, mutate) in shapes {
+        let mut tx = valid.clone();
+        mutate(&mut tx);
+        assert_eq!(tx.check().err(), Some(Invalid::Signature), "{name}");
+    }
+}
