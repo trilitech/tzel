@@ -2,9 +2,11 @@ pub mod batch;
 mod bundle;
 pub mod programs;
 
+#[cfg(feature = "single-proof")]
+use tzel_core::kernel_wire::{kernel_proof_to_host, KernelStarkProof};
 use tzel_core::{
-    kernel_wire::{kernel_proof_to_host, KernelStarkProof, KernelVerifierConfig},
-    validate_single_task_program_hash, CircuitKind, ProgramHashes, Proof,
+    kernel_wire::KernelVerifierConfig, validate_single_task_program_hash, CircuitKind,
+    ProgramHashes, Proof,
 };
 
 pub use bundle::{announced_log_inv_rate, ProofBundle, LEANVM_PROOF_MAGIC, ZERO_KNOWLEDGE};
@@ -37,12 +39,16 @@ impl DirectProofVerifier {
         Ok(Self::verified(config.verified_program_hashes.clone()))
     }
 
+    /// Verify one transaction's zk proof of `circuit`. Only with the `single-proof` feature: a verifier of
+    /// aggregate roots alone never verifies a transaction's proof.
+    #[cfg(feature = "single-proof")]
     pub fn validate(&self, proof: &Proof, circuit: CircuitKind) -> Result<(), String> {
         check_proof_shape(proof)?;
         validate_stark_circuit(proof, circuit, &self.program_hashes)?;
         verify_stark_bundle(proof)
     }
 
+    #[cfg(feature = "single-proof")]
     pub fn validate_kernel(
         &self,
         proof: &KernelStarkProof,
@@ -123,6 +129,7 @@ pub fn validate_stark_circuit(
         })
 }
 
+#[cfg(feature = "single-proof")]
 fn verify_stark_bundle(proof: &Proof) -> Result<(), String> {
     let Proof::Stark {
         proof_bytes,
@@ -161,6 +168,7 @@ pub fn compute_executable_program_hash(
 }
 
 #[cfg(test)]
+#[cfg_attr(not(feature = "single-proof"), allow(dead_code, unused_imports))]
 mod tests {
     use std::sync::OnceLock;
 
@@ -261,6 +269,7 @@ mod tests {
         assert!(err.contains("unexpected circuit program hash"));
     }
 
+    #[cfg(feature = "single-proof")]
     #[test]
     fn test_verify_stark_bundle_rejects_invalid_proof_bytes_without_metadata() {
         let err = verify_stark_bundle(&sample_stark_proof(vec![f(1), f(5), f(22), f(99), f(100)]))
@@ -268,6 +277,7 @@ mod tests {
         assert!(err.contains("not a standard zstd frame"), "{err}");
     }
 
+    #[cfg(feature = "single-proof")]
     #[test]
     fn test_direct_verifier_validate_checks_shape_then_program() {
         let verified = DirectProofVerifier::verified(sample_hashes());
@@ -284,6 +294,7 @@ mod tests {
         assert!(err.contains("unexpected circuit program hash"), "{err}");
     }
 
+    #[cfg(feature = "single-proof")]
     #[test]
     fn test_direct_verifier_validate_kernel_uses_host_conversion() {
         let hashes = leanvm_program_hashes();
@@ -343,6 +354,7 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(feature = "single-proof")]
     #[test]
     fn test_verified_real_bridge_fixture_proofs_validate() {
         let fixture = verified_bridge_fixture();
@@ -391,6 +403,7 @@ mod tests {
         assert!(err.contains("unknown field `verify_meta`"), "{err}");
     }
 
+    #[cfg(feature = "single-proof")]
     #[test]
     fn test_verified_real_bridge_fixture_rejects_tampered_output_preimage() {
         let fixture = verified_bridge_fixture();
@@ -432,6 +445,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "single-proof")]
     #[test]
     fn test_stark_proofs_validate_through_direct_verifier() {
         let verifier = DirectProofVerifier::verified_leanvm();
@@ -573,6 +587,7 @@ mod tests {
 
     /// Only one standard zstd frame is accepted: no legacy (pre-1.0) frame,
     /// which ignores the window limit, no skippable frame, nothing after.
+    #[cfg(feature = "single-proof")]
     #[test]
     fn test_proof_bundle_accepts_exactly_one_standard_frame() {
         let raw = [bundle::LEANVM_PROOF_MAGIC.as_slice(), b"not a proof"].concat();
@@ -602,6 +617,7 @@ mod tests {
         assert!(err(frame[..frame.len() - 1].to_vec()).contains("exactly one zstd frame"));
     }
 
+    #[cfg(feature = "single-proof")]
     #[test]
     fn test_proof_bundle_rejects_oversized_zstd_payload() {
         let oversized = vec![0u8; bundle::MAX_DECOMPRESSED_PROOF_BYTES + 1024];

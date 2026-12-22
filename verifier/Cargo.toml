@@ -8,6 +8,14 @@ rust-version = "1.97"
 name = "tzel_verifier"
 path = "src/lib.rs"
 
+[features]
+# The single-proof verifier: `DirectProofVerifier::validate`, `validate_kernel` and `ProofBundle::verify`, which
+# verify one transaction's zk proof. The aggregator, the wallet, the prover and the services use it to check proofs
+# before aggregating them. A verifier of aggregate roots only (the Tezos X zone's kernel, which never verifies a
+# user's proof) builds with `default-features = false` and cannot link it.
+default = ["single-proof"]
+single-proof = []
+
 [dependencies]
 anyhow = "1"
 hex = "0.4"

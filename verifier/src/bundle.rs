@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+#[cfg(feature = "single-proof")]
 use tzel_core::batch_wire::BATCH_USER_LOG_INV_RATE;
 use tzel_core::F as RawF;
 
@@ -104,6 +105,7 @@ impl ProofBundle {
             .map_err(|e| anyhow!("circuit verification FAILED: {e}"))
     }
 
+    #[cfg(feature = "single-proof")]
     fn verify_leanvm(&self, raw_leanvm_proof: &[u8]) -> Result<()> {
         let statement = self.statement()?;
         let bytecode = programs::bytecode(statement.kind, statement.n_inputs)
@@ -124,6 +126,8 @@ impl ProofBundle {
         Ok(())
     }
 
+    /// Verify the transaction's zk proof alone. Only with the `single-proof` feature.
+    #[cfg(feature = "single-proof")]
     pub fn verify(&self) -> Result<()> {
         let raw_leanvm_proof = decompress_leanvm_proof(&self.proof_bytes)?;
         self.verify_leanvm(&raw_leanvm_proof)

@@ -540,3 +540,57 @@ fn trailing_bytes_and_too_many_members_are_refused() {
         .collect();
     assert!(aggregate_with_shape(&members, Shape::CANONICAL).is_err());
 }
+
+/// The smallest batches, of one and two members: the zone takes a single operation as a batch of one, so the root over
+/// one member is what every lone operation carries. Each round-trips, verifies through the zone's entry point, and
+/// refuses another member in place of its own, a member added and a member dropped.
+#[test]
+fn batches_of_one_and_two_round_trip() {
+    let t = txs();
+    let verifier = DirectProofVerifier::verified_leanvm();
+    for members in [
+        vec![t.shield.clone()],
+        vec![t.unshields[0].clone()],
+        vec![t.transfers[0].clone(), t.unshields[1].clone()],
+    ] {
+        let (batch, report) = aggregate(&members).expect("aggregate");
+        eprintln!("batch of {}:", members.len());
+        print(&report);
+        assert_eq!(batch.root.claims.len(), 1, "a leaf root");
+        let bytes = batch.to_wire().unwrap();
+        let statements =
+            verify_aggregate_batch_bytes(&batch.members, &bytes).expect("the batch verifies");
+        assert_eq!(statements.len(), members.len());
+        assert_eq!(
+            decode_aggregate_batch(&bytes).unwrap(),
+            (members.len(), batch.root.clone())
+        );
+        let circuits: Vec<_> = members.iter().map(circuit).collect();
+        assert_eq!(
+            verifier
+                .validate_aggregate_batch(&batch.members, &circuits, &batch.root)
+                .unwrap(),
+            statements
+        );
+        // Another member's statement in place of the first.
+        let mut other = batch.clone();
+        other.members[0] = t.transfer_1.output_preimage.clone();
+        refused(&other, "another member in place of the first");
+        let mut more = batch.clone();
+        more.members.push(batch.members[0].clone());
+        refused(&more, "a member added");
+        let mut fewer = batch.clone();
+        fewer.members.pop();
+        refused(&fewer, "a member dropped");
+        // A public output of the last member altered.
+        let mut altered = batch.clone();
+        altered.members.last_mut().unwrap()[4][0] ^= 1;
+        refused(&altered, "the last member's output altered");
+        eprintln!(
+            "{} members: wire {} bytes, root proof {} B",
+            members.len(),
+            bytes.len(),
+            batch.root.proof.len()
+        );
+    }
+}
