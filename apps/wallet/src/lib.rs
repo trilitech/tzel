@@ -490,6 +490,13 @@ struct WalletAuthFloor {
     addr_counter: u32,
     #[serde(default)]
     ots_key_indices: std::collections::HashMap<u32, u32>,
+    /// In a wallet's sidecar: the install ID (`host_install_id`) of the
+    /// host that last saved the wallet. A sidecar naming another host, or
+    /// none while this host keeps IDs, was written elsewhere: the wallet's
+    /// directory was restored or synced here, and its sidecar cannot vouch
+    /// for keys used on the other host. Absent from host-wide floors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1061,6 +1068,7 @@ impl WalletFile {
             wallet_fingerprint: hash(&self.master_sk),
             addr_counter: self.addr_counter,
             ots_key_indices,
+            host_id: None,
         }
     }
 
@@ -1536,9 +1544,9 @@ fn acquire_wallet_lock(path: &str) -> Result<WalletLock, String> {
 
 /// Load a wallet and bring its LM-OTS state up to every floor recorded for
 /// it: the wallet file, its sidecar, and the host-wide floor. A wallet that
-/// looks restored (no sidecar of its own, or behind a floor) also skips a
-/// random number of keys on every address before it signs again
-/// (`apply_lms_floors`).
+/// looks restored (no sidecar of its own, behind a floor, or last saved on
+/// another host: `sidecar_written_elsewhere`) also skips a random number of
+/// keys on every address before it signs again (`apply_lms_floors`).
 fn load_wallet(path: &str) -> Result<WalletFile, String> {
     warn_if_wallet_permissions_are_too_open(path);
     let data = std::fs::read_to_string(path).map_err(|e| format!("read wallet: {}", e))?;
@@ -1550,8 +1558,15 @@ fn load_wallet(path: &str) -> Result<WalletFile, String> {
     let bypass = std::env::var(ACCEPT_MISSING_LMS_FLOOR_ENV).as_deref() == Ok("1");
     refuse_signed_wallet_without_floor(path, &wallet, sidecar.is_some(), host.is_some(), bypass)?;
     // Every save writes the sidecar: a wallet with addresses but no sidecar
-    // of its own was copied or restored.
-    let copied = sidecar.is_none() && wallet.addr_counter > 0;
+    // of its own was copied or restored. One whose sidecar was written on
+    // another host was restored or synced here.
+    let elsewhere = match (&sidecar, host_floor_dir()) {
+        (Some(sidecar), Some(_)) => {
+            sidecar_written_elsewhere(sidecar, host.is_some(), read_host_install_id()?.as_deref())
+        }
+        _ => false,
+    };
+    let copied = (sidecar.is_none() && wallet.addr_counter > 0) || elsewhere;
     let floors: Vec<&WalletAuthFloor> = sidecar.iter().chain(host.iter()).collect();
     if apply_lms_floors(&mut wallet, &floors, copied, &mut lms_restore_skip) {
         eprintln!(
@@ -1618,10 +1633,103 @@ fn save_watch_wallet(path: &str, watch: &WatchWalletFile) -> Result<(), String> 
 
 /// Write the wallet's floors: its sidecar and the host-wide one. Called by
 /// every `save_wallet`, so a reserved one-time key is recorded in all of
-/// them before the signature leaves the wallet.
+/// them before the signature leaves the wallet. The sidecar names this
+/// host's install ID (created and made durable first), so a copy of the
+/// directory loaded on another host is seen as restored.
 fn save_wallet_auth_floor(path: &str, floor: &WalletAuthFloor) -> Result<(), String> {
-    write_auth_floor_file(&wallet_auth_floor_path(path), floor, "wallet auth floor")?;
+    let mut sidecar = floor.clone();
+    sidecar.host_id = host_install_id()?;
+    write_auth_floor_file(&wallet_auth_floor_path(path), &sidecar, "wallet auth floor")?;
     save_host_auth_floor(floor)
+}
+
+/// Whether the wallet's `sidecar` was written on another host than this
+/// one, whose install ID is `this_host` (`None`: this host has never saved a
+/// wallet): the sidecar names another host's ID, or names one while this
+/// host has none, or (a sidecar from before install IDs) shows signatures
+/// that this host's floor (`has_host_floor`) never recorded. A restored or
+/// synced wallet directory brings its sidecar along, so the sidecar alone
+/// cannot tell what the other host signed after it.
+fn sidecar_written_elsewhere(
+    sidecar: &WalletAuthFloor,
+    has_host_floor: bool,
+    this_host: Option<&str>,
+) -> bool {
+    let sidecar_signed = sidecar.ots_key_indices.values().any(|next| *next > 0);
+    match (&sidecar.host_id, this_host) {
+        (Some(theirs), Some(ours)) => theirs != ours || (!has_host_floor && sidecar_signed),
+        (Some(_), None) => true,
+        (None, _) => !has_host_floor && sidecar_signed,
+    }
+}
+
+/// The file in the host-wide floor directory holding this host's install
+/// ID: random, made once per host (per state directory), never copied with
+/// a wallet.
+const HOST_INSTALL_ID_FILE: &str = "install-id";
+
+fn host_install_id_path() -> Option<PathBuf> {
+    host_floor_dir().map(|dir| dir.join(HOST_INSTALL_ID_FILE))
+}
+
+/// This host's install ID, if it has one yet. `None` too when there is no
+/// host-wide floor directory.
+fn read_host_install_id() -> Result<Option<String>, String> {
+    let Some(path) = host_install_id_path() else {
+        return Ok(None);
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(data) => {
+            let id = data.trim();
+            if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "host install ID {} is malformed (delete it: the wallets saved on this \
+                     host then skip ahead once in their one-time keys)",
+                    path.display()
+                ));
+            }
+            Ok(Some(id.to_ascii_lowercase()))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "read host install ID {}: {} (set {} to move it)",
+            path.display(),
+            err,
+            LMS_STATE_DIR_ENV
+        )),
+    }
+}
+
+/// This host's install ID, made (durably: fsync, link into place, fsync the
+/// directory) if it has none. `None` when there is no host-wide floor
+/// directory. Two processes making it at once agree: the link refuses to
+/// replace an ID already in place, and the loser reads the winner's.
+fn host_install_id() -> Result<Option<String>, String> {
+    if let Some(id) = read_host_install_id()? {
+        return Ok(Some(id));
+    }
+    let Some(path) = host_install_id_path() else {
+        return Ok(None);
+    };
+    let dir = parent_dir_or_cwd(&path);
+    std::fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "create host-wide LMS floor directory {}: {} (set {} to move it)",
+            dir.display(),
+            e,
+            LMS_STATE_DIR_ENV
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let id = hex::encode(random_felt());
+    write_private_file_once(&path, id.as_bytes(), "host install ID")?;
+    read_host_install_id()?
+        .map(Some)
+        .ok_or_else(|| format!("host install ID {} vanished", path.display()))
 }
 
 fn write_auth_floor_file(
@@ -1926,11 +2034,33 @@ fn save_host_auth_floor(floor: &WalletAuthFloor) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
-    let merged = match read_host_auth_floor(&floor.wallet_fingerprint)? {
+    let mut merged = match read_host_auth_floor(&floor.wallet_fingerprint)? {
         Some(existing) => merge_auth_floors(existing, floor),
         None => floor.clone(),
     };
+    merged.host_id = None;
     write_auth_floor_file(&path, &merged, "host-wide LMS floor")
+}
+
+/// Durably create the private (0600) file `path` holding `data`, unless it
+/// already exists: fsync a temporary file, link it into place (which never
+/// replaces an existing file), then fsync the directory. Of two processes
+/// creating it at once, one wins and the other keeps the winner's file.
+fn write_private_file_once(path: &Path, data: &[u8], label: &str) -> Result<(), String> {
+    let (tmp, mut file) = create_private_temp_file(path, label)?;
+    let written = file
+        .write_all(data)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("write {}: {}", label, e));
+    drop(file);
+    let linked = written.and_then(|()| match std::fs::hard_link(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(format!("create {} {}: {}", label, path.display(), err)),
+    });
+    let _ = std::fs::remove_file(&tmp);
+    linked?;
+    sync_parent_dir(path)
 }
 
 /// The directory holding `path`. A bare file name such as `alice.wallet` has
@@ -6310,6 +6440,7 @@ mod tests {
             wallet_fingerprint: hash(&w.master_sk),
             addr_counter,
             ots_key_indices: indices.iter().copied().collect(),
+            host_id: None,
         }
     }
 
@@ -6439,6 +6570,183 @@ mod tests {
 
         TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = None);
         TEST_LMS_RESTORE_SKIP.with(|c| c.set(None));
+    }
+
+    /// A host for the install-ID tests: its own host-wide floor directory.
+    fn use_host(state: &std::path::Path) {
+        TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = Some(state.to_path_buf()));
+    }
+
+    #[test]
+    fn test_sidecar_names_this_hosts_install_id() {
+        let state = tempfile::tempdir().unwrap();
+        use_host(state.path());
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+        save_wallet(wallet_path_str, &test_wallet(1)).expect("save");
+        let id = read_host_install_id()
+            .unwrap()
+            .expect("an install ID was made");
+        assert_eq!(id.len(), 64);
+        assert_eq!(host_install_id().unwrap().as_deref(), Some(id.as_str()));
+        let sidecar: WalletAuthFloor = serde_json::from_str(
+            &std::fs::read_to_string(wallet_auth_floor_path(wallet_path_str)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar.host_id.as_deref(), Some(id.as_str()));
+        // The host-wide floor carries no install ID.
+        let host = read_host_auth_floor(&sidecar.wallet_fingerprint)
+            .unwrap()
+            .unwrap();
+        assert_eq!(host.host_id, None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(host_install_id_path().unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = None);
+    }
+
+    #[test]
+    fn test_reopen_on_the_same_host_does_not_skip() {
+        let state = tempfile::tempdir().unwrap();
+        use_host(state.path());
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+        let mut w = test_wallet(1);
+        let _ = w.reserve_next_auth(0).expect("sign");
+        save_wallet(wallet_path_str, &w).expect("save");
+        for _ in 0..3 {
+            let mut w = load_wallet(wallet_path_str).expect("reopen");
+            assert!(w.ots_skip_to.is_empty(), "a reopen must not skip");
+            save_wallet(wallet_path_str, &w).expect("save");
+            let (key_idx, _, _, _) = w.reserve_next_auth(0).expect("sign");
+            save_wallet(wallet_path_str, &w).expect("save");
+            assert!(key_idx >= 1);
+        }
+        let w = load_wallet(wallet_path_str).expect("reopen");
+        assert!(w.ots_skip_to.is_empty());
+        assert_eq!(w.addresses[0].bds.next_index, 4);
+        TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = None);
+    }
+
+    #[test]
+    fn test_whole_directory_restored_on_a_new_host_skips() {
+        TEST_LMS_RESTORE_SKIP.with(|c| c.set(Some(7)));
+        let host_a = tempfile::tempdir().unwrap();
+        let host_b = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+        let floor_path = wallet_auth_floor_path(wallet_path_str);
+
+        // Host A signs once, then the directory is backed up.
+        use_host(host_a.path());
+        let mut w = test_wallet(1);
+        let _ = w.reserve_next_auth(0).expect("sign");
+        save_wallet(wallet_path_str, &w).expect("save");
+        let backup_wallet = std::fs::read(&wallet_path).unwrap();
+        let backup_floor = std::fs::read(&floor_path).unwrap();
+        // Host A keeps signing after the backup.
+        let mut w = load_wallet(wallet_path_str).expect("load");
+        let _ = w.reserve_next_auth(0).expect("sign");
+        let _ = w.reserve_next_auth(0).expect("sign");
+        save_wallet(wallet_path_str, &w).expect("save");
+
+        // The backup, wallet and sidecar alike, restored on a fresh host B:
+        // nothing there remembers keys 1 and 2, so the wallet must skip.
+        use_host(host_b.path());
+        std::fs::write(&wallet_path, &backup_wallet).unwrap();
+        std::fs::write(&floor_path, &backup_floor).unwrap();
+        let mut restored = load_wallet(wallet_path_str).expect("restored wallet loads");
+        assert_eq!(restored.ots_skip_to.get(&0), Some(&8));
+        let (key_idx, _, _, _) = restored.reserve_next_auth(0).expect("sign");
+        assert_eq!(key_idx, 8);
+        save_wallet(wallet_path_str, &restored).expect("save on host B");
+        // Saved on B: B's ID adopted, so B's next reopen does not skip again.
+        let reopened = load_wallet(wallet_path_str).expect("reopen on B");
+        assert!(reopened.ots_skip_to.is_empty());
+        assert_eq!(reopened.addresses[0].bds.next_index, 9);
+
+        TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = None);
+        TEST_LMS_RESTORE_SKIP.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn test_wallet_alternating_between_two_hosts_skips_each_time() {
+        TEST_LMS_RESTORE_SKIP.with(|c| c.set(Some(3)));
+        let host_a = tempfile::tempdir().unwrap();
+        let host_b = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let wallet_path_str = wallet_path.to_str().unwrap();
+
+        use_host(host_a.path());
+        let mut w = test_wallet(1);
+        let _ = w.reserve_next_auth(0).expect("sign");
+        save_wallet(wallet_path_str, &w).expect("save on A");
+        let mut expected_next = 1u32;
+        for round in 0..4 {
+            // A directory synced between two hosts: each switch is a restore.
+            let host = if round % 2 == 0 { &host_b } else { &host_a };
+            use_host(host.path());
+            let mut w = load_wallet(wallet_path_str).expect("load on the other host");
+            assert_eq!(
+                w.ots_skip_to.get(&0),
+                Some(&(expected_next + 3)),
+                "round {round}: a switch of host must skip"
+            );
+            let (key_idx, _, _, _) = w.reserve_next_auth(0).expect("sign");
+            assert_eq!(key_idx, expected_next + 3);
+            save_wallet(wallet_path_str, &w).expect("save");
+            expected_next = key_idx + 1;
+        }
+
+        TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = None);
+        TEST_LMS_RESTORE_SKIP.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn test_sidecar_written_elsewhere_rules() {
+        let signed = WalletAuthFloor {
+            wallet_fingerprint: [1; 32],
+            addr_counter: 1,
+            ots_key_indices: [(0, 3)].into_iter().collect(),
+            host_id: Some("a".repeat(64)),
+        };
+        let unsigned = WalletAuthFloor {
+            ots_key_indices: [(0, 0)].into_iter().collect(),
+            ..signed.clone()
+        };
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        // Same host, its floor present: a plain reopen.
+        assert!(!sidecar_written_elsewhere(&signed, true, Some(&a)));
+        // Another host's ID, or an ID while this host has none.
+        assert!(sidecar_written_elsewhere(&signed, true, Some(&b)));
+        assert!(sidecar_written_elsewhere(&unsigned, false, Some(&b)));
+        assert!(sidecar_written_elsewhere(&signed, false, None));
+        // Signed, and no host floor here, whatever the ID says.
+        assert!(sidecar_written_elsewhere(&signed, false, Some(&a)));
+        // A sidecar from before install IDs: only the missing host floor tells.
+        let legacy = WalletAuthFloor {
+            host_id: None,
+            ..signed.clone()
+        };
+        assert!(!sidecar_written_elsewhere(&legacy, true, Some(&a)));
+        assert!(sidecar_written_elsewhere(&legacy, false, Some(&a)));
+        assert!(sidecar_written_elsewhere(&legacy, false, None));
+        let legacy_unsigned = WalletAuthFloor {
+            host_id: None,
+            ..unsigned
+        };
+        assert!(!sidecar_written_elsewhere(&legacy_unsigned, false, None));
     }
 
     #[test]
