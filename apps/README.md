@@ -47,3 +47,37 @@ tzel-wallet --wallet alice.json profile init \
 
 Without the `--dal-*` options the wallet can sync and read balances but not
 submit operations.
+
+### One wallet, one host
+
+A wallet signs with LM-OTS one-time keys: signing twice with one key lets
+anyone forge a spend. The wallet records the next key of every address in
+the wallet file, in a sidecar next to it (`<wallet>.xmss-floor`), and in a
+host-wide floor (`$TZEL_WALLET_STATE_DIR`, else `$XDG_STATE_HOME/tzel`, else
+`~/.local/state/tzel`), and signs from the highest. That host-wide directory
+also holds a random install ID, which every save writes into the sidecar. A
+wallet whose sidecar names another host's ID (its directory restored from a
+backup onto another machine, or copied there), or that has signed but has
+no host-wide floor here, is treated as restored: every address skips a
+random 512 to 2048 keys before it signs again.
+
+**Never share a wallet directory between machines through a sync service**
+(Dropbox, Syncthing, a network share). Each switch of machine burns up to
+2048 keys of every address (an address has 32,768), and two machines
+signing before the folder has synced can still reuse a key. Use the wallet
+from one machine; to move it, stop using it on the old one first.
+
+### Pending spends
+
+A submitted transfer or unshield locks its notes until a sync sees it
+applied. The zone writes receipts for applied operations only, so an
+operation it refused, or one that never reached a block, leaves no trace;
+`sync` gives such a spend up, and its notes are selectable again, once its
+proof's root has left the zone's root-validity window (172,800 blocks, plus a
+margin of 1,000) without the operation being applied, or as soon as another
+operation spends one of its notes. `tzel-wallet abandon-pending` lists the
+pending spends, and `abandon-pending <N> --yes` gives one up by hand. A spend
+given up could still be forced in through the L1 delayed inbox by anyone
+holding its bytes; it cannot double-spend (a new spend of the same notes and
+the old one share nullifiers, and only the first applied counts), but the
+payment it makes may still happen.

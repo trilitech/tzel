@@ -458,6 +458,11 @@ fn evm_recipient_refusal(b: &[u8; 20]) -> Option<&'static str> {
 // Fees (kernel `tzel.rs`: `TzelTransaction::required_fee`)
 // ═══════════════════════════════════════════════════════════════════════
 
+/// Blocks a superseded tree root stays valid for in a sequenced operation
+/// (the zone's root-validity window; a forced operation may use any past
+/// root).
+pub(crate) const ROOT_WINDOW_BLOCKS: u64 = 172_800;
+
 /// EVM gas a TzEL operation counts for once its proof is attempted.
 pub(crate) const RUN_GAS: u64 = 10_000_000;
 /// EVM gas per spent note.

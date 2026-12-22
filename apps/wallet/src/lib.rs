@@ -506,7 +506,29 @@ struct PendingSpend {
     description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     operation_hash: Option<String>,
+    /// The zone's block number when the operation was submitted (its head
+    /// right after the sequencer admitted it). Stamped by the first sync for
+    /// a pending spend from before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submitted_at: Option<u64>,
+    /// The size of the note tree whose root the proof is against (or, for
+    /// a pending spend from before this field, an upper bound of it). The
+    /// root stops being the zone's tip once the tree grows past it; see
+    /// `expire_pending_spends`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_tree_size: Option<u64>,
 }
+
+/// Blocks a pending spend's root must have been superseded for before the
+/// wallet gives the spend up: the zone's root-validity window
+/// ([`zone::ROOT_WINDOW_BLOCKS`]) plus a margin. See
+/// `expire_pending_spends`.
+const PENDING_SPEND_EXPIRY_BLOCKS: u64 = zone::ROOT_WINDOW_BLOCKS + PENDING_SPEND_EXPIRY_MARGIN;
+
+/// The margin of [`PENDING_SPEND_EXPIRY_BLOCKS`] over the root window: off-by-ones in
+/// how the window is counted, and a sequenced block that read the state of
+/// a slightly earlier one, are covered many times over.
+const PENDING_SPEND_EXPIRY_MARGIN: u64 = 1_000;
 
 /// A pending L1 bridge deposit pool. Each pool is keyed by
 /// `pubkey_hash = H(auth_domain, auth_root, auth_pub_seed, blind)` and
@@ -1042,11 +1064,15 @@ impl WalletFile {
         nullifiers: Vec<F>,
         description: String,
         operation_hash: Option<String>,
+        submitted_at: Option<u64>,
+        root_tree_size: Option<u64>,
     ) {
         self.pending_spends.push(PendingSpend {
             nullifiers,
             description,
             operation_hash,
+            submitted_at,
+            root_tree_size,
         });
     }
 
@@ -2915,6 +2941,23 @@ enum UserCmd {
         #[arg(long)]
         asset: Option<String>,
     },
+    /// List the pending spends (submitted operations not yet seen applied),
+    /// or give one up so its notes are selectable again. `sync` gives a
+    /// pending spend up by itself once the zone can no longer apply it;
+    /// this is for doing so sooner. Run `sync` first: a spend it confirms is
+    /// not pending any more.
+    AbandonPending {
+        /// The pending spend to give up, by its number in the listing.
+        index: Option<usize>,
+        /// Give up every pending spend.
+        #[arg(long, conflicts_with = "index")]
+        all: bool,
+        /// Confirm. If the operation is applied after all, the notes it
+        /// spends are archived by the next sync, and a new spend of them is
+        /// refused by the zone (or the old one is, whichever comes second).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Unshield private notes to a public account of the zone.
     Unshield {
         #[arg(long)]
@@ -3213,7 +3256,8 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         | UserCmd::RecoverDeposits { .. }
         | UserCmd::Shield { .. }
         | UserCmd::Send { .. }
-        | UserCmd::Unshield { .. } => Some(acquire_wallet_lock(&cli.wallet)?),
+        | UserCmd::Unshield { .. }
+        | UserCmd::AbandonPending { .. } => Some(acquire_wallet_lock(&cli.wallet)?),
         UserCmd::Profile { .. }
         | UserCmd::Balance
         | UserCmd::Addresses
@@ -3260,6 +3304,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         UserCmd::Shield { .. } => "shield",
         UserCmd::Send { .. } => "send",
         UserCmd::Unshield { .. } => "unshield",
+        UserCmd::AbandonPending { .. } => "abandon-pending",
         UserCmd::ExportDetect { .. } => "export-detect",
         UserCmd::ExportView { .. } => "export-view",
         UserCmd::ExportOutgoing { .. } => "export-outgoing",
@@ -3358,6 +3403,9 @@ fn run_user(cli: UserCli) -> Result<(), String> {
                 allow_high_share: false,
             };
             cmd_send(&cli.wallet, &profile, &to, amount, fee, memo, asset_id, &pc)
+        }
+        UserCmd::AbandonPending { index, all, yes } => {
+            cmd_abandon_pending(&cli.wallet, index, all, yes)
         }
         UserCmd::Unshield {
             amount,
@@ -4506,6 +4554,9 @@ struct BatchSummary {
     found: usize,
     spent: usize,
     confirmed_pending: usize,
+    /// Pending spends dropped because another operation spent some of their
+    /// notes: they can never apply.
+    conflicted_pending: usize,
 }
 
 /// Cooperative-yield sync: process the feed for one batch of commits.
@@ -4598,16 +4649,122 @@ fn apply_scan_feed_recover_batch(
             w.spent_notes.push(note);
         }
     }
-    let before_pending = w.pending_spends.len();
-    w.pending_spends
-        .retain(|pending| !pending.nullifiers.iter().all(|nf| nf_set.contains(nf)));
+    // A pending spend whose nullifiers are all spent was applied (an
+    // operation's nullifiers are spent in one block, whose receipts a page
+    // reads whole). One with only some spent conflicts with an operation
+    // that was applied instead, so it can never apply: it is dropped too,
+    // and its other notes are selectable again. Either way every note of
+    // it whose nullifier is on chain was archived above.
+    let mut confirmed_pending = 0usize;
+    let mut conflicted_pending = 0usize;
+    w.pending_spends.retain(|pending| {
+        let spent = pending
+            .nullifiers
+            .iter()
+            .filter(|nf| nf_set.contains(*nf))
+            .count();
+        if spent == 0 {
+            true
+        } else {
+            if spent == pending.nullifiers.len() {
+                confirmed_pending += 1;
+            } else {
+                conflicted_pending += 1;
+                eprintln!(
+                    "tzel-wallet: pending {} ({}) conflicts with an applied operation that \
+                     spent {} of its {} notes; it can never apply, and its other notes are \
+                     selectable again",
+                    pending.description,
+                    pending.operation_hash.as_deref().unwrap_or("no hash"),
+                    spent,
+                    pending.nullifiers.len()
+                );
+            }
+            false
+        }
+    });
 
     w.scanned = feed.next_cursor;
     BatchSummary {
         found,
         spent: spent_count,
-        confirmed_pending: before_pending - w.pending_spends.len(),
+        confirmed_pending,
+        conflicted_pending,
     }
+}
+
+/// Drop the pending spends the zone can no longer apply, after a sync that
+/// read every block up to `block`; returns the dropped ones.
+///
+/// The zone writes receipts for applied operations only: one it refused,
+/// or one that never reached a block, leaves no trace, and its notes would
+/// stay locked. A sequenced operation's proof must be against a root that
+/// is the zone's tip, or was within its root-validity window
+/// ([`zone::ROOT_WINDOW_BLOCKS`] blocks). So a pending spend is given up
+/// once the tree had already grown past its root's size
+/// (`root_tree_size`) at block `block - PENDING_SPEND_EXPIRY_BLOCKS`: its
+/// root left the tip at least that long ago, past the window and its
+/// margin, and no sequencer will include it. `tree_size_at` reads the
+/// zone's tree size at a past block; when it fails (a node without that
+/// state), nothing is dropped.
+///
+/// Dropping never re-enables a note whose nullifier is on chain: the sync
+/// that ends at `block` has read the receipts of every block up to it, and
+/// archived every note they spend; a pending spend applied by then was
+/// confirmed and removed, not expired. A spend first seen by this sync
+/// without a submission block or root size (written before they were
+/// recorded) is stamped with `block` and the tree size at `block`, which
+/// can only make its expiry later.
+///
+/// A forced operation (through the L1 delayed inbox) may use any past
+/// root, so the bytes of a given-up spend, which are public, could still be
+/// forced in later by anyone. That cannot double-spend: a new spend of the
+/// same notes and the old one share nullifiers, and only the first applied
+/// counts; the next sync archives the notes either way.
+fn expire_pending_spends(
+    w: &mut WalletFile,
+    block: u64,
+    tree_size_now: u64,
+    tree_size_at: &mut dyn FnMut(u64) -> Result<u64, String>,
+) -> Vec<PendingSpend> {
+    for pending in &mut w.pending_spends {
+        if pending.submitted_at.is_none() || pending.root_tree_size.is_none() {
+            pending.submitted_at.get_or_insert(block);
+            pending.root_tree_size.get_or_insert(tree_size_now);
+        }
+    }
+    let Some(check_block) = block.checked_sub(PENDING_SPEND_EXPIRY_BLOCKS) else {
+        return Vec::new();
+    };
+    let due = w.pending_spends.iter().any(|p| {
+        p.submitted_at
+            .is_some_and(|s| s.saturating_add(PENDING_SPEND_EXPIRY_BLOCKS) <= block)
+    });
+    if !due {
+        return Vec::new();
+    }
+    let size_then = match tree_size_at(check_block) {
+        Ok(size) => size,
+        Err(e) => {
+            eprintln!(
+                "tzel-wallet: cannot read the zone's tree size at block {} ({}); pending spends \
+                 older than {} blocks stay pending (`abandon-pending` gives one up by hand)",
+                check_block, e, PENDING_SPEND_EXPIRY_BLOCKS
+            );
+            return Vec::new();
+        }
+    };
+    let (expired, kept): (Vec<PendingSpend>, Vec<PendingSpend>) =
+        std::mem::take(&mut w.pending_spends)
+            .into_iter()
+            .partition(|p| match (p.submitted_at, p.root_tree_size) {
+                (Some(s), Some(z)) => {
+                    s.saturating_add(PENDING_SPEND_EXPIRY_BLOCKS) <= block && size_then > z
+                }
+                _ => false,
+            });
+    w.pending_spends = kept;
+    expired
 }
 
 /// Final pass after batched scanning: applies the pending-pool prune using
@@ -7377,6 +7534,8 @@ mod tests {
             vec![pending_nf],
             "transfer 40".into(),
             Some("opHash".into()),
+            Some(10),
+            Some(2),
         );
 
         let selected = w
@@ -7453,7 +7612,13 @@ mod tests {
         let existing = wallet_note_for_address(&w, 0, 40, felt_tag(b"wallet-scan-pending"), 5);
         let spent_nf = note_nullifier(&existing);
         w.notes.push(existing);
-        w.register_pending_spend(vec![spent_nf], "transfer 40".into(), Some("opHash".into()));
+        w.register_pending_spend(
+            vec![spent_nf],
+            "transfer 40".into(),
+            Some("opHash".into()),
+            Some(10),
+            Some(6),
+        );
 
         let feed = NotesFeedResp {
             notes: vec![],
@@ -7466,6 +7631,160 @@ mod tests {
         assert!(w.pending_spends.is_empty());
         assert!(w.notes.is_empty());
         assert_eq!(w.scanned, 6);
+    }
+
+    /// A wallet with two notes (40 and 25) both locked by one pending spend
+    /// submitted at block 100 against a tree of 7 notes.
+    fn wallet_with_a_pending_spend() -> (WalletFile, F, F) {
+        let mut w = test_wallet(1);
+        let note_0 = wallet_note_for_address(&w, 0, 40, felt_tag(b"expiry-note-0"), 0);
+        let note_1 = wallet_note_for_address(&w, 0, 25, felt_tag(b"expiry-note-1"), 1);
+        let (nf_0, nf_1) = (note_nullifier(&note_0), note_nullifier(&note_1));
+        w.notes = vec![note_0, note_1];
+        w.register_pending_spend(
+            vec![nf_0, nf_1],
+            "transfer 60".into(),
+            Some("0xop".into()),
+            Some(100),
+            Some(7),
+        );
+        assert_eq!(w.available_balance(), 0);
+        (w, nf_0, nf_1)
+    }
+
+    #[test]
+    fn test_scan_drops_a_pending_spend_another_operation_conflicts_with() {
+        let (mut w, nf_0, _) = wallet_with_a_pending_spend();
+        let feed = NotesFeedResp {
+            notes: vec![],
+            next_cursor: 8,
+        };
+        // Another operation spent note 0 only: the pending spend can never
+        // apply, so note 1 is selectable again and note 0 archived.
+        let summary = apply_scan_feed(&mut w, &feed, vec![nf_0], &Default::default());
+        assert_eq!(summary.spent, 1);
+        assert_eq!(summary.confirmed_pending, 0);
+        assert!(w.pending_spends.is_empty());
+        assert_eq!(w.notes.len(), 1);
+        assert_eq!(w.notes[0].v, 25);
+        assert_eq!(w.available_balance(), 25);
+        assert_eq!(w.spent_notes.len(), 1);
+    }
+
+    #[test]
+    fn test_pending_spend_expires_only_past_the_root_window() {
+        let expiry = PENDING_SPEND_EXPIRY_BLOCKS;
+        assert!(expiry > zone::ROOT_WINDOW_BLOCKS);
+        // Not yet due: nothing is read, nothing dropped.
+        let (mut w, _, _) = wallet_with_a_pending_spend();
+        let mut reads = Vec::new();
+        let expired = expire_pending_spends(&mut w, 100 + expiry - 1, 50, &mut |b| {
+            reads.push(b);
+            Ok(50)
+        });
+        assert!(expired.is_empty());
+        assert!(reads.is_empty());
+        assert_eq!(w.pending_spends.len(), 1);
+
+        // Due, but the tree had not grown past the root's 7 notes at the
+        // check block: the root may still be the tip, or left it too
+        // recently, so a sequencer could still include the operation.
+        let (mut w, _, _) = wallet_with_a_pending_spend();
+        let block = 100 + expiry + 5_000;
+        let expired = expire_pending_spends(&mut w, block, 50, &mut |b| {
+            assert_eq!(b, block - expiry);
+            Ok(7)
+        });
+        assert!(expired.is_empty());
+        assert_eq!(w.pending_spends.len(), 1);
+
+        // Due, and the root was superseded by the check block: given up,
+        // both notes selectable again.
+        let (mut w, _, _) = wallet_with_a_pending_spend();
+        let expired = expire_pending_spends(&mut w, 100 + expiry, 50, &mut |b| {
+            assert_eq!(b, 100);
+            Ok(8)
+        });
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].operation_hash.as_deref(), Some("0xop"));
+        assert!(w.pending_spends.is_empty());
+        assert_eq!(w.available_balance(), 65);
+
+        // A node that cannot read the past block: nothing is dropped.
+        let (mut w, _, _) = wallet_with_a_pending_spend();
+        let expired =
+            expire_pending_spends(&mut w, 100 + expiry, 50, &mut |_| Err("pruned".into()));
+        assert!(expired.is_empty());
+        assert_eq!(w.pending_spends.len(), 1);
+    }
+
+    #[test]
+    fn test_pending_spend_from_before_expiry_is_stamped_conservatively() {
+        let (mut w, _, _) = wallet_with_a_pending_spend();
+        w.pending_spends[0].submitted_at = None;
+        w.pending_spends[0].root_tree_size = None;
+        let expiry = PENDING_SPEND_EXPIRY_BLOCKS;
+        // First sync after the upgrade, at block 500 with 30 notes.
+        let expired = expire_pending_spends(&mut w, 500, 30, &mut |_| Ok(1_000));
+        assert!(expired.is_empty());
+        assert_eq!(w.pending_spends[0].submitted_at, Some(500));
+        assert_eq!(w.pending_spends[0].root_tree_size, Some(30));
+        // It counts from there, and needs the tree past 30 notes.
+        assert!(expire_pending_spends(&mut w, 500 + expiry - 1, 40, &mut |_| Ok(1_000)).is_empty());
+        assert!(expire_pending_spends(&mut w, 500 + expiry, 40, &mut |_| Ok(30)).is_empty());
+        assert_eq!(
+            expire_pending_spends(&mut w, 500 + expiry, 40, &mut |_| Ok(31)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_expiry_never_reenables_a_note_spent_on_chain() {
+        // The operation was applied after all, in a block the sync read:
+        // the scan confirms the pending spend and archives both notes, so
+        // the expiry that follows has nothing to give up and no note
+        // comes back.
+        let (mut w, nf_0, nf_1) = wallet_with_a_pending_spend();
+        let feed = NotesFeedResp {
+            notes: vec![],
+            next_cursor: 9,
+        };
+        let summary = apply_scan_feed(&mut w, &feed, vec![nf_0, nf_1], &Default::default());
+        assert_eq!(summary.confirmed_pending, 1);
+        let expiry = PENDING_SPEND_EXPIRY_BLOCKS;
+        let expired = expire_pending_spends(&mut w, 100 + expiry * 2, 9, &mut |_| Ok(9));
+        assert!(expired.is_empty());
+        assert!(w.notes.is_empty());
+        assert_eq!(w.available_balance(), 0);
+        assert_eq!(w.spent_notes.len(), 2);
+    }
+
+    #[test]
+    fn test_abandon_pending_needs_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("wallet.json");
+        let path = wallet_path.to_str().unwrap();
+        let (mut w, _, _) = wallet_with_a_pending_spend();
+        w.register_pending_spend(vec![[9; 32]], "unshield 5".into(), None, None, None);
+        save_wallet(path, &w).unwrap();
+
+        // Listing changes nothing.
+        cmd_abandon_pending(path, None, false, false).expect("list");
+        assert_eq!(load_wallet(path).unwrap().pending_spends.len(), 2);
+        // Without --yes: refused, nothing changes.
+        let err = cmd_abandon_pending(path, Some(0), false, false).unwrap_err();
+        assert!(err.contains("--yes"), "{err}");
+        assert!(err.contains("transfer 60"), "{err}");
+        assert_eq!(load_wallet(path).unwrap().pending_spends.len(), 2);
+        assert!(cmd_abandon_pending(path, Some(5), false, true).is_err());
+        // Confirmed: only the one named goes.
+        cmd_abandon_pending(path, Some(0), false, true).expect("abandon");
+        let w = load_wallet(path).unwrap();
+        assert_eq!(w.pending_spends.len(), 1);
+        assert_eq!(w.pending_spends[0].description, "unshield 5");
+        assert_eq!(w.available_balance(), 65);
+        cmd_abandon_pending(path, None, true, true).expect("abandon all");
+        assert!(load_wallet(path).unwrap().pending_spends.is_empty());
     }
 
     #[test]
@@ -8373,6 +8692,7 @@ fn cmd_sync(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Resul
         totals.found += batch.found;
         totals.spent += batch.spent;
         totals.confirmed_pending += batch.confirmed_pending;
+        totals.conflicted_pending += batch.conflicted_pending;
         save_wallet(path, &w)?;
 
         // Cooperative-yield sentinel check. Stat() is sub-ms; transient fs
@@ -8444,6 +8764,30 @@ fn cmd_sync(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Resul
     summary.found = totals.found;
     summary.spent = totals.spent;
     summary.confirmed_pending = totals.confirmed_pending;
+    // Only a sync that read every block up to `block` knows which pending
+    // spends did not apply by then.
+    if !yielded && w.scanned == tree_size {
+        let expired =
+            expire_pending_spends(&mut w, block, tree_size as u64, &mut |b| zone.tree_size(b));
+        for p in &expired {
+            eprintln!(
+                "tzel-wallet: gave up pending {} ({}), submitted at block {}: not applied by \
+                 block {}, and its root left the zone's validity window; its notes are \
+                 selectable again",
+                p.description,
+                p.operation_hash.as_deref().unwrap_or("no hash"),
+                p.submitted_at.unwrap_or(0),
+                block
+            );
+        }
+        if totals.conflicted_pending > 0 || !expired.is_empty() {
+            eprintln!(
+                "tzel-wallet: {} pending spend(s) dropped as conflicting, {} given up",
+                totals.conflicted_pending,
+                expired.len()
+            );
+        }
+    }
     save_wallet(path, &w)?;
 
     let total_funded: u64 = summary
@@ -8824,6 +9168,97 @@ fn cmd_recover_deposits(
 /// / unshield).
 /// Publish an operation's payload on the DAL and submit the operation to
 /// the sequencer.
+/// `abandon-pending`: list the pending spends, or drop the one numbered
+/// `index` (or `all` of them) when `yes` confirms it.
+fn cmd_abandon_pending(
+    path: &str,
+    index: Option<usize>,
+    all: bool,
+    yes: bool,
+) -> Result<(), String> {
+    let mut w = load_wallet(path)?;
+    let describe = |i: usize, p: &PendingSpend| {
+        format!(
+            "  [{}] {} ({} notes, operation {}, submitted at block {})",
+            i,
+            p.description,
+            p.nullifiers.len(),
+            p.operation_hash.as_deref().unwrap_or("unknown"),
+            p.submitted_at
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+        )
+    };
+    let chosen: Vec<usize> = match (index, all) {
+        (None, false) => {
+            let listing: Vec<String> = w
+                .pending_spends
+                .iter()
+                .enumerate()
+                .map(|(i, p)| describe(i, p))
+                .collect();
+            user_out!(
+                json: { "pending" => listing.len(), "listing" => &listing },
+                human: "{} pending spend(s){}{}",
+                listing.len(),
+                if listing.is_empty() { "" } else { ":\n" },
+                listing.join("\n"),
+            );
+            return Ok(());
+        }
+        (Some(i), _) => {
+            if i >= w.pending_spends.len() {
+                return Err(format!(
+                    "no pending spend [{}]: the wallet has {}",
+                    i,
+                    w.pending_spends.len()
+                ));
+            }
+            vec![i]
+        }
+        (None, true) => (0..w.pending_spends.len()).collect(),
+    };
+    if !yes {
+        let listing: Vec<String> = chosen
+            .iter()
+            .map(|&i| describe(i, &w.pending_spends[i]))
+            .collect();
+        return Err(format!(
+            "would give up:\n{}\nIts notes become selectable again. If the operation is \
+             applied after all, a new spend of them is refused (or it is, whichever comes \
+             second): no funds are lost, but the payment it makes may still happen. Run \
+             `sync` first, then rerun with --yes to confirm.",
+            listing.join("\n")
+        ));
+    }
+    let dropped = chosen.len();
+    let mut i = 0usize;
+    w.pending_spends.retain(|_| {
+        let keep = !chosen.contains(&i);
+        i += 1;
+        keep
+    });
+    save_wallet(path, &w)?;
+    user_out!(
+        json: { "abandoned" => dropped, "pending" => w.pending_spends.len() },
+        human: "Gave up {} pending spend(s); {} left",
+        dropped,
+        w.pending_spends.len(),
+    );
+    Ok(())
+}
+
+/// The zone's block number right after a submission was admitted, for
+/// its pending spend; the block the proof's snapshot was read at if the
+/// head cannot be read (the operation is already submitted: its pending
+/// spend must be recorded whatever happens). Either is safe: expiry turns on
+/// the root's tree size, not on this block.
+fn submission_block(zone: &impl zone::ZoneState, snapshot_block: u64) -> u64 {
+    zone.head()
+        .map(|head| head.max(snapshot_block))
+        .unwrap_or(snapshot_block)
+}
+
 fn submit_to_zone(
     profile: &ZoneProfile,
     op: &zone::wire::Operation,
@@ -9381,7 +9816,8 @@ fn cmd_send(
         "recipient": to_path,
     });
     let zone = zone::zone_state(profile);
-    let snapshot = zone.snapshot(zone.head()?)?;
+    let snapshot_block = zone.head()?;
+    let snapshot = zone.snapshot(snapshot_block)?;
     let quote = zone_tx_fee(&zone, profile, fee)?;
     let fee = quote.fee;
     announce_fee("transfer", &quote, profile.producer_fee);
@@ -9676,6 +10112,8 @@ fn cmd_send(
         nullifiers,
         format!("transfer {}", amount),
         Some(submission.tx_hash.clone()),
+        Some(submission_block(&zone, snapshot_block)),
+        Some(snapshot.tree.leaves.len() as u64),
     );
     save_wallet(path, &w)?;
 
@@ -9738,7 +10176,8 @@ fn cmd_unshield_zone(
     }
     let recipient = zone::zone_recipient(recipient)?;
     let zone = zone::zone_state(profile);
-    let snapshot = zone.snapshot(zone.head()?)?;
+    let snapshot_block = zone.head()?;
+    let snapshot = zone.snapshot(snapshot_block)?;
     let quote = zone_tx_fee(&zone, profile, fee)?;
     let fee = quote.fee;
     announce_fee("unshield", &quote, profile.producer_fee);
@@ -10051,6 +10490,8 @@ fn cmd_unshield_zone(
         nullifiers,
         format!("unshield {}", amount),
         Some(submission.tx_hash.clone()),
+        Some(submission_block(&zone, snapshot_block)),
+        Some(snapshot.tree.leaves.len() as u64),
     );
     save_wallet(path, &w)?;
 
@@ -10612,6 +11053,8 @@ mod network_profile_tests {
             nullifiers: vec![pending_nullifier],
             description: "test pending".into(),
             operation_hash: None,
+            submitted_at: None,
+            root_tree_size: None,
         });
 
         let report = compute_address_breakdown(&w);
@@ -10676,6 +11119,8 @@ mod network_profile_tests {
             nullifiers: vec![nf_tez, nf_fa2],
             description: "mixed pending".into(),
             operation_hash: None,
+            submitted_at: None,
+            root_tree_size: None,
         });
 
         assert_eq!(w.tez_balance(), 3_000);
