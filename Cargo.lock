@@ -2343,6 +2343,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "sha3",
  "tempfile",
  "tokio",
  "tzel-services",

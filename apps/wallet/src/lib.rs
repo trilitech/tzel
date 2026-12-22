@@ -2796,9 +2796,11 @@ enum UserCmd {
         /// Pay a burned fee above the profile's max_fee_mutez.
         #[arg(long)]
         allow_fee_above_max: bool,
-        /// The recipient: `tezos:<tz1|tz2|tz3|KT1>` or
-        /// `ethereum:0x<40 hex>`; a bare Tezos or `0x` address is
-        /// qualified.
+        /// The recipient: `tezos:<tz1|tz2|tz3>` or
+        /// `ethereum:0x<40 hex>` (a mixed-case one must carry a valid
+        /// EIP-55 checksum); a bare Tezos or `0x` address is qualified.
+        /// Recipients the zone refuses to pay (KT1, tz4, precompile and
+        /// system addresses) are refused.
         #[arg(long)]
         recipient: String,
         /// Asset to exit. Defaults to tez, the only asset the zone pays

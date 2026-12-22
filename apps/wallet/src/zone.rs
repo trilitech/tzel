@@ -331,9 +331,14 @@ pub(crate) fn unshield_operation(
 }
 
 /// An unshield recipient in the zone's form (tezosx-detailed.md §7.1):
-/// `tezos:<tz1|tz2|tz3|KT1>` or `ethereum:0x<40 lowercase hex>`. A bare
+/// `tezos:<tz1|tz2|tz3>` or `ethereum:0x<40 lowercase hex>`. A bare
 /// Tezos address or `0x` address is qualified; the result is canonical, as
 /// the proof commits to its bytes.
+///
+/// Recipients the zone would refuse to pay are refused here too, before any
+/// proof is made (see [`recipient_refusal`]). A mixed-case EVM address must
+/// carry a valid EIP-55 checksum; an all-lowercase or all-uppercase one has
+/// none to check.
 pub(crate) fn zone_recipient(value: &str) -> Result<String, String> {
     let value = value.trim();
     let (tezos, ethereum) = if let Some(rest) = value.strip_prefix("tezos:") {
@@ -350,6 +355,11 @@ pub(crate) fn zone_recipient(value: &str) -> Result<String, String> {
         if canonical != addr {
             return Err(format!("non-canonical Tezos recipient: {:?}", addr));
         }
+        let (kind, _) = tzel_services::l1_address::parse_l1_contract(addr)
+            .ok_or_else(|| format!("invalid Tezos recipient: {:?}", addr))?;
+        if let Some(why) = tezos_recipient_refusal(addr, kind) {
+            return Err(format!("{why}: {addr}"));
+        }
         return Ok(format!("tezos:{}", addr));
     }
     let addr = ethereum.unwrap_or_default();
@@ -360,7 +370,88 @@ pub(crate) fn zone_recipient(value: &str) -> Result<String, String> {
     if hex_part.len() != 40 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("EVM recipient must be 40 hex digits: {:?}", addr));
     }
-    Ok(format!("ethereum:0x{}", hex_part.to_ascii_lowercase()))
+    let has_lower = hex_part.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = hex_part.bytes().any(|b| b.is_ascii_uppercase());
+    if has_lower && has_upper && !eip55_checksum_ok(hex_part) {
+        return Err(format!(
+            "EVM recipient has a bad EIP-55 checksum (mistyped?): {:?}",
+            addr
+        ));
+    }
+    let lower = hex_part.to_ascii_lowercase();
+    let mut bytes = [0u8; 20];
+    hex::decode_to_slice(&lower, &mut bytes)
+        .map_err(|e| format!("EVM recipient must be 40 hex digits: {e}"))?;
+    if let Some(why) = evm_recipient_refusal(&bytes) {
+        return Err(format!("{why}: 0x{lower}"));
+    }
+    Ok(format!("ethereum:0x{}", lower))
+}
+
+/// Whether the mixed-case 40-hex-digit `hex` spells its EIP-55 checksum: each
+/// letter is uppercase exactly when the matching nibble of
+/// Keccak-256(lowercase hex, as ASCII) is 8 or more.
+fn eip55_checksum_ok(hex: &str) -> bool {
+    use sha3::Digest;
+    let lower = hex.to_ascii_lowercase();
+    let hash = sha3::Keccak256::digest(lower.as_bytes());
+    hex.bytes().enumerate().all(|(i, c)| {
+        if !c.is_ascii_alphabetic() {
+            return true;
+        }
+        let nibble = (hash[i / 2] >> if i % 2 == 0 { 4 } else { 0 }) & 0x0f;
+        c.is_ascii_uppercase() == (nibble >= 8)
+    })
+}
+
+/// The implicit account the Tezos X runtime uses as the source of
+/// cross-runtime operations; nobody holds its key.
+const NULL_PKH: &str = "tz1Ke2h7sDdakHJQh8WX4Z372du1KChsksyU";
+
+/// The Tezos X runtime's caller address for cross-runtime calls.
+const TEZOSX_CALLER_ADDRESS: [u8; 20] = [
+    0x7e, 0x20, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x01,
+];
+
+/// The EVM runtime's rescue-guard system contract.
+const RESCUE_GUARD_ADDRESS: [u8; 20] = [
+    0x38, 0x22, 0xd2, 0xfe, 0x3d, 0xce, 0x6c, 0xe4, 0xf4, 0xc7, 0xf2, 0x74, 0xe2, 0x41, 0x5f, 0xa3,
+    0xfa, 0xe6, 0x6c, 0x3e,
+];
+
+/// Why the zone refuses to pay tez to the Tezos address `addr` of kind
+/// `kind`, whatever its state; `None` if it pays. Mirrors the zone's
+/// recipient rules (`tz4` is already refused by the address parser).
+fn tezos_recipient_refusal(
+    addr: &str,
+    kind: tzel_services::l1_address::L1Contract,
+) -> Option<&'static str> {
+    use tzel_services::l1_address::L1Contract;
+    match kind {
+        L1Contract::Originated => {
+            Some("the zone does not pay unshields to Michelson contracts (KT1) yet")
+        }
+        L1Contract::Implicit if addr == NULL_PKH => {
+            Some("the zone refuses the cross-runtime source address as a recipient")
+        }
+        L1Contract::Implicit => None,
+    }
+}
+
+/// Why the zone refuses to pay tez to the EVM address `b`, whatever its
+/// state; `None` if it pays. Mirrors the zone's recipient rules: the
+/// precompile and system range below 0x10000, the 0xff..-prefixed system
+/// range (byte 0 is 0xff and bytes 2..16 are zero), and two named system
+/// contracts.
+fn evm_recipient_refusal(b: &[u8; 20]) -> Option<&'static str> {
+    let low_range = b[..18].iter().all(|x| *x == 0);
+    let system_range = b[0] == 0xff && b[2..16].iter().all(|x| *x == 0);
+    if low_range || system_range || *b == TEZOSX_CALLER_ADDRESS || *b == RESCUE_GUARD_ADDRESS {
+        Some("the zone refuses precompile and system addresses as recipients")
+    } else {
+        None
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1913,6 +2004,94 @@ mod tests {
         );
         assert!(zone_recipient("ethereum:0x11").is_err());
         assert!(zone_recipient("tz1notanaddress").is_err());
+    }
+
+    #[test]
+    fn evm_recipients_check_eip55() {
+        // The EIP-55 specification's mixed-case vectors.
+        for addr in [
+            "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+            "0xdbF03B407c01E7cD3CBea99509d93f8DDDC8C6FB",
+            "0xD1220A0cf47c7B9Be7A2E6BA89F429762e7b9aDb",
+        ] {
+            assert_eq!(
+                zone_recipient(addr).unwrap(),
+                format!("ethereum:0x{}", addr[2..].to_ascii_lowercase()),
+                "{addr}"
+            );
+            // One letter's case flipped breaks the checksum.
+            let i = addr[2..].find(|c: char| c.is_ascii_alphabetic()).unwrap() + 2;
+            let mut flipped: Vec<u8> = addr.bytes().collect();
+            flipped[i] ^= 0x20;
+            let flipped = String::from_utf8(flipped).unwrap();
+            assert!(zone_recipient(&flipped).is_err(), "{flipped}");
+            assert!(
+                zone_recipient(&format!("ethereum:{flipped}")).is_err(),
+                "{flipped}"
+            );
+        }
+        // The EIP-55 specification's all-caps and all-lowercase vectors carry
+        // no checksum and are accepted.
+        for addr in [
+            "0x52908400098527886E0F7030069857D2E4169EE7",
+            "0x8617E340B3D01FA5F11F306F4090FD50E238070D",
+            "0xde709f2102306220921060314715629080e2fb77",
+            "0x27b1fdb04752bbc536007a920d24acb045561c26",
+        ] {
+            assert_eq!(
+                zone_recipient(addr).unwrap(),
+                format!("ethereum:0x{}", addr[2..].to_ascii_lowercase()),
+                "{addr}"
+            );
+        }
+        // A mixed-case address whose case is not its checksum.
+        assert!(zone_recipient("0x5AAeb6053F3E94C9b9A09f33669435E7Ef1BeAed").is_err());
+    }
+
+    #[test]
+    fn recipients_the_zone_refuses_are_refused() {
+        let refused = [
+            // A Michelson contract.
+            "KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi".to_string(),
+            "tezos:KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi".to_string(),
+            // tz4.
+            "tz4T8ydHwYeoLHmLNcECYVq3WkMaeVhZ81h7".to_string(),
+            "tezos:tz4T8ydHwYeoLHmLNcECYVq3WkMaeVhZ81h7".to_string(),
+            // The cross-runtime source address.
+            format!("tezos:{NULL_PKH}"),
+            NULL_PKH.to_string(),
+            // The null address and the precompile range below 0x10000.
+            format!("0x{}", "00".repeat(20)),
+            format!("0x{}01", "00".repeat(19)),
+            format!("0x{}ff", "00".repeat(19)),
+            format!("0x{}ffff", "00".repeat(18)),
+            format!("ethereum:0x{}0100", "00".repeat(18)),
+            // The 0xff system range: byte 0 0xff, bytes 2..16 zero.
+            format!("0xff{}", "00".repeat(19)),
+            format!("0xff00{}deadbeef", "00".repeat(14)),
+            format!("0xffab{}00000001", "00".repeat(14)),
+            // The named system contracts.
+            format!("0x{}", hex::encode(TEZOSX_CALLER_ADDRESS)),
+            format!("0x{}", hex::encode(RESCUE_GUARD_ADDRESS)),
+            "0x3822d2fe3dcE6Ce4f4C7f274e2415fA3faE66C3e".to_string(),
+        ];
+        for r in &refused {
+            assert!(zone_recipient(r).is_err(), "{r} must be refused");
+        }
+        let accepted = [
+            // Just above the precompile range.
+            format!("0x{}010000", "00".repeat(17)),
+            // 0xff-prefixed, but a nonzero byte in 2..16.
+            format!("0xff00{}01{}", "00".repeat(13), "00".repeat(4)),
+            // 0xfe, not 0xff.
+            format!("0xfe{}", "00".repeat(19)),
+            "tz29EDhZ4D3XueHxm5RGZsJLHRtj3qSA2MzH".to_string(),
+            "tz3bqAfFRnSA6dfPRG8XR6MBMmo6HZTTG44V".to_string(),
+        ];
+        for r in &accepted {
+            assert!(zone_recipient(r).is_ok(), "{r} must be accepted");
+        }
     }
 
     #[test]
