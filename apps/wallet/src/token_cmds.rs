@@ -878,6 +878,7 @@ pub(super) fn cmd_claim(
     profile: &ZoneProfile,
     token_arg: &str,
     recipient: &str,
+    to: Option<&str>,
     source: Option<&str>,
 ) -> Result<(), String> {
     check_source(source)?;
@@ -898,24 +899,82 @@ pub(super) fn cmd_claim(
             block
         ));
     }
-    let call = token::claim_call(&asset, &recipient)?;
     let base = token::units_to_base(units, asset.k);
+    let Some(to) = to else {
+        let call = token::claim_call(&asset, &recipient)?;
+        user_out!(
+            json: {
+                "asset_ref" => asset.asset_ref(),
+                "asset_id" => hex::encode(asset_id),
+                "recipient" => &recipient,
+                "units" => units.to_string(),
+                "base_units" => &base,
+                "call" => call_json(&call, &profile.rpc_url, source),
+            },
+            human: "The claim of {} for {} pays {} (not sent). Send this call (anyone may):",
+            asset.asset_ref(), recipient, describe_units(&w, &asset_id, units)
+        );
+        if !json_mode() {
+            print_calls(std::slice::from_ref(&call), &profile.rpc_url, source);
+        }
+        return Ok(());
+    };
+    let call = token::claim_to_call(&asset, &recipient, to)?;
+    // The vault pays the claim of the call's sender: the recipient sends it.
+    let recipient_address = recipient
+        .split_once(':')
+        .map_or(recipient.as_str(), |(_, a)| a);
+    let source = claim_to_source(&asset, recipient_address, source)?;
     user_out!(
         json: {
             "asset_ref" => asset.asset_ref(),
             "asset_id" => hex::encode(asset_id),
             "recipient" => &recipient,
+            "to" => to,
             "units" => units.to_string(),
             "base_units" => &base,
-            "call" => call_json(&call, &profile.rpc_url, source),
+            "call" => call_json(&call, &profile.rpc_url, source.as_deref()),
         },
-        human: "The claim of {} for {} pays {} (not sent). Send this call (anyone may):",
-        asset.asset_ref(), recipient, describe_units(&w, &asset_id, units)
+        human: "The claim of {} for {} pays {} to {} (not sent). Send this call from {}, the \
+                recipient (the vault pays the claim of the call's sender):",
+        asset.asset_ref(), recipient, describe_units(&w, &asset_id, units), to, recipient_address
     );
     if !json_mode() {
-        print_calls(std::slice::from_ref(&call), &profile.rpc_url, source);
+        print_calls(
+            std::slice::from_ref(&call),
+            &profile.rpc_url,
+            source.as_deref(),
+        );
     }
     Ok(())
+}
+
+/// The `octez-client` source of an FA2 `%claim_to`: the recipient, whose
+/// claim the vault pays. A `--source` address must be the recipient; an
+/// alias is taken as the user's (it must be the recipient's key). Without
+/// `--source`, the recipient's address. `None` for an ERC-20 claim.
+fn claim_to_source(
+    asset: &TokenAsset,
+    recipient_address: &str,
+    source: Option<&str>,
+) -> Result<Option<String>, String> {
+    if asset.home() != Home::Tezos {
+        return Ok(source.map(str::to_string));
+    }
+    match source {
+        None => Ok(Some(recipient_address.to_string())),
+        Some(s) if tzel_services::l1_address::parse_l1_contract(s).is_some() => {
+            if s == recipient_address {
+                Ok(Some(s.to_string()))
+            } else {
+                Err(format!(
+                    "--source {s} is not the claim's recipient {recipient_address}: the vault \
+                     pays the claim of the call's sender, so only the recipient can redirect it"
+                ))
+            }
+        }
+        Some(alias) => Ok(Some(alias.to_string())),
+    }
 }
 
 #[cfg(test)]
@@ -1229,22 +1288,35 @@ mod tests {
         assert!(cmd_deposit_top_up(path, &profile, &"00".repeat(32), 1).is_err());
 
         // Claims: the FA2 claim of the mock zone, by asset_ref or id.
-        cmd_claim(path, &profile, FA2_REF, TZ_ALICE, Some("alice")).unwrap();
+        cmd_claim(path, &profile, FA2_REF, TZ_ALICE, None, Some("alice")).unwrap();
         cmd_claim(
             path,
             &profile,
             &hex::encode(fa2.asset_id()),
             "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx",
             None,
+            None,
         )
         .unwrap();
         assert!(
-            cmd_claim(path, &profile, "usdc", EVM_ALICE, None).is_err(),
+            cmd_claim(path, &profile, "usdc", EVM_ALICE, None, None).is_err(),
             "no claim"
         );
         assert!(
-            cmd_claim(path, &profile, FA2_REF, EVM_ALICE, None).is_err(),
+            cmd_claim(path, &profile, FA2_REF, EVM_ALICE, None, None).is_err(),
             "wrong runtime"
+        );
+        // The claim paid elsewhere, sent by the recipient.
+        let bob = "tz1burnburnburnburnburnburnburjAYjjX";
+        cmd_claim(path, &profile, FA2_REF, TZ_ALICE, Some(bob), None).unwrap();
+        cmd_claim(path, &profile, FA2_REF, TZ_ALICE, Some(bob), Some("alice")).unwrap();
+        assert!(
+            cmd_claim(path, &profile, FA2_REF, TZ_ALICE, Some(bob), Some(bob)).is_err(),
+            "only the recipient sends a claim_to"
+        );
+        assert!(
+            cmd_claim(path, &profile, FA2_REF, TZ_ALICE, Some("0x11"), None).is_err(),
+            "an FA2 claim is paid to a Tezos address"
         );
         cmd_claims(path, &profile, &[TZ_ALICE.into()]).unwrap();
         cmd_token_list(path).unwrap();

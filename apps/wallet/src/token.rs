@@ -455,14 +455,26 @@ pub(crate) enum VaultCall {
         calldata: String,
     },
     /// A Michelson transaction of 0 tez: `to`, the entrypoint and its
-    /// argument in Michelson.
+    /// argument in Michelson, and the storage limit to set by hand, if any
+    /// (see [`VAULT_STORAGE_LIMIT`]).
     Tezos {
         what: String,
         to: String,
         entrypoint: String,
         arg: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        storage_limit: Option<u32>,
     },
 }
+
+/// Storage limit, in bytes, of a call to the FA2 vault. The zone charges the
+/// keys a vault call creates in TzEL's state (a pool, a claim, an asset's
+/// record) to the gateway's caller as delegated storage, which
+/// `octez-client`'s simulation does not count: its estimate is too low and
+/// the operation fails. 2,000 bytes cover any one vault call (at most 0.5 tez
+/// at 250 mutez per byte, within the `--burn-cap 1` printed with it); only
+/// the storage used is burned.
+pub(crate) const VAULT_STORAGE_LIMIT: u32 = 2_000;
 
 impl VaultCall {
     pub fn what(&self) -> &str {
@@ -499,16 +511,23 @@ impl VaultCall {
                 to,
                 entrypoint,
                 arg,
+                storage_limit,
                 ..
-            } => format!(
-                "octez-client transfer 0 from {} to {} --entrypoint {} --arg {} --burn-cap 1",
-                source
-                    .map(sh_quote)
-                    .unwrap_or_else(|| "<your account>".into()),
-                sh_quote(to),
-                sh_quote(entrypoint),
-                sh_quote(arg)
-            ),
+            } => {
+                let mut s = format!(
+                    "octez-client transfer 0 from {} to {} --entrypoint {} --arg {} --burn-cap 1",
+                    source
+                        .map(sh_quote)
+                        .unwrap_or_else(|| "<your account>".into()),
+                    sh_quote(to),
+                    sh_quote(entrypoint),
+                    sh_quote(arg)
+                );
+                if let Some(limit) = storage_limit {
+                    s.push_str(&format!(" --storage-limit {limit}"));
+                }
+                s
+            }
         }
     }
 }
@@ -524,13 +543,21 @@ pub(crate) fn batch_command(calls: &[VaultCall], source: Option<&str>) -> String
                 to,
                 entrypoint,
                 arg,
+                storage_limit,
                 ..
-            } => Some(serde_json::json!({
-                "destination": to,
-                "amount": "0",
-                "entrypoint": entrypoint,
-                "arg": arg,
-            })),
+            } => {
+                let mut t = serde_json::json!({
+                    "destination": to,
+                    "amount": "0",
+                    "entrypoint": entrypoint,
+                    "arg": arg,
+                });
+                if let Some(limit) = storage_limit {
+                    // `octez-client` reads it as a string (a `z`).
+                    t["storage-limit"] = serde_json::Value::String(limit.to_string());
+                }
+                Some(t)
+            }
             VaultCall::Ethereum { .. } => None,
         })
         .collect();
@@ -615,12 +642,14 @@ fn evm_call(
     })
 }
 
+/// A Michelson call; one to the FA2 vault gets [`VAULT_STORAGE_LIMIT`].
 fn tezos_call(what: &str, to: &str, entrypoint: &str, arg: String) -> VaultCall {
     VaultCall::Tezos {
         what: what.into(),
         to: to.into(),
         entrypoint: entrypoint.into(),
         arg,
+        storage_limit: (to == FA2_VAULT).then_some(VAULT_STORAGE_LIMIT),
     }
 }
 
@@ -628,6 +657,7 @@ pub(crate) const ERC20_APPROVE: &str = "approve(address,uint256)";
 pub(crate) const VAULT_REGISTER: &str = "register(address,uint8)";
 pub(crate) const VAULT_DEPOSIT: &str = "deposit(address,uint8,uint256,bytes32)";
 pub(crate) const VAULT_CLAIM: &str = "claim(address,uint8,address)";
+pub(crate) const VAULT_CLAIM_TO: &str = "claimTo(address,uint8,address)";
 
 /// The vault's `register` call (optional: a deposit registers too).
 pub(crate) fn register_calls(asset: &TokenAsset) -> Result<Vec<VaultCall>, String> {
@@ -756,6 +786,64 @@ pub(crate) fn claim_call(asset: &TokenAsset, recipient: &str) -> Result<VaultCal
                 contract, token_id, k, address
             ),
         ),
+    })
+}
+
+/// The vault's `claimTo` (ERC-20) or `%claim_to` (FA2) call, which pays
+/// `recipient`'s claim of the asset to `to` instead: for a recipient the
+/// token refuses to pay (a blocklist, a contract it cannot send to). The
+/// vault asks the zone for the claim of the call's sender, so only
+/// `recipient` itself can send it: the call names no recipient.
+pub(crate) fn claim_to_call(
+    asset: &TokenAsset,
+    recipient: &str,
+    to: &str,
+) -> Result<VaultCall, String> {
+    check_home_runtime(asset, recipient)?;
+    let k = asset.k.to_string();
+    let to = to.trim();
+    Ok(match &asset.token {
+        TokenRef::Erc20 { .. } => {
+            let hex_part = to
+                .strip_prefix("ethereum:")
+                .unwrap_or(to)
+                .strip_prefix("0x")
+                .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| {
+                    format!("--to must be an EVM address, 0x and 40 hex digits: {to:?}")
+                })?;
+            let to = format!("0x{}", hex_part.to_ascii_lowercase());
+            if to == ERC20_VAULT {
+                return Err("--to must not be the vault itself".into());
+            }
+            let token = asset.token.evm_address().unwrap_or_default();
+            evm_call(
+                "pay the claim to another address (send it from the recipient's account)",
+                ERC20_VAULT,
+                VAULT_CLAIM_TO,
+                &[
+                    AbiWord::Address(&token),
+                    AbiWord::Uint(&k),
+                    AbiWord::Address(&to),
+                ],
+            )?
+        }
+        TokenRef::Fa2 { contract, token_id } => {
+            let bare = to.strip_prefix("tezos:").unwrap_or(to);
+            let canonical = tzel_services::l1_address::parse_l1_contract(bare)
+                .map(|(_, c)| c)
+                .filter(|c| c == bare)
+                .ok_or_else(|| format!("--to must be a Tezos address (tz1/tz2/tz3/KT1): {to:?}"))?;
+            tezos_call(
+                "pay the claim to another address (send it from the recipient's account)",
+                FA2_VAULT,
+                "claim_to",
+                format!(
+                    "Pair \"{}\" (Pair {} (Pair {} \"{}\"))",
+                    contract, token_id, k, canonical
+                ),
+            )
+        }
     })
 }
 
@@ -1189,10 +1277,15 @@ mod tests {
             calls[1].command("http://n", Some("alice")),
             format!(
                 "octez-client transfer 0 from alice to {FA2_VAULT} --entrypoint deposit --arg '{}' \
-                 --burn-cap 1",
+                 --burn-cap 1 --storage-limit 2000",
                 expect[1].2
             )
         );
+        // Only the vault's calls set the storage limit by hand: the token's
+        // own `update_operators` is estimated as usual.
+        assert!(!calls[0]
+            .command("http://n", Some("alice"))
+            .contains("--storage-limit"));
         let register = register_calls(&asset).unwrap();
         let VaultCall::Tezos {
             entrypoint, arg, ..
@@ -1220,6 +1313,106 @@ mod tests {
         assert_eq!(
             arg,
             &format!("Pair \"KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi\" (Pair 7 (Pair 3 \"{owner}\"))")
+        );
+        // Every vault call sets the storage limit: register, deposit, claim,
+        // claim_to.
+        let bob = "KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi";
+        let claim_to = claim_to_call(&asset, &format!("tezos:{owner}"), bob).unwrap();
+        for call in [&register[0], &calls[1], &claim, &claim_to] {
+            let cmd = call.command("http://n", Some("alice"));
+            assert!(cmd.ends_with(" --burn-cap 1 --storage-limit 2000"), "{cmd}");
+            let v = serde_json::to_value(call).unwrap();
+            assert_eq!(v["storage_limit"], VAULT_STORAGE_LIMIT, "{v}");
+        }
+        // `%claim_to (token, token_id, k, to)`: the fa2_vault.tz parameter
+        // `pair %claim_to (address %token) (pair (nat %token_id) (pair (nat
+        // %k) (address %to)))`.
+        let VaultCall::Tezos {
+            to,
+            entrypoint,
+            arg,
+            ..
+        } = &claim_to
+        else {
+            panic!()
+        };
+        assert_eq!(to, FA2_VAULT);
+        assert_eq!(entrypoint, "claim_to");
+        assert_eq!(
+            arg,
+            &format!("Pair \"KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi\" (Pair 7 (Pair 3 \"{bob}\"))")
+        );
+        assert!(claim_to_call(&asset, &format!("tezos:{owner}"), "0x11").is_err());
+        assert!(claim_to_call(&asset, &format!("tezos:{owner}"), "tz1nope").is_err());
+        assert!(
+            claim_to_call(
+                &asset,
+                "ethereum:0x1111111111111111111111111111111111111111",
+                bob
+            )
+            .is_err(),
+            "the claim's recipient is of the home runtime"
+        );
+    }
+
+    /// The selector of `claimTo(address,uint8,address)`, computed apart
+    /// from the wallet (a standalone Keccak-256).
+    const CLAIM_TO_SELECTOR: &str = "8549b7f0";
+
+    /// `claimTo(address token, uint8 k, address to)` of
+    /// tzel_erc20_vault.sol: its selector is the Keccak-256 of the
+    /// signature, and its three arguments are static words.
+    #[test]
+    fn erc20_claim_to_is_abi_encoded() {
+        assert_eq!(VAULT_CLAIM_TO, "claimTo(address,uint8,address)");
+        assert_eq!(hex::encode(selector(VAULT_CLAIM_TO)), CLAIM_TO_SELECTOR);
+        assert_ne!(selector(VAULT_CLAIM_TO), selector(VAULT_CLAIM));
+        let asset = TokenAsset::parse_ref(&format!("{USDC};k=12")).unwrap();
+        let alice = "ethereum:0x1111111111111111111111111111111111111111";
+        let call =
+            claim_to_call(&asset, alice, "0x2222222222222222222222222222222222222222").unwrap();
+        let VaultCall::Ethereum {
+            to,
+            signature,
+            args,
+            calldata,
+            ..
+        } = &call
+        else {
+            panic!()
+        };
+        assert_eq!(to, ERC20_VAULT);
+        assert_eq!(signature, VAULT_CLAIM_TO);
+        assert_eq!(
+            args,
+            &[
+                "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+                "12",
+                "0x2222222222222222222222222222222222222222"
+            ]
+        );
+        assert_eq!(
+            calldata,
+            &format!(
+                "0x{}{}{}{}",
+                CLAIM_TO_SELECTOR,
+                word("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
+                word("0c"),
+                word("2222222222222222222222222222222222222222")
+            )
+        );
+        // Mixed case is accepted and lowered; the vault itself is refused.
+        assert!(claim_to_call(&asset, alice, "0x2222222222222222222222222222222222222AbC").is_ok());
+        assert!(claim_to_call(&asset, alice, ERC20_VAULT).is_err());
+        assert!(claim_to_call(&asset, alice, "0x22").is_err());
+        assert!(claim_to_call(&asset, alice, "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx").is_err());
+        // The command is a `cast send` to the vault, from the user's key.
+        let cmd = call.command("http://n", None);
+        assert!(
+            cmd.starts_with(&format!(
+                "cast send --rpc-url http://n {ERC20_VAULT} 'claimTo(address,uint8,address)' "
+            )),
+            "{cmd}"
         );
     }
 
@@ -1297,6 +1490,11 @@ mod tests {
             assert_eq!(t["entrypoint"], *entrypoint);
             assert_eq!(t["arg"], *arg);
         }
+        // The vault's deposit sets its storage limit, as `octez-client`
+        // reads it (a string); the token's `update_operators` do not.
+        assert_eq!(transfers[1]["storage-limit"], "2000");
+        assert!(transfers[0].get("storage-limit").is_none());
+        assert!(transfers[2].get("storage-limit").is_none());
     }
 
     #[test]

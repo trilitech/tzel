@@ -3247,7 +3247,14 @@ enum UserCmd {
         /// The recipient of the claim, as the unshield named it.
         #[arg(long)]
         recipient: String,
-        /// FA2 only: the account (alias or address) `octez-client` sends from.
+        /// Pay the claim to this address instead (`claimTo` on the ERC-20
+        /// vault, `%claim_to` on the FA2 vault), for a recipient the token
+        /// refuses to pay. Only the recipient can send that call: the vault
+        /// pays the claim of the call's sender.
+        #[arg(long)]
+        to: Option<String>,
+        /// FA2 only: the account (alias or address) `octez-client` sends
+        /// from. With --to, the recipient (the default).
         #[arg(long)]
         source: Option<String>,
     },
@@ -4013,10 +4020,18 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         UserCmd::Claim {
             token,
             recipient,
+            to,
             source,
         } => {
             let profile = load_required_network_profile(&cli.wallet)?;
-            cmd_claim(&cli.wallet, &profile, &token, &recipient, source.as_deref())
+            cmd_claim(
+                &cli.wallet,
+                &profile,
+                &token,
+                &recipient,
+                to.as_deref(),
+                source.as_deref(),
+            )
         }
         UserCmd::RecoverDeposits {
             max_address_index,
