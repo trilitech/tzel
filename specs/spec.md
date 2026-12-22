@@ -793,8 +793,8 @@ The commitment tree is a left-right Keccak-256 Merkle tree (the auth key tree is
 - **Auth tree key index `key_idx`:** MUST satisfy `0 <= key_idx < 2^AUTH_DEPTH` (AUTH_DEPTH=15). The circuit rejects out-of-range indices. This prevents aliasing of auth tree leaves.
 - **Values `v`:** MUST be u64. Arithmetic uses u128 to prevent overflow. Values are hashed as 16-byte fields (8 bytes little-endian, 8 zero bytes) or in a trailer, and become public outputs as 32-byte little-endian values.
   - In a Transfer or an Unshield, the guest range-checks every value and fee to 64 bits (its balance check).
-  - In a Shield, the guest does NOT range-check `v_note`, `fee` or `producer_fee`: they are public cells, u64 only because the sighash binds them. A proof whose amount cell is wider than 64 bits proves a sighash over that wider cell, which no verifier that rebuilds the sighash from u64 amounts computes.
-  - Every verifier (the zone, and anything that checks a statement) MUST therefore rebuild the sighash and the commitments from u64 amounts, never from the cells or felts it is given: each integer public output is converted with `felt_to_u64`, which refuses a felt with any nonzero byte above the low 8, and the sighash is recomputed from the resulting `u64`s (as `statement_of_preimage` in `verifier/src/programs.rs` does).
+  - In a Shield, the guest range-checks `v_note`, `fee` and `producer_fee` to 64 bits byte by byte, with the same gadget.
+  - Every verifier (the zone, and anything that checks a statement) MUST still rebuild the sighash and the commitments from u64 amounts, never from the cells or felts it is given: each integer public output is converted with `felt_to_u64`, which refuses a felt with any nonzero byte above the low 8, and the sighash is recomputed from the resulting `u64`s (as `statement_of_preimage` in `verifier/src/programs.rs` does).
 
 ### Memo-Hash Preimage
 

@@ -236,8 +236,8 @@ pub fn output_preimage(kind: u8, public_outputs: &[F]) -> Vec<F> {
 mod tests {
     use super::*;
 
-    /// A shield's three amounts are public outputs the guest does not range-check: the verifier refuses any that does
-    /// not fit in a u64 before it builds the sighash, so an operation can only name amounts the kernel can debit.
+    /// A shield's three amounts are public outputs: the guest range checks them, and the verifier also refuses any that
+    /// does not fit in a u64 before it builds the sighash, so an operation can only name amounts the kernel can debit.
     #[test]
     fn a_shield_amount_beyond_u64_is_refused() {
         let mut outputs = vec![[0u8; 32]; fixed_outputs(kind::SHIELD)];

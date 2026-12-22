@@ -23,6 +23,7 @@ The `n` nullifiers are pairwise distinct. The prover's private witness includes 
   - The deposit note's commitment has those public values.
   - The producer's note is tez with value `producer_fee > 0`.
   - `pubkey_hash = H(auth_domain ‖ auth_root ‖ I ‖ blind)` names the deposit note's own LMS key, and that key signs the sighash.
+  - `v_note`, `fee` and `producer_fee` are each a u64: the guest range checks them byte by byte, as it does a Transfer's or an Unshield's values.
   - There is no balance inside the proof: the amounts are public, and the kernel debits them.
 
 ## Public input
