@@ -53,6 +53,20 @@ tzel-wallet --wallet alice.json profile init \
 Without the `--dal-*` options the wallet can sync and read balances but not
 submit operations.
 
+The profile pins the zone's `auth_domain`: a deposit pool's key is bound to
+it, so funds deposited under another one could never be shielded. `profile
+init` pins the value given with `--auth-domain <hex>` (from a source you
+trust), else the one the node reports then. A profile without a pin (made
+before pins, or when the node could not be read) gets the node's on first
+use by `deposit`, `deposit-token`, `shield` or `recover-deposits`, and the
+wallet says so (trust on first use). From then on those commands refuse to
+run when the node reports another `auth_domain`.
+
+The printed commands (`cast send`, `octez-client`) quote every value for a
+POSIX shell. Token names (`token add --name`) are letters, digits, `.`, `_`
+and `-`, with at least one character that is not a hex digit, and
+`--source` is an `octez-client` alias or a Tezos address.
+
 ### Tokens (ERC-20 and FA2)
 
 A token asset is a token and an exponent `k` (0 to 57): its notes, pools and
@@ -88,17 +102,31 @@ How a token moves:
   also prints a tez deposit into the **same pool**: a token shield draws its
   units from the token's pool and its fee and producer fee from the tez
   pool at the same pubkey_hash. By default that deposit is the current fee
-  quote plus the producer fee (`--fee-deposit` to choose, `0` to skip and
+  quote plus the producer fee, refused like any fee when the quote is above
+  the profile's `max_fee_mutez` (`--fee-deposit` to choose, `0` to skip and
   top up later with `deposit --pubkey-hash`). The tez deposit is an EVM
-  gateway call, like `deposit`.
+  gateway call, like `deposit`. It names the same pool as the token
+  deposit, in public: the account that sends it is publicly linked to the
+  token's depositor. With `--tokens`, the wallet echoes the amount it
+  computed from the token's decimals (`= N tokens at D decimals (k=K)`)
+  before the calls; check it. Some ERC-20 tokens (USDT among them) refuse
+  to change a non-zero allowance: if the vault still has one, send
+  `approve(vault, 0)` first.
+- **Finding notes.** A note does not name its asset: a sync tries tez, every
+  asset the zone lists, and every asset the wallet knows of itself (its
+  tracked tokens and pools), so a node that leaves an asset out of its list
+  cannot hide the wallet's notes of a tracked token. A note of the wallet
+  that no known asset matches is kept as *unmatched* (with a warning), and
+  every sync tries it again: track its token with `token add` and sync.
 - **Shield, transfer.** `--asset` picks the token. A transfer or unshield
   spends notes of the token for the amount and tez notes for the fees, at
   most five notes in all, with change of each.
 - **Unshield.** A token unshield must go to a recipient of the token's home
   runtime: `ethereum:0x…` for an ERC-20, `tezos:tz1…` for an FA2. The wallet
   checks, before proving, that the zone has registered the asset, that the
-  recipient is of its runtime, and that the recipient's claim stays within
-  `2^64 - 1` units. The zone then leaves a claim instead of paying.
+  recipient is of its runtime, and that the recipient's claim, with those
+  of this wallet's unshields to it still pending, stays within `2^64 - 1`
+  units. The zone then leaves a claim instead of paying.
 - **Claim.** `claims` lists the pending ones; `claim` prints the vault call
   that pays `units · 10^k` base units to the recipient. Anyone may send it.
 
@@ -139,8 +167,10 @@ tzel-wallet --wallet alice.json token add \
 
 # A pool funded with 1.5 tokens, from tz1… (the tokens' owner). Prints three
 # `octez-client transfer` commands (update_operators adding the vault, the
-# vault's %deposit, update_operators removing the vault again) and the tez
-# deposit for the fees. Add `-E <endpoint>` of the zone's Michelson runtime.
+# vault's %deposit, update_operators removing the vault again), the same
+# three as one `octez-client multiple transfers` operation (all applied or
+# none, so the vault is never left an operator), and the tez deposit for the
+# fees. Add `-E <endpoint>` of the zone's Michelson runtime.
 tzel-wallet --wallet alice.json deposit-token --token tkn --tokens 1.5 \
   --source tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx
 
@@ -177,10 +207,19 @@ random 512 to 2048 keys before it signs again.
 signing before the folder has synced can still reuse a key. Use the wallet
 from one machine; to move it, stop using it on the old one first.
 
+Two copies of one wallet on one host (at two paths, which the per-wallet
+lock does not tie together) share the host-wide floor. Every save holds an
+exclusive lock on it, and before a proof is made the wallet reads it again
+under that lock: a one-time key another copy has used meanwhile is refused,
+and nothing is proved or sent (rerun the command).
+
 ### Pending spends
 
-A submitted transfer or unshield locks its notes until a sync sees it
-applied. The zone writes receipts for applied operations only, so an
+A transfer or unshield locks its notes until a sync sees it applied. The
+wallet records the pending spend before it submits the operation; it drops
+it again when the operation was surely not admitted (never sent, or refused
+by the sequencer), and keeps it, without an operation hash, when the answer
+was lost. The zone writes receipts for applied operations only, so an
 operation it refused, or one that never reached a block, leaves no trace;
 `sync` gives such a spend up, and its notes are selectable again, once its
 proof's root has left the zone's root-validity window (172,800 blocks, plus a
