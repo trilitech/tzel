@@ -818,114 +818,203 @@ the Michelson `build_response` (`tezosx-tezos-runtime/src/lib.rs:114-166`).
 
 ## 6. Vaults
 
+Implemented in the Tezos X repository: the ERC-20 vault and the FA2 vault,
+TzEL's `/vault/*` routes, per-asset supply checks, claims, and end-to-end
+tests of both vaults (register, deposit, shield, private transfer, unshield
+to a claim, claim payout, and the hostile-token cases of §6.6). Only FA2
+tokens are supported on the Michelson side (no FA1.2), and only ERC-20
+tokens on the EVM side. Registration is permissionless.
+
+This section is normative for the vault routes. Where §4.2 and §5.2–5.3
+still describe the earlier draft (`/asset/<id>` holding no exponent,
+`/vault/deposit` answering the pool balance, no `/vault/register`), this
+section supersedes them.
+
 ### 6.1 Placement
 
-Both vaults are ordinary, **non-upgradeable** contracts, predeployed by the
-activation migration at fixed addresses. They are not enshrined: their code
-is visible and auditable.
+Both vaults are ordinary, **non-upgradeable** contracts, installed by the
+kernel the first time TzEL is active (the marker `/tzel/state/config/vaults`
+makes it once only). They are not enshrined: their code is visible and
+auditable, and neither holds tez (they refuse any amount).
 
-| Vault | Address | Precedent |
-|---|---|---|
-| ERC-20 | `TZEL_ERC20_VAULT = 0xff00…00XX`, TBD, in the system range next to `XTZ_BRIDGE_SOL_ADDR = 0xff…01` and `FA_BRIDGE_SOL_ADDR = 0xff…02` | `revm/src/precompiles/constants.rs:101-109` |
-| FA2 | `TZEL_FA2_VAULT`, a KT1 derived from a reserved 20-byte hash, TBD | **(proposal)** a reserved prefix, like `ENSHRINED_PREFIX` (`enshrined_contracts.rs:141-145`), but with real Michelson code, not enshrined dispatch |
+| Vault | Address |
+|---|---|
+| ERC-20 | `TZEL_ERC20_VAULT = 0xff00000000000000000000000000000000000020`, in the system range, so it is already refused as a tez recipient (§7.2). Runtime bytecode written directly, empty storage (the lock at slot 0 starts unlocked). |
+| FA2 | `TZEL_FA2_VAULT = KT1TFoKCSiXprwLDx6cSsvtZmzuADgbkpkUP`, the KT1 of `BLAKE2b-160("tzel:fa2-vault:v1")` (`ccd3f24c3c3831d80662a2d4d06decac23bb7fba`). No origination produces this hash. Code and storage `Pair <gateway KT1> None` written directly. |
 
-TzEL holds both addresses as compile-time constants (§5.3).
+TzEL holds both addresses as constants and serves `/vault/*` only to them:
+the `X-Tezos-Sender` the gateway sets must be one of the two vaults,
+otherwise the answer is **403** (a catchable failure for the caller), and
+any `X-Tezos-Amount` other than 0 is refused.
 
-### 6.2 Canonical token reference and `asset_id`
+### 6.2 Assets: token reference, exponent, `asset_id`
 
 ```text
 token_ref   = fa2_ref / erc20_ref
-fa2_ref     = "tezos:" KT1 "#" dec_nat        ; KT1 = canonical b58check (as printed by Contract::to_b58check)
-dec_nat     = "0" / (%x31-39 *DIGIT)          ; no leading zeros, < 2^256
-erc20_ref   = "ethereum:0x" 40LOWERHEX        ; lowercase only (= canonicalize_native_address, tezosx-types/src/lib.rs:240-245)
-asset_id    = H("tzel:asset:" || UTF8(token_ref))   ; core::derive_asset_id (core/src/lib.rs:62-67): BLAKE2s-256, 251-bit truncated
+fa2_ref     = "tezos:" KT1 "#" dec_nat        ; KT1 = canonical b58check, dec_nat < 2^256, no leading zeros
+erc20_ref   = "ethereum:0x" 40LOWERHEX        ; lowercase only
+asset_ref   = token_ref ";k=" dec(k)          ; 0 <= k <= K_MAX = 57
+asset_id    = H("tzel:asset:" || UTF8(asset_ref))   ; core::derive_asset_id
 ASSET_TEZ   = 0
 ```
 
+- **Units.** Notes, pools, supply and claims of an asset count **units** of
+  `10^k` base units of the token. A note value is at most `2^64 - 1` units,
+  so `k` lets an 18-decimal token carry useful amounts. The bound `K_MAX =
+  57` keeps `(2^64 - 1) · 10^k < 2^256`: a payout in base units never
+  overflows a `uint256` or a `nat` as a word.
+- **The exponent is part of the asset.** `(token, k)` and `(token, k')` are
+  different assets with different ids, pools and notes; nothing converts
+  between them. Wallets choose one `k` per token by convention.
 - **Who builds the reference.** TzEL builds `token_ref` from the decoded
-  vault body. Vaults never send strings.
-- **Home runtime.** `home_runtime(asset_id)` is `Tezos` for `fa2_ref` and
-  `Ethereum` for `erc20_ref`.
-- **Collision.** A collision with `ASSET_TEZ` has negligible probability.
-  TzEL still MUST reject `asset_id == 0` from a vault.
-- **No migration.** Today's FA2 rule, `H("tzel:asset:" ‖ ticketer_kt1)`,
-  is retired. There is no migration.
+  vault body **and the calling vault**: the ERC-20 vault's bodies name an
+  EVM address and give `ethereum:` references only; the FA2 vault's bodies
+  name a KT1 and give `tezos:` references only. A vault therefore cannot
+  credit or release an asset of the other runtime (§6.6).
+- **Home runtime.** `Tezos` for `fa2_ref`, `Ethereum` for `erc20_ref`.
+- **Registry.** `/tzel/state/asset/<asset_id>` holds RLP
+  `[home:u8 (0 tezos, 1 ethereum), token_ref:bytes, k:u8]`, written by the
+  first `register` or `deposit` of the asset and never deleted.
+  Registration is permissionless and idempotent. A different record already
+  at the id (a hash collision) is refused, and so is `asset_id = 0` or the
+  reserved all-`0xff` id.
+- **No migration.** The earlier FA2 rule, `H("tzel:asset:" ‖ ticketer_kt1)`,
+  is retired.
 
-### 6.3 ERC-20 vault (Solidity)
+### 6.3 Routes
+
+All three are `POST`, `X-Tezos-Amount: 0`, sender a vault (§6.1). Integers
+in answers are 32-byte big-endian words (`abi.decode(..., (uint256))` on
+the EVM side, `NAT` on the Michelson side).
+
+| Route | Body from the ERC-20 vault (ABI, exact length) | Body from the FA2 vault (`PACK`, strict) | 200 answer |
+|---|---|---|---|
+| `/vault/register` | `(address token, uint8 k)` | `Pair token (Pair token_id k)` | the 32-byte `asset_id` |
+| `/vault/deposit` | `(address token, uint8 k, uint256 amount, bytes32 pkh)` | `Pair token (Pair token_id (Pair k (Pair amount pkh)))` | `r`, the base units to refund |
+| `/vault/claim` | `(address token, uint8 k, address recipient)` | `Pair token (Pair token_id (Pair k recipient))` | `amt · 10^k`, the base units to pay; 404 if no claim |
+
+The packed decoder accepts only the nested-pair form above, canonical
+naturals below `2^256`, a KT1 token without entrypoint, an address
+recipient without entrypoint and a 32-byte `pkh`; anything else is 400.
+
+- **`deposit`.** `amount` is what the vault actually received, in base
+  units. TzEL registers the asset if needed, splits `amount = v · 10^k + r`
+  with `r < 10^k`, requires `1 <= v <= 2^64 - 1`, credits pool
+  `(asset_id, pkh)` and `supply[asset_id]` with `v` units, and answers `r`.
+  The vault refunds `r` to the depositor in the same operation, so dust
+  below one unit never enters the zone.
+- **`claim`.** TzEL looks up `claim[(asset_id, H(recipient))]`, deletes it,
+  subtracts it from `claims_total[asset_id]`, and answers it in base units.
+  The vault transfers exactly that to the recipient. Anyone may push a claim
+  to its recipient.
+- **Reads.** `GET /asset/<id>` (the `asset_ref`, 404 if unknown),
+  `GET /claim/<id>/<recipient_id>`, `GET /supply/<id>` and
+  `GET /claims_total/<id>` serve the auditor and the wallets.
+
+### 6.4 ERC-20 vault (Solidity)
 
 ```solidity
-interface ITzelErc20Vault {
-    /// Pulls `amount` of `token` from msg.sender, credits pool (asset(token), pkh)
-    /// with the amount actually received.
-    function deposit(address token, uint256 amount, bytes32 pubkeyHash) external;  // nonReentrant
-    /// Releases the whole claim of `recipient` for `token` and transfers it.
-    /// Callable by anyone (push to the recorded recipient).
-    function claim(address token, address recipient) external returns (uint256);   // nonReentrant
-}
+function register(address token, uint8 k) external returns (bytes32 assetId);
+function deposit(address token, uint8 k, uint256 amount, bytes32 pubkeyHash) external; // nonReentrant
+function claim(address token, uint8 k, address recipient) external returns (uint256);  // nonReentrant
 ```
 
-**`deposit`:**
+**`deposit`:** lock; `b0 = balanceOf(this)`; `transferFrom(msg.sender, this,
+amount)` accepting a `true` return or **no return data** and refusing
+`false` or a revert; `got = balanceOf(this) - b0 > 0` (the balance delta,
+not the nominal amount); `r = gateway.call(/vault/deposit, (token, k, got,
+pkh))`; if `r > 0`, `transfer(msg.sender, r)` with the same return rule and
+a balance check that the vault kept at least `got - r`; unlock; emit
+`Deposited(token, k, pkh, got - r, r)`.
 
-1. `b0 = token.balanceOf(this)`.
-2. `safeTransferFrom(msg.sender, this, amount)`.
-3. `got = token.balanceOf(this) - b0`; require `0 < got <= 2^64 - 1`.
-4. `RuntimeGateway.call("http://tzel/vault/deposit", [], abi.encode(token,
-   got, pubkeyHash), 1)` (POST; ABI at `runtime_gateway.rs:60-65`). Revert
-   on any failure.
-5. Emit `Deposited(token, pubkeyHash, got)`.
+**`claim`:** lock; `amt = gateway.call(/vault/claim, (token, k,
+recipient))`; `transfer(recipient, amt)` with the same return rule; unlock;
+emit `Claimed`. A failing transfer reverts the frame, and with it the
+release in TzEL.
 
-**`claim`:**
+**Atomicity.** TzEL's journal is checkpointed per EVM frame: a revert after
+the gateway call rolls TzEL's credit or release back with the frame.
 
-1. `amt = abi.decode(RuntimeGateway.call("http://tzel/vault/claim", [],
-   abi.encode(token, recipient), 1), (uint256))`.
-2. `safeTransfer(recipient, amt)`.
-3. Emit `Claimed`.
+**Lock.** A persistent storage slot, not a transient one, so that the lock
+is also seen by a frame entered back through another runtime within the
+same operation. A token re-entering `deposit` or `claim` during its own
+transfer hits the lock.
 
-A failing transfer reverts the whole frame, including the TzEL claim
-release.
-
-### 6.4 FA2 vault (Michelson)
+### 6.5 FA2 vault (Michelson)
 
 | Entrypoint | Parameter | Behaviour |
 |---|---|---|
-| `%deposit` | `pair (address %token) (pair (nat %token_id) (pair (nat %amount) (bytes %pubkey_hash)))` | Requires `amount <= 2^64-1` and `SIZE pubkey_hash == 32`. Emits `[token%transfer [(SENDER, [(SELF_ADDRESS, token_id, amount)])]; SELF%_deposit_cont params]`. Internal operations run depth-first in order **(inferred: current Tezos semantics)**, so the continuation runs after a successful transfer. |
-| `%_deposit_cont` | same | `SENDER == SELF_ADDRESS`. Calls the gateway `%call` with `("http://tzel/vault/deposit", ([], (PACK(params), (1, None))))`. The type is `pair url (pair headers (pair body (pair method callback)))` (`enshrined_contracts.rs:1087-1157`). |
-| `%claim` | `pair (address %token) (pair (nat %token_id) (address %recipient))` | Gateway `%call` with body `PACK(params)` and callback `SELF%_claim_cb`. |
-| `%_claim_cb` | `bytes` (response body) | `SENDER == gateway`. `amt = NAT(body)`. Emits `token%transfer [(SELF_ADDRESS, [(recipient, token_id, amt)])]`. The pending `(token, token_id, recipient)` is held in storage between `%claim` and the callback, keyed by an operation-local nonce. |
+| `%register` | `pair address (pair nat nat)` | `k <= 57`; gateway `%call` to `/vault/register` with `PACK(param)`, no callback. |
+| `%deposit` | `pair address (pair nat (pair nat (pair nat bytes)))` (token, token_id, k, amount, pkh) | Nothing pending, `amount > 0`, `k <= 57`, `SIZE pkh = 32`. Stores the pending deposit and runs the state machine below. |
+| `%claim` | `pair address (pair nat (pair nat address))` (token, token_id, k, recipient) | Nothing pending, `k <= 57`. Stores the pending claim; gateway `%call` to `/vault/claim`, callback `%_claim_cb`. |
+| `%_on_balance` | FA2 `balance_of` answer | `SENDER` = the pending token, exactly one entry for `(SELF_ADDRESS, token_id)`. |
+| `%_deposit_cb` | `bytes` | `SENDER` = gateway, 32-byte body, `r < got`. |
+| `%_claim_cb` | `bytes` | `SENDER` = gateway, claim pending, 32-byte body, `amt > 0`. Clears the pending state, then `token%transfer` from the vault to the recipient. |
+| `%_finish` | `unit` | `SENDER = SELF_ADDRESS`; fails if anything is still pending. |
 
-**Nominal credit.** FA2 has no synchronous balance read, so the FA2 vault
-credits the **nominal** `amount` (§6.5).
+Every entrypoint refuses a non-zero amount.
 
-**Callback order.** The callback convention (`dispatch_callback`,
-`enshrined_contracts.rs:594`) MUST run within the same operation, so a
-failing token transfer reverts the claim release. **(inferred; verify
-callback ordering.)**
+**Deposit state machine.** The FA2 vault credits the **balance delta**, like
+the ERC-20 vault, through `balance_of` callbacks:
 
-### 6.5 Fee-on-transfer, rebasing, hostile tokens
+1. stage 0: `balance_of(vault)` → `b0`; emit `token%transfer(depositor →
+   vault, amount)` then `balance_of(vault)`;
+2. stage 1: `got = balance - b0 > 0`; gateway `%call` to `/vault/deposit`
+   with `amount := got`, callback `%_deposit_cb`;
+3. stage 2: `r < got`; if `r = 0` done, else emit `token%transfer(vault →
+   depositor, r)` then `balance_of(vault)`;
+4. stage 3: require `balance >= b0 + got - r`; done.
 
-| Case | ERC-20 | FA2 |
-|---|---|---|
-| Fee-on-transfer | Credits the amount actually received (balance delta) | Credits the nominal amount. A short-delivering token makes **its own** `asset_id` under-collateralized. |
-| Positive rebase | The surplus stays in the vault, unbacked by notes. Lost to users unless deposited. | Same |
-| Negative rebase / blacklist / pause | Claims of that asset may fail or be short. Other assets are unaffected, because `asset_id` is structural. | Same |
-| Reentrant token | Blocked by the vault lock | The FA2 transfer runs as a separate internal operation, so it cannot re-enter mid-entrypoint. |
+`%deposit` and `%claim` emit `%_finish` **last**. Internal operations run
+depth-first (`execute_internal_operations` runs the batch an operation
+emits before that operation's siblings), so `%_finish` runs after the whole
+subtree of the public call and fails the operation if the state machine
+did not complete (a token that never calls back cannot leave the vault
+locked).
 
-TzEL never runs token code. A token can at worst make its own claims or
-deposits fail.
+**Atomicity (verified).** The gateway callback is an internal operation of
+the same manager operation. A non-2xx answer from TzEL fails the gateway
+transfer; any failure in the subtree (token transfer, check, `%_finish`)
+backtracks the whole manager operation, and the operation scope's safe copy
+covers `/tzel/state`, so TzEL's credit or release is rolled back with it.
+A failing claim transfer leaves the claim in place.
 
-### 6.6 Trust boundary
+**Unsupported tokens.** FA2 tokens that call a receiver hook on the vault
+fail (the vault has no `%default`); this fails safe.
 
-- **Vault power.** A vault can credit **any** amount of **any** token
-  `asset_id` to any pool. A vault bug could therefore mint unbacked token
-  notes and drain other holders' claims **for that runtime's tokens**.
-  Supply counters cap releases at credited amounts, not at the vault's
-  real holdings.
-- **What vaults cannot touch.** Vaults cannot touch tez: the only tez
-  credit path is `/deposit/<pkh>` backed by `X-Tezos-Amount`. They cannot
-  touch nullifiers or the tree either.
-- **Auditable invariant.** For every token asset A:
-  `vault.balanceOf(A) >= supply[A] + claims_total[A]`. The node SHOULD
-  monitor it.
+### 6.6 Hostile tokens
+
+| Case | Both vaults |
+|---|---|
+| Fee-on-transfer (receiver side) | Credits the balance delta. A refund larger than what the token lets through fails the deposit. |
+| Fee-on-transfer (sender side, vault pays more than it sends) | The post-refund balance check fails the deposit. |
+| Reverting / `false`-returning transfer | The deposit fails; a claim fails and stays in place. |
+| No return data (USDT-style ERC-20) | Accepted. |
+| Lying `balanceOf` / `balance_of` | Can only inflate or deflate **its own** asset. A constant balance gives `got = 0`, refused. |
+| Reentrant token | The re-entered `deposit` or `claim` hits the lock (ERC-20: the inner call fails, the outer credits once; FA2: the whole operation fails). |
+| Rebase / blacklist / pause | Surplus stays in the vault unbacked; deficits make that asset's claims fail or come short. Other assets are unaffected. |
+
+TzEL never runs token code. A token can at worst break its own asset.
+
+### 6.7 Trust boundary and invariants
+
+- **Vault power.** A vault can credit any amount of any asset **of its own
+  runtime** (`ethereum:` for the ERC-20 vault, `tezos:` for the FA2 vault)
+  to any pool; it cannot name the other runtime's assets, because TzEL
+  builds the reference from the caller (§6.2). A vault bug could mint
+  unbacked notes of its runtime's tokens and drain other holders' claims of
+  them.
+- **What vaults cannot touch.** Tez: the only tez credit path is
+  `/deposit/<pkh>` backed by `X-Tezos-Amount`, and vault routes refuse any
+  amount. Nullifiers and the tree.
+- **No token exit mints tez.** A token unshield never pays tez: it leaves a
+  claim, and the kernel aborts the block rather than pay out a non-tez
+  payout (§7.4).
+- **Custody.** Only the vaults hold shielded tokens, and they release them
+  only on `/vault/claim`, i.e. against claims that verified unshields left.
+- **Auditable invariant.** For every token asset `A = (token, k)`:
+  `vault.balanceOf(token) >= 10^k · (supply[A] + claims_total[A])`, summed
+  over the `k` of a token. The node SHOULD monitor it.
 
 ---
 
@@ -1005,21 +1094,37 @@ recipient_id = H(UTF8(recipient))                ; core::hash (BLAKE2s-256, 251-
 
 ### 7.4 Token payout: claims
 
-- **Home-runtime rule (decided, 2026-12-03).** `home_runtime(asset_pub)` MUST equal the
-  recipient's runtime: an FA2 claim needs a `tezos:` recipient, an ERC-20
-  claim an `ethereum:` one. Otherwise the operation is `Invalid`.
+- **Registered asset.** `asset_pub` must be registered (§6.2); otherwise
+  the operation is `Invalid`. The reserved ids (§6.2) are `Invalid` too.
+- **Home-runtime rule (decided, 2026-12-03).** `home_runtime(asset_pub)`
+  MUST equal the recipient's runtime: an FA2 claim needs a `tezos:`
+  recipient, an ERC-20 claim an `ethereum:` one. Otherwise the operation is
+  `Invalid`.
   - **Why.** The vault would otherwise have to deliver tokens to an alias.
     Users who want the token in the other runtime move it afterwards with
     the ordinary cross-runtime tools.
+- **Recipients refused.** The vaults themselves, the null address, the
+  gateway, enshrined KT1s, and the EVM addresses §7.2 refuses for tez.
 - **Alias recipients.** For token claims the recipient is **not**
   redirected: the claim is keyed by the literal recipient string. The
   token ledger lives in that runtime, so an alias address may legitimately
   hold tokens there.
-- **Effect.** `claim[(asset_pub, recipient_id)] += v_pub`;
-  `claims_total[asset_pub] += v_pub`.
-- **Redemption.** Anyone may push a claim to its recipient through
-  `vault.claim` (§6.3, §6.4). That avoids stranding claims of contracts
-  that cannot call the vault.
+- **Supply.** `supply[asset_pub] >= v_pub` and `supply[TEZ] >= fee` are
+  checked per asset before any write.
+- **Effect.** `supply[asset_pub] -= v_pub`;
+  `claim[(asset_pub, recipient_id)] += v_pub`;
+  `claims_total[asset_pub] += v_pub`. A claim is capped at `2^64 - 1`
+  units per `(asset, recipient)`: an unshield that would exceed it is
+  `Invalid`, so a release always fits the vault's arithmetic.
+- **No tez.** Nothing is credited to the recipient in any ledger; the
+  receipt reports the claim `[recipient, amount, asset_id]`. A payout of a
+  non-tez asset reaching the tez payout path aborts the block.
+- **Redemption.** Anyone may push a claim to its recipient through the
+  vault's `claim` (§6.3–6.5), which pays `amt · 10^k` base units. That
+  avoids stranding claims of contracts that cannot call the vault.
+- **Wallets.** A wallet must derive `asset_id` from `asset_ref` (with `k`),
+  allow non-tez unshields, and offer vault `register`/`deposit`/`claim`
+  calls; the end-to-end tests drive these through fixtures until it does.
 
 ---
 
