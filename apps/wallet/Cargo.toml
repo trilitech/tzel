@@ -23,12 +23,16 @@ serde_json = "1"
 sha3 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+tzel-aggregator = { path = "../../aggregator" }
+tzel-core = { path = "../../core" }
 tzel-services = { path = "../../services/tzel" }
 tzel-verifier = { path = "../../verifier" }
 ureq = { version = "3", features = ["json"] }
 
 [dev-dependencies]
 proptest = "1"
+# Sample statements to prove, for the batch-of-one round trip.
+tzel-circuit = { path = "../../circuit" }
 # `serial_test` to gate the cooperative-yield tests that share the
 # process-global `SYNC_CHECKPOINT_HOOK`. cargo-test runs in-binary tests
 # in parallel; without serialization, one test's `set_sync_checkpoint_hook`

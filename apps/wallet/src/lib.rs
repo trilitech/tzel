@@ -3238,7 +3238,8 @@ enum UserCmd {
         recipient: Vec<String>,
     },
     /// Prepare the vault call that pays a claim to its recipient. Anyone may
-    /// send it.
+    /// send it. With --to, the call that pays it to another address, which
+    /// only the recipient may send.
     Claim {
         /// The asset: a name given to `token add`, `<token>;k=<k>`, or a hex
         /// asset_id the zone has registered.
@@ -3307,6 +3308,8 @@ enum UserCmd {
         /// Shield even when the fees take more than 10% of the draw.
         #[arg(long)]
         allow_high_fee_share: bool,
+        #[command(flatten)]
+        forced: ForcedArgs,
     },
     /// Send shielded funds to another payment address.
     Send {
@@ -3330,6 +3333,8 @@ enum UserCmd {
         /// (always tez).
         #[arg(long)]
         asset: Option<String>,
+        #[command(flatten)]
+        forced: ForcedArgs,
     },
     /// List the pending spends (submitted operations not yet seen applied),
     /// or give one up so its notes are selectable again. `sync` gives a
@@ -3373,6 +3378,8 @@ enum UserCmd {
         /// token's vault pays (`claims`, `claim`). The fees are paid in tez.
         #[arg(long)]
         asset: Option<String>,
+        #[command(flatten)]
+        forced: ForcedArgs,
     },
     /// Export detection material for delegated scanning.
     ExportDetect {
@@ -3409,6 +3416,74 @@ enum UserCmd {
         #[command(subcommand)]
         cmd: UserWatchCmd,
     },
+}
+
+/// Forcing an operation through the L1 delayed inbox, when the sequencer
+/// censors it.
+#[derive(clap::Args, Clone, Debug, Default)]
+struct ForcedArgs {
+    /// Force the operation through the rollup's L1 delayed bridge instead
+    /// of sending it to the sequencer: for a user the sequencer censors.
+    /// The wallet proves and aggregates it (a batch of one), publishes its
+    /// payload on the DAL, and prints the `octez-client transfer` (1 tez,
+    /// burned) that forces it; it signs nothing else on L1. Send that call
+    /// once the DAL slots are attested and within 2,000 L1 levels of their
+    /// publication.
+    #[arg(long = "force-l1")]
+    force_l1: bool,
+    /// With --force-l1: the delayed transaction bridge (KT1) of the zone's
+    /// rollup.
+    #[arg(long, env = "TZEL_DELAYED_BRIDGE")]
+    delayed_bridge: Option<String>,
+    /// With --force-l1: the zone's smart rollup address (sr1).
+    #[arg(long, env = "TZEL_ROLLUP_ADDRESS")]
+    rollup_address: Option<String>,
+}
+
+impl ForcedArgs {
+    fn route(&self) -> Result<Route, String> {
+        if !self.force_l1 {
+            return Ok(Route::Sequencer);
+        }
+        let (Some(bridge), Some(rollup)) = (&self.delayed_bridge, &self.rollup_address) else {
+            return Err(
+                "--force-l1 needs --delayed-bridge <KT1> and --rollup-address <sr1> (or \
+                 TZEL_DELAYED_BRIDGE and TZEL_ROLLUP_ADDRESS)"
+                    .into(),
+            );
+        };
+        // Checked now, before any key is used.
+        zone::forced_call(&[], bridge, rollup)?;
+        Ok(Route::Forced {
+            bridge: bridge.clone(),
+            rollup: rollup.clone(),
+        })
+    }
+}
+
+/// How an operation is proved, and where it goes.
+struct OpContext<'a> {
+    prove: &'a ProveConfig,
+    route: Route,
+}
+
+/// Where an operation goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Route {
+    /// To the sequencer, with `tzel_sendRawOperation`.
+    Sequencer,
+    /// Through the rollup's L1 delayed bridge `bridge` to rollup `rollup`.
+    Forced { bridge: String, rollup: String },
+}
+
+impl Route {
+    /// What was done with the operation, for the summary line.
+    const fn done(&self) -> &'static str {
+        match self {
+            Self::Sequencer => "Submitted",
+            Self::Forced { .. } => "Prepared (to force through L1, not sent)",
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -3492,7 +3567,7 @@ enum UserProfileCmd {
         fee_margin_percent: u32,
         /// Largest burned fee, in mutez, the wallet pays without
         /// `--allow-fee-above-max`. The fee follows the base fee the node
-        /// reports; the default (1 tez) is about 60 times the fee at a base
+        /// reports; the default (1 tez) is about 30 times the fee at a base
         /// fee of 1 gwei.
         #[arg(long, default_value_t = zone::DEFAULT_MAX_FEE_MUTEZ)]
         max_fee_mutez: u64,
@@ -4046,7 +4121,9 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             asset,
             allow_fee_above_max,
             allow_high_fee_share,
+            forced,
         } => {
+            let route = forced.route()?;
             let profile = load_required_network_profile(&cli.wallet)?;
             let asset_id = match asset {
                 None => ASSET_TEZ,
@@ -4064,7 +4141,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
                 amount,
                 asset_id,
                 fee,
-                &pc,
+                &OpContext { prove: &pc, route },
             )
         }
         UserCmd::Send {
@@ -4074,7 +4151,9 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             allow_fee_above_max,
             memo,
             asset,
+            forced,
         } => {
+            let route = forced.route()?;
             let profile = load_required_network_profile(&cli.wallet)?;
             let asset_id = match asset {
                 None => ASSET_TEZ,
@@ -4085,7 +4164,16 @@ fn run_user(cli: UserCli) -> Result<(), String> {
                 allow_above_max: allow_fee_above_max,
                 allow_high_share: false,
             };
-            cmd_send(&cli.wallet, &profile, &to, amount, fee, memo, asset_id, &pc)
+            cmd_send(
+                &cli.wallet,
+                &profile,
+                &to,
+                amount,
+                fee,
+                memo,
+                asset_id,
+                &OpContext { prove: &pc, route },
+            )
         }
         UserCmd::AbandonPending { index, all, yes } => {
             cmd_abandon_pending(&cli.wallet, index, all, yes)
@@ -4096,7 +4184,9 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             allow_fee_above_max,
             recipient,
             asset,
+            forced,
         } => {
+            let route = forced.route()?;
             let profile = load_required_network_profile(&cli.wallet)?;
             let asset_id = match asset {
                 None => ASSET_TEZ,
@@ -4114,7 +4204,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
                 fee,
                 &recipient,
                 asset_id,
-                &pc,
+                &OpContext { prove: &pc, route },
             )
         }
         UserCmd::ExportDetect { out, force } => {
@@ -5671,7 +5761,7 @@ mod tests {
     }
 
     /// A zone in memory, served over JSON-RPC by [`spawn_mock_zone`].
-    /// Note `i` lands in block `i + 1`, one operation per block.
+    /// Note `i` lands in block `i + 1`, a batch of one per block (its receipt the member's).
     #[derive(Clone, Default)]
     pub(super) struct MockZone {
         /// Published notes (`cm || enc`) and their commitments.
@@ -10208,31 +10298,111 @@ fn submission_block(zone: &impl zone::ZoneState, snapshot_block: u64) -> u64 {
         .unwrap_or(snapshot_block)
 }
 
+/// Aggregate the wallet's own operation, proved, into a batch of one: its
+/// root made here with `tzel-aggregator` (the zone verifies roots only).
+fn aggregate_alone(member: zone::Member) -> Result<zone::Batch, String> {
+    let kind = member.op.kind();
+    phase_event!("aggregating", { "kind": kind, "members": 1u64 });
+    eprintln!(
+        "Aggregating the {} into a batch of one (about 9 s and 0.9 GB on a desktop CPU)...",
+        kind
+    );
+    let started = std::time::Instant::now();
+    let batch = zone::aggregate_batch(vec![member])?;
+    phase_event!("aggregated", {
+        "kind": kind,
+        "root_bytes": batch.payload.root.len() as u64,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    });
+    Ok(batch)
+}
+
 fn submit_to_zone(
     profile: &ZoneProfile,
-    op: &zone::wire::Operation,
-    payload: &zone::wire::Payload,
+    batch: &zone::Batch,
+    route: &Route,
 ) -> Result<ZoneSubmission, zone::SubmitError> {
     let publisher = dal_publisher(profile).map_err(zone::SubmitError::definite)?;
+    let payload_bytes = batch.payload.encode().len() as u64;
+    if let Route::Forced { bridge, rollup } = route {
+        phase_event!("forcing", {
+            "kind": batch.kind(),
+            "payload_bytes": payload_bytes,
+        });
+        let (submission, call) = zone::prepare_forced(batch, &publisher, bridge, rollup)?;
+        print_forced_call(profile, &submission, &call);
+        return Ok(submission);
+    }
     let node = zone::EvmNode::new(profile);
     phase_event!("submitting", {
         "rpc_url": &profile.rpc_url,
-        "kind": op.kind(),
-        "payload_bytes": payload.encode().len() as u64,
+        "kind": batch.kind(),
+        "payload_bytes": payload_bytes,
     });
-    let submission = zone::submit_operation(
-        op,
-        payload,
-        &publisher,
-        &node,
-        &zone::RetryPolicy::default(),
-    )?;
+    let submission =
+        zone::submit_operation(batch, &publisher, &node, &zone::RetryPolicy::default())?;
     phase_event!("submitted", {
         "tx_hash": &submission.tx_hash,
         "payload_hash": &submission.payload_hash,
         "segments": serde_json::to_value(&submission.segments).unwrap_or(serde_json::Value::Null),
     });
     Ok(submission)
+}
+
+/// The `octez-client` options of the profile's L1 key and node, for a
+/// printed command.
+fn octez_client_args(profile: &ZoneProfile) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(dal) = &profile.dal {
+        if let Some(dir) = &dal.octez_client_dir {
+            args.extend(["-d".to_string(), dir.clone()]);
+        }
+        args.extend(["-E".to_string(), dal.octez_node_endpoint.clone()]);
+    }
+    args
+}
+
+/// Tell the user how to send a forced batch: the L1 call, when, and what it
+/// is named.
+fn print_forced_call(profile: &ZoneProfile, submission: &ZoneSubmission, call: &zone::ForcedCall) {
+    let source = profile.dal.as_ref().map(|d| d.source_alias.as_str());
+    let command = call.command(&octez_client_args(profile), source);
+    let first_level = submission
+        .segments
+        .iter()
+        .map(|s| s.published_level)
+        .min()
+        .unwrap_or_default();
+    let deadline = first_level.saturating_add(zone::MAX_FORCED_DAL_AGE_LEVELS);
+    let when = format!(
+        "Send it once the payload's DAL slots (published at L1 level {}) are attested, and before \
+         L1 level {}: the zone refuses a forced batch whose slots are not attested or older than \
+         {} levels. The bridge burns {} tez and passes the operation on in {} chunk(s); the \
+         sequencer must include it, or the kernel does after the delayed inbox's timeout.",
+        first_level,
+        deadline,
+        zone::MAX_FORCED_DAL_AGE_LEVELS,
+        call.amount_tez,
+        call.chunks,
+    );
+    if json_mode() {
+        let mut v = serde_json::to_value(call).unwrap_or(serde_json::Value::Null);
+        if let Some(map) = v.as_object_mut() {
+            map.insert("command".into(), serde_json::Value::String(command.clone()));
+            map.insert("dal_published_level".into(), first_level.into());
+            map.insert("send_before_level".into(), deadline.into());
+        }
+        user_json_put("forced_call", v);
+        eprintln!("Forced {} (not sent): {}", submission.kind, command);
+        eprintln!("{}", when);
+    } else {
+        println!(
+            "The {} is ready to force through the L1 delayed bridge (not sent). Send this call:",
+            submission.kind
+        );
+        println!("  {}", command);
+        println!("{}", when);
+    }
 }
 
 /// Submit an operation that spends notes, with its pending spend (and, for
@@ -10321,11 +10491,13 @@ struct FeeQuote {
     max_fee: u64,
 }
 
-/// The burned fee of a new operation. The fee is a public output of the
-/// proof, fixed before the payload's size is known, so it covers the
-/// largest payload and the most inputs: by default the current required
-/// fee for those, with the profile's margin. A requested fee must at least
-/// cover that worst case at the current base fee.
+/// The burned fee of a new operation, sent as a batch of one. The fee is a
+/// public output of the proof, fixed before the operation is aggregated
+/// (and before a spend's inputs are picked), so it covers a member of the
+/// most notes and inputs and the largest root the zone takes, which a batch
+/// of one pays in full: by default the current required fee for those, with
+/// the profile's margin. A requested fee must at least cover that worst
+/// case at the current base fee.
 ///
 /// The base fee comes from the configured node, so the fee is capped by the
 /// profile's `max_fee_mutez`: above it the wallet refuses unless the user
@@ -10343,11 +10515,7 @@ fn quote_tx_fee(
     profile: &ZoneProfile,
     choice: FeeChoice,
 ) -> Result<FeeQuote, String> {
-    let worst_required = zone::required_fee(
-        base_fee_per_gas,
-        zone::wire::MAX_INPUTS,
-        zone::wire::MAX_PAYLOAD_BYTES,
-    );
+    let worst_required = zone::worst_required_fee(base_fee_per_gas);
     let (fee, margin_percent) = match choice.requested {
         Some(fee) => {
             ensure_required_tx_fee(fee, worst_required)?;
@@ -10461,11 +10629,17 @@ fn load_pool_balances(
 
 fn print_zone_submission(submission: &ZoneSubmission) {
     let hint = "Run `tzel-wallet sync` once the zone has applied the operation.";
+    // The operation is a batch of one: its member's receipt is named from
+    // the batch's hash.
+    let receipt = submission.member_hash(0);
     if json_mode() {
         user_json_put(
             "operation_hash",
             serde_json::Value::String(submission.tx_hash.clone()),
         );
+        if let Some(r) = &receipt {
+            user_json_put("receipt_hash", serde_json::Value::String(r.clone()));
+        }
         user_json_put(
             "payload_hash",
             serde_json::Value::String(submission.payload_hash.clone()),
@@ -10479,6 +10653,9 @@ fn print_zone_submission(submission: &ZoneSubmission) {
         eprintln!("{}", hint);
     } else {
         println!("Operation hash: {}", submission.tx_hash);
+        if let Some(r) = &receipt {
+            println!("Receipt hash (its member): {}", r);
+        }
         println!("{}", hint);
     }
 }
@@ -10490,8 +10667,9 @@ fn cmd_shield(
     amount_arg: Option<u64>,
     asset_id: F,
     fee_choice: FeeChoice,
-    pc: &ProveConfig,
+    ctx: &OpContext,
 ) -> Result<(), String> {
+    let (pc, route) = (ctx.prove, &ctx.route);
     // Upstream patch ④: phase event — entered the shield path, deposit
     // selection / witness build is about to start.
     phase_event!("op_started", {
@@ -10775,8 +10953,8 @@ fn cmd_shield(
         producer_cm: note_producer.cm,
         producer_enc: note_producer.enc,
     };
-    let (op, payload) = zone::shield_operation(&req)?;
-    let submission = submit_to_zone(profile, &op, &payload)?;
+    let batch = aggregate_alone(zone::shield_operation(&req)?)?;
+    let submission = submit_to_zone(profile, &batch, route)?;
     // Mark every local PendingDeposit FOR THIS ASSET AND POOL as
     // consumed by *this* shield's recipient cm — overwriting any
     // previous cm recorded against the same (asset_id, pubkey_hash).
@@ -10804,7 +10982,8 @@ fn cmd_shield(
     save_wallet(path, &w)?;
 
     println!(
-        "Submitted shield of {} from pool {} (fee {} + producer_fee {})",
+        "{} shield of {} from pool {} (fee {} + producer_fee {})",
+        route.done(),
         amount,
         pubkey_hash_hex(&pubkey_hash),
         fee,
@@ -10822,8 +11001,9 @@ fn cmd_send(
     fee: FeeChoice,
     memo: Option<String>,
     recipient_asset_id: F,
-    pc: &ProveConfig,
+    ctx: &OpContext,
 ) -> Result<(), String> {
+    let (pc, route) = (ctx.prove, &ctx.route);
     // Upstream patch ④: phase event — entered the transfer path.
     phase_event!("op_started", {
         "kind": "transfer",
@@ -11090,7 +11270,7 @@ fn cmd_send(
         enc_4: note_4.enc,
         proof,
     };
-    let (op, payload) = zone::transfer_operation(&req)?;
+    let batch = aggregate_alone(zone::transfer_operation(&req)?)?;
     let nullifiers_hex: Vec<String> = nullifiers.iter().map(hex::encode).collect();
     let pending = PendingSpend {
         nullifiers,
@@ -11102,7 +11282,7 @@ fn cmd_send(
     };
     let submission =
         submit_with_pending_spend(path, &mut w, &zone, snapshot_block, pending, None, || {
-            submit_to_zone(profile, &op, &payload)
+            submit_to_zone(profile, &batch, route)
         })?;
 
     // Upstream patch ①.
@@ -11128,8 +11308,8 @@ fn cmd_send(
             "change_cm" => &cm_2_hex,
             "producer_cm" => &cm_4_hex,
         },
-        human: "Submitted transfer of {} with fee {} + dal fee {} and change {}",
-        amount, fee, profile.producer_fee, change_primary
+        human: "{} transfer of {} with fee {} + dal fee {} and change {}",
+        route.done(), amount, fee, profile.producer_fee, change_primary
     );
     print_zone_submission(&submission);
     Ok(())
@@ -11142,8 +11322,9 @@ fn cmd_unshield_zone(
     fee: FeeChoice,
     recipient: &str,
     exit_asset_id: F,
-    pc: &ProveConfig,
+    ctx: &OpContext,
 ) -> Result<(), String> {
+    let (pc, route) = (ctx.prove, &ctx.route);
     // Upstream patch ④: phase event — entered the unshield path.
     phase_event!("op_started", {
         "kind": "unshield",
@@ -11445,7 +11626,7 @@ fn cmd_unshield_zone(
         enc_fee: producer_note.enc,
         proof,
     };
-    let (op, payload) = zone::unshield_operation(&req, exit_asset_id)?;
+    let batch = aggregate_alone(zone::unshield_operation(&req, exit_asset_id)?)?;
     let nullifiers_hex: Vec<String> = nullifiers.iter().map(hex::encode).collect();
     let exit = exit_token.as_ref().map(|_| PendingExit {
         asset_id: exit_asset_id,
@@ -11466,7 +11647,7 @@ fn cmd_unshield_zone(
     };
     let submission =
         submit_with_pending_spend(path, &mut w, &zone, snapshot_block, pending, claim, || {
-            submit_to_zone(profile, &op, &payload)
+            submit_to_zone(profile, &batch, route)
         })?;
 
     // Upstream patch ①: emit a structured envelope.
@@ -11509,8 +11690,8 @@ fn cmd_unshield_zone(
             "asset_id" => hex::encode(exit_asset_id),
             "outbox_note" => &outbox_note,
         },
-        human: "Submitted unshield of {} to {} with fee {} + producer fee {}",
-        amount, recipient, fee, profile.producer_fee
+        human: "{} unshield of {} to {} with fee {} + producer fee {}",
+        route.done(), amount, recipient, fee, profile.producer_fee
     );
     print_zone_submission(&submission);
     if json_mode() {
@@ -11610,15 +11791,72 @@ mod network_profile_tests {
         assert!(bad.validate().is_err());
     }
 
+    /// `--force-l1` takes the delayed bridge and the rollup, checked before
+    /// anything is proved; without it the operation goes to the sequencer.
+    #[test]
+    fn forced_operations_name_the_bridge_and_the_rollup() {
+        use clap::Parser;
+        const BRIDGE: &str = "KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi";
+        const ROLLUP: &str = "sr1Ghq66tYK9y3r8CC1Tf8i8m5nxh8nTvZEf";
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "tzel-wallet",
+                "unshield",
+                "--amount",
+                "5",
+                "--recipient",
+                "x",
+            ];
+            args.extend_from_slice(extra);
+            match UserCli::try_parse_from(args).expect("parses").cmd {
+                UserCmd::Unshield { forced, .. } => forced,
+                _ => panic!("an unshield"),
+            }
+        };
+        assert_eq!(parse(&[]).route().unwrap(), Route::Sequencer);
+        let forced = parse(&[
+            "--force-l1",
+            "--delayed-bridge",
+            BRIDGE,
+            "--rollup-address",
+            ROLLUP,
+        ]);
+        assert_eq!(
+            forced.route().unwrap(),
+            Route::Forced {
+                bridge: BRIDGE.into(),
+                rollup: ROLLUP.into()
+            }
+        );
+        let missing = ForcedArgs {
+            force_l1: true,
+            delayed_bridge: Some(BRIDGE.into()),
+            rollup_address: None,
+        };
+        assert!(missing.route().unwrap_err().contains("--rollup-address"));
+        let bad = ForcedArgs {
+            rollup_address: Some("sr1; echo".into()),
+            ..missing
+        };
+        assert!(bad.route().is_err());
+        // The bridge and rollup alone do not force anything.
+        let unused = ForcedArgs {
+            force_l1: false,
+            delayed_bridge: Some(BRIDGE.into()),
+            rollup_address: Some(ROLLUP.into()),
+        };
+        assert_eq!(unused.route().unwrap(), Route::Sequencer);
+    }
+
     #[test]
     fn the_fee_is_capped_by_the_profile_unless_overridden() {
         let mut profile = sample_profile();
-        profile.max_fee_mutez = 20_000;
+        profile.max_fee_mutez = 40_000;
         let one_gwei = 1_000_000_000u128;
-        // 15,825 mutez at 1 gwei with the default 150% margin: under the cap.
+        // 32,646 mutez at 1 gwei with the default 150% margin: under the cap.
         let quote = quote_tx_fee(one_gwei, &profile, FeeChoice::default()).unwrap();
-        assert_eq!(quote.fee, 15_825);
-        assert_eq!(quote.worst_required, 10_550);
+        assert_eq!(quote.fee, 32_646);
+        assert_eq!(quote.worst_required, 21_764);
         assert_eq!(quote.margin_percent, Some(150));
         // A node reporting 100 gwei pushes it over: refused...
         let err = quote_tx_fee(100 * one_gwei, &profile, FeeChoice::default()).unwrap_err();
@@ -11633,25 +11871,25 @@ mod network_profile_tests {
         };
         assert_eq!(
             quote_tx_fee(100 * one_gwei, &profile, allow).unwrap().fee,
-            1_582_429
+            3_264_528
         );
         // An explicit --fee is capped too, and must still cover the worst case.
         let requested = |fee| FeeChoice {
             requested: Some(fee),
             ..FeeChoice::default()
         };
-        assert!(quote_tx_fee(one_gwei, &profile, requested(20_001)).is_err());
+        assert!(quote_tx_fee(one_gwei, &profile, requested(40_001)).is_err());
         assert_eq!(
-            quote_tx_fee(one_gwei, &profile, requested(20_000)).unwrap(),
+            quote_tx_fee(one_gwei, &profile, requested(40_000)).unwrap(),
             FeeQuote {
-                fee: 20_000,
+                fee: 40_000,
                 base_fee_per_gas: one_gwei,
-                worst_required: 10_550,
+                worst_required: 21_764,
                 margin_percent: None,
-                max_fee: 20_000,
+                max_fee: 40_000,
             }
         );
-        assert!(quote_tx_fee(one_gwei, &profile, requested(10_549))
+        assert!(quote_tx_fee(one_gwei, &profile, requested(21_763))
             .unwrap_err()
             .contains("below minimum"));
     }
@@ -13847,7 +14085,7 @@ mod audit_fix_tests {
 
         let s = submit_with_pending_spend(path, &mut w, &zone, 1, pending(3), claim, || {
             Ok(ZoneSubmission {
-                kind: "unshield",
+                kind: "unshield".into(),
                 tx_hash: "0xop".into(),
                 payload_len: 0,
                 payload_hash: String::new(),
