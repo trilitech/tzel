@@ -774,7 +774,7 @@ using unpersonalized BLAKE2s-256 truncated to 251 bits (`tzel_core::hash`).
 - Unshield proves `recipient_id = H(UTF8(recipient))`.
 - The operation carries the string; the zone parses it with no trimming or case folding (at most 64 bytes), refuses non-canonical spellings, re-hashes it and compares the hash to the proved felt (`tezosx-tzel-runtime`, `recipient.rs`).
 - A tez payout credits the account's balance in its runtime with no code execution. It goes to a `tz1`, `tz2` or `tz3` account or to an EVM account; `tz4` and `KT1` recipients, EVM precompiles and system addresses are refused (`specs/tezosx-detailed.md` §7.2–7.3).
-- A token unshield pays nothing out directly: it leaves a claim keyed by the recipient, which must be in the token's home runtime and is not a vault, a precompile, a system address or an enshrined contract (§7.4). The vault pays the claim out in the token.
+- A token unshield pays nothing out directly: it leaves a claim keyed by the recipient, which must be in the token's home runtime and is not a vault, a precompile, a system address or an enshrined contract (`specs/tezosx-detailed.md` §7.4). The vault pays the claim out in the token.
 
 This string serialization is part of the consensus binding. Any change to the accepted recipient types or canonicalization rules MUST be versioned explicitly.
 

@@ -1638,7 +1638,8 @@ token assets. They should be formally reviewed and immutable.
 
 ### 10.8 Resource exhaustion
 
-- Proof decompression is bounded at 2 MiB (`bundle.rs:17`).
+- Proof decompression is bounded at 2 MiB (`MAX_DECOMPRESSED_PROOF_BYTES`,
+  `verifier/src/bundle.rs`).
 - Payload, staging and per-blueprint byte caps are listed in §2.4 and §2.5.
 - Payout credits cannot overflow: u128 internally, and the target ledgers
   check overflow (`account_storage.rs:133-136`).
