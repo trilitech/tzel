@@ -196,15 +196,15 @@ def shield(tabs):
     # the producer's note is tez and positive, and the depositor's key, which pubkey_hash names with the blind,
     # signs the sighash.
     #
-    # The three amounts (v_note, fee, producer_fee) are hinted public cells with no range check here, unlike a
-    # Transfer's or an Unshield's (balance). Each is a u64 only because the sighash binds it: the cell is hashed as its
-    # 16 bytes (KECCAK reads c2 = 0), and a verifier rebuilds the sighash from u64 amounts (8 bytes, then 8 zero bytes),
-    # so a proof whose amount cell has a nonzero c1 is a proof of a sighash no verifier computes. Any verifier of a
-    # Shield must therefore rebuild its sighash from u64 amounts, never from cells it is given. An explicit range check
-    # (as in balance) would change the Shield's program and so its pinned hash, the batch program table and every
-    # fixture; it is left for the next program change.
+    # The three amounts (v_note, fee, producer_fee) are hinted public cells, each range checked as a Transfer's or an
+    # Unshield's values are (u64_bytes): its eight bytes must spell it, so it is a u64, its high limbs zero. The
+    # sighash binds them too, and a verifier rebuilds it from u64 amounts (8 bytes, then 8 zero bytes); the guest no
+    # longer relies on that for the range.
     pub = StackBuf(S_TRAILER + 1)
     sh = sighash(pub, S_TRAILER)
+    amounts = StackBuf(24)
+    for a in unroll(0, 3):
+        u64_bytes(amounts, pub[S_VNOTE + a], 8 * a, tabs)
     n = StackBuf(13)
     hint_witness(n, "out_note")
     n[2] = pub[S_VNOTE]
@@ -458,6 +458,19 @@ def lms_verify(msg, n, ar: Const, ident, tabs):
 
 
 @inline
+def u64_bytes(by, v, at: Const, tabs):
+    # v's eight bytes, hinted in the exponent at by[at..at + 8] and each range checked below 256, must spell v through
+    # the table: v is a u64, its low limb, with c1 = c2 = 0.
+    hint_windows_exponent(by, v, 0, 8, 8, at)
+    word = 0
+    for k in unroll(0, 8):
+        assert log(by[at + k]) < 256
+        word = word + tabs[by[at + k]] * GEN ** (8 * k)
+    assert word == v
+    return
+
+
+@inline
 def balance(vals, routes, tabs):
     # Each value's eight bytes, hinted in the exponent and range checked, must spell its cell through the table. Per byte column, the products of g^byte over the inputs and over the outputs and fee are
     # g^A and g^B; with carries c_k hinted in [-16, 16), g^(A_k + c_(k-1)) = g^(B_k + 256 c_k) and c_7 = 0 make the
@@ -465,12 +478,7 @@ def balance(vals, routes, tabs):
     # output side), and over the primary asset's alone, a tez value's bytes counting as zero (route 1).
     by = StackBuf(8 * NV)
     for n in unroll(0, NV):
-        hint_windows_exponent(by, vals[n], 0, 8, 8, 8 * n)
-        word = 0
-        for k in unroll(0, 8):
-            assert log(by[8 * n + k]) < 256
-            word = word + tabs[by[8 * n + k]] * GEN ** (8 * k)
-        assert word == vals[n]
+        u64_bytes(by, vals[n], 8 * n, tabs)
     carries = StackBuf(14)
     hint_witness(carries, "carries")
     for t in unroll(0, 2):
