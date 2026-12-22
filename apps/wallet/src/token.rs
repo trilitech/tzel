@@ -473,7 +473,8 @@ impl VaultCall {
 
     /// The command that sends it: `cast send` (add your key options) or
     /// `octez-client transfer` from `source` (an alias or address; add `-E`
-    /// for the zone's Michelson endpoint).
+    /// for the zone's Michelson endpoint). Every value in it is quoted for a
+    /// POSIX shell.
     pub fn command(&self, rpc_url: &str, source: Option<&str>) -> String {
         match self {
             VaultCall::Ethereum {
@@ -482,9 +483,15 @@ impl VaultCall {
                 args,
                 ..
             } => {
-                let mut s = format!("cast send --rpc-url {} {} '{}'", rpc_url, to, signature);
+                let mut s = format!(
+                    "cast send --rpc-url {} {} {}",
+                    sh_quote(rpc_url),
+                    sh_quote(to),
+                    sh_quote(signature)
+                );
                 for a in args {
-                    s.push_str(&format!(" {}", a));
+                    s.push(' ');
+                    s.push_str(&sh_quote(a));
                 }
                 s
             }
@@ -494,13 +501,60 @@ impl VaultCall {
                 arg,
                 ..
             } => format!(
-                "octez-client transfer 0 from {} to {} --entrypoint {} --arg '{}' --burn-cap 1",
-                source.unwrap_or("<your account>"),
-                to,
-                entrypoint,
-                arg
+                "octez-client transfer 0 from {} to {} --entrypoint {} --arg {} --burn-cap 1",
+                source
+                    .map(sh_quote)
+                    .unwrap_or_else(|| "<your account>".into()),
+                sh_quote(to),
+                sh_quote(entrypoint),
+                sh_quote(arg)
             ),
         }
+    }
+}
+
+/// Michelson calls from `source` as one `octez-client multiple transfers`
+/// command: one operation, applied in full or not at all. Non-Michelson
+/// calls are left out.
+pub(crate) fn batch_command(calls: &[VaultCall], source: Option<&str>) -> String {
+    let transfers: Vec<serde_json::Value> = calls
+        .iter()
+        .filter_map(|c| match c {
+            VaultCall::Tezos {
+                to,
+                entrypoint,
+                arg,
+                ..
+            } => Some(serde_json::json!({
+                "destination": to,
+                "amount": "0",
+                "entrypoint": entrypoint,
+                "arg": arg,
+            })),
+            VaultCall::Ethereum { .. } => None,
+        })
+        .collect();
+    format!(
+        "octez-client multiple transfers from {} using {} --burn-cap 1",
+        source
+            .map(sh_quote)
+            .unwrap_or_else(|| "<your account>".into()),
+        sh_quote(&serde_json::Value::Array(transfers).to_string())
+    )
+}
+
+/// `value` as one word of a POSIX shell command line: as is when it has
+/// only characters no shell treats specially, else in single quotes (a
+/// quote inside written `'\''`).
+pub(crate) fn sh_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.,/:=@%+".contains(&b));
+    if plain {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
     }
 }
 
@@ -1167,6 +1221,82 @@ mod tests {
             arg,
             &format!("Pair \"KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi\" (Pair 7 (Pair 3 \"{owner}\"))")
         );
+    }
+
+    /// Values printed in shell commands come out as one word each, whatever
+    /// they hold.
+    #[test]
+    fn printed_commands_quote_every_value() {
+        assert_eq!(sh_quote("alice"), "alice");
+        assert_eq!(
+            sh_quote("https://node.example:8545/x"),
+            "https://node.example:8545/x"
+        );
+        assert_eq!(sh_quote(""), "''");
+        let hostile = "a'b; echo $(id) `id` \"q\" \\ \n|&<>*?";
+        let quoted = sh_quote(hostile);
+        assert!(
+            quoted.starts_with('\'') && quoted.ends_with('\''),
+            "{quoted}"
+        );
+        assert!(quoted.contains("'\\''"), "{quoted}");
+        // The shell reads the quoted word back as the value, unexpanded.
+        #[cfg(unix)]
+        {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("printf %s {}", quoted))
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), hostile);
+        }
+        let asset = TokenAsset::parse_ref(&format!("{USDC};k=0")).unwrap();
+        let call = &register_calls(&asset).unwrap()[0];
+        let cmd = call.command("http://n/$(id)", None);
+        assert!(
+            cmd.starts_with("cast send --rpc-url 'http://n/$(id)' "),
+            "{cmd}"
+        );
+        let fa2 = TokenAsset::parse_ref(&format!("{FA2};k=0")).unwrap();
+        let call = &register_calls(&fa2).unwrap()[0];
+        let cmd = call.command("http://n", Some("x;id"));
+        assert!(
+            cmd.starts_with("octez-client transfer 0 from 'x;id' to "),
+            "{cmd}"
+        );
+    }
+
+    /// The FA2 deposit as one `multiple transfers` operation: the same
+    /// three calls, in order.
+    #[test]
+    fn fa2_deposits_batch_into_one_operation() {
+        let asset = TokenAsset::parse_ref(&format!("{FA2};k=3")).unwrap();
+        let owner = "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx";
+        let calls = deposit_calls(&asset, "5000", &[0x01; 32], Some(owner)).unwrap();
+        let cmd = batch_command(&calls, Some(owner));
+        let prefix = format!("octez-client multiple transfers from {owner} using '");
+        let json = cmd
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix("' --burn-cap 1"))
+            .unwrap_or_else(|| panic!("{cmd}"));
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        let transfers = v.as_array().unwrap();
+        assert_eq!(transfers.len(), 3);
+        for (t, call) in transfers.iter().zip(&calls) {
+            let VaultCall::Tezos {
+                to,
+                entrypoint,
+                arg,
+                ..
+            } = call
+            else {
+                panic!()
+            };
+            assert_eq!(t["destination"], *to);
+            assert_eq!(t["amount"], "0");
+            assert_eq!(t["entrypoint"], *entrypoint);
+            assert_eq!(t["arg"], *arg);
+        }
     }
 
     #[test]

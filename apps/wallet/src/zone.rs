@@ -1881,18 +1881,21 @@ pub(crate) fn deposit_call(pubkey_hash: &F, amount_mutez: u64) -> DepositCall {
 
 impl DepositCall {
     /// The `cast send` command that makes this deposit.
+    /// Every value in it is quoted for a POSIX shell.
     pub fn cast_command(&self, rpc_url: &str) -> String {
-        format!(
-            "cast send --rpc-url {} --value {} {} '{}' '{}' '{}' '{}' '{}'",
-            rpc_url,
-            self.value_wei,
-            self.to,
-            self.signature,
-            self.args[0],
-            self.args[1],
-            self.args[2],
-            self.args[3]
-        )
+        use crate::token::sh_quote;
+        let mut s = format!(
+            "cast send --rpc-url {} --value {} {} {}",
+            sh_quote(rpc_url),
+            sh_quote(&self.value_wei),
+            sh_quote(&self.to),
+            sh_quote(&self.signature),
+        );
+        for a in &self.args {
+            s.push(' ');
+            s.push_str(&sh_quote(a));
+        }
+        s
     }
 }
 

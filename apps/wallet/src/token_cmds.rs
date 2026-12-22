@@ -204,27 +204,56 @@ pub(super) fn run_user_token(wallet_path: &str, cmd: UserTokenCmd) -> Result<(),
         } => cmd_token_add(wallet_path, &token, k, decimals, name),
         UserTokenCmd::List => cmd_token_list(wallet_path),
         UserTokenCmd::Register { token, source } => {
+            check_source(source.as_deref())?;
             let profile = load_required_network_profile(wallet_path)?;
             cmd_token_register(wallet_path, &profile, &token, source.as_deref())
         }
     }
 }
 
-/// A token name must not read as another form of `--asset`.
+/// A token name must not read as another form of `--asset`, and is printed
+/// in shell commands: letters, digits, `.`, `_` and `-` only, with at least
+/// one character that is not a hex digit.
 fn check_token_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.eq_ignore_ascii_case("tez")
         || looks_like_hex_id(name)
-        || name.contains([':', ';', '#'])
-        || name.chars().any(char::is_whitespace)
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || name.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(format!(
-            "token name {:?} is reserved or ambiguous: use letters and digits, not only hex \
-             digits, and not `tez`",
+            "token name {:?} is reserved or ambiguous: use letters, digits, `.`, `_` and `-`, \
+             not only hex digits, and not `tez`",
             name
         ));
     }
     Ok(())
+}
+
+/// A `--source`: an `octez-client` alias (letters, digits, `.`, `_`, `-`)
+/// or a Tezos address. It is printed in shell commands.
+fn check_source(source: Option<&str>) -> Result<(), String> {
+    let Some(source) = source else {
+        return Ok(());
+    };
+    let is_alias = !source.is_empty()
+        && !source.starts_with('-')
+        && source
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    let is_address = tzel_services::l1_address::parse_l1_contract(source)
+        .is_some_and(|(_, canonical)| canonical == source);
+    if is_alias || is_address {
+        Ok(())
+    } else {
+        Err(format!(
+            "--source must be an octez-client alias (letters, digits, `.`, `_`, `-`) or a Tezos \
+             address: {:?}",
+            source
+        ))
+    }
 }
 
 /// The exponent of a new tracked token: `--k`, else the recommendation for
@@ -537,15 +566,17 @@ pub(super) fn cmd_deposit_token(
     fee_deposit: Option<u64>,
     source: Option<&str>,
 ) -> Result<(), String> {
+    check_source(source)?;
     let zone = zone::zone_state(profile);
     let block = zone.head()?;
     let auth_domain = checked_auth_domain(path, profile, &zone, block)?;
     let mut wallet = load_wallet(path)?;
     let (asset, tracked) = token_asset_of(&wallet, token_arg, Some((&zone, block)))?;
+    let decimals = tracked.as_ref().and_then(|t| t.decimals);
     let base = match amount {
         TokenAmount::Base(a) => token::canonical_nat(a.trim())?,
         TokenAmount::Tokens(t) => {
-            let decimals = tracked.as_ref().and_then(|t| t.decimals).ok_or_else(|| {
+            let decimals = decimals.ok_or_else(|| {
                 "--tokens needs the token's decimals: `tzel-wallet token add ... --decimals <d>`, \
                  or pass --amount in base units"
                     .to_string()
@@ -573,11 +604,16 @@ pub(super) fn cmd_deposit_token(
         Some(f) => f,
         None => {
             // An estimate: the shield's fee is quoted again when it is made.
-            let choice = FeeChoice {
-                allow_above_max: true,
-                ..FeeChoice::default()
-            };
-            zone_tx_fee(&zone, profile, choice)?
+            // Capped by the profile's max_fee_mutez like any fee: above it,
+            // only an explicit --fee-deposit.
+            zone_tx_fee(&zone, profile, FeeChoice::default())
+                .map_err(|e| {
+                    format!(
+                        "{}. For this deposit, pass the tez for the shield's fees explicitly \
+                         with --fee-deposit <mutez>",
+                        e
+                    )
+                })?
                 .fee
                 .checked_add(profile.producer_fee)
                 .ok_or("fee overflow")?
@@ -624,15 +660,27 @@ pub(super) fn cmd_deposit_token(
         .collect();
     let pkh_hex = pubkey_hash_hex(&pubkey_hash);
     let asset_name = asset_label(&wallet, &asset_id);
+    let in_tokens = decimals.map(|d| {
+        format!(
+            "= {} tokens at {} decimals (k={})",
+            token::format_base(&base, d),
+            d,
+            asset.k
+        )
+    });
+    let batch =
+        (asset.home() == Home::Tezos).then(|| token::batch_command(&calls, owner.as_deref()));
     user_out!(
         json: {
             "asset_ref" => asset.asset_ref(),
             "asset_id" => hex::encode(asset_id),
             "pubkey_hash" => &pkh_hex,
             "amount_base" => &base,
+            "decimals" => decimals,
             "units" => split.units,
             "refund_base" => &split.refund,
             "calls" => calls_json,
+            "batch_command" => &batch,
             "fee_deposit_mutez" => fee_deposit,
             "fee_deposit_cast_command" => &tez_cast,
             "pending_saved" => true,
@@ -642,28 +690,60 @@ pub(super) fn cmd_deposit_token(
         base, asset_name, pkh_hex, split.units, split.refund
     );
     if !json_mode() {
-        match asset.home() {
-            Home::Ethereum => println!(
-                "Send these EVM transactions, in order, from the account holding the tokens:"
-            ),
-            Home::Tezos => println!(
-                "Send these Michelson operations, in order, from {} (add `-E <endpoint>` for the \
-                 zone's Michelson runtime):",
-                owner.as_deref().unwrap_or_default()
+        match &in_tokens {
+            Some(t) => println!("  {} base units {}", base, t),
+            None => println!(
+                "  {} base units (k={}; the wallet does not know the token's decimals)",
+                base, asset.k
             ),
         }
-        print_calls(&calls, &profile.rpc_url, owner.as_deref());
+        match asset.home() {
+            Home::Ethereum => {
+                println!(
+                    "Send these EVM transactions, in order, from the account holding the tokens:"
+                );
+                print_calls(&calls, &profile.rpc_url, owner.as_deref());
+                println!(
+                    "Note: some tokens (USDT among them) refuse to change a non-zero allowance: \
+                     if the vault still has one, send approve(vault, 0) first."
+                );
+            }
+            Home::Tezos => {
+                println!(
+                    "Send these Michelson operations, in order, from {} (add `-E <endpoint>` for \
+                     the zone's Michelson runtime):",
+                    owner.as_deref().unwrap_or_default()
+                );
+                print_calls(&calls, &profile.rpc_url, owner.as_deref());
+                if let Some(batch) = &batch {
+                    println!(
+                        "Or as one operation, all three applied or none (the vault is never left \
+                         an operator):"
+                    );
+                    println!("     {}", batch);
+                }
+            }
+        }
         match &tez_cast {
             Some(cast) => {
                 println!(
-                    "The shield's fees are paid in tez from the same pool: send this EVM \
-                     transaction (from any funded account of the zone):"
+                    "The shield's fees are paid in tez from the same pool: deposit {} mutez ({} \
+                     tez) with this EVM transaction:",
+                    fee_deposit,
+                    mutez_to_tez_string(fee_deposit)
                 );
                 println!("  {}", cast);
+                println!(
+                    "Privacy: the gateway call is public and names the same pool as the token \
+                     deposit, so the account that sends it is publicly linked to the token's \
+                     depositor. Send it from that same account, or from one you do not mind \
+                     linking to it."
+                );
             }
             None => println!(
                 "No tez deposited for the shield's fees: top the pool up with `tzel-wallet \
-                 deposit --pubkey-hash {} --amount <mutez>` before shielding.",
+                 deposit --pubkey-hash {} --amount <mutez>` before shielding (the account that \
+                 sends it is publicly linked to the token's depositor).",
                 pkh_hex
             ),
         }
@@ -673,7 +753,7 @@ pub(super) fn cmd_deposit_token(
             tracked
                 .as_ref()
                 .and_then(|t| t.name.clone())
-                .unwrap_or_else(|| format!("'{}'", asset.asset_ref()))
+                .unwrap_or_else(|| token::sh_quote(&asset.asset_ref()))
         );
     }
     Ok(())
@@ -800,6 +880,7 @@ pub(super) fn cmd_claim(
     recipient: &str,
     source: Option<&str>,
 ) -> Result<(), String> {
+    check_source(source)?;
     let w = load_wallet(path)?;
     let zone = zone::zone_state(profile);
     let block = zone.head()?;
@@ -886,11 +967,17 @@ mod tests {
         );
         // Names that read as another form of --asset are refused, and a name
         // names one asset.
-        for bad in ["tez", "Tez", "bad", "0x12", "a:b", "a;k=1", "a b", ""] {
+        for bad in [
+            "tez", "Tez", "bad", "0x12", "a:b", "a;k=1", "a b", "", "ab12", "u$d", "u'c", "a`id`",
+            "x\ny",
+        ] {
             assert!(
                 track_token(&mut w, &erc20, Some(bad.into()), None).is_err(),
                 "{bad}"
             );
+        }
+        for good in ["usdc.e", "USD-C", "wrapped_eth2"] {
+            assert!(check_token_name(good).is_ok(), "{good}");
         }
         let fa2 = TokenAsset::parse_ref(FA2_REF).unwrap();
         assert!(track_token(&mut w, &fa2, Some("usdc".into()), None).is_err());
@@ -918,6 +1005,74 @@ mod tests {
         assert!(fa2_owner(None).is_err());
         assert!(fa2_owner(Some("alice")).is_err());
         assert!(fa2_owner(Some("KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi")).is_err());
+    }
+
+    #[test]
+    fn sources_are_aliases_or_addresses() {
+        for ok in [
+            None,
+            Some("alice"),
+            Some("my_key.2-b"),
+            Some("tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx"),
+            Some("KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi"),
+        ] {
+            assert!(check_source(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["", "-E", "a b", "x;id", "$(id)", "a'b", "tz1 x"] {
+            assert!(check_source(Some(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Without --fee-deposit, the tez for the shield's fees is the quote,
+    /// capped by the profile's max_fee_mutez.
+    #[test]
+    fn the_default_fee_deposit_keeps_the_fee_cap() {
+        let mock = mock_with(&[], &[]);
+        let mut profile = zone_profile_for_url(&spawn_mock_zone(mock));
+        profile.max_fee_mutez = 1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallet.json");
+        let path = path.to_str().unwrap();
+        let mut w = test_wallet(3);
+        w.addr_counter = 1;
+        save_wallet(path, &w).unwrap();
+        let e = cmd_deposit_token(
+            path,
+            &profile,
+            ERC20_REF,
+            TokenAmount::Base("1000000000000".into()),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("max_fee_mutez") && e.contains("--fee-deposit"),
+            "{e}"
+        );
+        assert_eq!(load_wallet(path).unwrap().addr_counter, 1, "no pool made");
+        cmd_deposit_token(
+            path,
+            &profile,
+            ERC20_REF,
+            TokenAmount::Base("1000000000000".into()),
+            Some(5_000),
+            None,
+        )
+        .unwrap();
+        let w = load_wallet(path).unwrap();
+        assert_eq!(w.pending_deposits[1].amount, 5_000);
+        // A --source that is neither an alias nor an address is refused
+        // before anything is made.
+        assert!(cmd_deposit_token(
+            path,
+            &profile,
+            FA2_REF,
+            TokenAmount::Base("10".into()),
+            Some(0),
+            Some("tz1x;id"),
+        )
+        .is_err());
+        assert_eq!(load_wallet(path).unwrap().addr_counter, 2);
     }
 
     /// Claims are read for the wallet's unshield recipients and for extra
