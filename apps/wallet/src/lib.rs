@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use tzel_services::*;
 use zone::{ZoneProfile, ZoneState as _, ZoneSubmission};
 
+mod token;
 mod zone;
 use tzel_verifier::ProofBundle as VerifyProofBundle;
 
@@ -481,6 +482,41 @@ struct WalletFile {
     /// notes until `tzel-wallet rescan` against an honest node restores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spent_notes: Vec<Note>,
+    /// Token assets the user added (`tzel-wallet token add`): names,
+    /// decimals and exponents for display and for building vault calls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tokens: Vec<TrackedToken>,
+    /// Recipients of this wallet's token unshields, by asset: the claims
+    /// `tzel-wallet claims` looks up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    claim_recipients: Vec<ClaimRecipient>,
+}
+
+/// A token asset the wallet tracks: an `asset_ref` (`token_ref;k=K`), and
+/// what the user told the wallet about it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct TrackedToken {
+    asset_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// The token's decimals, for amounts in tokens rather than base units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decimals: Option<u8>,
+}
+
+impl TrackedToken {
+    fn asset(&self) -> Result<token::TokenAsset, String> {
+        token::TokenAsset::parse_ref(&self.asset_ref)
+    }
+}
+
+/// A recipient a token unshield of this wallet left a claim for.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct ClaimRecipient {
+    #[serde(with = "hex_f")]
+    asset_id: F,
+    /// In the zone's form: `tezos:…` or `ethereum:0x…`.
+    recipient: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1153,6 +1189,65 @@ impl WalletFile {
         ))
     }
 
+    /// The notes a transfer or unshield of `amount` of `asset` spends, and
+    /// its change. The burned fee and the producer fee (`tez_fees`) are
+    /// always tez: a tez spend covers `amount + tez_fees` from tez notes, its
+    /// change in `change_primary`; a token spend covers `amount` from notes
+    /// of the token (change `change_primary`, of the token) and `tez_fees`
+    /// from tez notes (change `change_tez`). At most `MAX_INPUTS` notes in
+    /// all, the circuit's cap.
+    fn select_spend(
+        &self,
+        asset: &F,
+        amount: u64,
+        tez_fees: u64,
+    ) -> Result<SpendSelection, String> {
+        let sum =
+            |idx: &[usize]| -> u128 { idx.iter().map(|&i| u128::from(self.notes[i].v)).sum() };
+        let change = |sum: u128, spent: u128| -> Result<u64, String> {
+            u64::try_from(sum - spent)
+                .map_err(|_| "the change does not fit a note: spend smaller notes".to_string())
+        };
+        if *asset == ASSET_TEZ {
+            let total = amount
+                .checked_add(tez_fees)
+                .ok_or_else(|| "total spend overflow".to_string())?;
+            let selected = self.select_notes_of_asset(&ASSET_TEZ, total)?;
+            let change_primary = change(sum(&selected), u128::from(total))?;
+            return Ok(SpendSelection {
+                selected,
+                change_primary,
+                change_tez: 0,
+            });
+        }
+        let token_idx = self.select_notes_of_asset(asset, amount)?;
+        let tez_idx = if tez_fees == 0 {
+            vec![]
+        } else {
+            self.select_notes_of_asset(&ASSET_TEZ, tez_fees)
+                .map_err(|e| format!("{e} (the fees of a token operation are paid in tez)"))?
+        };
+        if token_idx.len() + tez_idx.len() > zone::wire::MAX_INPUTS {
+            return Err(format!(
+                "this spend needs {} inputs ({} of the token + {} tez for the fees) but the \
+                 circuit caps inputs at {} — consolidate notes first",
+                token_idx.len() + tez_idx.len(),
+                token_idx.len(),
+                tez_idx.len(),
+                zone::wire::MAX_INPUTS,
+            ));
+        }
+        let change_primary = change(sum(&token_idx), u128::from(amount))?;
+        let change_tez = change(sum(&tez_idx), u128::from(tez_fees))?;
+        let mut selected = token_idx;
+        selected.extend(tez_idx);
+        Ok(SpendSelection {
+            selected,
+            change_primary,
+            change_tez,
+        })
+    }
+
     /// Tez-only convenience for callers that haven't been generalised
     /// to multi-asset yet. New code should call `select_notes_of_asset`
     /// directly with an explicit asset_id.
@@ -1160,6 +1255,17 @@ impl WalletFile {
     fn select_notes(&self, amount: u64) -> Result<Vec<usize>, String> {
         self.select_notes_of_asset(&ASSET_TEZ, amount)
     }
+}
+
+/// What [`WalletFile::select_spend`] picked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpendSelection {
+    /// Indices into the wallet's notes: those of the spent asset first.
+    selected: Vec<usize>,
+    /// Change of the spent asset.
+    change_primary: u64,
+    /// Change of the tez that paid the fees of a token spend (0 for tez).
+    change_tez: u64,
 }
 
 impl WatchKeyMaterial {
@@ -2725,6 +2831,9 @@ macro_rules! user_out {
     }};
 }
 
+mod token_cmds;
+use token_cmds::*;
+
 #[derive(Subcommand)]
 enum UserCmd {
     /// Create a new wallet file.
@@ -2864,10 +2973,69 @@ enum UserCmd {
     /// caller signs and sends that transaction from a public account.
     /// Recipient, fee, and memo are decided later at shield time.
     Deposit {
-        /// Amount in mutez (1 tez = 1_000_000 mutez). Only tez can be
-        /// deposited for now.
+        /// Amount in mutez (1 tez = 1_000_000 mutez). Tokens are deposited
+        /// with `deposit-token`.
         #[arg(long)]
         amount: u64,
+        /// Top up a pool this wallet already has instead of making a new
+        /// one: e.g. the tez that pays the fees of a token pool's shield.
+        #[arg(long)]
+        pubkey_hash: Option<String>,
+    },
+    /// Prepare a deposit of an ERC-20 or FA2 token into a fresh pool, like
+    /// `deposit`. Prints the calls to sign and send: an ERC-20 `approve` and
+    /// the ERC-20 vault's `deposit` (`cast send`), or an FA2
+    /// `update_operators` and the FA2 vault's `deposit` (`octez-client`);
+    /// plus a tez deposit into the same pool, which pays the shield's fees
+    /// (fees are always tez). The vault credits `floor(amount / 10^k)` units
+    /// and refunds the rest.
+    DepositToken {
+        /// The asset: a name given to `token add`, or `<token>;k=<k>`.
+        #[arg(long)]
+        token: String,
+        /// Amount in base units of the token (the smallest unit).
+        #[arg(long, required_unless_present = "tokens", conflicts_with = "tokens")]
+        amount: Option<String>,
+        /// Amount in tokens, with a decimal point (needs the token's
+        /// --decimals, from `token add`).
+        #[arg(long)]
+        tokens: Option<String>,
+        /// Tez, in mutez, deposited into the same pool for the shield's
+        /// fees. Defaults to the current fee quote plus the producer fee;
+        /// 0 to skip (top up later with `deposit --pubkey-hash`).
+        #[arg(long)]
+        fee_deposit: Option<u64>,
+        /// FA2 only: the tz1/tz2/tz3 account the tokens come from, which
+        /// signs the calls.
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// Manage the token assets (ERC-20 and FA2) this wallet tracks.
+    Token {
+        #[command(subcommand)]
+        cmd: UserTokenCmd,
+    },
+    /// List the claims the zone holds for the recipients of this wallet's
+    /// token unshields (and for --recipient), which the token's vault pays.
+    Claims {
+        /// Also look up this recipient (`tezos:…` or `ethereum:0x…`), for
+        /// every token asset of its runtime the wallet knows. Repeatable.
+        #[arg(long)]
+        recipient: Vec<String>,
+    },
+    /// Prepare the vault call that pays a claim to its recipient. Anyone may
+    /// send it.
+    Claim {
+        /// The asset: a name given to `token add`, `<token>;k=<k>`, or a hex
+        /// asset_id the zone has registered.
+        #[arg(long)]
+        token: String,
+        /// The recipient of the claim, as the unshield named it.
+        #[arg(long)]
+        recipient: String,
+        /// FA2 only: the account (alias or address) `octez-client` sends from.
+        #[arg(long)]
+        source: Option<String>,
     },
     /// Reconstruct `PendingDeposit` entries from the seed alone after a
     /// wallet-file loss. For each candidate `(address_index,
@@ -2906,9 +3074,10 @@ enum UserCmd {
         /// 10% of what it draws is refused without --allow-high-fee-share.
         #[arg(long)]
         amount: Option<u64>,
-        /// Asset to shield. Defaults to tez (asset_id = 0). Pass a hex
-        /// asset_id (e.g. derived from an L1 FA2 ticketer address via
-        /// `tzel_core::derive_asset_id`) to drain an FA2 pool instead.
+        /// Asset to shield. Defaults to tez. A token (a name given to
+        /// `token add`, `<token>;k=<k>`, or a hex asset_id) drains the
+        /// token's pool; its fees come from the tez pool at the same
+        /// pubkey_hash. --amount is then in units of the asset.
         #[arg(long)]
         asset: Option<String>,
         /// Pay a burned fee above the profile's max_fee_mutez.
@@ -2933,11 +3102,11 @@ enum UserCmd {
         allow_fee_above_max: bool,
         #[arg(long)]
         memo: Option<String>,
-        /// Asset the recipient receives. Defaults to tez. Pass a hex
-        /// asset_id (or "tez"/"0") to send a non-tez asset. The
-        /// wallet picks notes of this asset for the recipient amount;
-        /// tez notes are still used to cover fee + producer fee
-        /// (which must stay tez).
+        /// Asset the recipient receives. Defaults to tez. A token (a name
+        /// given to `token add`, `<token>;k=<k>`, or a hex asset_id) is
+        /// sent in units of the asset; the wallet picks notes of the token
+        /// for the amount and tez notes for the fee and producer fee
+        /// (always tez).
         #[arg(long)]
         asset: Option<String>,
     },
@@ -2976,8 +3145,11 @@ enum UserCmd {
         /// system addresses) are refused.
         #[arg(long)]
         recipient: String,
-        /// Asset to exit. Defaults to tez, the only asset the zone pays
-        /// out for now.
+        /// Asset to exit. Defaults to tez. A token (a name given to `token
+        /// add`, `<token>;k=<k>`, or a hex asset_id) is unshielded in units
+        /// of the asset to a recipient of its home runtime (`ethereum:` for
+        /// an ERC-20, `tezos:` for an FA2): the zone leaves a claim that the
+        /// token's vault pays (`claims`, `claim`). The fees are paid in tez.
         #[arg(long)]
         asset: Option<String>,
     },
@@ -3015,6 +3187,42 @@ enum UserCmd {
     Watch {
         #[command(subcommand)]
         cmd: UserWatchCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserTokenCmd {
+    /// Track a token asset: a token and its exponent k. The asset counts
+    /// units of 10^k base units; a different k is a different asset.
+    Add {
+        /// `ethereum:0x<address>` (ERC-20) or `tezos:<KT1>#<token_id>` (FA2);
+        /// a bare `0x…` or `KT1…#<id>` is qualified.
+        #[arg(long)]
+        token: String,
+        /// The exponent, 0 to 57. Defaults to the recommendation from
+        /// --decimals: max(0, decimals - 6).
+        #[arg(long)]
+        k: Option<u8>,
+        /// The token's decimals, for the recommended k and for amounts in
+        /// tokens.
+        #[arg(long)]
+        decimals: Option<u8>,
+        /// A name to use for the asset in other commands.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List the tracked token assets, and the zone's registered ones when a
+    /// profile is configured.
+    List,
+    /// Prepare the vault call that registers an asset. Optional: a deposit
+    /// registers its asset too.
+    Register {
+        /// A name given to `token add`, or `<token>;k=<k>`.
+        #[arg(long)]
+        token: String,
+        /// FA2 only: the account (alias or address) `octez-client` sends from.
+        #[arg(long)]
+        source: Option<String>,
     },
 }
 
@@ -3442,6 +3650,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         | UserCmd::Sync { .. }
         | UserCmd::Rescan { .. }
         | UserCmd::Deposit { .. }
+        | UserCmd::DepositToken { .. }
         | UserCmd::RecoverDeposits { .. }
         | UserCmd::Shield { .. }
         | UserCmd::Send { .. }
@@ -3454,7 +3663,13 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         | UserCmd::CheckNetwork
         | UserCmd::ExportDetect { .. }
         | UserCmd::ExportView { .. }
-        | UserCmd::ExportOutgoing { .. } => None,
+        | UserCmd::ExportOutgoing { .. }
+        | UserCmd::Claims { .. }
+        | UserCmd::Claim { .. } => None,
+        UserCmd::Token { cmd } => match cmd {
+            UserTokenCmd::Add { .. } => Some(acquire_wallet_lock(&cli.wallet)?),
+            UserTokenCmd::List | UserTokenCmd::Register { .. } => None,
+        },
         UserCmd::Watch { cmd } => match cmd {
             UserWatchCmd::Init { .. } | UserWatchCmd::Sync { .. } => {
                 Some(acquire_wallet_lock(&cli.wallet)?)
@@ -3489,6 +3704,10 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         UserCmd::Check => "check",
         UserCmd::CheckNetwork => "check-network",
         UserCmd::Deposit { .. } => "deposit",
+        UserCmd::DepositToken { .. } => "deposit-token",
+        UserCmd::Token { .. } => "token",
+        UserCmd::Claims { .. } => "claims",
+        UserCmd::Claim { .. } => "claim",
         UserCmd::RecoverDeposits { .. } => "recover-deposits",
         UserCmd::Shield { .. } => "shield",
         UserCmd::Send { .. } => "send",
@@ -3535,9 +3754,50 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             let profile = load_required_network_profile(&cli.wallet)?;
             cmd_check_network(&profile)
         }
-        UserCmd::Deposit { amount } => {
+        UserCmd::Deposit {
+            amount,
+            pubkey_hash,
+        } => {
             let profile = load_required_network_profile(&cli.wallet)?;
-            cmd_deposit(&cli.wallet, &profile, amount)
+            match pubkey_hash {
+                None => cmd_deposit(&cli.wallet, &profile, amount),
+                Some(pkh) => cmd_deposit_top_up(&cli.wallet, &profile, &pkh, amount),
+            }
+        }
+        UserCmd::DepositToken {
+            token,
+            amount,
+            tokens,
+            fee_deposit,
+            source,
+        } => {
+            let profile = load_required_network_profile(&cli.wallet)?;
+            let amount = match (amount, tokens) {
+                (Some(a), _) => TokenAmount::Base(a),
+                (None, Some(t)) => TokenAmount::Tokens(t),
+                (None, None) => return Err("pass --amount or --tokens".into()),
+            };
+            cmd_deposit_token(
+                &cli.wallet,
+                &profile,
+                &token,
+                amount,
+                fee_deposit,
+                source.as_deref(),
+            )
+        }
+        UserCmd::Token { cmd } => run_user_token(&cli.wallet, cmd),
+        UserCmd::Claims { recipient } => {
+            let profile = load_required_network_profile(&cli.wallet)?;
+            cmd_claims(&cli.wallet, &profile, &recipient)
+        }
+        UserCmd::Claim {
+            token,
+            recipient,
+            source,
+        } => {
+            let profile = load_required_network_profile(&cli.wallet)?;
+            cmd_claim(&cli.wallet, &profile, &token, &recipient, source.as_deref())
         }
         UserCmd::RecoverDeposits {
             max_address_index,
@@ -3556,7 +3816,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             let profile = load_required_network_profile(&cli.wallet)?;
             let asset_id = match asset {
                 None => ASSET_TEZ,
-                Some(ref hex) => parse_asset_id_hex(hex)?,
+                Some(ref value) => resolve_asset_arg(&cli.wallet, value)?,
             };
             let fee = FeeChoice {
                 requested: None,
@@ -3584,7 +3844,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             let profile = load_required_network_profile(&cli.wallet)?;
             let asset_id = match asset {
                 None => ASSET_TEZ,
-                Some(ref hex) => parse_asset_id_hex(hex)?,
+                Some(ref value) => resolve_asset_arg(&cli.wallet, value)?,
             };
             let fee = FeeChoice {
                 requested: fee,
@@ -3606,7 +3866,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
             let profile = load_required_network_profile(&cli.wallet)?;
             let asset_id = match asset {
                 None => ASSET_TEZ,
-                Some(ref hex) => parse_asset_id_hex(hex)?,
+                Some(ref value) => resolve_asset_arg(&cli.wallet, value)?,
             };
             let fee = FeeChoice {
                 requested: fee,
@@ -4266,6 +4526,8 @@ fn cmd_keygen(path: &str, at_tree_size: Option<u64>) -> Result<(), String> {
         deposit_nonce: 0,
         ots_skip_to: std::collections::HashMap::new(),
         spent_notes: vec![],
+        tokens: vec![],
+        claim_recipients: vec![],
     };
     save_wallet(path, &w)?;
     // Upstream patch ①.
@@ -5049,6 +5311,8 @@ mod tests {
         pub pools: HashMap<(F, F), u64>,
         pub assets: Vec<F>,
         pub auth_domain: F,
+        /// Any other durable value (asset records, claims), by path.
+        pub extra: HashMap<String, Vec<u8>>,
     }
 
     impl MockZone {
@@ -5100,7 +5364,7 @@ mod tests {
                     return Ok(Some(u128::from(*balance).to_le_bytes().to_vec()));
                 }
             }
-            Ok(None)
+            Ok(self.extra.get(key).cloned())
         }
 
         fn answer(&self, request: &serde_json::Value) -> serde_json::Value {
@@ -5260,6 +5524,8 @@ mod tests {
             deposit_nonce: 0,
             ots_skip_to: std::collections::HashMap::new(),
             spent_notes: vec![],
+            tokens: vec![],
+            claim_recipients: vec![],
         };
         if std::env::var_os("TZEL_WRITE_WALLET_FIXTURE").is_some() {
             let mut json = serde_json::to_string_pretty(&rebuilt).expect("fixture encode");
@@ -5310,6 +5576,8 @@ mod tests {
             deposit_nonce: 0,
             ots_skip_to: std::collections::HashMap::new(),
             spent_notes: vec![],
+            tokens: vec![],
+            claim_recipients: vec![],
         };
         if addr_counter as usize > cached {
             wallet
@@ -5715,6 +5983,83 @@ mod tests {
         assert_eq!(breakdown[1].1, 500);
     }
 
+    fn bare_note(index: usize, v: u64, asset_id: F) -> Note {
+        Note {
+            nk_spend: ZERO,
+            nk_tag: ZERO,
+            auth_root: ZERO,
+            d_j: ZERO,
+            v,
+            rseed: ZERO,
+            cm: u64_to_felt(index as u64 + 1),
+            index,
+            addr_index: 0,
+            asset_id,
+        }
+    }
+
+    /// A token spend draws the token's notes for the amount and tez notes
+    /// for the fees (always tez), with the change of each; a tez spend
+    /// draws tez for both. Never more than MAX_INPUTS notes.
+    #[test]
+    fn spends_select_token_notes_for_the_amount_and_tez_for_the_fees() {
+        let token_id = token::TokenAsset::parse_ref(
+            "ethereum:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48;k=12",
+        )
+        .unwrap()
+        .asset_id();
+        let mut w = test_wallet(0);
+        w.notes.push(bare_note(0, 700, token_id));
+        w.notes.push(bare_note(1, 400, token_id));
+        w.notes.push(bare_note(2, 50, ASSET_TEZ));
+        w.notes.push(bare_note(3, 30, ASSET_TEZ));
+
+        let sel = w.select_spend(&token_id, 1000, 60).unwrap();
+        assert_eq!(sel.selected, vec![0, 1, 2, 3]);
+        assert_eq!(sel.change_primary, 100);
+        assert_eq!(sel.change_tez, 20);
+        // Every selected token note precedes the tez ones.
+        assert!(sel.selected[..2]
+            .iter()
+            .all(|&i| w.notes[i].asset_id == token_id));
+
+        let sel = w.select_spend(&token_id, 300, 40).unwrap();
+        assert_eq!(sel.selected, vec![0, 2]);
+        assert_eq!((sel.change_primary, sel.change_tez), (400, 10));
+
+        // Tez spends never touch the token's notes.
+        let sel = w.select_spend(&ASSET_TEZ, 20, 40).unwrap();
+        assert_eq!(sel.selected, vec![2, 3]);
+        assert_eq!((sel.change_primary, sel.change_tez), (20, 0));
+        assert!(w.select_spend(&ASSET_TEZ, 41, 40).is_err());
+
+        // Not enough of the token, or not enough tez for the fees.
+        assert!(w.select_spend(&token_id, 1101, 1).is_err());
+        let e = w.select_spend(&token_id, 1, 81).unwrap_err();
+        assert!(e.contains("paid in tez"), "{e}");
+        // Fees of zero spend no tez.
+        let sel = w.select_spend(&token_id, 1, 0).unwrap();
+        assert_eq!(sel.selected, vec![0]);
+
+        // Above MAX_INPUTS in all: refused.
+        let mut w = test_wallet(0);
+        for i in 0..4 {
+            w.notes.push(bare_note(i, 10, token_id));
+        }
+        w.notes.push(bare_note(4, 5, ASSET_TEZ));
+        w.notes.push(bare_note(5, 5, ASSET_TEZ));
+        assert!(w.select_spend(&token_id, 40, 5).is_ok());
+        let e = w.select_spend(&token_id, 40, 10).unwrap_err();
+        assert!(e.contains("caps inputs"), "{e}");
+
+        // Notes in a pending spend are not selected.
+        let nf = note_nullifier(&w.notes[0]);
+        w.register_pending_spend(vec![nf], "t".into(), None, None, None);
+        assert!(w.select_spend(&token_id, 40, 5).is_err());
+        let sel = w.select_spend(&token_id, 30, 5).unwrap();
+        assert!(!sel.selected.contains(&0));
+    }
+
     #[test]
     fn test_auth_bds_advances_fixture_state_without_rebuild() {
         let mut w = test_wallet(1);
@@ -5872,7 +6217,11 @@ mod tests {
     /// assets) and labels the recovered record with whichever matched.
     #[test]
     fn test_view_material_recovers_fa2_note_of_a_known_asset() {
-        let fa2_asset = derive_asset_id("KT1Jg4fj5wwnKHuW8aa9uDX6dRYBdjXhm2sJ");
+        // An FA2 asset as the zone derives it: token_ref and exponent.
+        let fa2_asset =
+            token::TokenAsset::parse_ref("tezos:KT1Jg4fj5wwnKHuW8aa9uDX6dRYBdjXhm2sJ#0;k=0")
+                .unwrap()
+                .asset_id();
         assert_ne!(fa2_asset, ASSET_TEZ);
         set_known_assets(&[fa2_asset]);
 
@@ -5963,7 +6312,11 @@ mod tests {
     /// outgoing-recovery ciphertext on chain.
     #[test]
     fn test_outgoing_material_recovers_fa2_note_of_a_known_asset() {
-        let fa2_asset = derive_asset_id("KT1Jg4fj5wwnKHuW8aa9uDX6dRYBdjXhm2sJ");
+        // An FA2 asset as the zone derives it: token_ref and exponent.
+        let fa2_asset =
+            token::TokenAsset::parse_ref("tezos:KT1Jg4fj5wwnKHuW8aa9uDX6dRYBdjXhm2sJ#0;k=0")
+                .unwrap()
+                .asset_id();
         assert_ne!(fa2_asset, ASSET_TEZ);
         set_known_assets(&[fa2_asset]);
 
@@ -7354,6 +7707,8 @@ mod tests {
             deposit_nonce: 0,
             ots_skip_to: std::collections::HashMap::new(),
             spent_notes: vec![],
+            tokens: vec![],
+            claim_recipients: vec![],
         };
 
         let (state0, addr0) = wallet.next_address().expect("first fixture address");
@@ -7382,6 +7737,8 @@ mod tests {
             deposit_nonce: 0,
             ots_skip_to: std::collections::HashMap::new(),
             spent_notes: vec![],
+            tokens: vec![],
+            claim_recipients: vec![],
         };
 
         wallet
@@ -8567,6 +8924,7 @@ fn cmd_user_balance(path: &str) -> Result<(), String> {
                     let avail = avail_map.get(asset).copied().unwrap_or(0);
                     serde_json::json!({
                         "asset_id": hex::encode(asset),
+                        "label": asset_label(&w, asset),
                         "total": total,
                         "available": avail,
                     })
@@ -8577,12 +8935,12 @@ fn cmd_user_balance(path: &str) -> Result<(), String> {
             println!("Per-asset balance:");
             for (asset, total) in &totals {
                 let avail = avail_map.get(asset).copied().unwrap_or(0);
-                let label = if *asset == ASSET_TEZ {
-                    "tez".to_string()
-                } else {
-                    hex::encode(asset)
-                };
-                println!("  {}: {} (available: {})", label, total, avail);
+                println!(
+                    "  {}: {} (available: {})",
+                    asset_label(&w, asset),
+                    describe_units(&w, asset, *total),
+                    avail
+                );
             }
         }
     }
@@ -8650,9 +9008,9 @@ fn print_deposit_pool_summary(w: &WalletFile, balances: &std::collections::HashM
     if !fa2_funded.is_empty() && !json_mode() {
         for (asset, total) in fa2_funded {
             println!(
-                "Deposit pools (asset {}): {} units",
-                hex::encode(asset),
-                total
+                "Deposit pools ({}): {}",
+                asset_label(w, &asset),
+                describe_units(w, &asset, u128::from(total))
             );
         }
     }
@@ -9129,27 +9487,7 @@ fn cmd_deposit(path: &str, profile: &ZoneProfile, amount: u64) -> Result<(), Str
     let auth_domain = zone.auth_domain(block)?;
 
     let mut wallet = load_wallet(path)?;
-    let master_sk = wallet.master_sk;
-
-    // Allocate a fresh address so each deposit has its own pubkey_hash and
-    // pools don't aggregate by accident.
-    let (address_state, recipient_address) = wallet.next_address()?;
-    let address_index = address_state.index;
-    save_wallet(path, &wallet)?;
-
-    // Deterministic blind: address index plus the wallet's running deposit
-    // nonce. Stored locally so we can re-derive pubkey_hash on demand.
-    let deposit_nonce = wallet.deposit_nonce;
-    wallet.deposit_nonce = deposit_nonce
-        .checked_add(1)
-        .ok_or_else(|| "deposit nonce overflow".to_string())?;
-    let blind = derive_deposit_blind(&master_sk, address_index, deposit_nonce);
-    let pubkey_hash = deposit_pubkey_hash(
-        &auth_domain,
-        &recipient_address.auth_root,
-        &recipient_address.auth_pub_seed,
-        &blind,
-    );
+    let (pubkey_hash, blind, address_index) = new_deposit_pool(path, &mut wallet, &auth_domain)?;
 
     // Persist the pool entry before anyone sends the deposit: only the
     // wallet that knows the blind can recompute pubkey_hash and shield.
@@ -9192,6 +9530,34 @@ fn cmd_deposit(path: &str, profile: &ZoneProfile, amount: u64) -> Result<(), Str
         );
     }
     Ok(())
+}
+
+/// A fresh deposit pool: a new address, so each deposit has its own
+/// pubkey_hash and pools don't aggregate by accident, and a deterministic
+/// blind from the address index and the wallet's running deposit nonce
+/// (stored locally so pubkey_hash can be re-derived on demand). The caller
+/// records the pool in `pending_deposits` and saves the wallet.
+fn new_deposit_pool(
+    path: &str,
+    wallet: &mut WalletFile,
+    auth_domain: &F,
+) -> Result<(F, F, u32), String> {
+    let master_sk = wallet.master_sk;
+    let (address_state, recipient_address) = wallet.next_address()?;
+    let address_index = address_state.index;
+    save_wallet(path, wallet)?;
+    let deposit_nonce = wallet.deposit_nonce;
+    wallet.deposit_nonce = deposit_nonce
+        .checked_add(1)
+        .ok_or_else(|| "deposit nonce overflow".to_string())?;
+    let blind = derive_deposit_blind(&master_sk, address_index, deposit_nonce);
+    let pubkey_hash = deposit_pubkey_hash(
+        auth_domain,
+        &recipient_address.auth_root,
+        &recipient_address.auth_pub_seed,
+        &blind,
+    );
+    Ok((pubkey_hash, blind, address_index))
 }
 
 /// Reconstruct `PendingDeposit` entries after wallet-file loss using
@@ -9779,10 +10145,17 @@ fn cmd_shield(
         ));
     }
     if amount_arg.is_none() {
-        eprintln!(
-            "No --amount: shielding the whole pool, {} mutez minus fees = {} mutez",
-            pool_balance, amount
-        );
+        if is_tez_shield {
+            eprintln!(
+                "No --amount: shielding the whole pool, {} mutez minus fees = {} mutez",
+                pool_balance, amount
+            );
+        } else {
+            eprintln!(
+                "No --amount: shielding the whole pool, {} units (fees from the tez pool)",
+                amount
+            );
+        }
     }
     // An FA2 shield pays its fees from the tez pool, which holds nothing
     // else: the share check is for tez shields, whose fees come out of the
@@ -10021,48 +10394,19 @@ fn cmd_send(
     //   - When sending tez, we pick tez notes covering amount + fee
     //     + producer_fee (single asset class). change_1 takes the
     //     leftover tez, change_2 is a zero-value tez placeholder.
-    //   - When sending an FA2 asset, we pick FA2 notes covering the
+    //   - When sending a token, we pick notes of the token covering the
     //     recipient amount AND tez notes covering fee + producer_fee.
-    //     change_1 carries the FA2 refund, change_2 carries the tez
+    //     change_1 carries the token refund, change_2 carries the tez
     //     refund (producer-fee tez stays pinned via the circuit).
     //     The combined input count must still be <= MAX_INPUTS (5).
-    let is_tez = recipient_asset_id == ASSET_TEZ;
-    let mut selected: Vec<usize>;
-    let change_primary: u64; // FA2 (or tez) refund routed to change_1
-    let change_tez: u64; // tez refund routed to change_2
     let tez_fees = fee
         .checked_add(profile.producer_fee)
         .ok_or_else(|| "transfer total spend overflow".to_string())?;
-    if is_tez {
-        let total = amount
-            .checked_add(tez_fees)
-            .ok_or_else(|| "transfer total spend overflow".to_string())?;
-        selected = w.select_notes_of_asset(&ASSET_TEZ, total)?;
-        let sum_in: u128 = selected.iter().map(|&i| w.notes[i].v as u128).sum();
-        change_primary = (sum_in - amount as u128 - tez_fees as u128) as u64;
-        change_tez = 0;
-    } else {
-        // FA2 notes for the recipient amount.
-        let fa2_idx = w.select_notes_of_asset(&recipient_asset_id, amount)?;
-        let fa2_sum: u128 = fa2_idx.iter().map(|&i| w.notes[i].v as u128).sum();
-        // Tez notes for the fees.
-        let tez_idx = w.select_notes_of_asset(&ASSET_TEZ, tez_fees)?;
-        let tez_sum: u128 = tez_idx.iter().map(|&i| w.notes[i].v as u128).sum();
-        if fa2_idx.len() + tez_idx.len() > 5 {
-            return Err(format!(
-                "multi-asset transfer needs {} inputs ({} fa2 + {} tez) but the circuit caps inputs at 5 — consolidate notes first",
-                fa2_idx.len() + tez_idx.len(),
-                fa2_idx.len(),
-                tez_idx.len(),
-            ));
-        }
-        selected = Vec::with_capacity(fa2_idx.len() + tez_idx.len());
-        selected.extend(fa2_idx);
-        selected.extend(tez_idx);
-        change_primary = (fa2_sum - amount as u128) as u64;
-        change_tez = (tez_sum - tez_fees as u128) as u64;
-    }
-    let _sum_in_for_diag: u128 = selected.iter().map(|&i| w.notes[i].v as u128).sum();
+    let SpendSelection {
+        selected,
+        change_primary,
+        change_tez,
+    } = w.select_spend(&recipient_asset_id, amount, tez_fees)?;
 
     let nullifiers: Vec<F> = selected
         .iter()
@@ -10355,17 +10699,13 @@ fn cmd_unshield_zone(
     if amount == 0 {
         return Err("unshield requires non-zero amount (v_pub > 0)".into());
     }
-    // The zone pays out tez only, for now (tezosx-tzel-runtime refuses an
-    // unshield of any other asset).
-    if exit_asset_id != ASSET_TEZ {
-        return Err(format!(
-            "the zone pays out tez only; cannot unshield asset {}",
-            hex::encode(exit_asset_id)
-        ));
-    }
     let recipient = zone::zone_recipient(recipient)?;
     let zone = zone::zone_state(profile);
     let snapshot_block = zone.head()?;
+    // A token exit leaves a claim: check what the zone would refuse before
+    // a one-time key is spent on the proof.
+    let exit_token =
+        token_unshield_precheck(&zone, snapshot_block, &exit_asset_id, &recipient, amount)?;
     let snapshot = zone.snapshot(snapshot_block)?;
     let quote = zone_tx_fee(&zone, profile, fee)?;
     let fee = quote.fee;
@@ -10375,44 +10715,16 @@ fn cmd_unshield_zone(
     let mut w = load_wallet(path)?;
     let outgoing_seed = w.account().outgoing_seed;
     let producer_address = &profile.producer_address;
-    let is_tez_exit = exit_asset_id == ASSET_TEZ;
     let tez_fees = fee
         .checked_add(profile.producer_fee)
         .ok_or_else(|| "unshield total spend overflow".to_string())?;
-    // Multi-asset note selection. Tez exits draw from a single pool
-    // (amount + fee + producer_fee from tez). FA2 exits draw from
-    // two pools: FA2 notes for the exit amount and tez notes for
-    // fees (the producer fee stays pinned to tez).
-    let mut selected: Vec<usize>;
-    let change_primary: u64; // exit-asset refund routed to change_1
-    let change_tez: u64; // tez refund routed to change_2 (FA2 exits)
-    if is_tez_exit {
-        let total = amount
-            .checked_add(tez_fees)
-            .ok_or_else(|| "unshield total spend overflow".to_string())?;
-        selected = w.select_notes_of_asset(&ASSET_TEZ, total)?;
-        let sum_in: u128 = selected.iter().map(|&i| w.notes[i].v as u128).sum();
-        change_primary = (sum_in - amount as u128 - tez_fees as u128) as u64;
-        change_tez = 0;
-    } else {
-        let fa2_idx = w.select_notes_of_asset(&exit_asset_id, amount)?;
-        let fa2_sum: u128 = fa2_idx.iter().map(|&i| w.notes[i].v as u128).sum();
-        let tez_idx = w.select_notes_of_asset(&ASSET_TEZ, tez_fees)?;
-        let tez_sum: u128 = tez_idx.iter().map(|&i| w.notes[i].v as u128).sum();
-        if fa2_idx.len() + tez_idx.len() > 5 {
-            return Err(format!(
-                "multi-asset unshield needs {} inputs ({} fa2 + {} tez) but the circuit caps inputs at 5 — consolidate notes first",
-                fa2_idx.len() + tez_idx.len(),
-                fa2_idx.len(),
-                tez_idx.len(),
-            ));
-        }
-        selected = Vec::with_capacity(fa2_idx.len() + tez_idx.len());
-        selected.extend(fa2_idx);
-        selected.extend(tez_idx);
-        change_primary = (fa2_sum - amount as u128) as u64;
-        change_tez = (tez_sum - tez_fees as u128) as u64;
-    }
+    // A token exit draws the token's notes for the amount and tez notes for
+    // the fees (the producer fee stays tez).
+    let SpendSelection {
+        selected,
+        change_primary,
+        change_tez,
+    } = w.select_spend(&exit_asset_id, amount, tez_fees)?;
 
     let nullifiers: Vec<F> = selected
         .iter()
@@ -10695,7 +11007,27 @@ fn cmd_unshield_zone(
     } else {
         None
     };
-    let outbox_note = "The zone pays the recipient, in its runtime, when it applies this unshield.";
+    if exit_token.is_some() {
+        let record = ClaimRecipient {
+            asset_id: exit_asset_id,
+            recipient: recipient.clone(),
+        };
+        if !w.claim_recipients.contains(&record) {
+            w.claim_recipients.push(record);
+            save_wallet(path, &w)?;
+        }
+    }
+    let outbox_note = match &exit_token {
+        None => "The zone pays the recipient, in its runtime, when it applies this unshield."
+            .to_string(),
+        Some(asset) => format!(
+            "The zone leaves the recipient a claim of {} units of {} when it applies this \
+             unshield; `tzel-wallet claims` lists it and `tzel-wallet claim` builds the vault call \
+             that pays it.",
+            amount,
+            asset.asset_ref()
+        ),
+    };
     user_out!(
         json: {
             "amount" => amount,
@@ -10711,7 +11043,8 @@ fn cmd_unshield_zone(
             "change_cm" => change_cm_hex,
             "change_2_cm" => change_2_cm_hex,
             "producer_cm" => hex::encode(&producer_note.cm),
-            "outbox_note" => outbox_note,
+            "asset_id" => hex::encode(exit_asset_id),
+            "outbox_note" => &outbox_note,
         },
         human: "Submitted unshield of {} to {} with fee {} + producer fee {}",
         amount, recipient, fee, profile.producer_fee
@@ -10723,6 +11056,32 @@ fn cmd_unshield_zone(
         println!("{}", outbox_note);
     }
     Ok(())
+}
+
+/// For an unshield of a token: the zone's record of the asset, once checked
+/// that the zone would accept the unshield (§7.4): the asset is registered,
+/// the recipient is of its home runtime, and the recipient's claim stays
+/// within `2^64 - 1` units. `None` for tez.
+fn token_unshield_precheck(
+    zone: &impl zone::ZoneState,
+    block: u64,
+    asset_id: &F,
+    recipient: &str,
+    amount: u64,
+) -> Result<Option<token::TokenAsset>, String> {
+    if *asset_id == ASSET_TEZ {
+        return Ok(None);
+    }
+    let asset = zone.asset(block, asset_id)?.ok_or_else(|| {
+        format!(
+            "asset {} is not registered in the zone, which refuses to unshield it",
+            hex::encode(asset_id)
+        )
+    })?;
+    token::check_home_runtime(&asset, recipient)?;
+    let existing = zone.claim(block, asset_id, recipient)?;
+    token::check_claim_cap(existing, amount)?;
+    Ok(Some(asset))
 }
 
 struct ChangeData {

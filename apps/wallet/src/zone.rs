@@ -26,6 +26,7 @@
 //! Michelson) transaction to the runtime gateway, signed by the user's
 //! public account (see [`DepositCall`]).
 
+use crate::token::TokenAsset;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tzel_services::canonical_wire::{decode_published_note, encode_published_note};
@@ -391,7 +392,7 @@ pub(crate) fn zone_recipient(value: &str) -> Result<String, String> {
 /// Whether the mixed-case 40-hex-digit `hex` spells its EIP-55 checksum: each
 /// letter is uppercase exactly when the matching nibble of
 /// Keccak-256(lowercase hex, as ASCII) is 8 or more.
-fn eip55_checksum_ok(hex: &str) -> bool {
+pub(crate) fn eip55_checksum_ok(hex: &str) -> bool {
     use sha3::Digest;
     let lower = hex.to_ascii_lowercase();
     let hash = sha3::Keccak256::digest(lower.as_bytes());
@@ -883,6 +884,18 @@ pub(crate) mod path {
             hex::encode(pkh)
         )
     }
+    /// The registry record of a token asset (§6.2).
+    pub fn asset(asset: &F) -> String {
+        format!("{}/{}", ASSETS, hex::encode(asset))
+    }
+    /// A recipient's claim of a token asset (§7.4), in units.
+    pub fn claim(asset: &F, recipient_id: &F) -> String {
+        format!(
+            "/tzel/state/claim/{}/{}",
+            hex::encode(asset),
+            hex::encode(recipient_id)
+        )
+    }
 }
 
 /// Raw access to a node's durable storage, at a block.
@@ -1034,6 +1047,12 @@ pub(crate) trait ZoneState {
     fn pool_balance(&self, block: u64, asset: &F, pubkey_hash: &F) -> Result<Option<u64>, String>;
     /// The registered non-tez assets.
     fn assets(&self, block: u64) -> Result<Vec<F>, String>;
+    /// A registered token asset: its token and exponent; `None` when the
+    /// zone has no record of it.
+    fn asset(&self, block: u64, asset: &F) -> Result<Option<TokenAsset>, String>;
+    /// The claim `recipient` (in the zone's form, `tezos:…` or
+    /// `ethereum:0x…`) holds on a token asset, in units; 0 when none.
+    fn claim(&self, block: u64, asset: &F, recipient: &str) -> Result<u128, String>;
     /// The current base fee, in wei per gas.
     fn base_fee_per_gas(&self) -> Result<u128, String>;
 
@@ -1244,9 +1263,26 @@ impl<S: DurableSource> ZoneState for DurableZone<S> {
         Ok(out)
     }
 
+    fn asset(&self, block: u64, asset: &F) -> Result<Option<TokenAsset>, String> {
+        self.source
+            .value(&path::asset(asset), block)?
+            .map(|bytes| crate::token::decode_asset_record(asset, &bytes))
+            .transpose()
+    }
+
+    fn claim(&self, block: u64, asset: &F, recipient: &str) -> Result<u128, String> {
+        let key = path::claim(asset, &recipient_id(recipient));
+        Ok(u128_value(self.source.value(&key, block)?, &key)?.unwrap_or(0))
+    }
+
     fn base_fee_per_gas(&self) -> Result<u128, String> {
         self.source.base_fee_per_gas()
     }
+}
+
+/// `recipient_id = H(recipient)` (§7.1): the key of a claim.
+pub(crate) fn recipient_id(recipient: &str) -> F {
+    tzel_services::hash(recipient.as_bytes())
 }
 
 /// A node of the zone, through its JSON-RPC endpoints.
@@ -2373,6 +2409,47 @@ mod tests {
         assert_eq!(z.pool_balance(0, &ZERO, &[1; 32]).unwrap(), Some(1_500_000));
         assert_eq!(z.pool_balance(0, &ZERO, &[2; 32]).unwrap(), None);
         assert_eq!(z.assets(0).unwrap(), vec![[3; 32]]);
+    }
+
+    #[test]
+    fn asset_records_and_claims_are_read_from_state() {
+        use crate::token::{encode_asset_record, TokenAsset};
+        let asset =
+            TokenAsset::parse_ref("tezos:KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi#7;k=3").unwrap();
+        let id = asset.asset_id();
+        let alice = "tezos:tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx";
+        let mut node = FakeNode::default();
+        node.push_block(&[
+            (path::asset(&id), Some(encode_asset_record(&asset))),
+            (
+                path::claim(&id, &recipient_id(alice)),
+                Some(42u128.to_le_bytes().to_vec()),
+            ),
+        ]);
+        // A record stored under an id it does not derive.
+        node.push_block(&[(path::asset(&[5; 32]), Some(encode_asset_record(&asset)))]);
+        // A claim that is not a u128.
+        node.push_block(&[(path::claim(&id, &recipient_id(alice)), Some(vec![1, 2, 3]))]);
+        let z = DurableZone { source: node };
+        assert_eq!(z.asset(0, &id).unwrap(), Some(asset));
+        assert_eq!(z.asset(0, &[6; 32]).unwrap(), None);
+        assert!(z.asset(1, &[5; 32]).is_err());
+        assert_eq!(z.claim(0, &id, alice).unwrap(), 42);
+        assert_eq!(
+            z.claim(0, &id, "tezos:tz29EDhZ4D3XueHxm5RGZsJLHRtj3qSA2MzH")
+                .unwrap(),
+            0
+        );
+        assert!(z.claim(2, &id, alice).is_err());
+        // The key is H(recipient) under the asset.
+        assert_eq!(
+            path::claim(&id, &recipient_id(alice)),
+            format!(
+                "/tzel/state/claim/{}/{}",
+                hex::encode(id),
+                hex::encode(tzel_services::hash(alice.as_bytes()))
+            )
+        );
     }
 
     struct FakePublisher;
