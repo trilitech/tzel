@@ -146,19 +146,31 @@ mod tests {
         u(TEST_FEE)
     }
 
-    /// Helper: build a fake Stark proof with a given output_preimage.
+    /// `public_outputs` in the bootloader frame every verified proof has (the ledger refuses any other form).
+    fn framed(public_outputs: Vec<F>) -> Vec<F> {
+        let mut out = vec![
+            u(1),
+            u(public_outputs.len() as u64 + 3),
+            u(12345),
+            u(public_outputs.len() as u64),
+        ];
+        out.extend(public_outputs);
+        out
+    }
+
+    /// Helper: build a fake Stark proof with the given public outputs.
     /// The proof bytes are garbage — only the output_preimage matters for
     /// these tests (we're testing the ledger's validation, not STARK crypto).
     fn fake_stark(mut output_preimage: Vec<F>) -> Proof {
         let auth_domain = default_auth_domain();
-        // Flat transfer/unshield public outputs include auth_domain as the first
-        // felt; flat shield public outputs do not. Bootloader-wrapped outputs
-        // already carry their own structure and must stay untouched.
-        if output_preimage.len() >= 9
-            && output_preimage.first() != Some(&auth_domain)
-            && parse_single_task_output_preimage(&output_preimage).is_err()
-        {
-            output_preimage.insert(0, auth_domain);
+        // Transfer/unshield public outputs include auth_domain as the first
+        // felt; shield public outputs do not. Outputs already in the
+        // bootloader frame stay untouched; any others are framed.
+        if parse_single_task_output_preimage(&output_preimage).is_err() {
+            if output_preimage.len() >= 9 && output_preimage.first() != Some(&auth_domain) {
+                output_preimage.insert(0, auth_domain);
+            }
+            output_preimage = framed(output_preimage);
         }
         Proof::Stark {
             proof_bytes: vec![0xDE; 128], // non-empty garbage
@@ -181,7 +193,7 @@ mod tests {
     fn with_outputs(outputs: Vec<F>) -> Proof {
         Proof::Stark {
             proof_bytes: vec![0xDE; 128],
-            output_preimage: outputs,
+            output_preimage: framed(outputs),
         }
     }
 
@@ -253,16 +265,16 @@ mod tests {
     }
 
     #[test]
-    fn test_fake_stark_keeps_flat_shield_public_outputs_unprefixed() {
+    fn test_fake_stark_frames_shield_public_outputs_unprefixed() {
         let preimage = vec![u(1), u(2), u(3), u(4), u(5), u(6), u(7), u(8)];
 
         let proof = fake_stark(preimage.clone());
 
-        assert_eq!(stark_output_preimage(&proof), preimage.as_slice());
+        assert_eq!(stark_output_preimage(&proof), framed(preimage).as_slice());
     }
 
     #[test]
-    fn test_fake_stark_prefixes_auth_domain_for_flat_transfer_like_outputs() {
+    fn test_fake_stark_prefixes_auth_domain_for_transfer_like_outputs() {
         let auth_domain = default_auth_domain();
         let preimage = vec![
             u(10),
@@ -277,10 +289,12 @@ mod tests {
         ];
 
         let proof = fake_stark(preimage.clone());
-        let output_preimage = stark_output_preimage(&proof);
+        let public_outputs =
+            tzel_core::wrapped_public_outputs(stark_output_preimage(&proof), preimage.len() + 1)
+                .unwrap();
 
-        assert_eq!(output_preimage[0], auth_domain);
-        assert_eq!(&output_preimage[1..], preimage.as_slice());
+        assert_eq!(public_outputs[0], auth_domain);
+        assert_eq!(&public_outputs[1..], preimage.as_slice());
     }
 
     #[test]
@@ -874,7 +888,7 @@ mod tests {
 
         let proof = Proof::Stark {
             proof_bytes: vec![0xDE; 128],
-            output_preimage: vec![
+            output_preimage: framed(vec![
                 bad_domain,
                 root,
                 nf,
@@ -887,7 +901,7 @@ mod tests {
                 mh,
                 mh_3,
                 ZERO, // mh_4
-            ],
+            ]),
         };
 
         let r = ledger.transfer_proved(&TransferReq {
