@@ -1113,22 +1113,28 @@ mod tests {
         let zone = zone::zone_state(&profile);
         let block = zone.head().unwrap();
         assert_eq!(
-            token_unshield_precheck(&zone, block, &ASSET_TEZ, EVM_ALICE, 5).unwrap(),
+            token_unshield_precheck(&zone, block, &ASSET_TEZ, EVM_ALICE, 5, 0).unwrap(),
             None
         );
         assert_eq!(
-            token_unshield_precheck(&zone, block, &erc20.asset_id(), EVM_ALICE, 10).unwrap(),
+            token_unshield_precheck(&zone, block, &erc20.asset_id(), EVM_ALICE, 10, 0).unwrap(),
             Some(erc20.clone())
         );
         let e =
-            token_unshield_precheck(&zone, block, &erc20.asset_id(), EVM_ALICE, 11).unwrap_err();
+            token_unshield_precheck(&zone, block, &erc20.asset_id(), EVM_ALICE, 11, 0).unwrap_err();
         assert!(e.contains("cap"), "{e}");
-        let e = token_unshield_precheck(&zone, block, &erc20.asset_id(), TZ_ALICE, 1).unwrap_err();
+        let e =
+            token_unshield_precheck(&zone, block, &erc20.asset_id(), TZ_ALICE, 1, 0).unwrap_err();
         assert!(e.contains("`ethereum:` recipient"), "{e}");
-        assert!(token_unshield_precheck(&zone, block, &fa2.asset_id(), TZ_ALICE, 1).is_ok());
-        assert!(token_unshield_precheck(&zone, block, &fa2.asset_id(), EVM_ALICE, 1).is_err());
-        let e = token_unshield_precheck(&zone, block, &unregistered.asset_id(), EVM_ALICE, 1)
+        assert!(token_unshield_precheck(&zone, block, &fa2.asset_id(), TZ_ALICE, 1, 0).is_ok());
+        assert!(token_unshield_precheck(&zone, block, &fa2.asset_id(), EVM_ALICE, 1, 0).is_err());
+        let e = token_unshield_precheck(&zone, block, &unregistered.asset_id(), EVM_ALICE, 1, 0)
             .unwrap_err();
         assert!(e.contains("not registered"), "{e}");
+        // The claims of unshields still in flight count against the cap.
+        assert!(token_unshield_precheck(&zone, block, &erc20.asset_id(), EVM_ALICE, 4, 6).is_ok());
+        let e =
+            token_unshield_precheck(&zone, block, &erc20.asset_id(), EVM_ALICE, 4, 7).unwrap_err();
+        assert!(e.contains("cap") && e.contains("in flight"), "{e}");
     }
 }

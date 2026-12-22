@@ -583,6 +583,20 @@ struct PendingSpend {
     /// `expire_pending_spends`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_tree_size: Option<u64>,
+    /// For a token unshield: the claim it leaves. Until a sync sees the
+    /// unshield applied, it counts against the recipient's claim cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit: Option<PendingExit>,
+}
+
+/// The claim a pending token unshield leaves.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingExit {
+    #[serde(with = "hex_f")]
+    asset_id: F,
+    /// In the zone's form: `tezos:…` or `ethereum:0x…`.
+    recipient: String,
+    amount: u64,
 }
 
 /// Blocks a pending spend's root must have been superseded for before the
@@ -1202,6 +1216,7 @@ impl WalletFile {
         out
     }
 
+    #[cfg(test)]
     fn register_pending_spend(
         &mut self,
         nullifiers: Vec<F>,
@@ -1216,7 +1231,19 @@ impl WalletFile {
             operation_hash,
             submitted_at,
             root_tree_size,
+            exit: None,
         });
+    }
+
+    /// The units of `asset_id` this wallet's pending token unshields leave
+    /// `recipient` as claims.
+    fn pending_exit_units(&self, asset_id: &F, recipient: &str) -> u128 {
+        self.pending_spends
+            .iter()
+            .filter_map(|p| p.exit.as_ref())
+            .filter(|e| e.asset_id == *asset_id && e.recipient == recipient)
+            .map(|e| u128::from(e.amount))
+            .sum()
     }
 
     fn wallet_auth_floor(&self) -> WalletAuthFloor {
@@ -10170,8 +10197,8 @@ fn submit_to_zone(
     profile: &ZoneProfile,
     op: &zone::wire::Operation,
     payload: &zone::wire::Payload,
-) -> Result<ZoneSubmission, String> {
-    let publisher = dal_publisher(profile)?;
+) -> Result<ZoneSubmission, zone::SubmitError> {
+    let publisher = dal_publisher(profile).map_err(zone::SubmitError::definite)?;
     let node = zone::EvmNode::new(profile);
     phase_event!("submitting", {
         "rpc_url": &profile.rpc_url,
@@ -10191,6 +10218,66 @@ fn submit_to_zone(
         "segments": serde_json::to_value(&submission.segments).unwrap_or(serde_json::Value::Null),
     });
     Ok(submission)
+}
+
+/// Submit an operation that spends notes, with its pending spend (and, for
+/// a token unshield, the claim's recipient) registered and saved first: a
+/// crash or a lost answer after the operation left cannot leave its notes
+/// selectable again. Once admitted, the spend gets the operation's hash.
+/// When the operation surely was not admitted (never sent, or refused) the
+/// pending spend is dropped again; when the answer was lost it is kept, as
+/// the sequencer may have admitted it: a sync confirms it, or expires it
+/// once its root is out of the zone's window.
+fn submit_with_pending_spend(
+    path: &str,
+    w: &mut WalletFile,
+    zone: &impl zone::ZoneState,
+    snapshot_block: u64,
+    pending: PendingSpend,
+    claim: Option<ClaimRecipient>,
+    submit: impl FnOnce() -> Result<ZoneSubmission, zone::SubmitError>,
+) -> Result<ZoneSubmission, String> {
+    let added_claim = match claim {
+        Some(c) if !w.claim_recipients.contains(&c) => {
+            w.claim_recipients.push(c.clone());
+            Some(c)
+        }
+        _ => None,
+    };
+    let nullifiers = pending.nullifiers.clone();
+    w.pending_spends.push(pending);
+    save_wallet(path, w)?;
+    let ours = |p: &PendingSpend| p.nullifiers == nullifiers && p.operation_hash.is_none();
+    match submit() {
+        Ok(submission) => {
+            let block = submission_block(zone, snapshot_block);
+            if let Some(p) = w.pending_spends.iter_mut().rev().find(|p| ours(p)) {
+                p.operation_hash = Some(submission.tx_hash.clone());
+                p.submitted_at = Some(p.submitted_at.unwrap_or(block).max(block));
+            }
+            save_wallet(path, w)?;
+            Ok(submission)
+        }
+        Err(e) if e.definite => {
+            if let Some(i) = w.pending_spends.iter().rposition(&ours) {
+                w.pending_spends.remove(i);
+            }
+            if let Some(c) = added_claim {
+                w.claim_recipients.retain(|x| *x != c);
+            }
+            save_wallet(path, w)?;
+            Err(format!(
+                "{} (not admitted: its notes are selectable again)",
+                e.message
+            ))
+        }
+        Err(e) => Err(format!(
+            "{}. The operation may have reached the sequencer: its notes stay pending until a \
+             sync sees it applied, or it expires (`tzel-wallet abandon-pending` gives it up by \
+             hand)",
+            e.message
+        )),
+    }
 }
 
 /// How the user lets a command choose its burned fee.
@@ -10989,18 +11076,19 @@ fn cmd_send(
         proof,
     };
     let (op, payload) = zone::transfer_operation(&req)?;
-    let submission = submit_to_zone(profile, &op, &payload)?;
-    // Upstream patch ①: pre-compute hex forms before nullifiers is moved
-    // into register_pending_spend.
     let nullifiers_hex: Vec<String> = nullifiers.iter().map(hex::encode).collect();
-    w.register_pending_spend(
+    let pending = PendingSpend {
         nullifiers,
-        format!("transfer {}", amount),
-        Some(submission.tx_hash.clone()),
-        Some(submission_block(&zone, snapshot_block)),
-        Some(snapshot.tree.leaves.len() as u64),
-    );
-    save_wallet(path, &w)?;
+        description: format!("transfer {}", amount),
+        operation_hash: None,
+        submitted_at: Some(submission_block(&zone, snapshot_block)),
+        root_tree_size: Some(snapshot.tree.leaves.len() as u64),
+        exit: None,
+    };
+    let submission =
+        submit_with_pending_spend(path, &mut w, &zone, snapshot_block, pending, None, || {
+            submit_to_zone(profile, &op, &payload)
+        })?;
 
     // Upstream patch ①.
     let cm_1_hex = hex::encode(&note_1.cm);
@@ -11054,17 +11142,25 @@ fn cmd_unshield_zone(
     let recipient = zone::zone_recipient(recipient)?;
     let zone = zone::zone_state(profile);
     let snapshot_block = zone.head()?;
+    let mut w = load_wallet(path)?;
     // A token exit leaves a claim: check what the zone would refuse before
-    // a one-time key is spent on the proof.
-    let exit_token =
-        token_unshield_precheck(&zone, snapshot_block, &exit_asset_id, &recipient, amount)?;
+    // a one-time key is spent on the proof, counting the claims this
+    // wallet's unshields still in flight will add.
+    let in_flight = w.pending_exit_units(&exit_asset_id, &recipient);
+    let exit_token = token_unshield_precheck(
+        &zone,
+        snapshot_block,
+        &exit_asset_id,
+        &recipient,
+        amount,
+        in_flight,
+    )?;
     let snapshot = zone.snapshot(snapshot_block)?;
     let quote = zone_tx_fee(&zone, profile, fee)?;
     let fee = quote.fee;
     announce_fee("unshield", &quote, profile.producer_fee);
     let root = snapshot.current_root();
 
-    let mut w = load_wallet(path)?;
     let outgoing_seed = w.account().outgoing_seed;
     let producer_address = &profile.producer_address;
     let tez_fees = fee
@@ -11335,18 +11431,28 @@ fn cmd_unshield_zone(
         proof,
     };
     let (op, payload) = zone::unshield_operation(&req, exit_asset_id)?;
-    let submission = submit_to_zone(profile, &op, &payload)?;
-    // Upstream patch ①: pre-compute hex forms before nullifiers is moved
-    // into register_pending_spend.
     let nullifiers_hex: Vec<String> = nullifiers.iter().map(hex::encode).collect();
-    w.register_pending_spend(
+    let exit = exit_token.as_ref().map(|_| PendingExit {
+        asset_id: exit_asset_id,
+        recipient: recipient.clone(),
+        amount,
+    });
+    let claim = exit_token.as_ref().map(|_| ClaimRecipient {
+        asset_id: exit_asset_id,
+        recipient: recipient.clone(),
+    });
+    let pending = PendingSpend {
         nullifiers,
-        format!("unshield {}", amount),
-        Some(submission.tx_hash.clone()),
-        Some(submission_block(&zone, snapshot_block)),
-        Some(snapshot.tree.leaves.len() as u64),
-    );
-    save_wallet(path, &w)?;
+        description: format!("unshield {}", amount),
+        operation_hash: None,
+        submitted_at: Some(submission_block(&zone, snapshot_block)),
+        root_tree_size: Some(snapshot.tree.leaves.len() as u64),
+        exit,
+    };
+    let submission =
+        submit_with_pending_spend(path, &mut w, &zone, snapshot_block, pending, claim, || {
+            submit_to_zone(profile, &op, &payload)
+        })?;
 
     // Upstream patch ①: emit a structured envelope.
     let change_cm_hex = if change_primary > 0 {
@@ -11359,16 +11465,6 @@ fn cmd_unshield_zone(
     } else {
         None
     };
-    if exit_token.is_some() {
-        let record = ClaimRecipient {
-            asset_id: exit_asset_id,
-            recipient: recipient.clone(),
-        };
-        if !w.claim_recipients.contains(&record) {
-            w.claim_recipients.push(record);
-            save_wallet(path, &w)?;
-        }
-    }
     let outbox_note = match &exit_token {
         None => "The zone pays the recipient, in its runtime, when it applies this unshield."
             .to_string(),
@@ -11413,13 +11509,15 @@ fn cmd_unshield_zone(
 /// For an unshield of a token: the zone's record of the asset, once checked
 /// that the zone would accept the unshield (§7.4): the asset is registered,
 /// the recipient is of its home runtime, and the recipient's claim stays
-/// within `2^64 - 1` units. `None` for tez.
+/// within `2^64 - 1` units, counting `in_flight` units this wallet's
+/// pending unshields will add to it. `None` for tez.
 fn token_unshield_precheck(
     zone: &impl zone::ZoneState,
     block: u64,
     asset_id: &F,
     recipient: &str,
     amount: u64,
+    in_flight: u128,
 ) -> Result<Option<token::TokenAsset>, String> {
     if *asset_id == ASSET_TEZ {
         return Ok(None);
@@ -11432,7 +11530,17 @@ fn token_unshield_precheck(
     })?;
     token::check_home_runtime(&asset, recipient)?;
     let existing = zone.claim(block, asset_id, recipient)?;
-    token::check_claim_cap(existing, amount)?;
+    token::check_claim_cap(existing.saturating_add(in_flight), amount).map_err(|e| {
+        if in_flight > 0 {
+            format!(
+                "{} (counting {} units of this wallet's unshields to the recipient still in \
+                 flight; a sync drops those once applied)",
+                e, in_flight
+            )
+        } else {
+            e
+        }
+    })?;
     Ok(Some(asset))
 }
 
@@ -11955,6 +12063,7 @@ mod network_profile_tests {
             operation_hash: None,
             submitted_at: None,
             root_tree_size: None,
+            exit: None,
         });
 
         let report = compute_address_breakdown(&w);
@@ -12021,6 +12130,7 @@ mod network_profile_tests {
             operation_hash: None,
             submitted_at: None,
             root_tree_size: None,
+            exit: None,
         });
 
         assert_eq!(w.tez_balance(), 3_000);
@@ -13651,5 +13761,102 @@ mod audit_fix_tests {
         assert!(e.contains("reprove failed to start"), "{e}");
         TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = None);
         TEST_LMS_RESTORE_SKIP.with(|c| c.set(None));
+    }
+
+    /// The pending spend (and the claim's recipient) is on disk before the
+    /// operation is submitted; a definite refusal drops it, a lost answer
+    /// keeps it, without a hash.
+    #[test]
+    fn a_pending_spend_is_registered_before_submitting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallet.json");
+        let path = path.to_str().unwrap();
+        let mut w = test_wallet(1);
+        save_wallet(path, &w).unwrap();
+        let profile = zone_profile_for_url(&spawn_mock_zone(MockZone::default()));
+        let zone = zone::zone_state(&profile);
+        let asset = token_asset("ethereum:0x5555555555555555555555555555555555555555;k=0");
+        let recipient = "ethereum:0x1111111111111111111111111111111111111111".to_string();
+        let pending = |nf: u8| PendingSpend {
+            nullifiers: vec![[nf; 32]],
+            description: "unshield 5".into(),
+            operation_hash: None,
+            submitted_at: Some(1),
+            root_tree_size: Some(0),
+            exit: Some(PendingExit {
+                asset_id: asset,
+                recipient: recipient.clone(),
+                amount: 5,
+            }),
+        };
+        let claim = Some(ClaimRecipient {
+            asset_id: asset,
+            recipient: recipient.clone(),
+        });
+        let on_disk_before_submit = || {
+            let w = load_wallet(path).unwrap();
+            assert_eq!(w.pending_spends.len(), 1);
+            assert_eq!(w.pending_spends[0].operation_hash, None);
+            assert_eq!(w.claim_recipients.len(), 1);
+        };
+
+        let e =
+            submit_with_pending_spend(path, &mut w, &zone, 1, pending(1), claim.clone(), || {
+                on_disk_before_submit();
+                Err(zone::SubmitError::definite(
+                    "the sequencer refused the unshield",
+                ))
+            })
+            .unwrap_err();
+        assert!(e.contains("not admitted"), "{e}");
+        for w in [&w, &load_wallet(path).unwrap()] {
+            assert!(w.pending_spends.is_empty());
+            assert!(w.claim_recipients.is_empty());
+        }
+
+        let e =
+            submit_with_pending_spend(path, &mut w, &zone, 1, pending(2), claim.clone(), || {
+                on_disk_before_submit();
+                Err(zone::SubmitError {
+                    message: "no answer from the sequencer".into(),
+                    definite: false,
+                })
+            })
+            .unwrap_err();
+        assert!(e.contains("may have reached"), "{e}");
+        let saved = load_wallet(path).unwrap();
+        assert_eq!(saved.pending_spends.len(), 1);
+        assert_eq!(saved.pending_spends[0].operation_hash, None);
+        assert_eq!(saved.pending_exit_units(&asset, &recipient), 5);
+        assert_eq!(saved.claim_recipients.len(), 1);
+
+        let s = submit_with_pending_spend(path, &mut w, &zone, 1, pending(3), claim, || {
+            Ok(ZoneSubmission {
+                kind: "unshield",
+                tx_hash: "0xop".into(),
+                payload_len: 0,
+                payload_hash: String::new(),
+                segments: vec![],
+            })
+        })
+        .unwrap();
+        assert_eq!(s.tx_hash, "0xop");
+        let saved = load_wallet(path).unwrap();
+        assert_eq!(saved.pending_spends.len(), 2);
+        assert_eq!(saved.pending_spends[0].operation_hash, None);
+        assert_eq!(
+            saved.pending_spends[1].operation_hash.as_deref(),
+            Some("0xop")
+        );
+        assert_eq!(saved.pending_exit_units(&asset, &recipient), 10);
+        assert_eq!(saved.claim_recipients.len(), 1);
+
+        // A pending spend without a hash expires like any other.
+        let mut saved = saved;
+        let expired =
+            expire_pending_spends(&mut saved, 1 + PENDING_SPEND_EXPIRY_BLOCKS, 5, &mut |_| {
+                Ok(1)
+            });
+        assert_eq!(expired.len(), 2);
     }
 }

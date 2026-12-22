@@ -1453,6 +1453,38 @@ impl Default for RetryPolicy {
     }
 }
 
+/// Why a submission failed, and whether the operation surely was not
+/// admitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubmitError {
+    pub message: String,
+    /// The operation was never sent, or the sequencer answered with a
+    /// refusal: it was not admitted. `false` when the answer was lost (a
+    /// transport error): the sequencer may have admitted it.
+    pub definite: bool,
+}
+
+impl SubmitError {
+    pub fn definite(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            definite: true,
+        }
+    }
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<SubmitError> for String {
+    fn from(e: SubmitError) -> String {
+        e.message
+    }
+}
+
 /// Publish the payload, then submit the operation, retrying while the
 /// sequencer waits for the payload's attestation.
 pub(crate) fn submit_operation(
@@ -1461,22 +1493,23 @@ pub(crate) fn submit_operation(
     publisher: &dyn PayloadPublisher,
     submitter: &dyn ZoneSubmitter,
     retry: &RetryPolicy,
-) -> Result<ZoneSubmission, String> {
+) -> Result<ZoneSubmission, SubmitError> {
     let bytes = payload.encode();
     if bytes.len() > wire::MAX_PAYLOAD_BYTES {
-        return Err(format!(
+        return Err(SubmitError::definite(format!(
             "payload of {} bytes exceeds the zone's {} bytes",
             bytes.len(),
             wire::MAX_PAYLOAD_BYTES
-        ));
+        )));
     }
-    let segments = publisher.publish(&bytes)?;
+    // The operation is not sent before the payload is published.
+    let segments = publisher.publish(&bytes).map_err(SubmitError::definite)?;
     if segments.is_empty() || segments.len() > wire::MAX_SEGMENTS {
-        return Err(format!(
+        return Err(SubmitError::definite(format!(
             "the payload takes {} DAL segments; 1 to {} are allowed",
             segments.len(),
             wire::MAX_SEGMENTS
-        ));
+        )));
     }
     let payload_hash = wire::payload_hash(&bytes);
     let raw = wire::encode_tx(
@@ -1490,7 +1523,17 @@ pub(crate) fn submit_operation(
     let mut attempts = 0usize;
     loop {
         attempts += 1;
-        match submitter.send_raw_operation(&raw, &bytes)? {
+        let answer = submitter
+            .send_raw_operation(&raw, &bytes)
+            .map_err(|message| SubmitError {
+                message: format!(
+                    "no answer from the sequencer to the {}: {}",
+                    op.kind(),
+                    message
+                ),
+                definite: false,
+            })?;
+        match answer {
             Ok(tx_hash) => {
                 return Ok(ZoneSubmission {
                     kind: op.kind(),
@@ -1509,7 +1552,13 @@ pub(crate) fn submit_operation(
                 );
                 std::thread::sleep(retry.interval);
             }
-            Err(e) => return Err(format!("the sequencer refused the {}: {}", op.kind(), e)),
+            Err(e) => {
+                return Err(SubmitError::definite(format!(
+                    "the sequencer refused the {}: {}",
+                    op.kind(),
+                    e
+                )))
+            }
         }
     }
 }
@@ -2535,6 +2584,7 @@ mod tests {
             seen: RefCell::new(vec![]),
         };
         let err = submit_operation(&op, &payload, &FakePublisher, &seq, &retry).unwrap_err();
-        assert!(err.contains("invalid proof"), "{err}");
+        assert!(err.message.contains("invalid proof"), "{err}");
+        assert!(err.definite, "a refusal is definite");
     }
 }
