@@ -1,0 +1,6 @@
+transfer5 1: root 216040 B, message 216052 B, prove 8.6 s
+transfer5 16: root 251752 B, message 251764 B, prove 53.0 s
+unshield5 1: root 214856 B, message 214868 B, prove 5.3 s
+unshield5 16: root 251496 B, message 251508 B, prove 50.6 s
+every 1: root 216072 B, message 216084 B, prove 3.7 s
+every 16: root 252392 B, message 252404 B, prove 56.1 s

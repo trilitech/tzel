@@ -1,0 +1,44 @@
+# The batch benchmark's guest (tools/batch-wasm-bench/guest) on a FAIL-OPEN leanVM verifier (../verifier-failopen):
+# every check on a proof's values that fails is counted and let through, so a walk costs what a forged proof that
+# passes every check up to the last would cost. A measurement of the worst case, never a verifier.
+#   cargo +1.99.0 build --release --target wasm32-unknown-unknown
+[package]
+name = "tzel-root-search-failopen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tzel-verifier = { path = "../../../verifier" }
+tzel-core = { path = "../../../core" }
+lean-verifier = { package = "verifier", path = "../verifier-failopen" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2.17", features = ["custom"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.release.build-override]
+opt-level = 3
+
+[workspace]
+
+[patch."https://github.com/leanEthereum/leanVM"]
+isa = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+verifier = { path = "../verifier-failopen" }
+zkdsl_compiler = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+keccak256 = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+primitives = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+lean_vm_core = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+dispatch = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+aggregation = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+
+[patch."https://github.com/trilitech/leanVM"]
+verifier = { path = "../verifier-failopen" }
