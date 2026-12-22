@@ -539,7 +539,7 @@ pub(super) fn cmd_deposit_token(
 ) -> Result<(), String> {
     let zone = zone::zone_state(profile);
     let block = zone.head()?;
-    let auth_domain = zone.auth_domain(block)?;
+    let auth_domain = checked_auth_domain(path, profile, &zone, block)?;
     let mut wallet = load_wallet(path)?;
     let (asset, tracked) = token_asset_of(&wallet, token_arg, Some((&zone, block)))?;
     let base = match amount {

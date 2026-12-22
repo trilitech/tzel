@@ -3484,6 +3484,11 @@ enum UserProfileCmd {
         octez_protocol: Option<String>,
         #[arg(long)]
         octez_client_bin: Option<String>,
+        /// The zone's auth_domain (64 hex chars), from a source you trust:
+        /// deposits and shields are refused when the node reports another.
+        /// Without it, the one the node reports now is pinned.
+        #[arg(long)]
+        auth_domain: Option<String>,
         #[arg(long)]
         force: bool,
     },
@@ -4124,6 +4129,7 @@ fn run_user_profile(wallet_path: &str, cmd: UserProfileCmd) -> Result<(), String
             octez_client_dir,
             octez_protocol,
             octez_client_bin,
+            auth_domain,
             force,
         } => {
             if path.exists() && !force {
@@ -4132,6 +4138,12 @@ fn run_user_profile(wallet_path: &str, cmd: UserProfileCmd) -> Result<(), String
                     path.display()
                 ));
             }
+            let auth_domain = auth_domain
+                .as_deref()
+                .map(parse_auth_domain_hex)
+                .transpose()?;
+            // A profile overwritten without --auth-domain keeps its pin.
+            let previous_pin = load_network_profile(&path).ok().and_then(|p| p.auth_domain);
             let dal = match dal_node_url {
                 None => None,
                 Some(dal_node_url) => Some(zone::DalPublisherProfile {
@@ -4157,7 +4169,32 @@ fn run_user_profile(wallet_path: &str, cmd: UserProfileCmd) -> Result<(), String
                 max_fee_mutez,
                 allow_insecure_http,
                 dal,
+                auth_domain: auth_domain.or(previous_pin),
             };
+            let mut profile = profile;
+            if profile.auth_domain.is_none() {
+                profile.validate()?;
+                profile.check_transport(insecure_http_override())?;
+                let zone = zone::zone_state(&profile);
+                match zone.head().and_then(|block| zone.auth_domain(block)) {
+                    Ok(reported) => {
+                        eprintln!(
+                            "Pinned the zone's auth_domain {} as the node reports it (trust on \
+                             first use): deposits and shields are refused when a node reports \
+                             another. Check it against a source you trust, or pin it with \
+                             --auth-domain.",
+                            hex::encode(reported)
+                        );
+                        profile.auth_domain = Some(reported);
+                    }
+                    Err(e) => eprintln!(
+                        "auth_domain not pinned (could not read it from the node: {}): the \
+                         first deposit or shield pins the one the node reports then (trust on \
+                         first use), or rerun with --auth-domain.",
+                        e
+                    ),
+                }
+            }
             save_network_profile(&path, &profile)?;
             let profile_value = serde_json::to_value(&profile).unwrap_or(serde_json::Value::Null);
             user_out!(
@@ -4246,6 +4283,79 @@ fn parse_pubkey_hash_hex(value: &str) -> Result<F, String> {
     let mut out = ZERO;
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+/// Parse an `--auth-domain`: 64 hex chars, with or without `0x`.
+fn parse_auth_domain_hex(value: &str) -> Result<F, String> {
+    let value = value.trim();
+    let body = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    if body.len() != 64 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "--auth-domain must be 64 hex chars; got {:?}",
+            value
+        ));
+    }
+    let mut out = ZERO;
+    hex::decode_to_slice(body, &mut out).map_err(|e| format!("invalid auth_domain: {}", e))?;
+    Ok(out)
+}
+
+/// The zone's auth_domain at `block`, checked against the profile's pin:
+/// a deposit pool's key, and so the deposit's funds, are bound to it, and a
+/// node that reports another would have them deposited where no shield
+/// can reach them. Refused on a mismatch. A profile without a pin (one made
+/// before pins) gets the reported one pinned, saved to the wallet's profile
+/// file, and the wallet says so (trust on first use).
+fn checked_auth_domain(
+    wallet_path: &str,
+    profile: &ZoneProfile,
+    zone: &impl zone::ZoneState,
+    block: u64,
+) -> Result<F, String> {
+    let reported = zone.auth_domain(block)?;
+    let mismatch = |pinned: &F| {
+        format!(
+            "the node reports auth_domain {}, but this wallet's profile pins {}: refusing, as \
+             a deposit or shield bound to another auth_domain cannot be shielded in this zone. \
+             Check the node at {}; if the zone's auth_domain really is the new one, pin it with \
+             `tzel-wallet profile init --force --auth-domain <hex> ...`",
+            hex::encode(reported),
+            hex::encode(pinned),
+            profile.rpc_url
+        )
+    };
+    if let Some(pinned) = &profile.auth_domain {
+        return if *pinned == reported {
+            Ok(reported)
+        } else {
+            Err(mismatch(pinned))
+        };
+    }
+    let profile_path = default_network_profile_path(wallet_path);
+    let where_ = match load_network_profile(&profile_path) {
+        Ok(saved) => match saved.auth_domain {
+            Some(pinned) if pinned != reported => return Err(mismatch(&pinned)),
+            Some(_) => "already pinned in the saved profile".to_string(),
+            None => {
+                let mut saved = saved;
+                saved.auth_domain = Some(reported);
+                save_network_profile(&profile_path, &saved)?;
+                format!("pinned it in {}", profile_path.display())
+            }
+        },
+        Err(_) => "could not pin it: no saved profile".to_string(),
+    };
+    eprintln!(
+        "tzel-wallet: this profile had no pinned auth_domain; trusting the node's {} on first use \
+         and {}. Check it against a source you trust: from now on a node reporting another is \
+         refused.",
+        hex::encode(reported),
+        where_
+    );
+    Ok(reported)
 }
 
 fn pubkey_hash_hex(pubkey_hash: &F) -> String {
@@ -5687,6 +5797,7 @@ mod tests {
             max_fee_mutez: zone::DEFAULT_MAX_FEE_MUTEZ,
             allow_insecure_http: false,
             dal: None,
+            auth_domain: None,
         }
     }
 
@@ -9725,7 +9836,7 @@ fn cmd_deposit(path: &str, profile: &ZoneProfile, amount: u64) -> Result<(), Str
     }
     let zone = zone::zone_state(profile);
     let block = zone.head()?;
-    let auth_domain = zone.auth_domain(block)?;
+    let auth_domain = checked_auth_domain(path, profile, &zone, block)?;
 
     let mut wallet = load_wallet(path)?;
     let (pubkey_hash, blind, address_index) = new_deposit_pool(path, &mut wallet, &auth_domain)?;
@@ -9830,7 +9941,7 @@ fn cmd_recover_deposits(
     let master_sk = wallet.master_sk;
     let zone = zone::zone_state(profile);
     let block = zone.head()?;
-    let auth_domain = zone.auth_domain(block)?;
+    let auth_domain = checked_auth_domain(path, profile, &zone, block)?;
 
     // Materialize addresses 0..=max_address_index. `materialize_addresses`
     // derives any addresses below `addr_counter` that aren't already in
@@ -10291,7 +10402,7 @@ fn cmd_shield(
     let pubkey_hash = parse_pubkey_hash_hex(pubkey_hash_arg)?;
 
     let block = zone.head()?;
-    let auth_domain = zone.auth_domain(block)?;
+    let auth_domain = checked_auth_domain(path, profile, &zone, block)?;
     let quote = zone_tx_fee(&zone, profile, fee_choice)?;
     let fee = quote.fee;
     let producer_fee = profile.producer_fee;
@@ -13431,6 +13542,65 @@ mod audit_fix_tests {
             w.unmatched_notes.is_empty(),
             "an unmatched note seen spent is dropped"
         );
+    }
+
+    /// The auth_domain is pinned on first use, and a node reporting another
+    /// is refused before a pool is made.
+    #[test]
+    fn a_deposit_is_refused_when_the_node_reports_another_auth_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallet.json");
+        let path = path.to_str().unwrap();
+        let mut w = test_wallet(3);
+        w.addr_counter = 1;
+        save_wallet(path, &w).unwrap();
+        let domain = felt_tag(b"audit-zone-domain");
+        let other = felt_tag(b"audit-other-domain");
+        let honest = zone_profile_for_url(&spawn_mock_zone(MockZone {
+            auth_domain: domain,
+            ..MockZone::default()
+        }));
+        let lying = zone_profile_for_url(&spawn_mock_zone(MockZone {
+            auth_domain: other,
+            ..MockZone::default()
+        }));
+        let profile_path = default_network_profile_path(path);
+        save_network_profile(&profile_path, &honest).unwrap();
+
+        // A profile without a pin: the first deposit pins the node's.
+        cmd_deposit(path, &honest, 1_000).unwrap();
+        assert_eq!(
+            load_network_profile(&profile_path).unwrap().auth_domain,
+            Some(domain)
+        );
+        assert_eq!(load_wallet(path).unwrap().pending_deposits.len(), 1);
+
+        // The saved pin holds against another node.
+        let e = cmd_deposit(path, &lying, 1_000).unwrap_err();
+        assert!(e.contains("pins"), "{e}");
+        // So does a pin in the profile given.
+        let mut pinned = lying.clone();
+        pinned.auth_domain = Some(domain);
+        let e = cmd_deposit(path, &pinned, 1_000).unwrap_err();
+        assert!(e.contains("pins"), "{e}");
+        let e = crate::token_cmds::cmd_deposit_token(
+            path,
+            &pinned,
+            "ethereum:0x5454545454545454545454545454545454545454;k=0",
+            crate::token_cmds::TokenAmount::Base("10".into()),
+            Some(0),
+            None,
+        )
+        .unwrap_err();
+        assert!(e.contains("pins"), "{e}");
+        let w = load_wallet(path).unwrap();
+        assert_eq!(w.pending_deposits.len(), 1, "no pool made");
+        assert_eq!(w.addr_counter, 2, "no address taken");
+        assert_eq!(
+            parse_auth_domain_hex(&format!("0x{}", hex::encode(domain))).unwrap(),
+            domain
+        );
+        assert!(parse_auth_domain_hex("12").is_err());
     }
 
     /// Two copies of one wallet at two paths on one host: the second to

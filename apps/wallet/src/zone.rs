@@ -646,6 +646,15 @@ pub(crate) struct ZoneProfile {
     /// Needed to submit operations, not to read the zone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dal: Option<DalPublisherProfile>,
+    /// The zone's `auth_domain`, pinned: deposits and shields bind to it,
+    /// and the wallet refuses them when the node reports another. Set by
+    /// `profile init --auth-domain`, else on first use (trust on first use).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "tzel_services::hex_f_option"
+    )]
+    pub auth_domain: Option<F>,
 }
 
 impl ZoneProfile {
