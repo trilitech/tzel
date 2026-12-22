@@ -74,7 +74,7 @@ This is a stronger constraint than the abstract per-asset conservation (which wo
 
 ### Structural asset identifiers
 
-A token's `asset_id` is `H("tzel:asset:" || reference)`, the reference a canonical string naming the token in its own runtime (a Michelson contract and token id, or an EVM address; `specs/tezosx-detailed.md` §6.2). The identifier is a pure function of the token, so no registration step can assign two identifiers to one token or one identifier to two, and any observer can recompute it. Token code never runs inside a TzEL operation: one vault contract per token runtime pulls deposits and pays claims, so a hostile token can hurt only its own holders. Tez keeps `ASSET_TEZ = 0`.
+A token's `asset_id` is `H("tzel:asset:" || token_ref || ";k=" || dec(k))`, `token_ref` a canonical string naming the token in its own runtime (a Michelson contract and token id, or an EVM address; `specs/tezosx-detailed.md` §6.2) and `k` the asset's exponent (one note unit is `10^k` base units). The identifier is a pure function of the token and `k`, so any observer can recompute it. The zone also keeps a registry (`/asset/<asset_id>`, holding the home runtime, the token reference and `k`), written by a vault's first `register` or `deposit` of the asset. Registration is permissionless and records only what the id already determines: it lets the zone serve an id's reference and refuse a shield or unshield of an asset no vault has registered. The same token under two exponents is two assets. Token code never runs inside a TzEL operation: one vault contract per token runtime pulls deposits and pays claims, so a hostile token can hurt only its own holders. Tez keeps `ASSET_TEZ = 0`.
 
 ## Two Change Notes per Transfer/Unshield
 
@@ -87,4 +87,4 @@ slot 3: change_2    (the OTHER asset; zero-value placeholder for pure single-ass
 slot 4: producer fee (permanently ASSET_TEZ)
 ```
 
-Unshield gains an analogous `cm_change_2`. Every slot costs the same to prove (the guest is constant-flow on private data, so a placeholder is hashed like any note), and a pure single-asset transfer fills slot 3 with a zero-value note; multi-asset transfers can now express their full balance closure in one transaction.
+Unshield gains an analogous `cm_change_2`. Every slot costs the same to prove (the guest is constant-flow on private data, so a placeholder is hashed like any note), and a pure single-asset transfer fills slot 3 with a zero-value note; multi-asset transfers can now express their full balance closure in one transaction. A transfer therefore always publishes four outputs, so the number of outputs reveals nothing about the transfer. (An unshield's change slots, by contrast, may be empty: their commitments are then zero and no note is published.)
