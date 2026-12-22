@@ -54,7 +54,7 @@ The circuits are one zkDSL guest (`circuit/guests/tzel.py`) compiled by upstream
 
 ## Multiasset Design
 
-Multiasset support adds non-tez assets (FA2 and ERC-20 tokens, through the zone's vaults once they exist) without sacrificing privacy guarantees. The circuits and the note format support any asset; the zone currently admits tez only. The key design choices:
+Multiasset support adds non-tez assets (FA2 and ERC-20 tokens, through the zone's vaults) without sacrificing privacy guarantees. The key design choices:
 
 ### Asset hidden inside the commitment
 

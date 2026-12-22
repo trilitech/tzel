@@ -184,7 +184,7 @@ This prevents an attacker from creating two identical commitments (same d_j, v, 
 
 ## Multiasset
 
-Notes can carry any asset. Tez is the default; tokens (FA2 and ERC-20) are to enter through one vault contract per token runtime (`specs/tezosx.md` §2). The vaults are not implemented yet, so the zone currently admits tez only in deposits, shields and unshields; the note format, the circuits and transfers already carry the asset.
+Notes can carry any asset. Tez is the default; tokens (FA2 and ERC-20) enter and leave through one vault contract per token runtime (`specs/tezosx-detailed.md` §6–7). A token's asset is `token_ref;k=<k>`, where `10^k` base units make one note unit; a token unshield creates a claim that the vault pays out in the token.
 
 ### Asset identity
 
@@ -258,7 +258,7 @@ Each private transaction also carries a distinct `producer_fee > 0` that is paid
 
 A deposit (an ordinary EVM or Michelson transaction of the depositor's public account, calling `POST http://tzel/deposit/<hex(pubkey_hash)>` with the value) credits the deposit pool keyed by `pubkey_hash`. The actual `(v, fee, producer_fee, cm_recipient, cm_producer)` is chosen at *shield time*, not at deposit time, and the in-circuit LMS sig is what binds it. This means the wallet must be online to sign each shield, but it also makes shielding much more flexible: the same pool can be drained over multiple shields, and the user can pick the recipient at shield time rather than committing at deposit time.
 
-**Zone checks:** proof valid (including in-circuit LMS verify), `H(posted_client_note_calldata) == memo_ct_hash`, `H(posted_producer_note_calldata) == producer_memo_ct_hash`, `fee >= required_fee`, the operation's public values are the proved public outputs (the zone rebuilds the statement from them), `asset_new` is an asset the zone knows (tez only, for now), the same shield has not been applied before (a replay after a top-up would mint a duplicate note), and the deposit pool(s) below are sufficiently funded.
+**Zone checks:** proof valid (including in-circuit LMS verify), `H(posted_client_note_calldata) == memo_ct_hash`, `H(posted_producer_note_calldata) == producer_memo_ct_hash`, `fee >= required_fee`, the operation's public values are the proved public outputs (the zone rebuilds the statement from them), `asset_new` is tez or an asset registered with the zone's vaults, the same shield has not been applied before (a replay after a top-up would mint a duplicate note), and the deposit pool(s) below are sufficiently funded.
 
 **Aggregated deposit pools.** Every deposit for a `pubkey_hash` credits a per-pool aggregated balance keyed by `(asset_id, pubkey_hash)`: a tez deposit credits `(ASSET_TEZ, pubkey_hash)`, and a vault's token credit `(asset_id, pubkey_hash)`. Two deposits to the same pool sum into one balance; there is no per-deposit "slot" to brick. The same `pubkey_hash` can host distinct pools for tez and a token simultaneously. Properties:
 
