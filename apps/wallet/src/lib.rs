@@ -490,6 +490,31 @@ struct WalletFile {
     /// `tzel-wallet claims` looks up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     claim_recipients: Vec<ClaimRecipient>,
+    /// Notes of this wallet whose asset the sync could not tell: they
+    /// decrypt, but no asset the wallet knows of gives their commitment (a
+    /// note does not name its asset). Kept, and tried again by every sync,
+    /// so a node that leaves an asset out of its list cannot make the wallet
+    /// drop the note; tracking the token (`tzel-wallet token add`) recovers
+    /// it at the next sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unmatched_notes: Vec<UnmatchedNote>,
+}
+
+/// A note of the wallet whose asset is not known yet (see
+/// `WalletFile::unmatched_notes`): what its memo decrypted to.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct UnmatchedNote {
+    index: usize,
+    #[serde(with = "hex_f")]
+    cm: F,
+    addr_index: u32,
+    v: u64,
+    #[serde(with = "hex_f")]
+    rseed: F,
+    /// Its nullifier, which does not depend on the asset: a sync that sees
+    /// it spent drops the record.
+    #[serde(with = "hex_f")]
+    nullifier: F,
 }
 
 /// A token asset the wallet tracks: an `asset_ref` (`token_ref;k=K`), and
@@ -771,8 +796,16 @@ struct NoteScanner<'a> {
     keys: Vec<(&'a WalletAddressState, Dk, Dk)>,
 }
 
+/// What a scan makes of a note of the feed that is the wallet's.
+enum Recovered {
+    Note(Note),
+    /// It decrypts, but no known asset gives its commitment.
+    Unmatched(UnmatchedNote),
+}
+
 impl NoteScanner<'_> {
-    fn try_recover(&self, nm: &NoteMemo) -> Option<Note> {
+    fn try_recover(&self, nm: &NoteMemo) -> Option<Recovered> {
+        let mut unmatched = None;
         for (addr, dk_v, dk_d) in &self.keys {
             if !detect(&nm.enc, dk_d) {
                 continue;
@@ -784,10 +817,21 @@ impl NoteScanner<'_> {
                 .wallet
                 .recover_note_for_address(&self.acc, addr, v, rseed, nm.cm, nm.index)
             {
-                return Some(note);
+                return Some(Recovered::Note(note));
+            }
+            if unmatched.is_none() {
+                let nk_spend = derive_nk_spend(&self.acc.nk, &addr.d_j);
+                unmatched = Some(UnmatchedNote {
+                    index: nm.index,
+                    cm: nm.cm,
+                    addr_index: addr.index,
+                    v,
+                    rseed,
+                    nullifier: nullifier(&nk_spend, &nm.cm, nm.index as u64),
+                });
             }
         }
-        None
+        unmatched.map(Recovered::Unmatched)
     }
 }
 
@@ -918,7 +962,64 @@ impl WalletFile {
     /// Recover a note from the notes feed using the current per-address KEM keys.
     #[cfg(test)]
     fn try_recover_note(&self, nm: &NoteMemo) -> Option<Note> {
-        self.note_scanner().try_recover(nm)
+        match self.note_scanner().try_recover(nm)? {
+            Recovered::Note(note) => Some(note),
+            Recovered::Unmatched(_) => None,
+        }
+    }
+
+    /// Try the unmatched notes again against the assets known now; the
+    /// ones that match become notes. Returns how many did.
+    fn retry_unmatched_notes(&mut self) -> usize {
+        if self.unmatched_notes.is_empty() {
+            return 0;
+        }
+        let acc = self.account();
+        let mut found = 0usize;
+        let mut still = Vec::new();
+        for u in std::mem::take(&mut self.unmatched_notes) {
+            let note = self
+                .addresses
+                .iter()
+                .find(|a| a.index == u.addr_index)
+                .and_then(|addr| {
+                    self.recover_note_for_address(&acc, addr, u.v, u.rseed, u.cm, u.index)
+                });
+            match note {
+                Some(note) => {
+                    let known = self
+                        .notes
+                        .iter()
+                        .any(|n| n.index == note.index && n.cm == note.cm);
+                    if !known {
+                        println!(
+                            "  found: v={} cm={} index={} (its asset is known now)",
+                            note.v,
+                            short(&note.cm),
+                            note.index
+                        );
+                        self.notes.push(note);
+                        found += 1;
+                    }
+                }
+                None => still.push(u),
+            }
+        }
+        self.unmatched_notes = still;
+        found
+    }
+
+    /// The non-tez assets the wallet itself knows of: its tracked tokens
+    /// and its deposit pools. A sync tries them besides the zone's list, so
+    /// a node that leaves an asset out cannot hide the wallet's notes of it.
+    fn own_assets(&self) -> Vec<F> {
+        let mut out: Vec<F> = self
+            .tokens
+            .iter()
+            .filter_map(|t| t.asset().ok().map(|a| a.asset_id()))
+            .collect();
+        out.extend(self.pending_deposits.iter().map(|p| p.asset_id));
+        out
     }
 
     /// Derive the account and every address's decapsulation keys once, for a
@@ -4528,6 +4629,7 @@ fn cmd_keygen(path: &str, at_tree_size: Option<u64>) -> Result<(), String> {
         spent_notes: vec![],
         tokens: vec![],
         claim_recipients: vec![],
+        unmatched_notes: vec![],
     };
     save_wallet(path, &w)?;
     // Upstream patch ①.
@@ -5049,7 +5151,7 @@ fn apply_scan_feed_recover_batch(
     // the deterministic `println!`-then-push order the test suite relies
     // on.
     let scanner = w.note_scanner();
-    let recovered: Vec<Option<Note>> = feed
+    let recovered: Vec<Option<Recovered>> = feed
         .notes
         .par_iter()
         .map(|nm| scanner.try_recover(nm))
@@ -5058,7 +5160,32 @@ fn apply_scan_feed_recover_batch(
     let mut known_notes: std::collections::HashSet<(usize, F)> =
         w.notes.iter().map(|n| (n.index, n.cm)).collect();
     let mut found = 0usize;
-    for note in recovered.into_iter().flatten() {
+    let mut new_unmatched = 0usize;
+    let mut notes = Vec::new();
+    for r in recovered.into_iter().flatten() {
+        match r {
+            Recovered::Note(note) => notes.push(note),
+            Recovered::Unmatched(u) => {
+                if !w
+                    .unmatched_notes
+                    .iter()
+                    .any(|x| x.index == u.index && x.cm == u.cm)
+                {
+                    w.unmatched_notes.push(u);
+                    new_unmatched += 1;
+                }
+            }
+        }
+    }
+    if new_unmatched > 0 {
+        eprintln!(
+            "tzel-wallet: warning — {} note(s) of this wallet carry an asset the wallet does not \
+             know (the node's asset list may leave it out); kept as unmatched, and tried again \
+             at every sync: track the token with `tzel-wallet token add` to recover them",
+            new_unmatched
+        );
+    }
+    for note in notes {
         if known_notes.insert((note.index, note.cm)) {
             let archived = w
                 .spent_notes
@@ -5086,6 +5213,9 @@ fn apply_scan_feed_recover_batch(
     }
 
     let nf_set: std::collections::HashSet<F> = nullifiers.iter().copied().collect();
+    // An unmatched note spent on chain was spent by another copy of the
+    // wallet that knew its asset: nothing is left to recover.
+    w.unmatched_notes.retain(|u| !nf_set.contains(&u.nullifier));
     let (spent, kept): (Vec<Note>, Vec<Note>) = std::mem::take(&mut w.notes)
         .into_iter()
         .partition(|n| nf_set.contains(&note_nullifier(n)));
@@ -5526,6 +5656,7 @@ mod tests {
             spent_notes: vec![],
             tokens: vec![],
             claim_recipients: vec![],
+            unmatched_notes: vec![],
         };
         if std::env::var_os("TZEL_WRITE_WALLET_FIXTURE").is_some() {
             let mut json = serde_json::to_string_pretty(&rebuilt).expect("fixture encode");
@@ -5578,6 +5709,7 @@ mod tests {
             spent_notes: vec![],
             tokens: vec![],
             claim_recipients: vec![],
+            unmatched_notes: vec![],
         };
         if addr_counter as usize > cached {
             wallet
@@ -7709,6 +7841,7 @@ mod tests {
             spent_notes: vec![],
             tokens: vec![],
             claim_recipients: vec![],
+            unmatched_notes: vec![],
         };
 
         let (state0, addr0) = wallet.next_address().expect("first fixture address");
@@ -7739,6 +7872,7 @@ mod tests {
             spent_notes: vec![],
             tokens: vec![],
             claim_recipients: vec![],
+            unmatched_notes: vec![],
         };
 
         wallet
@@ -9203,8 +9337,13 @@ fn cmd_sync(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Resul
     // from the receipts of the blocks read up to it, and pool-balance reads
     // use it too, so the finalize prune sees a consistent view.
     let block = zone.head().map_err(diagnose)?;
-    // Notes do not name their asset: the scan tries every registered one.
+    // Notes do not name their asset: the scan tries every registered one,
+    // and every one the wallet itself knows of (its tokens and pools), in
+    // case the node leaves one out. Notes no asset matched before are tried
+    // again.
     set_known_assets(&zone.assets(block).map_err(diagnose)?);
+    set_known_assets(&w.own_assets());
+    let rematched = w.retry_unmatched_notes();
     let tree_size: usize = zone
         .tree_size(block)
         .map_err(diagnose)?
@@ -9308,7 +9447,7 @@ fn cmd_sync(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Resul
     // run's `seen_cms`.
     let pool_balances = load_pool_balances(&zone, block, &w.pending_deposits).map_err(diagnose)?;
     let mut summary = apply_scan_feed_finalize(&mut w, &seen_cms, &pool_balances);
-    summary.found = totals.found;
+    summary.found = totals.found + rematched;
     summary.spent = totals.spent;
     summary.confirmed_pending = totals.confirmed_pending;
     // Only a sync that read every block up to `block` knows which pending
@@ -9336,6 +9475,13 @@ fn cmd_sync(path: &str, profile: &ZoneProfile, checkpoint_every: usize) -> Resul
         }
     }
     save_wallet(path, &w)?;
+    if !w.unmatched_notes.is_empty() {
+        eprintln!(
+            "tzel-wallet: {} note(s) of this wallet are unmatched: no known asset gives their \
+             commitment. Track their token (`tzel-wallet token add`) and sync again.",
+            w.unmatched_notes.len()
+        );
+    }
 
     let total_funded: u64 = summary
         .pool_balances
@@ -13076,5 +13222,119 @@ mod detect_service_auth_tests {
         assert!(request("/v1/status", "evil.example", Some(&token)).contains(" 403 "));
         assert!(request("/healthz", "evil.example", None).contains(" 403 "));
         runtime.shutdown_background();
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::tests::{
+        note_memo_for_wallet_address_with_asset, spawn_mock_zone, test_wallet,
+        zone_profile_for_url, MockZone,
+    };
+    use super::*;
+
+    fn token_asset(r: &str) -> F {
+        token::TokenAsset::parse_ref(r).unwrap().asset_id()
+    }
+
+    /// A zone whose asset list leaves the note's asset out: the wallet
+    /// still finds its note, through the tokens it tracks, or keeps it as
+    /// unmatched until it does.
+    #[test]
+    fn a_node_omitting_an_asset_does_not_lose_the_note() {
+        // Assets of this test only: the list of known assets is global.
+        let tracked_ref = "ethereum:0x5151515151515151515151515151515151515151;k=0";
+        let later_ref = "ethereum:0x5252525252525252525252525252525252525252;k=0";
+        let (tracked, later) = (token_asset(tracked_ref), token_asset(later_ref));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallet.json");
+        let path = path.to_str().unwrap();
+        let mut w = test_wallet(1);
+        w.tokens.push(TrackedToken {
+            asset_ref: tracked_ref.into(),
+            name: None,
+            decimals: None,
+        });
+        save_wallet(path, &w).unwrap();
+
+        // Neither asset is in the zone's list.
+        let mut zone = MockZone::default();
+        let nm1 = note_memo_for_wallet_address_with_asset(
+            &w,
+            0,
+            40,
+            felt_tag(b"omitted-asset-1"),
+            None,
+            &tracked,
+        );
+        let nm2 = note_memo_for_wallet_address_with_asset(
+            &w,
+            0,
+            60,
+            felt_tag(b"omitted-asset-2"),
+            None,
+            &later,
+        );
+        zone.push_note(&nm1);
+        zone.push_note(&nm2);
+        let profile = zone_profile_for_url(&spawn_mock_zone(zone));
+
+        cmd_sync(path, &profile, DEFAULT_CHECKPOINT_EVERY).unwrap();
+        let w = load_wallet(path).unwrap();
+        assert_eq!(w.scanned, 2);
+        // The tracked token's note is found though the zone omits it.
+        assert_eq!(w.notes.len(), 1);
+        assert_eq!((w.notes[0].asset_id, w.notes[0].v), (tracked, 40));
+        // The other is kept, not dropped.
+        assert_eq!(w.unmatched_notes.len(), 1);
+        assert_eq!(
+            (w.unmatched_notes[0].index, w.unmatched_notes[0].v),
+            (1, 60)
+        );
+
+        // Once its token is tracked, the next sync recovers it, without
+        // reading the zone's notes again.
+        let mut w = w;
+        w.tokens.push(TrackedToken {
+            asset_ref: later_ref.into(),
+            name: None,
+            decimals: None,
+        });
+        save_wallet(path, &w).unwrap();
+        cmd_sync(path, &profile, DEFAULT_CHECKPOINT_EVERY).unwrap();
+        let w = load_wallet(path).unwrap();
+        assert!(w.unmatched_notes.is_empty());
+        assert_eq!(w.notes.len(), 2);
+        assert_eq!(
+            (w.notes[1].asset_id, w.notes[1].v, w.notes[1].index),
+            (later, 60, 1)
+        );
+        // The recovered note spends like any other: its nullifier is the
+        // one recorded while it was unmatched.
+        let nm3 = note_memo_for_wallet_address_with_asset(
+            &w,
+            0,
+            7,
+            felt_tag(b"omitted-asset-3"),
+            None,
+            &token_asset("ethereum:0x5353535353535353535353535353535353535353;k=0"),
+        );
+        let mut w = w;
+        let feed = NotesFeedResp {
+            notes: vec![NoteMemo { index: 2, ..nm3 }],
+            next_cursor: 3,
+        };
+        apply_scan_feed_recover_batch(&mut w, &feed, &[], &mut Vec::new());
+        assert_eq!(w.unmatched_notes.len(), 1);
+        let nf = w.unmatched_notes[0].nullifier;
+        let feed = NotesFeedResp {
+            notes: vec![],
+            next_cursor: 3,
+        };
+        apply_scan_feed_recover_batch(&mut w, &feed, &[nf], &mut Vec::new());
+        assert!(
+            w.unmatched_notes.is_empty(),
+            "an unmatched note seen spent is dropped"
+        );
     }
 }
