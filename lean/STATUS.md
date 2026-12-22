@@ -17,6 +17,9 @@ Every statement hash is now `keccak256(fields ‖ le64(low) ‖ tag)`
 * Amounts are 16-byte fields.
 * The guest requires a primary non-tez asset.
 * Transaction proofs are zero-knowledge: the prover app proves with `prove_zk`.
+* The Shield range checks its three amounts (`v_note`, `fee`,
+  `producer_fee`) byte by byte, as the Transfer and the Unshield check
+  their values.
 
 Note encryption, its KDF, and the key derivations are unchanged.
 Nothing in `lean/` has been edited, so everything still builds. But the
@@ -69,7 +72,8 @@ following results no longer describe the code. `MANIFEST.toml` is in
     misnomer now), `CRFinder`, `TweakTransfer`. The `I ‖ site` encoding
     injectivity has to be re-proved for the new layout.
   * `Unlinkability`, `TxPrivacy`, `TxPrivacyRO`: they type-check, but their
-    zk term is vacuous while proofs are plain.
+    zk term is an assumption about the old guest's proofs; it has to be
+    re-stated for leanVM's zk mode, which TzEL's proofs now use.
   * `Common/Felt`: amounts are 16 bytes now.
 * **Unaffected:**
   * `Common/CR`, `Split`, `UntilBad`;
@@ -111,7 +115,8 @@ A migration needs:
   * the 2-accumulator ⇒ per-asset conservation lemma;
   * `TransferPhi`, `UnshieldPhi` and `ShieldPhi`, with sighash binding,
     pool binding, kernel-debit conservation and cross-circuit separation.
-* **Impl layer** (mirror of the current guest, executable):
+* **Impl layer** (mirror of the old RISC-V guest, executable; see "Pending
+  migration"):
   * BLAKE2s;
   * the felt hashes;
   * the constant-flow helpers, proved equal to the branches they replace;

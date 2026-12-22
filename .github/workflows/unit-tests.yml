@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - multiasset
+      - multiasset-leanvm
     paths-ignore:
       - "docs/pq.png"
   pull_request:

@@ -3,7 +3,8 @@ name: lean model
 # Lean 4 model of the TzEL circuits (lean/). Three jobs:
 #
 # - drift:    lean/scripts/drift_check.sh re-hashes the modeled leanVM guest
-#             and SDK sources at the pinned trilitech/leanVM commit and
+#             and SDK sources at lean/MANIFEST.toml's [leanvm] commit 5be051f
+#             of trilitech/leanVM (not the root Cargo.toml's) and
 #             compares them with lean/MANIFEST.toml, so a circuit edit forces
 #             a re-review of the Lean Impl mirror. PENDING MIGRATION: TzEL now
 #             builds the zkDSL guest (circuit/), which the model does not
