@@ -498,6 +498,11 @@ struct WalletFile {
     /// it at the next sync.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unmatched_notes: Vec<UnmatchedNote>,
+    /// The one-time keys this process reserved and has not yet persisted,
+    /// as `(address index, key index)`: `persist_wallet_and_make_proof`
+    /// checks them against the host-wide floor before any proof is made.
+    #[serde(skip)]
+    reserved_keys: Vec<(u32, u32)>,
 }
 
 /// A note of the wallet whose asset is not known yet (see
@@ -1099,6 +1104,7 @@ impl WalletFile {
         let auth_pub_seed = addr.auth_pub_seed;
         bds.advance(&ask_j, &auth_pub_seed)?;
         self.ots_key_indices.insert(addr_index, bds.next_index);
+        self.reserved_keys.push((addr_index, key_idx));
         Ok((key_idx, auth_root, auth_pub_seed, path))
     }
 
@@ -1837,6 +1843,25 @@ fn save_private_json<T: Serialize>(path: &str, value: &T, label: &str) -> Result
 }
 
 fn save_wallet(path: &str, w: &WalletFile) -> Result<(), String> {
+    save_wallet_checked(path, w, &[])
+}
+
+/// `save_wallet`, holding the host-wide floor's lock throughout, after
+/// checking that no other copy of the wallet on this host has used any of
+/// the one-time keys in `reserved` (`(address index, key index)`): the
+/// host-wide floor is read again under the lock, and a key index below an
+/// address's floor there is refused. Two copies of one wallet (at two
+/// paths: the per-wallet lock does not see the other) that both loaded the
+/// same state can each reserve the same key; whichever persists second is
+/// refused here, before its proof is made.
+fn save_wallet_checked(path: &str, w: &WalletFile, reserved: &[(u32, u32)]) -> Result<(), String> {
+    let fingerprint = hash(&w.master_sk);
+    let _host_lock = lock_host_auth_floor(&fingerprint)?;
+    if !reserved.is_empty() {
+        if let Some(host) = read_host_auth_floor(&fingerprint)? {
+            check_reserved_keys_against_floor(&host, reserved)?;
+        }
+    }
     let data = serde_json::to_string_pretty(w).map_err(|e| format!("serialize: {}", e))?;
     // Durable write: fsync temp file, rename atomically, then fsync the parent
     // directory so one-time LM-OTS state survives crashes before submit returns.
@@ -1865,15 +1890,16 @@ fn save_watch_wallet(path: &str, watch: &WatchWalletFile) -> Result<(), String> 
 }
 
 /// Write the wallet's floors: its sidecar and the host-wide one. Called by
-/// every `save_wallet`, so a reserved one-time key is recorded in all of
-/// them before the signature leaves the wallet. The sidecar names this
+/// every `save_wallet`, which holds the host-wide floor's lock, so a
+/// reserved one-time key is recorded in all of them before the signature
+/// leaves the wallet. The sidecar names this
 /// host's install ID (created and made durable first), so a copy of the
 /// directory loaded on another host is seen as restored.
 fn save_wallet_auth_floor(path: &str, floor: &WalletAuthFloor) -> Result<(), String> {
     let mut sidecar = floor.clone();
     sidecar.host_id = host_install_id()?;
     write_auth_floor_file(&wallet_auth_floor_path(path), &sidecar, "wallet auth floor")?;
-    save_host_auth_floor(floor)
+    save_host_auth_floor_locked(floor)
 }
 
 /// Whether the wallet's `sidecar` was written on another host than this
@@ -2247,13 +2273,32 @@ fn merge_auth_floors(mut a: WalletAuthFloor, b: &WalletAuthFloor) -> WalletAuthF
     a
 }
 
-/// Raise the host-wide floor to `floor`: it only ever grows, whichever copy
-/// of the wallet saves.
-fn save_host_auth_floor(floor: &WalletAuthFloor) -> Result<(), String> {
-    let Some(path) = host_floor_path(&floor.wallet_fingerprint) else {
-        return Ok(());
-    };
-    let dir = parent_dir_or_cwd(&path);
+/// Refuse the reserved one-time keys (`(address index, key index)`) that
+/// the host-wide floor shows used: its next index for the address is above
+/// the key's.
+fn check_reserved_keys_against_floor(
+    host: &WalletAuthFloor,
+    reserved: &[(u32, u32)],
+) -> Result<(), String> {
+    for &(addr_index, key_index) in reserved {
+        if let Some(&next) = host.ots_key_indices.get(&addr_index) {
+            if next > key_index {
+                return Err(format!(
+                    "one-time key {} of address {} was already used by another copy of this \
+                     wallet on this host (the host-wide floor is at {}): refusing to sign with \
+                     it again. Nothing was proved or sent; rerun the command, which reloads the \
+                     wallet past the used keys.",
+                    key_index, addr_index, next
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The host-wide floor directory, created (0700) if missing.
+fn ensure_host_floor_dir(path: &Path) -> Result<(), String> {
+    let dir = parent_dir_or_cwd(path);
     std::fs::create_dir_all(dir).map_err(|e| {
         format!(
             "create host-wide LMS floor directory {}: {} (set {} to move it)",
@@ -2267,6 +2312,47 @@ fn save_host_auth_floor(floor: &WalletAuthFloor) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
+    Ok(())
+}
+
+/// Exclusive lock (`flock`) on the host-wide floor of the wallet with this
+/// fingerprint, held while the value lives: a separate `.lock` file, since
+/// the floor itself is replaced by rename. Every read-merge-write of the
+/// floor holds it, so two copies of a wallet saving at once cannot lower
+/// it, and a copy checking its reserved keys sees every key the other has
+/// persisted. `None` when there is no host-wide floor.
+fn lock_host_auth_floor(fingerprint: &F) -> Result<Option<std::fs::File>, String> {
+    let Some(path) = host_floor_path(fingerprint) else {
+        return Ok(None);
+    };
+    ensure_host_floor_dir(&path)?;
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open {}: {}", lock_path.display(), e))?;
+    file.lock()
+        .map_err(|e| format!("lock {}: {}", lock_path.display(), e))?;
+    Ok(Some(file))
+}
+
+/// Raise the host-wide floor to `floor`: it only ever grows, whichever copy
+/// of the wallet saves.
+#[cfg(test)]
+fn save_host_auth_floor(floor: &WalletAuthFloor) -> Result<(), String> {
+    let _lock = lock_host_auth_floor(&floor.wallet_fingerprint)?;
+    save_host_auth_floor_locked(floor)
+}
+
+/// `save_host_auth_floor`, for a caller holding `lock_host_auth_floor`.
+fn save_host_auth_floor_locked(floor: &WalletAuthFloor) -> Result<(), String> {
+    let Some(path) = host_floor_path(&floor.wallet_fingerprint) else {
+        return Ok(());
+    };
+    ensure_host_floor_dir(&path)?;
     let mut merged = match read_host_auth_floor(&floor.wallet_fingerprint)? {
         Some(existing) => merge_auth_floors(existing, floor),
         None => floor.clone(),
@@ -4583,13 +4669,17 @@ fn http_get_json(url: &str) -> Result<serde_json::Value, String> {
 
 fn persist_wallet_and_make_proof(
     path: &str,
-    w: &WalletFile,
+    w: &mut WalletFile,
     pc: &ProveConfig,
     circuit: &str,
     args: &[String],
     expected: &ExpectedStatement,
 ) -> Result<Proof, String> {
-    save_wallet(path, w)?;
+    // Persist the reserved keys before the proof (and the signatures in it)
+    // leave the wallet, refusing any that another copy of the wallet on this
+    // host has used meanwhile.
+    save_wallet_checked(path, w, &w.reserved_keys)?;
+    w.reserved_keys.clear();
     pc.make_proof(circuit, args, expected)
 }
 
@@ -4630,6 +4720,7 @@ fn cmd_keygen(path: &str, at_tree_size: Option<u64>) -> Result<(), String> {
         tokens: vec![],
         claim_recipients: vec![],
         unmatched_notes: vec![],
+        reserved_keys: vec![],
     };
     save_wallet(path, &w)?;
     // Upstream patch ①.
@@ -5657,6 +5748,7 @@ mod tests {
             tokens: vec![],
             claim_recipients: vec![],
             unmatched_notes: vec![],
+            reserved_keys: vec![],
         };
         if std::env::var_os("TZEL_WRITE_WALLET_FIXTURE").is_some() {
             let mut json = serde_json::to_string_pretty(&rebuilt).expect("fixture encode");
@@ -5710,6 +5802,7 @@ mod tests {
             tokens: vec![],
             claim_recipients: vec![],
             unmatched_notes: vec![],
+            reserved_keys: vec![],
         };
         if addr_counter as usize > cached {
             wallet
@@ -7842,6 +7935,7 @@ mod tests {
             tokens: vec![],
             claim_recipients: vec![],
             unmatched_notes: vec![],
+            reserved_keys: vec![],
         };
 
         let (state0, addr0) = wallet.next_address().expect("first fixture address");
@@ -7873,6 +7967,7 @@ mod tests {
             tokens: vec![],
             claim_recipients: vec![],
             unmatched_notes: vec![],
+            reserved_keys: vec![],
         };
 
         wallet
@@ -8952,7 +9047,7 @@ mod tests {
         };
         let err = persist_wallet_and_make_proof(
             wallet_path_str,
-            &loaded,
+            &mut loaded,
             &pc,
             "run_transfer",
             &args,
@@ -9002,7 +9097,7 @@ mod tests {
         };
         let err = persist_wallet_and_make_proof(
             wallet_path_str,
-            &loaded,
+            &mut loaded,
             &pc,
             "run_unshield",
             &args,
@@ -10451,7 +10546,7 @@ fn cmd_shield(
             n_inputs: 0,
             sighash,
         };
-        persist_wallet_and_make_proof(path, &w, pc, "run_shield", &args, &expected)?
+        persist_wallet_and_make_proof(path, &mut w, pc, "run_shield", &args, &expected)?
     };
 
     save_wallet(path, &w)?;
@@ -10764,7 +10859,7 @@ fn cmd_send(
             n_inputs: n,
             sighash,
         };
-        persist_wallet_and_make_proof(path, &w, pc, "run_transfer", &args, &expected)?
+        persist_wallet_and_make_proof(path, &mut w, pc, "run_transfer", &args, &expected)?
     };
 
     save_wallet(path, &w)?;
@@ -11110,7 +11205,7 @@ fn cmd_unshield_zone(
             n_inputs: n,
             sighash,
         };
-        persist_wallet_and_make_proof(path, &w, pc, "run_unshield", &args, &expected)?
+        persist_wallet_and_make_proof(path, &mut w, pc, "run_unshield", &args, &expected)?
     };
 
     save_wallet(path, &w)?;
@@ -13336,5 +13431,55 @@ mod audit_fix_tests {
             w.unmatched_notes.is_empty(),
             "an unmatched note seen spent is dropped"
         );
+    }
+
+    /// Two copies of one wallet at two paths on one host: the second to
+    /// persist a reservation of the same one-time key is refused.
+    #[test]
+    fn a_second_copy_cannot_reuse_a_one_time_key() {
+        let state = tempfile::tempdir().unwrap();
+        TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = Some(state.path().to_path_buf()));
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.json");
+        let path_b = dir.path().join("b.json");
+        let (path_a, path_b) = (path_a.to_str().unwrap(), path_b.to_str().unwrap());
+        let w = test_wallet(1);
+        save_wallet(path_a, &w).unwrap();
+        save_wallet(path_b, &w).unwrap();
+        let mut a = load_wallet(path_a).unwrap();
+        let mut b = load_wallet(path_b).unwrap();
+        let pc = ProveConfig {
+            reprove_bin: "/definitely/missing/reprove".into(),
+            proving_service_url: None,
+        };
+        let expected = ExpectedStatement {
+            circuit: CircuitKind::Transfer,
+            n_inputs: 1,
+            sighash: ZERO,
+        };
+        let args = vec![felt_u64_to_hex(0)];
+
+        let (key_a, ..) = a.reserve_next_auth(0).unwrap();
+        let (key_b, ..) = b.reserve_next_auth(0).unwrap();
+        assert_eq!(key_a, key_b, "both copies loaded the same state");
+        let e =
+            persist_wallet_and_make_proof(path_a, &mut a, &pc, "run_transfer", &args, &expected)
+                .unwrap_err();
+        assert!(e.contains("reprove failed to start"), "{e}");
+        let e =
+            persist_wallet_and_make_proof(path_b, &mut b, &pc, "run_transfer", &args, &expected)
+                .unwrap_err();
+        assert!(e.contains("already used by another copy"), "{e}");
+
+        // Reloaded, the second copy signs past the used key.
+        let mut b = load_wallet(path_b).unwrap();
+        let (key, ..) = b.reserve_next_auth(0).unwrap();
+        assert!(key > key_a, "{key} > {key_a}");
+        let e =
+            persist_wallet_and_make_proof(path_b, &mut b, &pc, "run_transfer", &args, &expected)
+                .unwrap_err();
+        assert!(e.contains("reprove failed to start"), "{e}");
+        TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = None);
+        TEST_LMS_RESTORE_SKIP.with(|c| c.set(None));
     }
 }
