@@ -8,8 +8,9 @@
 
 This directory is a Lean 4 formalization of the TzEL circuits: the leanVM
 guest program at `programs/tzel/guest/src/{lib,main}.rs` in the
-[trilitech/leanVM](https://github.com/trilitech/leanVM) fork, at the commit
-pinned in the root `Cargo.toml`.
+[trilitech/leanVM](https://github.com/trilitech/leanVM) fork, at the
+`[leanvm]` commit of `MANIFEST.toml` (`5be051f`), which is no longer the
+leanVM the root `Cargo.toml` pins.
 It replaces the earlier Rocq (Coq) model, which has been removed.
 
 ZK circuits tend to fail by *omission*. A missing assertion looks fine when

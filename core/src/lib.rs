@@ -32,36 +32,22 @@ pub const MAX_NULLIFIERS_PER_TX: usize = 5;
 pub const ZERO: F = [0u8; 32];
 
 /// Canonical tez asset tag. The multiasset commitment scheme binds an
-/// asset field inside every note commitment. `ASSET_TEZ` is reserved
-/// for tez (felt 0) — every commitment built against the tez bridge
-/// uses this constant. Non-tez assets are FA2 tokens reached through
-/// per-asset L1 ticketer contracts; their `asset_id` is derived from
-/// the ticketer's L1 address via `derive_asset_id` so an L2 commitment
-/// transparently identifies which L1 contract may release the
-/// underlying token on exit. The kernel's bridge config carries an
-/// explicit `Vec<AssetEntry>` registry — only entries in that list are
-/// accepted for shield (deposit) and unshield (exit). Producer fees
-/// stay tez permanently (liquidity argument for DAL inclusion).
+/// asset field inside every note commitment; `ASSET_TEZ` (32 zero bytes)
+/// is tez's. Every other asset is a token the zone's vaults hold (an
+/// ERC-20 or an FA2 token), and the zone derives its id as
+/// `H("tzel:asset:" ‖ token_ref ‖ ";k=" ‖ dec(k))`, where `k` is the
+/// asset's decimal shift (see `specs/tezosx-detailed.md` §6). Producer
+/// fees are always tez.
 pub const ASSET_TEZ: F = ZERO;
 
-/// Domain-separated derivation of an L2 asset_id from its L1 ticketer
-/// contract address. Using a hash of the ticketer means two FA2
-/// tokens served by different ticketers cannot collide on asset_id,
-/// and the L1 → L2 binding is structural rather than registered. The
-/// tez bridge keeps `asset_id = ASSET_TEZ` (ZERO) for backward
-/// compatibility with everywhere ZERO is treated as "tez" in commits
-/// and the 2-accumulator constraint.
+/// `H("tzel:asset:" ‖ ticketer)`: the asset id of the rollup-era ticketer
+/// bridge, kept for the fixtures and interop scenarios built on it. It is
+/// NOT the zone's derivation (which appends `";k=" ‖ dec(k)`, see
+/// [`ASSET_TEZ`]); a wallet must take a token's id from the zone.
 ///
-/// SAFETY NOTE: `derive_asset_id` hashes raw bytes — if the caller
-/// passes `" KT1..."` (leading whitespace) vs `"KT1..."` they get
-/// DIFFERENT asset_ids, and any L1 deposit from the canonical
-/// ticketer wouldn't match the non-canonical registry entry. Today
-/// every production caller passes already-canonical strings
-/// (`transfer.sender.to_base58_check()`, registry constants), so this is safe. Future entry points reading
-/// ticketer strings from untrusted sources (CLI args, JSON config,
-/// env vars) MUST canonicalize via `validate_l1_ticketer_canonical`
-/// before hashing — otherwise a stranded-funds bug is one
-/// whitespace-padded paste away.
+/// It hashes raw bytes: `" KT1..."` (leading whitespace) and `"KT1..."`
+/// give different ids, so a string from an untrusted source must go
+/// through `validate_l1_ticketer_canonical` first.
 pub fn derive_asset_id(ticketer: &str) -> F {
     let mut buf = Vec::with_capacity(11 + ticketer.len());
     buf.extend_from_slice(b"tzel:asset:");
@@ -1413,33 +1399,15 @@ fn parse_cairo_array_public_outputs(task_public_outputs: &[F]) -> Result<&[F], S
 
 /// A proof's public outputs, from a bootloader-wrapped preimage only (the
 /// form every verified proof has), checked to be `expected_output_len`
-/// long. For callers outside the ledger, such as the operator binding a
-/// request's fields to its proof.
+/// long. The ledger reads every proof's outputs through it; callers
+/// outside the ledger, such as the operator binding a request's fields to
+/// its proof, use it too.
 pub fn wrapped_public_outputs(
     output_preimage: &[F],
     expected_output_len: usize,
 ) -> Result<&[F], String> {
     let parsed = parse_single_task_output_preimage(output_preimage)?;
     let public_outputs = parse_cairo_array_public_outputs(parsed.public_outputs)?;
-    if public_outputs.len() != expected_output_len {
-        return Err(format!(
-            "public output length mismatch: {} != {}",
-            public_outputs.len(),
-            expected_output_len
-        ));
-    }
-    Ok(public_outputs)
-}
-
-fn transition_public_outputs(
-    output_preimage: &[F],
-    expected_output_len: usize,
-) -> Result<&[F], String> {
-    let public_outputs = if let Ok(parsed) = parse_single_task_output_preimage(output_preimage) {
-        parse_cairo_array_public_outputs(parsed.public_outputs)?
-    } else {
-        output_preimage
-    };
     if public_outputs.len() != expected_output_len {
         return Err(format!(
             "public output length mismatch: {} != {}",
@@ -2322,7 +2290,7 @@ pub fn prepare_shield<S: LedgerState>(
         // 9 (the recipient note's asset) so the kernel can validate
         // it against the registered bridge ticketers. Length is now
         // 10 fields.
-        let public_outputs = transition_public_outputs(output_preimage, 10)?;
+        let public_outputs = wrapped_public_outputs(output_preimage, 10)?;
         if public_outputs.len() != 10 {
             return Err(format!(
                 "shield public output length mismatch: {} != 10",
@@ -2457,7 +2425,7 @@ pub fn apply_transfer<S: LedgerState>(
             // Layout: auth_domain, root, nf_0..nf_{n-1}, fee,
             //         cm_1, cm_2, cm_3, cm_4, memo_1, memo_2, memo_3, memo_4.
             let expected_output_len = 2 + n + 9;
-            let public_outputs = transition_public_outputs(output_preimage, expected_output_len)?;
+            let public_outputs = wrapped_public_outputs(output_preimage, expected_output_len)?;
             let tail = public_outputs;
 
             if tail[0] != state.auth_domain()? {
@@ -2597,7 +2565,7 @@ pub fn prepare_unshield<S: LedgerState>(
             //   memo_change_2, cm_fee, memo_fee.
             // Length = 2 + n + 10.
             let expected_output_len = 2 + n + 10;
-            let public_outputs = transition_public_outputs(output_preimage, expected_output_len)?;
+            let public_outputs = wrapped_public_outputs(output_preimage, expected_output_len)?;
             let tail = public_outputs;
 
             if tail[0] != state.auth_domain()? {
@@ -3253,7 +3221,16 @@ mod tests {
         fake_stark(Vec::new())
     }
 
-    fn fake_stark(output_preimage: Vec<F>) -> Proof {
+    /// A proof carrying `public_outputs` in the bootloader frame every verified proof has.
+    fn fake_stark(public_outputs: Vec<F>) -> Proof {
+        if public_outputs.is_empty() {
+            return fake_stark_preimage(Vec::new());
+        }
+        fake_stark_preimage(bootloader_wrapped_public_outputs(u(12345), public_outputs))
+    }
+
+    /// A proof carrying `output_preimage` as it is, framed or not.
+    fn fake_stark_preimage(output_preimage: Vec<F>) -> Proof {
         Proof::Stark {
             proof_bytes: vec![1],
             output_preimage,
@@ -3694,16 +3671,16 @@ mod tests {
     }
 
     #[test]
-    fn test_transition_public_outputs_rejects_bad_bootloader_array_length() {
+    fn test_wrapped_public_outputs_rejects_bad_bootloader_array_length() {
         let output_preimage = vec![u(1), u(5), u(12345), u(3), u(11), u(22)];
 
-        let err = transition_public_outputs(&output_preimage, 2).unwrap_err();
+        let err = wrapped_public_outputs(&output_preimage, 2).unwrap_err();
 
         assert!(err.contains("public output array length mismatch"));
     }
 
     #[test]
-    fn test_transition_public_outputs_prefers_valid_bootloader_wrapper_over_ambiguous_flat_len() {
+    fn test_wrapped_public_outputs_prefers_valid_bootloader_wrapper_over_ambiguous_flat_len() {
         let inner_public_outputs = (0..10).map(|i| u(100 + i)).collect::<Vec<_>>();
         let output_preimage =
             bootloader_wrapped_public_outputs(u(12345), inner_public_outputs.clone());
@@ -3713,13 +3690,13 @@ mod tests {
             14,
             "one-input wrapped transfer/unshield output collides with five-input flat length"
         );
-        let normalized = transition_public_outputs(&output_preimage, 10).unwrap();
+        let normalized = wrapped_public_outputs(&output_preimage, 10).unwrap();
 
         assert_eq!(normalized, inner_public_outputs.as_slice());
     }
 
     #[test]
-    fn test_transition_public_outputs_rejects_ambiguous_malformed_bootloader_wrapper() {
+    fn test_wrapped_public_outputs_rejects_ambiguous_malformed_bootloader_wrapper() {
         let inner_public_outputs = (0..10).map(|i| u(200 + i)).collect::<Vec<_>>();
         let mut output_preimage = bootloader_wrapped_public_outputs(u(12345), inner_public_outputs);
         output_preimage[3] = u(9);
@@ -3729,26 +3706,27 @@ mod tests {
             14,
             "malformed wrapper must not be accepted as a same-length flat vector"
         );
-        let err = transition_public_outputs(&output_preimage, 14).unwrap_err();
+        let err = wrapped_public_outputs(&output_preimage, 14).unwrap_err();
 
         assert!(err.contains("public output array length mismatch"));
     }
 
     #[test]
-    fn test_transition_public_outputs_rejects_flat_length_mismatch() {
+    fn test_wrapped_public_outputs_rejects_unframed_preimage() {
+        // A bare output vector, without the bootloader frame every verified
+        // proof has, is refused even when its length is the expected one.
         let output_preimage = vec![u(11), u(22), u(33)];
 
-        let err = transition_public_outputs(&output_preimage, 2).unwrap_err();
-
-        assert!(err.contains("public output length mismatch"));
+        assert!(wrapped_public_outputs(&output_preimage, 3).is_err());
+        assert!(wrapped_public_outputs(&output_preimage, 2).is_err());
     }
 
     #[test]
-    fn test_transition_public_outputs_rejects_wrapped_length_mismatch() {
+    fn test_wrapped_public_outputs_rejects_wrapped_length_mismatch() {
         let output_preimage =
             bootloader_wrapped_public_outputs(u(12345), vec![u(11), u(22), u(33)]);
 
-        let err = transition_public_outputs(&output_preimage, 2).unwrap_err();
+        let err = wrapped_public_outputs(&output_preimage, 2).unwrap_err();
 
         assert!(err.contains("public output length mismatch"));
     }
@@ -5171,7 +5149,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_shield_rejects_extra_flat_public_outputs_even_if_tail_matches() {
+    fn test_apply_shield_rejects_extra_public_outputs_even_if_tail_matches() {
         let (_acc, addr, _dk_v, _dk_d, _nk_spend) = sample_address_bundle(0x92, 0);
         let mut ledger = Ledger::new();
         let fee = MIN_TX_FEE;
@@ -5474,7 +5452,10 @@ mod tests {
                 enc_2,
                 enc_3,
                 enc_4,
-                proof: fake_stark(bootloader_wrapped_public_outputs(u(12345), public_outputs)),
+                proof: fake_stark_preimage(bootloader_wrapped_public_outputs(
+                    u(12345),
+                    public_outputs,
+                )),
             },
         )
         .unwrap();
@@ -5687,7 +5668,10 @@ mod tests {
                 enc_change_2: None,
                 cm_fee,
                 enc_fee,
-                proof: fake_stark(bootloader_wrapped_public_outputs(u(12345), public_outputs)),
+                proof: fake_stark_preimage(bootloader_wrapped_public_outputs(
+                    u(12345),
+                    public_outputs,
+                )),
             },
         )
         .unwrap();

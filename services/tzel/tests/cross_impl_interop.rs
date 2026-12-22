@@ -53,6 +53,19 @@ fn ocaml_scenario() -> InteropScenario {
     CACHE.get_or_init(run_ocaml_scenario).clone()
 }
 
+/// `public_outputs` in the bootloader frame every verified proof has: the
+/// ledger reads a proof's outputs only from that form.
+fn framed(public_outputs: Vec<F>) -> Vec<F> {
+    let mut out = vec![
+        u64_to_felt(1),
+        u64_to_felt(public_outputs.len() as u64 + 3),
+        u64_to_felt(12345),
+        u64_to_felt(public_outputs.len() as u64),
+    ];
+    out.extend(public_outputs);
+    out
+}
+
 fn shield_req(step: &InteropShieldStep, asset_id: &F, auth_domain: &F) -> (F, ShieldReq) {
     // The interop scenario doesn't carry a (blind, auth tree) for the
     // deposit pool — it only needs the cross-impl ledger transition to
@@ -81,7 +94,7 @@ fn shield_req(step: &InteropShieldStep, asset_id: &F, auth_domain: &F) -> (F, Sh
         producer_fee: step.producer_fee,
         proof: Proof::Stark {
             proof_bytes: vec![1],
-            output_preimage: vec![
+            output_preimage: framed(vec![
                 *auth_domain,
                 pubkey_hash,
                 u64_to_felt(step.v),
@@ -92,7 +105,7 @@ fn shield_req(step: &InteropShieldStep, asset_id: &F, auth_domain: &F) -> (F, Sh
                 step.memo_ct_hash,
                 step.producer_memo_ct_hash,
                 *asset_id,
-            ],
+            ]),
         },
         client_cm: step.cm,
         client_enc: step.enc.clone(),
@@ -132,7 +145,7 @@ fn transfer_req(step: &InteropTransferStep, auth_domain: &F) -> TransferReq {
         enc_4: step.enc_4.clone(),
         proof: Proof::Stark {
             proof_bytes: vec![1],
-            output_preimage,
+            output_preimage: framed(output_preimage),
         },
     }
 }
@@ -167,7 +180,7 @@ fn unshield_req(step: &InteropUnshieldStep, auth_domain: &F) -> UnshieldReq {
         enc_fee: step.enc_fee.clone(),
         proof: Proof::Stark {
             proof_bytes: vec![1],
-            output_preimage,
+            output_preimage: framed(output_preimage),
         },
     }
 }

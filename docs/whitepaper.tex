@@ -22,7 +22,6 @@
 \newcommand{\cm}{\mathsf{cm}}
 \newcommand{\nf}{\mathsf{nf}}
 \newcommand{\rcm}{\mathsf{rcm}}
-\newcommand{\depositkey}{\texttt{deposit:}\allowbreak\texttt{<hex(}\allowbreak\texttt{pubkey\_hash}\allowbreak\texttt{)>}}
 
 \title{\TzEL: Tezos Encrypted Ledger\\
 \large Post-Quantum Shielded Transactions in a Tezos~X Zone}
@@ -152,7 +151,11 @@ shielded value. The zone's state therefore contains:
         the recipient's auth tree root and identifier, and a per-deposit
         blind), drained only by shield;
   \item the deployment's authorization domain, fixed at activation, and a
-        per-asset supply counter (deposits less unshields and burned fees).
+        per-asset supply counter (deposits less unshields and burned fees);
+  \item a registry of token assets, each a token and an exponent, written by
+        the token vaults' first registration or deposit of the asset;
+  \item per-asset claims: what token unshields owe their recipients, until
+        the token's vault pays them out.
 \end{itemize}
 
 A \emph{shielded transaction} is any transaction that creates or destroys notes.
@@ -164,8 +167,8 @@ A \emph{shielded transaction} is any transaction that creates or destroys notes.
 Transaction & Consumes & Creates \\
 \midrule
 Shield & some balance from a deposit pool keyed by a wallet-derived pubkey hash & a user note and a DAL-producer fee note \\
-Transfer & 1--5 shielded input notes & a recipient note, up to two change notes (one per asset under the multiasset 2-accumulator design), and a DAL-producer fee note (always tez) \\
-Unshield & 1--5 shielded input notes & a public credit to an EVM or Michelson account, up to two change notes (asset-routed), and a DAL-producer fee note (always tez) \\
+Transfer & 1--5 shielded input notes & always four notes: a recipient note, two change notes (one per asset under the multiasset 2-accumulator design; an unused one has value zero), and a DAL-producer fee note (always tez) \\
+Unshield & 1--5 shielded input notes & a public tez credit to an EVM or Michelson account, or a claim on a token's vault; up to two change notes (asset-routed); and a DAL-producer fee note (always tez) \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -247,8 +250,9 @@ STARK zkVM over a binary field with a Keccak-f[1600] instruction, so the
 guest's many Keccak evaluations are cheap to prove. The guest is compiled once
 per operation kind and input count: transfers and unshields of one to five
 inputs, and the shield, eleven programs in all. \TzEL{} uses upstream leanVM
-as a library, pinned by git revision, together with a small patch series kept
-in Trilitech's fork of leanVM: it adds a zero-knowledge proving mode, the
+as a library: its crates are patched to the \texttt{zk-agg} branch of
+Trilitech's fork of leanVM, at a pinned revision, which is upstream with a
+small patch series on top. The series adds a zero-knowledge proving mode, the
 aggregation of zero-knowledge proofs, and \emph{mixed} aggregation trees, whose
 leaves may verify proofs of different programs.
 
@@ -308,8 +312,8 @@ chain. The verifier rebuilds each member's output preimage and sighash from
 the public values the operation carries (never from the aggregator), verifies
 the root once, and evaluates the root's deferred claims on the programs' and
 the tree guests' bytecodes, without which a root would be forgeable. The
-kernel never verifies the members' zero-knowledge proofs. A root is about 232
-to 253~KB, and verifying one in WASM costs about \(0.9\) to \(1.3 \times 10^9\)
+kernel never verifies the members' zero-knowledge proofs. A root is about 233
+to 255~KB, and verifying one in WASM costs about \(0.9\) to \(1.3 \times 10^9\)
 instructions once the guests are prepared, against \(5.5 \times 10^8\) per
 lone proof, for any batch of up to 64 members.
 
@@ -622,8 +626,8 @@ asset. For a tez shield the zone debits \(v_{pub} + fee + producer\_fee\) from
 \(v_{pub}\) from \(\mathrm{pool}[(asset_{new}, pubkey\_hash)]\) and
 \(fee + producer\_fee\) from a separate \((ASSET\_TEZ, pubkey\_hash)\) pool,
 and rejects the shield unless each pool covers its debit, which prevents
-minting producer-fee tez out of nothing. Token deposits are not implemented
-yet, so the runtime currently admits tez shields only. Pool overfunding is
+minting producer-fee tez out of nothing. Token pools are funded through the
+token vaults. Pool overfunding is
 fine: the surplus stays available for future shields. The user picks
 \((v_{pub}, fee, producer\_fee)\) at shield time, so fee revisions between
 deposit and shield are a wallet-side retry, not a stranded deposit.
@@ -746,14 +750,15 @@ address, or \texttt{ethereum:0x} followed by 40 lowercase hexadecimal digits,
 and \(recipient\_id\) is the hash of its exact bytes, so the string has one
 canonical form. The zone checks that the submitted string parses and hashes to
 the proved \(recipient\_id\). A tez payout is a credit to the recipient's
-balance in its runtime, with no code execution even when the recipient is a
-contract, so an unshield can neither fail on nor be re-entered by its
-recipient (payouts to Michelson contracts are refused for now). Leaving for
-L1 is an unshield to an EVM address followed by the
-ordinary Tezos~X withdrawal; \TzEL{} has no L1 bridge of its own. Token
-payouts are to be claims redeemed through the token's vault in its own
-runtime, and are not implemented yet: the runtime currently accepts tez
-unshields only.
+balance in its runtime, with no code execution, so an unshield can neither
+fail on nor be re-entered by its recipient. The zone pays tez to
+\texttt{tz1}, \texttt{tz2} and \texttt{tz3} accounts and to EVM accounts; it
+refuses \texttt{tz4} and \texttt{KT1} recipients for now, and EVM
+precompiles and system addresses. Leaving for L1 is an unshield to an EVM
+address followed by the ordinary Tezos~X withdrawal; \TzEL{} has no L1
+bridge of its own. A token unshield pays nothing out directly: it leaves a
+claim, keyed by the recipient, which must be in the token's home runtime and
+must not be a vault. The token's vault pays the claim out in the token.
 
 For each unused change slot, the change commitment, change note-data hash, and
 all corresponding witness values are constrained to zero. That removes a source of
@@ -842,25 +847,28 @@ without enumerating asset values inside the constraint system.
 \subsection{Deposits, payouts and the asset registry}
 
 Tez needs no bridge: it is the native asset of every Tezos~X runtime, and
-\(ASSET\_TEZ\) keeps the value 0 it has had since before multiasset. Tokens are
-to enter and leave through one vault contract per token runtime, a Michelson
-one for FA2 and an EVM one for ERC-20. A deposit makes the vault pull the
+\(ASSET\_TEZ\) keeps the value 0 it has had since before multiasset. Tokens
+enter and leave through one vault contract per token runtime, a Michelson
+one for FA2 and an EVM one for ERC-20, both live in the zone. A deposit makes the vault pull the
 tokens from the depositor, running the token's code in its own runtime, and
 credit the pool through \TzEL{}'s runtime, which accepts token credits only
-from the vaults. A token unshield records a claim that the recipient later
-redeems through the vault. Token code therefore never runs inside a \TzEL{}
+from the vaults. A token unshield records a claim that anyone may later push
+to its recipient through the vault. Token code therefore never runs inside a \TzEL{}
 operation, and a hostile or broken token can hurt only that token's holders.
 A token's identifier is
-\(asset\_id = \Hash(\text{``tzel:asset:''} \parallel \text{reference})\),
-the reference a canonical string naming the token in its runtime (a Michelson
-contract and token id, or an EVM address), so the identifier is structural
-and any observer can recompute it.
+\(asset\_id = \Hash(\text{``tzel:asset:''} \parallel token\_ref \parallel
+\text{``;k=''} \parallel \mathrm{dec}(k))\), \(token\_ref\) a canonical
+string naming the token in its runtime (a Michelson contract and token id, or
+an EVM address) and \(k\) the asset's exponent: a note unit is \(10^k\) base
+units of the token. The identifier is structural, and any observer can
+recompute it. The zone's registry records each asset's token and exponent,
+written by a vault's first registration or deposit of the asset;
+registration is permissionless.
 
 The circuits do not pin \(asset_{new}\) or \(asset_{pub}\) to tez: the
-asset rules are the zone's. The vaults are not implemented yet, so the
-runtime currently admits tez only, in deposits, shields and unshields; notes,
-commitments and transfers already carry the asset and need no change when
-tokens arrive. The circuit retains the 2-accumulator per-asset balance
+asset rules are the zone's: a shield or unshield of a token must name an
+asset in the registry, and the zone keeps a supply counter per asset. The
+circuit retains the 2-accumulator per-asset balance
 constraint, and the producer-fee pins (\(asset_{4} = ASSET\_TEZ\) in
 transfer, \(asset_{fee} = ASSET\_TEZ\) in unshield, the producer note's asset
 fixed to \(ASSET\_TEZ\) in shield) all remain.
@@ -1031,7 +1039,7 @@ The large proof and note payloads are why the Tezos DAL is structurally part of
 the design. The DAL is a companion data-availability network for rollups: it
 lets them publish large blobs without forcing them into L1 block bandwidth.
 That matters here because a user proof is about 140 to 162~KiB, a batch root
-about 232 to 253~KB, and each encrypted output note is 32,895 bytes (about
+about 233 to 255~KB, and each encrypted output note is 32,895 bytes (about
 32.9~KB). An operation's payload (its proof or its batch's root, and its notes)
 is therefore published on the DAL, and the Tezos~X transaction carries only the
 public values and a reference to the payload's pages with its length and
@@ -1143,8 +1151,10 @@ protocol guarantee.
         guest's soundness rests on review and tests, not on a machine-checked
         proof. The zero-knowledge mode's argument is likewise written but not
         formalized.
-  \item \textbf{Tokens are not live.} Only tez can be deposited, shielded and
-        unshielded until the token vaults exist.
+  \item \textbf{The token vaults are frozen.} They are non-upgradeable, so a
+        flaw in either needs a migration to a new vault. A token with
+        transfer fees deposits reliably only when the received amount is a
+        multiple of the asset's unit, or with \(k = 0\).
 \end{itemize}
 
 \section{Size and Data Path}
@@ -1179,8 +1189,8 @@ Unshield & 1--3 notes (producer fee + up to two change notes) & about 176--265 K
 \end{tabular}
 \end{center}
 
-In a batch the members' proofs are replaced by one root of about 232 to
-253~KB for the whole batch, so the notes are almost all of a batch's payload.
+In a batch the members' proofs are replaced by one root of about 233 to
+255~KB for the whole batch, so the notes are almost all of a batch's payload.
 
 Those numbers are why DAL is not an optional add-on for this design. A system
 that wants shielded transactions with STARK proofs and post-quantum note

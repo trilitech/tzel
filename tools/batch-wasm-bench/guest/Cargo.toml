@@ -31,11 +31,11 @@ opt-level = 3
 
 # The workspace's leanVM patch (root Cargo.toml): the verifier is built on the same leanVM as the zone's.
 [patch."https://github.com/leanEthereum/leanVM"]
-isa = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
-verifier = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
-zkdsl_compiler = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
-keccak256 = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
-primitives = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
-lean_vm_core = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
-dispatch = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
-aggregation = { git = "https://github.com/trilitech/leanVM", rev = "5306b7e6e2b3f379beb52e86bee724d2d24e0c7e" }
+isa = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+verifier = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+zkdsl_compiler = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+keccak256 = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+primitives = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+lean_vm_core = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+dispatch = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+aggregation = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }

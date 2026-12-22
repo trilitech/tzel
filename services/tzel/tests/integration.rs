@@ -150,7 +150,7 @@ fn test_transfer_5_inputs_proof_roundtrip() {
         proof_bytes: bundle.proof_bytes,
         output_preimage: bundle.output_preimage,
     };
-    DirectProofVerifier::verified_leanvm(false)
+    DirectProofVerifier::verified_leanvm()
         .validate(&proof, CircuitKind::Transfer)
         .expect("n=5 transfer proof should verify with canonical metadata");
 }
@@ -198,7 +198,7 @@ fn test_transfer_mixed_assets_proof_roundtrip() {
         proof_bytes: bundle.proof_bytes,
         output_preimage: bundle.output_preimage,
     };
-    DirectProofVerifier::verified_leanvm(false)
+    DirectProofVerifier::verified_leanvm()
         .validate(&proof, CircuitKind::Transfer)
         .expect("mixed-asset transfer proof should verify with canonical metadata");
 }

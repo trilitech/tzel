@@ -243,11 +243,11 @@ fn a_tez_note_is_never_counted_as_the_primary_asset() {
     run(&GUEST.replace(check, "")).expect("without the check, the rerouted witness proves");
 }
 
-/// The transfer of the TzEL runtime's fixture `testdata/flow_tezos_recipient.json` (tezos-tzel's
+/// The transfer of the TzEL runtime's fixture `testdata/flow_tezos_recipient.json` (the Tezos X repository's
 /// `tezosx-tzel-runtime`): its `auth_domain`, its fee and its shape (one input, four outputs), with amounts that
 /// follow its flow (a 400,000 shield, then the transfer, whose recipient note pays the unshield's 99,999 plus its
-/// 100,000 fee and a producer note of 1). The fixture holds no witness, and its digests are BLAKE2s ones, so the
-/// secrets here are fresh and every digest is the Keccak layer's.
+/// 100,000 fee and a producer note of 1). The fixture holds no witness, so the secrets here are fresh, and so are
+/// the digests computed from them.
 #[test]
 fn fixture_transfer() {
     let auth_domain: [u8; 32] = (0..32)

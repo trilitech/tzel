@@ -11,8 +11,9 @@ use tezos_data_encoding::nom::NomReader;
 /// Wire-format version reported in every canonical-wire fixture.
 ///
 /// v4 (multiasset, Phase E): `H_commit` is now 5-ary —
-/// `commit(d_j, value, asset_id, rcm, owner_tag)` — and hashes 160
-/// bytes instead of the 128 used by v3. The cm values in
+/// `commit(d_j, value, asset_id, rcm, owner_tag)` — and hashes 144
+/// bytes (four 32-byte fields and the 16-byte trailer that carries
+/// `value`) instead of the 128 used by v3. The cm values in
 /// `canonical_wire_v1.json` and `commitment_u64_max_v1.json` reflect
 /// the v4 formula. Any cross-implementation consumer pinned to v3
 /// will compute a different cm than this fixture for the same

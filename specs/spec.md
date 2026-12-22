@@ -161,7 +161,7 @@ For circuit purposes, `d_j`, `auth_root_j`, and `nk_tag_j` matter. The FrodoKEM 
 rseed       — random per-note seed
 rcm         = H_rcm(rseed)                                      — commitment randomness
 owner_tag   = H_owner(auth_root_j, nk_tag_j, I_j)               — fuses the LMS public key + nullifier binding
-asset_id    — 32-byte asset identifier (ASSET_TEZ = 0 for tez; a token's = H("tzel:asset:" || reference))
+asset_id    — 32-byte asset identifier (ASSET_TEZ = 0 for tez; a token's = H("tzel:asset:" || token_ref || ";k=" || dec(k)))
 cm          = H_commit(d_j, asset_id, rcm, owner_tag; v)        — note commitment
 nf          = H_nf(nk_spend_j, cm, pos)                         — position-dependent nullifier
 ```
@@ -170,7 +170,7 @@ nf          = H_nf(nk_spend_j, cm, pos)                         — position-dep
 
 The commitment binds to the diversified address, value, **asset class**, and owner tag (which fuses the auth key tree root and nullifier key material). The nullifier uses the per-address `nk_spend_j` and includes the leaf position to prevent faerie gold attacks.
 
-**Multiasset note**: `asset_id` is hidden inside the commitment preimage — it is NOT a separate field on the wire. Two notes with identical `(d_j, v, rcm, owner_tag)` but different `asset_id` produce different commitments, but an on-chain observer cannot tell which asset a given `cm` carries. The pre-multiasset spec (canonical wire v3 and earlier) used the 4-ary commitment `H_commit(d_j, v, rcm, owner_tag)`; the v4 wire bump adds the `asset_id` slot. `ASSET_TEZ = 0x00..00` preserves backward compatibility — a tez-only deployment computes the same `cm` as it did pre-multiasset.
+**Multiasset note**: `asset_id` is hidden inside the commitment preimage — it is NOT a separate field on the wire. Two notes with identical `(d_j, v, rcm, owner_tag)` but different `asset_id` produce different commitments, but an on-chain observer cannot tell which asset a given `cm` carries. The pre-multiasset spec (canonical wire v3 and earlier) used the 4-ary commitment `H_commit(d_j, v, rcm, owner_tag)`; the v4 wire bump adds the `asset_id` slot. Tez notes carry `ASSET_TEZ = 0x00..00` in that slot.
 
 ### Position-Dependent Nullifiers
 
@@ -190,9 +190,9 @@ Notes can carry any asset. Tez is the default; tokens (FA2 and ERC-20) enter and
 
 The `asset_id` is a 32-byte felt:
 - `ASSET_TEZ = 0x00..00` is reserved for tez.
-- A token's `asset_id = H("tzel:asset:" || reference)`, the reference a canonical string naming the token in its runtime (`specs/tezosx-detailed.md` §6.2: a Michelson contract and token id, or an EVM address). The binding is structural rather than registered: the token alone determines its identifier, so any observer can recompute it.
+- A token's `asset_id = H("tzel:asset:" || token_ref || ";k=" || dec(k))`, `token_ref` a canonical string naming the token in its runtime (`specs/tezosx-detailed.md` §6.2: a Michelson contract and token id, or an EVM address) and `k` the asset's exponent (`0 <= k <= 57`, one note unit being `10^k` base units). The token and `k` alone determine the identifier, so any observer can recompute it; the same token under two exponents is two assets.
 
-The zone records which token identifiers its vaults have credited; a shield or unshield of an asset the zone does not know is refused.
+The zone keeps a registry of assets (`/asset/<asset_id>`, holding the home runtime, `token_ref` and `k`), written by a vault's first `register` or `deposit` of the asset; registration is permissionless. A shield or unshield of an asset the registry does not hold is refused.
 
 ### Per-asset 2-accumulator balance
 
@@ -326,7 +326,7 @@ Consumes N private notes, pays `v_pub` units of `asset_pub` to an account of the
 
 **Public outputs:** `[auth_domain, root, nf_0..nf_{N-1}, v_pub, asset_pub, fee, recipient_id, cm_change, memo_ct_hash_change, cm_change_2, memo_ct_hash_change_2, cm_fee, memo_ct_hash_fee]` — `2 + N + 10` felts total.
 
-`recipient_id` is defined in [Unshield Recipient Encoding](#unshield-recipient-encoding); it is the hash of the canonical, runtime-qualified recipient string. `asset_pub` is the asset of the unshielded value (`ASSET_TEZ` for a tez exit, a token's `asset_id` for a token exit). A tez payout is a credit to the recipient's balance in its runtime, with no code execution. A token payout is to be a claim redeemed through the token's vault in its own runtime; it is not implemented, and the zone refuses unshields of any asset but tez for now. Leaving for L1 is an unshield to an EVM address followed by the ordinary Tezos X withdrawal.
+`recipient_id` is defined in [Unshield Recipient Encoding](#unshield-recipient-encoding); it is the hash of the canonical, runtime-qualified recipient string. `asset_pub` is the asset of the unshielded value (`ASSET_TEZ` for a tez exit, a token's `asset_id` for a token exit). A tez payout is a credit to the recipient's balance in its runtime, with no code execution. A token payout is a claim: the zone records `v_pub` units owed to the recipient, who must be in the token's home runtime, and the token's vault pays the claim out in the token (`specs/tezosx-detailed.md` §7.4). Leaving for L1 is an unshield to an EVM address followed by the ordinary Tezos X withdrawal.
 
 `cm_change` / `cm_change_2` (and their memo hashes) are 0 if their respective slot is unused. The circuit's witness flags `has_change` and `has_change_2` gate the change-slot computations.
 
@@ -347,7 +347,7 @@ Consumes N private notes, pays `v_pub` units of `asset_pub` to an account of the
    - `primary_in = primary_out + [asset_pub == A] * v_pub`
 9. `v_pub > 0` (an unshield always withdraws something; the kernel and the wallet refuse `v_pub = 0` too).
 
-**Zone checks:** proof valid, `fee >= required_fee`, `root` valid, every public nullifier is unique within the transaction, no public nullifier has already been spent, `asset_pub` is tez (for now), the zone's supply of `asset_pub` covers `v_pub + fee`, and the recipient parses and can be paid (`specs/tezosx-detailed.md` §7.2). Verify recipient binding per [Unshield Recipient Encoding](#unshield-recipient-encoding), credit `v_pub` to the recipient, append `cm_change` / `cm_change_2` to T (if their slots are used), append `cm_fee` to T. No signature verification needed — the STARK proof proves spend authorization.
+**Zone checks:** proof valid, `fee >= required_fee`, `root` valid, every public nullifier is unique within the transaction, no public nullifier has already been spent, `asset_pub` is tez or a registered asset, the zone's supply covers the exit per asset (`supply[asset_pub] >= v_pub`, and `supply[tez] >= fee`, plus `v_pub` for a tez exit), and the recipient parses and can be paid (`specs/tezosx-detailed.md` §7.2–7.4; a token's recipient must be in the token's home runtime). Verify recipient binding per [Unshield Recipient Encoding](#unshield-recipient-encoding), pay `v_pub` out (a credit to the recipient for tez, a claim for a token), append `cm_change` / `cm_change_2` to T (if their slots are used), append `cm_fee` to T. No signature verification needed — the STARK proof proves spend authorization.
 
 ## Proof System
 
@@ -559,7 +559,7 @@ outgoing_ct     —   185 bytes   ChaCha20-Poly1305(role:1 || v:8 || rseed:32 ||
 
 ## Transaction Format
 
-A TzEL operation is two parts (`specs/tezosx-detailed.md` §1): the Tezos X transaction, which carries the public outputs (as below) and a reference to a DAL payload (its pages, length and hash), a few hundred bytes; and the payload, published on the DAL, which carries the proof and the output notes. In a batch, the members' proofs are replaced by one aggregate root of about 232 to 253 KB for the whole batch. Proof sizes are those of zk proofs at rate 1/16 (`circuit/BENCH.md`), compressed.
+A TzEL operation is two parts (`specs/tezosx-detailed.md` §1): the Tezos X transaction, which carries the public outputs (as below) and a reference to a DAL payload (its pages, length and hash), a few hundred bytes; and the payload, published on the DAL, which carries the proof and the output notes. In a batch, the members' proofs are replaced by one aggregate root of about 233 to 255 KB for the whole batch. Proof sizes are those of zk proofs at rate 1/16 (`circuit/BENCH.md`), compressed.
 
 ### Shield
 
@@ -773,7 +773,8 @@ using unpersonalized BLAKE2s-256 truncated to 251 bits (`tzel_core::hash`).
 
 - Unshield proves `recipient_id = H(UTF8(recipient))`.
 - The operation carries the string; the zone parses it with no trimming or case folding (at most 64 bytes), refuses non-canonical spellings, re-hashes it and compares the hash to the proved felt (`tezosx-tzel-runtime`, `recipient.rs`).
-- A tez payout credits the account's balance in its runtime with no code execution; payouts to Michelson contracts (`KT1`) and to addresses the zone cannot credit are refused for now (`specs/tezosx-detailed.md` §7).
+- A tez payout credits the account's balance in its runtime with no code execution. It goes to a `tz1`, `tz2` or `tz3` account or to an EVM account; `tz4` and `KT1` recipients, EVM precompiles and system addresses are refused (`specs/tezosx-detailed.md` §7.2–7.3).
+- A token unshield pays nothing out directly: it leaves a claim keyed by the recipient, which must be in the token's home runtime and is not a vault, a precompile, a system address or an enshrined contract (`specs/tezosx-detailed.md` §7.4). The vault pays the claim out in the token.
 
 This string serialization is part of the consensus binding. Any change to the accepted recipient types or canonicalization rules MUST be versioned explicitly.
 

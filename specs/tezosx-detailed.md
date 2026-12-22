@@ -1,15 +1,23 @@
 # TzEL as a Tezos X runtime: detailed design (draft)
 
-Status: detailed design draft (2026-12-03). It makes the decisions of
-`specs/tezosx.md` concrete and does not reopen them. No implementation yet.
+Status: detailed design (2026-12-03), updated in December 2026 for the zone
+as built. It makes the decisions of `specs/tezosx.md` concrete and does not
+reopen them. The TzEL zone is implemented in the Tezos X repository
+(`tezosx-tzel-runtime` and the kernel's `tzel.rs`): single operations,
+batches under one aggregate root (§1.9), the token vaults (§6) and claims
+(§7.4). Where the zone differs from this design, the sections say so; for
+constants and limits, the zone's code is authoritative.
 
 References:
 
-- Upstream Tezos X tree: `etherlink/kernel_latest` at `4e2208fc739a`
-  (2026-12-03). Citations like `chains.rs:475` are relative to
-  `etherlink/kernel_latest/kernel/src/` unless a crate is named.
-- This repo: `34d0379`. Citations like `guest lib.rs:45` mean
-  `programs/tzel/guest/src/lib.rs` in the trilitech/leanVM fork.
+- Upstream Tezos X tree: `etherlink/kernel_latest` at recent master.
+  Citations like `chains.rs:475` are relative to
+  `etherlink/kernel_latest/kernel/src/` unless a crate is named; line
+  numbers drift.
+- Citations like `guest lib.rs:45` mean `programs/tzel/guest/src/lib.rs` of
+  the old RISC-V guest in the trilitech/leanVM fork (commit `5be051f`). They
+  are historical: the current guest is `circuit/guests/tzel.py` (see the
+  migration note below).
 - Conventions: MUST/SHOULD are normative for v1. **(inferred)** marks a
   statement I inferred and did not read in code. **TBD(`NAME`)** marks a
   constant to be fixed, usually by the phase-0 benchmarks.
@@ -23,9 +31,12 @@ What changes for this design:
 - the proof's public input is the sighash, one hash of the public outputs;
 - the verifier checks a proof against one of 11 programs, one per kind and
   input count;
-- proof bytes are `zstd(LVK1 ‖ proof)`, about 175 to 200 KiB;
-- proofs are plain, not zero-knowledge, until leanVM's zk mode is adopted;
-- aggregation is not migrated.
+- proof bytes are `zstd(LVZ1 ‖ proof)` (`verifier/src/bundle.rs`), about
+  140 to 162 KiB (`circuit/BENCH.md`);
+- transaction proofs are zero-knowledge (leanVM's zk mode), at rate 1/16;
+- aggregation is built: a batch of transactions is proved by one plain
+  aggregate root (`specs/aggregation.md`), and the zone takes batches
+  (§1.9).
 
 The public outputs, their order and the `output_preimage` framing are
 unchanged, so §1 still holds. §9.1's verification cost was re-measured
@@ -85,12 +96,13 @@ Encoding rules:
 
 - `u8`, `u16`, `u32` and `u64` are RLP unsigned integers: big-endian, minimal,
   with zero as the empty string.
-- `felt` is a 32-byte RLP string holding the felt252 in **little-endian**
-  order (spec.md "Felt Representation"). It MUST be canonical: bits 251
-  and above are zero.
+- `felt` is a 32-byte RLP string. Since the Keccak migration it may take
+  any bit pattern: commitments, nullifiers, Merkle roots and deposit
+  `pubkey_hash`es are full 256-bit Keccak-256 digests, not field elements
+  below 2^251.
 - `bytes32` is a 32-byte RLP string.
 - A decoder MUST reject trailing data, a list of the wrong length, a
-  non-minimal integer and a non-canonical felt.
+  non-minimal integer and a 32-byte value of another length.
 
 ### 1.3 `TzelOperation`
 
@@ -191,7 +203,7 @@ Segment := RLP list [ published_level:u32, slot_index:u8, first_page:u16, page_c
 TzelPayload := RLP list [
   magic        : bytes = "TZELPAY1"
   proof        : bytes                      // proof_bytes as consumed by tzel-verifier:
-                                            // zstd(LVK1 || leanVM proof), ≤ TZEL_MAX_PROOF_BYTES
+                                            // zstd(LVZ1 || leanVM zk proof), within MAX_PAYLOAD_BYTES
   notes        : [PublishedNoteBytes]       // §1.4 order
 ]
 ```
@@ -200,8 +212,7 @@ TzelPayload := RLP list [
   verifies `proof` against `outs` rebuilt from the inline
   `TzelTx.op` (§1.3), so a proof grafted from another operation fails.
 - **Size bound.** zstd decompression is bounded by
-  `MAX_DECOMPRESSED_PROOF_BYTES = 2 MiB` (`verifier/src/bundle.rs:17`,
-  `:68-80`).
+  `MAX_DECOMPRESSED_PROOF_BYTES = 2 MiB` (`verifier/src/bundle.rs`).
 
 ### 1.7 Transaction hash
 
@@ -218,10 +229,56 @@ TzelPayload := RLP list [
 
 | Item | Size | Limit / constant |
 |---|---|---|
-| `TzelTx`, N=5 | about 170 B (op) + 16×11 B (ref) | `TZEL_MAX_TX_BYTES` TBD (suggest 2 KiB) |
-| Proof | 289-301 KiB measured (README.md:177-183, older prover); tezosx.md says about 450 KiB for leanVM | `TZEL_MAX_PROOF_BYTES` TBD, ≤ `TZEL_MAX_PAYLOAD_BYTES` |
-| `TzelPayload` | proof + 1..4 notes (32.9 KiB each, up to 131.6 KiB) | `TZEL_MAX_PAYLOAD_BYTES` TBD (suggest 1 MiB) |
+| `TzelTx`, N=5 | about 170 B (op) + 16×11 B (ref) | `MAX_TX_BYTES` = 2048 B in the zone (a batch has its own bound, §1.9) |
+| Proof | about 140-162 KiB, zk at rate 1/16 (`circuit/BENCH.md`) | no separate cap: bounded by `MAX_PAYLOAD_BYTES`, and by 2 MiB decompressed |
+| `TzelPayload` | proof + 1..4 notes (32.9 KiB each, up to 131.6 KiB) | `MAX_PAYLOAD_BYTES` = 1 MiB in the zone |
 | Recipient string | ≤ 50 B (`ethereum:` + 42) / ≤ 42 B (`tezos:` + 36) | 64 B hard cap |
+
+### 1.9 Batches (tag 3)
+
+Implemented in the zone. A batch carries several operations and one
+aggregate root (`specs/aggregation.md`) that proves every member's zk proof
+valid at once; the members' own proofs never reach the chain.
+
+```text
+TzelOperation (batch) := RLP list [ 0x03, members:[member; n] ]
+member := a Shield, Transfer or Unshield list of §1.3, same fields, same strict decoding
+```
+
+- **Members.** Each member keeps its public values in the transaction, so
+  the sequencer and nodes see every member's nullifiers, shield commitment
+  and pool without fetching the payload. A batch is not a member: batches
+  do not nest. The zone bounds `n` and the batch transaction's size; it
+  currently takes batches of exactly 16, and its bounds may change.
+- **Payload.** The batch's `PayloadRef` (§1.5) names one DAL payload:
+
+  ```text
+  TzelBatchPayload := RLP list [
+    magic : bytes = "TZELBAT1"
+    root  : bytes                    // the root section of tzel_core::batch_wire v3, without
+                                     // its "TZAB", version and member-count header
+    notes : [[PublishedNoteBytes]]   // one list per member, in member order, as §1.4 orders a
+                                     // single operation's notes
+  ]
+  ```
+
+- **Statements.** The zone never takes members' statements from the
+  aggregator. It rebuilds each member's `outs` from its public values, as
+  for a single operation (§1.3), and checks the root against those with
+  `DirectProofVerifier::validate_aggregate_batch`. A root therefore cannot
+  be grafted onto other public values.
+- **Application.** The zone checks every member statelessly, then each
+  member's state checks in order, verifies the root once, and applies the
+  members that pass as covered by the root: each member is applied as a
+  single operation would be, with no proof of its own to verify, and gets
+  its own receipt. A member that fails a state check is skipped and changes
+  nothing; the batch as a whole is refused when the root does not verify,
+  when a member fails a stateless check, or when too few members would
+  apply. No two members may share a nullifier or a shield commitment.
+- **Limits and pricing.** The batch size, the root and payload size bounds,
+  each member's share of the root's verification gas and the number of
+  members that must apply are set by the zone (`wire.rs` and the kernel's
+  `tzel.rs`), and are expected to change.
 
 ---
 
@@ -269,8 +326,10 @@ TzelPayload := RLP list [
      hash.
 4. **Budget.** Page reveals at BIP construction cost ticks outside gas
    metering. A blueprint MUST NOT reference more than
-   `TZEL_MAX_PAYLOAD_BYTES_PER_BLUEPRINT` (TBD) of payload. Blueprint
-   validation enforces this.
+   `TZEL_MAX_PAYLOAD_BYTES_PER_BLUEPRINT` of payload. Blueprint
+   validation enforces this. (In the zone: at most `MAX_PER_BLUEPRINT` = 4
+   payloads of at most 1 MiB each per block, and at most one batch
+   payload.)
 
 **EVM node.**
 
@@ -294,9 +353,11 @@ when all hold:
 - the payload hash matches;
 - `current_L1_level - min(published_level) <= TZEL_MAX_DAL_AGE`.
 
-`TZEL_MAX_DAL_AGE` is TBD and well below the protocol's
-attested-slots validity lag, so that the rollup can still reveal the
-payload when it imports the blueprint later.
+`TZEL_MAX_DAL_AGE` is well below the protocol's attested-slots validity
+lag, so that the rollup can still reveal the payload when it imports the
+blueprint later. The zone currently admits slots at most 2,000 L1 levels
+old (`MAX_FORCED_DAL_AGE_LEVELS` for forced operations, and the same bound
+at the sequencer's admission, §8.2).
 
 ### 2.3 Forced inclusion (delayed inbox)
 
@@ -473,7 +534,7 @@ feeds the base-fee backlog (`gas_price.rs:21-41`).
   index).
 - **Validity.** `root` is valid iff `by_key[root]` exists and
   `current_block - by_key[root] <= TZEL_ROOT_WINDOW_BLOCKS`.
-- **Sizing.** `TZEL_ROOT_WINDOW_BLOCKS` (TBD) MUST cover the worst-case
+- **Sizing.** `TZEL_ROOT_WINDOW_BLOCKS` MUST cover the worst-case
   path from root selection to inclusion:
   - wallet sync;
   - proving, 5-8 s (README.md:177-183);
@@ -481,7 +542,10 @@ feeds the base-fee backlog (`gas_price.rs:21-41`).
   - sequencer queueing.
 
   Suggestion: 24 h of L2 blocks. The ring needs `R = TZEL_ROOT_RING`
-  `>= TZEL_ROOT_WINDOW_BLOCKS × max_tzel_appends_per_block` (TBD).
+  `>= TZEL_ROOT_WINDOW_BLOCKS × max_tzel_appends_per_block`.
+  In the zone: `ROOT_WINDOW_BLOCKS` = 172,800 and `ROOT_RING` = 4,096, so
+  under load a root stays valid for 4,096 operations rather than the whole
+  window (`state.rs`).
 - **Forced operations: any past root (revised during implementation,
   2026-12-03).** A censoring sequencer must not be able to wait out a
   forced operation's root (§10.2).
@@ -496,38 +560,35 @@ feeds the base-fee backlog (`gas_price.rs:21-41`).
 
 ### 3.5 Receipts and events
 
-**Per operation.** A `TzelReceipt` is appended to a new
-`BlockInProgress.tzel_receipts` list and stored at block finalization
-(`block_in_progress.rs:502-600`) under `/tzel/world_state/current_receipts`.
-This path is overwritten every block, like the per-block current receipts
-of the other runtimes (`block_storage::store_current_transactions_receipts`;
-**(inferred)**: the node copies them into its own store after each block).
+**Per operation.** Each applied operation, and each applied batch member,
+gets a `TzelReceipt`. A block's receipts are stored, as one RLP list, at
+`/tzel/current_receipts` in the common world state, overwritten every
+block (the node copies them into its own store), beside the TzEL state root
+at `/tzel/state_root` (the kernel's `tzel.rs`, `store_block_outputs`).
 
 ```text
 TzelReceipt := RLP [
-  tx_hash:bytes32, block_index:u32, kind:u8, delayed:bool,
-  nullifiers:[felt], first_leaf:u64, commitments:[felt],
-  notes:[PublishedNoteBytes],          // copied from the payload
-  fee:u64, required_fee:u64, gas_used:u64, payload_hash:bytes32,
-  detail: Shield[asset_id, pubkey_hash, v, producer_fee]
-        | Transfer[]
-        | Unshield[asset_pub, v_pub, recipient:bytes, payout_kind:u8 (0 tez→Michelson, 1 tez→EVM, 2 claim)]
+  tx_hash:bytes32,          // a batch member's: keccak256(batch tx_hash ‖ u16 index)
+  kind:u8,
+  nullifiers:[bytes32],
+  first_leaf:u64,           // tree index of the first appended note
+  notes:[PublishedNoteBytes],   // the appended notes, in tree order
+  fee:u64,
+  gas_used:u64,
+  payout                    // [] (no exit), [recipient, amount] (tez paid out),
+                            // or [recipient, amount, asset_id] (a token claim)
 ]
 ```
 
-**Wallet feed.** The tuple `(first_leaf + i, commitments[i], notes[i])` is
+**Wallet feed.** The tuple `(first_leaf + i, cm of notes[i], notes[i])` is
 the canonical `NoteMemo` feed (spec.md "NoteMemo"). The kernel does **not**
 keep encrypted notes in durable state: 33 KB per note forever would bloat
 it. The blueprint, the DAL payload and the node index are the data
 availability for them. Only `cm` leaves stay durable (§4.2).
 
-**NAC events.** NAC deposits and claims append `TzelEvent` items to
-`/tzel/world_state/current_events`:
-
-- `Deposit{asset_id, pkh, amount, sender, crac_id}`;
-- `ClaimReleased{asset_id, recipient, amount, crac_id}`.
-
-They are rolled back with the journal (§4.4).
+**No TzEL events.** NAC deposits and claim releases write only TzEL's state
+(rolled back with the journal, §4.4); they emit no TzEL event. The vaults
+emit their own events in their runtimes (§6.4).
 
 ### 3.6 Failure handling summary
 
@@ -547,7 +608,7 @@ They are rolled back with the journal (§4.4).
 | Keyspace (durable root) | Held by | In safe copy | Hashed | Content |
 |---|---|---|---|---|
 | `/tzel/state` | `RuntimeKeyspaces` (new field in `Keyspaces`, `runtime/src/runtime_keyspaces.rs:813-860`) | yes | yes (§4.5) | consensus state |
-| `/tzel/world_state` | `RuntimeKeyspaces` and `BlueprintKeyspaces` (`:869-960`) | yes | no | per-block receipts, events, state root |
+| `/tzel/world_state` | `RuntimeKeyspaces` and `BlueprintKeyspaces` (`:869-960`) | yes | no | per-block receipts and state root (as built: `/tzel/current_receipts` and `/tzel/state_root` in the common world state, §3.5) |
 | `/tzel/staging` | loaded separately, like the big maps (`runtime_keyspaces.rs:117-180`) | **no**: written only outside block execution, read-only during it | no | DAL payloads |
 
 `start_safe` copies every `Keyspaces` member each block (`:654-664`).
@@ -561,7 +622,7 @@ bytes. Integers are little-endian.
 
 | Path | Value | Notes |
 |---|---|---|
-| `/config/version` | u16 = 1 | |
+| `/config/version` | u16 = 2 | `STATE_VERSION` |
 | `/config/auth_domain` | felt | Written at activation, immutable (§10.3) |
 | `/config/vaults` | marker | Written when the vaults are installed, so they are installed once (§6.1) |
 | `/tree/size` | u64 | |
@@ -571,6 +632,7 @@ bytes. Integers are little-endian.
 | `/roots/by_key/<felt>` | u64 block number ‖ u64 ring index | §3.4 |
 | `/roots/ring/<i:08x>` | felt | |
 | `/roots/next` | u64 | |
+| `/roots/ever/<felt>` | marker | Every root the tree ever had, never pruned; forced operations may use any of them (§3.4) |
 | `/nf/<felt>` | `[0x01]` | Presence = spent |
 | `/nf_count` | u64 | |
 | `/shield_applied/<felt cm_new>` | `[0x01]` | |
@@ -583,9 +645,10 @@ bytes. Integers are little-endian.
 `/tzel/world_state`:
 
 - `/current_receipts`: RLP list of `TzelReceipt`;
-- `/current_events`;
-- `/state_root`: 32 B;
-- `/block_number`.
+- `/state_root`: 32 B.
+
+(As built, these are `/tzel/current_receipts` and `/tzel/state_root` in the
+common world state, §3.5.)
 
 `/tzel/staging`:
 
@@ -627,7 +690,7 @@ TzelJournal { frames: Vec<Vec<(Key, Option<Vec<u8>>)>> }   // previous value, re
 | `commit()` | Pop the top frame and merge it into the parent, keeping the parent's older pre-image per key. At the outermost level, drop it. |
 | `revert(rk)` | Pop the top frame and restore each pre-image, in reverse order. |
 
-The writes cover `/tzel/state` and `/tzel/world_state/current_events`.
+The writes cover `/tzel/state`.
 
 **Changes to `tezosx-journal/src/tezosx_journal.rs`:**
 
@@ -730,14 +793,14 @@ became `/vault/deposit` and `/vault/claim` with binary bodies (F7), and
 
 **`POST /deposit/<pkh>`** (tez):
 
-- **Path.** `pkh` must be exactly 64 lowercase hex characters encoding a
-  canonical felt. Otherwise 400.
-- **Amount.** `X-Tezos-Amount` is a TEZ decimal, truncated to mutez (ADR
-  L2-1004, `runtime_gateway.rs:899-901`). It must be > 0, else 400. The
-  sub-mutez residue is burned on the EVM side (`burn_gateway_residual`,
-  `runtime_gateway.rs:564`).
-- **Effect.** `pool[(TEZ, pkh)] += amount`; `supply[TEZ] += amount`;
-  `Deposit` event.
+- **Path.** `pkh` must be exactly 64 lowercase hex characters (32 bytes,
+  any value: a `pubkey_hash` is a full Keccak-256 digest). Otherwise 400.
+- **Amount.** `X-Tezos-Amount` is a TEZ decimal. It must be > 0 and a whole
+  number of mutez, else 400: an EVM caller's amount with a sub-mutez
+  remainder is refused rather than truncated and its remainder burned.
+- **Effect.** `pool[(TEZ, pkh)] += amount`; `supply[TEZ] += amount`. This
+  route credits tez only; token deposits go through the vaults
+  (`/vault/deposit`).
 - **Accounting (revised during implementation, 2026-12-03).** TzEL is a
   ledger of its own, like each Tezos X runtime: value crossing between
   runtimes is burned on the caller's side and minted on the callee's
@@ -770,13 +833,12 @@ reserved all-`0xff` id are refused) and answers the 32-byte `asset_id`.
 **`POST /vault/deposit`:** body `(token, k, amount, pkh)`, `amount` being
 what the vault actually received, in base units.
 
-- **Checks:** `amount < 2^256`; `pkh` is a 32-byte canonical felt.
+- **Checks:** `amount < 2^256`; `pkh` is 32 bytes.
 - **Effect:**
   - register the asset if absent;
   - split `amount = v · 10^k + r` with `r < 10^k`, and require
     `1 <= v <= 2^64 - 1`, else 400;
-  - `pool[(asset_id, pkh)] += v`; `supply[asset_id] += v`;
-  - `Deposit` event.
+  - `pool[(asset_id, pkh)] += v`; `supply[asset_id] += v`.
 - **Answer.** `r`, the base units the vault refunds to the depositor in the
   same operation: dust below one unit never enters the zone.
 
@@ -786,8 +848,8 @@ vault `"tezos:" + b58(recipient)` (an address without entrypoint).
 
 - **Effect.** `recipient_id = H(recipient_string)`. If
   `claim[(asset_id, recipient_id)]` is 0 or absent, return 404. Otherwise
-  set the claim to 0, `claims_total[asset_id] -= amt`, emit
-  `ClaimReleased`, and answer `amt · 10^k`, the base units to pay.
+  set the claim to 0, `claims_total[asset_id] -= amt`, and answer
+  `amt · 10^k`, the base units to pay.
 - **Atomicity.** The vault transfers exactly that in the **same**
   operation. If that transfer fails, the caller's frame reverts and
   `TzelJournal` restores the claim (§4.4).
@@ -994,7 +1056,7 @@ fail (the vault has no `%default`); this fails safe.
 
 | Case | Both vaults |
 |---|---|
-| Fee-on-transfer (receiver side) | Credits the balance delta. A refund larger than what the token lets through fails the deposit. |
+| Fee-on-transfer (receiver side) | Credits the balance delta. A refund larger than what the token lets through fails the deposit. In practice such a token deposits reliably only when the delta it delivers is a multiple of `10^k` (so `r = 0` and there is no refund transfer), or under `k = 0`. |
 | Fee-on-transfer (sender side, vault pays more than it sends) | The post-refund balance check fails the deposit. |
 | Reverting / `false`-returning transfer | The deposit fails; a claim fails and stays in place. |
 | No return data (USDT-style ERC-20) | Accepted. |
@@ -1003,6 +1065,24 @@ fail (the vault has no `%default`); this fails safe.
 | Rebase / blacklist / pause | Surplus stays in the vault unbacked; deficits make that asset's claims fail or come short. Other assets are unaffected. |
 
 TzEL never runs token code. A token can at worst break its own asset.
+
+### 6.6.1 Audit notes
+
+- **Fee-on-transfer tokens.** A deposit's refund `r` is a second token
+  transfer, out of the vault, and the vault then checks it kept at least
+  `got - r`. A token that takes its fee on that transfer can fail the check
+  or the refund; the deposit then fails as a whole and nothing is credited.
+  Depositing such a token works when the received delta is a multiple of
+  `10^k` (`r = 0`), or with `k = 0`. Wallets should say so.
+- **The vaults are frozen.** Both are non-upgradeable (§6.1), installed once
+  by the kernel. A fix to either needs a kernel migration that installs a
+  new vault and moves its holdings and outstanding claims; there is no
+  admin path.
+- **FA2 callbacks.** The FA2 vault's callbacks (`%_on_balance`,
+  `%_deposit_cb`, `%_claim_cb`) check their `SENDER` and that a deposit or
+  claim is pending (§6.5). A zone change in progress hardens them further
+  with a nonce per pending operation, which each callback must match, so
+  that a callback can only complete the operation that requested it.
 
 ### 6.7 Trust boundary and invariants
 
@@ -1058,13 +1138,24 @@ recipient_id = H(UTF8(recipient))                ; core::hash (BLAKE2s-256, 251-
     `revm/src/precompiles/constants.rs:144`), the vaults;
   - enshrined KT1s (`enshrined_contracts::from_kt1`, `:165-176`);
   - a `KT1` with no contract.
-- **As implemented** (`kernel/src/tzel.rs` `recipient_refused` /
-  `payout_refusal`), the kernel is stricter than the grammar: it refuses
-  every `tz4` and every `KT1`, EVM aliases of Michelson accounts, and a
-  payout that would overflow the recipient's balance. These refusals
-  come before the proof is checked, so no value is lost, but the client
-  has proved for nothing and spent a one-time key: a wallet should
-  pre-check them.
+- **As implemented** (`kernel/src/tzel.rs` `recipient_refused`,
+  `token_recipient_refused` and `payout_refusal`), the kernel is stricter
+  than the grammar:
+  - **tez payouts** go to `tz1`, `tz2` or `tz3` accounts or to EVM
+    accounts only. Every `tz4` (BLS-signed operations are not accepted yet,
+    so the owner could not spend the credit) and every `KT1` (crediting a
+    contract without running it is not supported) is refused, as are the
+    cross-runtime source address, EVM precompiles and system addresses
+    (the vaults among them), EVM aliases of Michelson accounts, and a
+    payout that would overflow the recipient's balance;
+  - **token unshields** pay nothing out: they leave a claim (§7.4), whose
+    recipient must be in the token's home runtime and is not a vault, a
+    precompile or system address, the cross-runtime source or an enshrined
+    contract.
+
+  These refusals come before the proof is checked, so no value is lost,
+  but the client has proved for nothing and spent a one-time key: a wallet
+  should pre-check them.
 
 ### 7.3 Tez payout: credit only, no code
 
@@ -1085,13 +1176,12 @@ recipient_id = H(UTF8(recipient))                ; core::hash (BLAKE2s-256, 251-
      same harmless outcome.
    - Lookup gas is part of `TZEL_GAS_PAYOUT`.
 2. **Michelson** (`tezos:`): mint in the Michelson ledger, as an inbound
-   NAC transfer does:
-   - implicit account: `allocate`, then `add_balance(account, tez_accounts,
-     v_pub)` (`tezos_execution/src/account_storage.rs:128-139`), as
-     `tezlink_deposit` does (`bridge.rs:634-656`);
-   - originated account: `set_balance` on `TezosOriginatedAccount`
-     (`account_storage.rs:182`, **(inferred: the trait method exists for
-     originated accounts)**), with **no** script execution.
+   NAC transfer does, to an implicit `tz1`, `tz2` or `tz3` account:
+   `allocate`, then `add_balance(account, tez_accounts, v_pub)`
+   (`tezos_execution/src/account_storage.rs:128-139`), as `tezlink_deposit`
+   does (`bridge.rs:634-656`). `tz4` and originated (`KT1`) recipients are
+   refused (§7.2): a contract would have to be credited without running
+   its script, which the zone does not do.
 3. **EVM** (`ethereum:`):
    `Token::transfer_wei(ledger, Giver::Mint(Source::TzelUnshield),
    Receiver::Holder(EvmHolder::Account(addr)), Wei(v_pub × 10^12))`
@@ -1196,8 +1286,9 @@ run holds several verifications, as many as fit.
 The verifier stays ordinary WASM in the kernel and is the reference for
 disputes (tezosx.md §6.1). Tick accounting and the fee do not depend on
 this section: the kernel charges the WASM cost whatever a node runs. The
-WASM verifier takes ~92 ms under wasmtime (1.49e9 instructions for an
-honest proof), close to native speed, so this substitution is optional. As
+WASM verifier took ~92 ms under wasmtime (1.49e9 instructions for an
+honest proof of the old RISC-V guest; historical), close to native speed,
+so this substitution is optional. As
 an optimisation, the fast execution paths may replace the verifier with
 native code:
 
@@ -1286,7 +1377,15 @@ G_total(kind, N, P, n_cm, payout) =
 - **Verification is priced at its worst-case WASM cost**, whatever
   verifier a node runs: the WASM verifier is the reference, and a node's
   native substitution (§8.0) only saves that node time.
-  - **Measured.** An honest proof takes 1.49e9 WASM instructions (wasmtime
+  - **Current constants.** The zone prices a verification from
+    `TICKS_VERIFY_WORST` = 4.9e9 PVM ticks and `GAS_VERIFY_BASE` = 7.5M
+    gas (about 1.5 times `4.9e9 / 983`), measured at a pinned revision of
+    TzEL and leanVM for zk proofs at rate 1/16; see the kernel's `tzel.rs`
+    in the Tezos X repository for the values and the revision. The
+    measurements below are historical: they are of earlier verifiers
+    (the RISC-V guest, then plain proofs of the zkDSL guest) and are kept
+    for how the bound was derived.
+  - **Measured (historical, RISC-V guest).** An honest proof takes 1.49e9 WASM instructions (wasmtime
     fuel), ~92 ms under wasmtime. A rate-1 proof with five inputs takes
     1.51e9. The worst case found is 1.60e9: a valid proof whose prover
     padded every table up to the commitment's size cap (2^28 committed
@@ -1312,9 +1411,10 @@ G_total(kind, N, P, n_cm, payout) =
     honest proof, 4.33e9 for the worst case found (the padded valid proof),
     4.29e9 for the costliest invalid input (2 MiB of high-entropy trailing
     padding). The production kernel's call-depth guard
-    (`smart-rollup-instrument`) adds about 3%. The kernel is priced from
-    `TZEL_TICKS_VERIFY` = 4.6e9.
-  - **zkDSL guest on upstream leanVM (current).** Re-measured after the
+    (`smart-rollup-instrument`) adds about 3%. The kernel was then priced
+    from `TZEL_TICKS_VERIFY` = 4.6e9.
+  - **zkDSL guest on upstream leanVM, plain proofs (historical).**
+    Re-measured after the
     migration (tzel-verifier on leanEthereum/leanVM 317edd7e45 plus the
     local `Bytecode::from_prepared` patch; full LTO, one codegen unit; no
     SIMD). The verifier ships its 11 programs in leanVM's prepared form,
@@ -1334,12 +1434,12 @@ G_total(kind, N, P, n_cm, payout) =
     9.3 ticks per instruction on this code. Heap peak is 9.5 MB, linear
     memory 15 MB. The verifier wasm grows by about 1.6 MB for the
     programs. The padded-tables case is not re-measured: upstream's
-    prover has no option to pad tables. `TZEL_TICKS_VERIFY` = 4.6e9 still
-    bounds every measured case.
-  - **Gas.** `TZEL_GAS_VERIFY_BASE` = 7.1M gas, about 1.5 times
-    `4.6e9 / 983`, is the worst-case verification. Each extra input adds
-    ~4e6 instructions of verification (1.490e9 with one input, 1.506e9 with
-    five), about 2.6e7 ticks (~27k gas).
+    prover has no option to pad tables. The 4.6e9 bound of the time
+    bounded every measured case.
+  - **Gas.** `GAS_VERIFY_BASE` (7.5M gas now, 7.1M when the bound was
+    4.6e9) is the worst-case verification. Each extra input added ~4e6
+    instructions of verification on the RISC-V guest (1.490e9 with one
+    input, 1.506e9 with five), about 2.6e7 ticks (~27k gas).
   - **What the kernel charges.** The kernel prices an operation at the gas
     it consumes, and the same gas counts against the run's tick budget,
     in the block's gas (base-fee backlog) and in the receipt's `gas_used`:
@@ -1352,7 +1452,7 @@ G_total(kind, N, P, n_cm, payout) =
 
     `payload_len` is the length the operation's reference declares, so the
     fee is known before the payload is fetched. `RUN_GAS` = 10M gas
-    (~9.8e9 ticks) covers the worst-case verification (7.1M gas) and the
+    (~9.8e9 ticks) covers the worst-case verification (7.5M gas) and the
     rest of the operation (pool writes, payout) with a margin. It is
     recorded once the proof is attempted, valid or not; an operation
     refused by the cheaper checks before its proof records only its
@@ -1375,15 +1475,18 @@ G_total(kind, N, P, n_cm, payout) =
 - **Hard constraints.** `G_total <= MAX_OP_GAS` = 10,549,526, which is at
   most `MAX_TZEL_RUN_GAS` = 30,518,819 (§3.1 step 3), and
   `TZEL_TICKS_VERIFY + ticks for the rest of the operation <= MAX_TICKS`.
-  The second holds: 4.6e9 against 30e9.
+  The second holds: 4.9e9 against 30e9.
 - **Throughput.** A kernel run holds three small TzEL operations, or two
   with the largest payload and most inputs (10.0-10.5M gas each, of 30.5M
   per run). A blueprint carries
   at most 4 TzEL operations (`MAX_PER_BLUEPRINT`, plus 4 forced ones), and
   staging their payloads takes a run of its own. In wall time, a
-  verification takes ~92 ms on nodes running the WASM JIT, about the same
-  natively. A block may span reboots. Proof aggregation, then a
-  PVM primitive, are the routes to more.
+  verification took ~92 ms on nodes running the WASM JIT (1.49e9
+  instructions, the RISC-V guest; historical). A block may span reboots.
+  Proof aggregation is built: a batch (§1.9) carries one aggregate root
+  for all its members, verified once, and each member pays a share of it
+  rather than a whole verification. A PVM primitive is the next route to
+  more.
 
 ### 9.2 Required burned fee
 
@@ -1535,7 +1638,8 @@ token assets. They should be formally reviewed and immutable.
 
 ### 10.8 Resource exhaustion
 
-- Proof decompression is bounded at 2 MiB (`bundle.rs:17`).
+- Proof decompression is bounded at 2 MiB (`MAX_DECOMPRESSED_PROOF_BYTES`,
+  `verifier/src/bundle.rs`).
 - Payload, staging and per-blueprint byte caps are listed in §2.4 and §2.5.
 - Payout credits cannot overflow: u128 internally, and the target ledgers
   check overflow (`account_storage.rs:133-136`).
@@ -1602,9 +1706,10 @@ it. The measurements agree:
 
 These figures were measured under the reference interpreter with the
 kernel's build profile and the SIMD verifier (fork 5be051f); before it, the
-worst case was 1.087e10. The kernel prices verification from 4.6e9, which
-includes about 3% for the call-depth guard, with a 1.5x margin, and
-reserves about 2.1x for the whole operation (§9.1).
+worst case was 1.087e10. They are historical. The zone now prices
+verification from `TICKS_VERIFY_WORST` = 4.9e9, measured at a pinned
+revision for zk proofs (see the Tezos X repository), with a 1.5x margin,
+and reserves about 2x for the whole operation (§9.1).
 
 **What must hold when the verifier changes.** Any change to the leanVM
 fork, `tzel-verifier`, the guest program or the kernel's build profile
@@ -1640,8 +1745,8 @@ as bulk copies stay rare.
 | # | Question |
 |---|---|
 | Q1 | **Note carriage.** Decided: notes travel only in the DAL payload (§1.4). |
-| Q2 | **Phase-0 constants.** All `TZEL_GAS_*` values, `TZEL_TICKS_VERIFY` (measured: honest transfer 1.49e9 WASM instructions, worst case found 1.60e9, 1.63e9 in the kernel build, 1.087e10 PVM ticks at about 6.6 ticks per instruction; 21.2e9 before the carry-less multiply rewrite), ticks per page reveal, ticks per EVM gas, OCaml replay time of one verification (measured: over 14,000 s, timed out). |
-| Q3 | **Root window.** Revised: forced operations are valid against any past root (`/roots/ever`), sequencer operations against the window (§3.4, §10.2). `TZEL_ROOT_WINDOW_BLOCKS` still TBD. |
+| Q2 | **Phase-0 constants.** Set in the zone: `TICKS_VERIFY_WORST`, `GAS_VERIFY_BASE`, `RUN_GAS`, `GAS_PER_INPUT`, ticks per EVM gas (983) and the batch constants, measured at a pinned revision (see the Tezos X repository; §9.1). Historical measurements of the RISC-V guest: honest transfer 1.49e9 WASM instructions, worst case found 1.60e9, 1.63e9 in the kernel build, 1.087e10 PVM ticks at about 6.6 ticks per instruction; 21.2e9 before the carry-less multiply rewrite; OCaml replay time of one verification over 14,000 s (timed out). Still open: ticks per page reveal. |
+| Q3 | **Root window.** Revised: forced operations are valid against any past root (`/roots/ever`), sequencer operations against the window (§3.4, §10.2). The zone uses `ROOT_WINDOW_BLOCKS` = 172,800 and `ROOT_RING` = 4,096 for now. |
 | Q4 | **Asset-to-runtime rule.** Decided: a token unshield must name a recipient in the token's own runtime (§7.4). |
 | Q5 | **Alias recipients.** Decided: tez unshields to an alias are `Invalid` (§7.3). |
 | Q6 | **State hash.** Decided: `tzel_ops_commitment` folds into `blueprint_hash`, TzEL gets its own state root, and TzEL hashes stay out of `valid_txs` (§4.5). |
@@ -1659,20 +1764,27 @@ as bulk copies stay rare.
 
 ## Appendix A. New constants
 
+Values as the zone sets them now (`wire.rs`, `state.rs`, `asset.rs`,
+`runtime.rs` of `tezosx-tzel-runtime`, and the kernel's `tzel.rs`, in the
+Tezos X repository); the zone's code is authoritative and may change them.
+
 | Name | Value | Source |
 |---|---|---|
 | `RuntimeId::Tzel` | 2, host `"tzel"` | §8 |
 | `TransactionContent::TzelDelayed` RLP tag | 6 | `transaction.rs:35-39` |
-| `TZEL_MAX_INPUTS` | 5 | guest `lib.rs:45` |
-| `TZEL_TREE_DEPTH` | 48 | spec.md |
-| `TZEL_MAX_SEGMENTS` | 16 (TBD) | §1.5 |
-| `TZEL_MAX_TX_BYTES` | 2 KiB (TBD) | §1.8 |
-| `TZEL_MAX_PROOF_BYTES`, `TZEL_MAX_PAYLOAD_BYTES` | TBD (suggest 768 KiB, 1 MiB) | §1.8 |
-| `TZEL_MAX_PAYLOAD_BYTES_PER_BLUEPRINT`, `TZEL_STAGING_MAX_BYTES` | TBD | §2 |
-| `TZEL_MAX_DAL_AGE` | TBD (L1 levels) | §2.2 |
-| `TZEL_ROOT_WINDOW_BLOCKS`, `TZEL_ROOT_RING` | TBD | §3.4 |
-| `TZEL_GAS_*`, `TZEL_NAC_*_GAS` | TBD (phase 0) | §9.1, §5.2 |
-| `TZEL_FEE_MARGIN`, `TZEL_RPC_RATE`, `TZEL_MAX_BAD_PROOFS_PER_PUBLISHER` | TBD (node policy) | §9.3 |
+| `MAX_INPUTS` | 5 | the guest's input count |
+| Tree depth | 48 | spec.md |
+| `MAX_SEGMENTS` | 16 (a batch's reference may name more) | §1.5 |
+| `MAX_TX_BYTES` | 2048 (a batch has its own bound) | §1.8, §1.9 |
+| `MAX_PAYLOAD_BYTES` | 1 MiB (no separate proof cap; 2 MiB decompressed) | §1.8 |
+| Payloads per block | `MAX_PER_BLUEPRINT` = 4, at most one of them a batch's | §2.2 |
+| Forced operations | `MAX_FORCED_PER_LEVEL` = 16 per L1 level; slots at most `MAX_FORCED_DAL_AGE_LEVELS` = 2,000 levels old | §2.2, §2.3 |
+| `ROOT_WINDOW_BLOCKS`, `ROOT_RING` | 172,800 blocks, 4,096 roots | §3.4 |
+| `TICKS_VERIFY_WORST`, `GAS_VERIFY_BASE`, `RUN_GAS`, `GAS_PER_INPUT` | 4.9e9 ticks, 7.5M, 10M, 40k gas | §9.1 |
+| `NAC_DEPOSIT_GAS`, `NAC_READ_GAS` | 30k, 3k gas | §5.2 |
+| `NAC_VAULT_REGISTER_GAS`, `NAC_VAULT_DEPOSIT_GAS`, `NAC_VAULT_CLAIM_GAS` | 20k, 40k, 30k gas | §5.2 |
+| Batch size and batch gas constants | set by the zone; batches of 16 for now | §1.9 |
+| `TZEL_STAGING_MAX_BYTES`, `TZEL_FEE_MARGIN`, `TZEL_RPC_RATE`, `TZEL_MAX_BAD_PROOFS_PER_PUBLISHER` | TBD (node policy) | §2.4, §9.3 |
 | `TZEL_ERC20_VAULT`, `TZEL_FA2_VAULT` | `0xff00000000000000000000000000000000000020`, `KT1TFoKCSiXprwLDx6cSsvtZmzuADgbkpkUP` | §6.1 |
 | `K_MAX` | 57 | §6.2 |
 | `TZEL_DEPLOYMENT_SALT` | per network | §10.3 |

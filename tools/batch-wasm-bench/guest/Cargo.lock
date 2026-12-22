@@ -15,7 +15,7 @@ dependencies = [
 [[package]]
 name = "aggregation"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "claims",
  "dispatch",
@@ -175,7 +175,7 @@ dependencies = [
 [[package]]
 name = "claims"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "lean_sphincs",
  "lean_xmss",
@@ -255,7 +255,7 @@ dependencies = [
 [[package]]
 name = "dispatch"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "isa",
  "lean_vm_core",
@@ -265,7 +265,7 @@ dependencies = [
 [[package]]
 name = "fiat_shamir_prover"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "keccak256",
  "parallel",
@@ -359,7 +359,7 @@ dependencies = [
 [[package]]
 name = "isa"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "verifier",
 ]
@@ -393,12 +393,12 @@ dependencies = [
 [[package]]
 name = "keccak256"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 
 [[package]]
 name = "keccak_gkr"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "fiat_shamir_prover",
  "parallel",
@@ -417,7 +417,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "lean_da"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "keccak256",
  "pcs",
@@ -429,7 +429,7 @@ dependencies = [
 [[package]]
 name = "lean_sphincs"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "keccak256",
 ]
@@ -437,7 +437,7 @@ dependencies = [
 [[package]]
 name = "lean_vm_core"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "fiat_shamir_prover",
  "isa",
@@ -453,7 +453,7 @@ dependencies = [
 [[package]]
 name = "lean_xmss"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "keccak256",
 ]
@@ -530,7 +530,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "parallel"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "libc",
 ]
@@ -563,7 +563,7 @@ dependencies = [
 [[package]]
 name = "pcs"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "fiat_shamir_prover",
  "parallel",
@@ -607,7 +607,7 @@ dependencies = [
 [[package]]
 name = "primitives"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "keccak256",
  "parallel",
@@ -1016,7 +1016,7 @@ dependencies = [
 [[package]]
 name = "verifier"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 
 [[package]]
 name = "version_check"
@@ -1083,7 +1083,7 @@ checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
 [[package]]
 name = "zkdsl_compiler"
 version = "0.1.0"
-source = "git+https://github.com/trilitech/leanVM?rev=5306b7e6e2b3f379beb52e86bee724d2d24e0c7e#5306b7e6e2b3f379beb52e86bee724d2d24e0c7e"
+source = "git+https://github.com/trilitech/leanVM?rev=8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b#8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b"
 dependencies = [
  "isa",
  "keccak256",

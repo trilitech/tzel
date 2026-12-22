@@ -1,9 +1,10 @@
 # TzEL as a Tezos X runtime (draft)
 
-Status: high-level design, decisions recorded below (2026-12-03). The detailed
-design is `tezosx-detailed.md`. The runtime is implemented on top of Tezos X
-master in the Tezos X repository; where the two differ, the implementation and
-`aggregation.md` are current.
+Status: high-level design, decisions recorded below (2026-12-03), with the
+implementation status updated in December 2026. The detailed design is
+`tezosx-detailed.md`. The runtime is implemented on top of Tezos X master in
+the Tezos X repository, tokens and batches included; where the two differ,
+the implementation and `aggregation.md` are current.
 
 ## Summary
 
@@ -17,11 +18,13 @@ deposit pools.
 - **Moving value.** Value enters through NAC (Native Atomic Composability)
   calls into `http://tzel/...`. It leaves when an unshield pays any Tezos X
   address in either runtime.
-- **What stays the same.** The proof circuits, note format, keys, LMS
-  authorization and wallet cryptography are expected to stay as they are, so
-  no new program hashes. Two binding rules change outside the proof: asset
-  identifiers (§2) and the unshield recipient (§3). That neither is computed
-  inside the circuit is still to be confirmed.
+- **What stays the same.** The note format, keys, LMS authorization and
+  wallet cryptography carry over. Two binding rules change outside the
+  proof: asset identifiers (§2) and the unshield recipient (§3). Neither is
+  computed inside the circuit, which takes both as opaque public values
+  (confirmed, `tezosx-detailed.md` F1). The circuits themselves have since
+  moved to a zkDSL guest on leanVM with Keccak-256 statement hashes and zk
+  proofs, for reasons of their own, with new program hashes.
 
 **Why a runtime and not an enshrined contract or precompile.** A contract call
 has to come from a manager operation or EVM transaction that some account
@@ -78,26 +81,33 @@ proof alone.
   from an EVM contract or account (through the gateway's generic `call`) or
   from Michelson (through the enshrined gateway's `%call`). The usual NAC burn
   on the calling side and mint into TzEL applies.
-- **Tokens.** A call to `POST http://tzel/deposit/<pubkey_hash>/<token>` makes
-  TzEL pull the tokens into its pool account in that runtime, atomically in
-  the same call:
-  - FA2: `%transfer`, with TzEL as operator.
+- **Tokens.** A depositor calls the token's vault in the token's runtime
+  (`deposit`), and the vault pulls the tokens, atomically in the same
+  operation:
+  - FA2: `%transfer`, with the vault as operator;
   - ERC-20: `transferFrom` against an allowance.
-- **Asset identity.** `asset_id = H("tzel:asset:" ‖ canonical token
-  reference)`, for example `tezos:KT1…#<token_id>` or `ethereum:0x…`. The FA2
-  token_id moves into the identifier, so the canonical-content ticketer trick
-  goes away.
+
+  The vault then calls `POST http://tzel/vault/deposit` with what it
+  actually received, which credits the `(asset_id, pubkey_hash)` pool.
+- **Asset identity.** `asset_id = H("tzel:asset:" ‖ token_ref ‖ ";k=" ‖
+  dec(k))`, `token_ref` a canonical token reference, for example
+  `tezos:KT1…#<token_id>` or `ethereum:0x…`, and `k` the asset's exponent
+  (one note unit is `10^k` base units). The FA2 token_id moves into the
+  identifier, so the canonical-content ticketer trick goes away.
 - **Token admission: permissionless, behind a firewall.** Any FA2 or ERC-20
   can be shielded, but token code never runs inside a TzEL operation:
   - There is one **vault** contract per token runtime: a Michelson one for
     FA2 and an EVM one for ERC-20.
   - **Deposit:** the vault pulls the tokens from the depositor, running the
     token's code in its own runtime. It then calls
-    `POST http://tzel/deposit/<pubkey_hash>/<asset>` with the amount. TzEL
-    accepts token credits only from the two vaults.
-  - **Unshield:** TzEL records a claimable balance `(asset, recipient,
-    amount)`. The recipient later calls `vault.claim`, which asks TzEL to
-    release the claim and then transfers the tokens.
+    `POST http://tzel/vault/deposit` with the token, `k`, the amount it
+    received and the `pubkey_hash`. TzEL accepts token credits only from the
+    two vaults (`/vault/register`, `/vault/deposit` and `/vault/claim`
+    answer no other caller).
+  - **Unshield:** a token unshield leaves a claim, a balance `(asset,
+    recipient, amount)` recorded in TzEL. Anyone may later call the vault's
+    `claim`, which asks TzEL to release the claim (`/vault/claim`) and then
+    transfers the tokens to the recipient.
   - **Effect:** a hostile or broken token can only hurt holders of that token
     (its `asset_id` is structural). It cannot re-enter TzEL or make an
     unshield fail.
@@ -108,14 +118,17 @@ proof alone.
 ## 3. Value out: unshield to any runtime
 
 - **Recipient encoding.** The recipient string becomes a runtime-qualified
-  address, `tezos:tz1…|KT1…` or `ethereum:0x…`, with
+  address, `tezos:tz1…` (or another Tezos address) or `ethereum:0x…`, with
   `recipient_id = H(canonical string)`. This replaces the L1 recipient
   encoding and needs a new version.
 - **Payout.**
-  - **Tez:** credited to the recipient's balance with **no code execution**,
-    even when the recipient is a contract. An unshield cannot fail on, or be
-    re-entered by, the recipient.
-  - **Tokens:** a claim in the vault (§2).
+  - **Tez:** credited to the recipient's balance with **no code execution**.
+    An unshield cannot fail on, or be re-entered by, the recipient. The zone
+    pays tez to `tz1`, `tz2` and `tz3` accounts and to EVM accounts; it
+    refuses `tz4` and `KT1` recipients for now, and EVM precompiles and
+    system addresses (`tezosx-detailed.md` §7.2).
+  - **Tokens:** a claim in the vault (§2), to a recipient in the token's
+    home runtime (not a vault).
 - **Leaving for L1.** Unshield to an EVM address, then use the existing
   Tezos X withdrawal. TzEL no longer has its own L1 bridge.
 
@@ -123,14 +136,18 @@ proof alone.
 
 - **Write:**
   - `POST /deposit/<pkh>` (tez, any caller);
-  - `POST /deposit/<pkh>/<asset>` (vaults only);
-  - `POST /claim/...` (vaults only);
+  - `POST /vault/register`, `POST /vault/deposit` and `POST /vault/claim`
+    (the two vaults only; binary bodies, `tezosx-detailed.md` §6.3);
   - nothing else in v1.
 - **Read (GET):**
   - `/root`
   - `/root/<r>`: is this root valid?
   - `/nullifier/<nf>`: is this nullifier spent?
   - `/pool/<asset>/<pkh>`
+  - `/claim/<asset>/<recipient_id>`: a claim's amount
+  - `/asset/<id>`: the asset's reference, `token_ref ";k=" k`
+  - `/supply/<id>` and `/claims_total/<id>`: what TzEL holds of an asset, and
+    its outstanding claims
   - `/tree_size`
 - **Deferred:**
   - **Contracts submitting proofs** (a relayer or paymaster pattern). In v1,
@@ -191,8 +208,10 @@ proof alone.
    design). Since the move to the zkDSL guest on upstream leanVM
    (Keccak-256 hash layer, programs shipped prepared), one verification
    costs 2.9e8 to 3.2e8 WASM instructions, 2.68e9 PVM ticks for a one-input
-   transfer, 2.83e9 for the shield, 3.08e9 for a five-input transfer. Proofs are plain, not zero-knowledge, until
-   leanVM's zk mode is adopted. **Decision: the kernel's WASM verifier is the reference and
+   transfer, 2.83e9 for the shield, 3.08e9 for a five-input transfer (plain
+   proofs; historical). Transaction proofs are now zero-knowledge, at rate
+   1/16; the zone's current worst-case bound is measured at a pinned
+   revision (see the Tezos X repository). **Decision: the kernel's WASM verifier is the reference and
    is priced at its worst-case WASM cost; nodes may run a native build of
    it in their fast paths, as an optional node optimisation; no protocol
    change.**
@@ -228,9 +247,10 @@ proof alone.
      finishing. With the proofs of a run held within its 30e9-tick budget,
      replaying a disputed run takes no longer than any full EVM run today
      (~5.5 h or more). That is well inside the dispute window.
-2. **DAL budget.** A ~175-200 KiB proof (about 450 KiB before the zkDSL
-   guest) spans several DAL slots. Throughput
-   is then bounded by DAL slots per level and by import ticks.
+2. **DAL budget.** A ~140-162 KiB zk proof (about 450 KiB before the zkDSL
+   guest) spans several DAL slots. Throughput is then bounded by DAL slots
+   per level and by import ticks. A batch's one root (about 233 to 255 KB)
+   replaces its members' proofs on the DAL.
 3. **Unsigned operations and spam.** Prevalidating means a full verification
    per submission, which makes the sequencer's mempool a DoS target. Possible
    defenses: per-connection rate limits, and requiring a fee that covers the
@@ -248,11 +268,11 @@ proof alone.
    verification at first, 1.49e9 after the carry-less multiply rewrite,
    1.60e9 worst case), OCaml replay time and proof-size budget.
 2. **Runtime with tez only:** runtime skeleton, tez deposit, shield, transfer,
-   and unshield to either runtime.
-3. **Tokens:** vaults, FA2 and ERC-20 deposit and claims.
+   and unshield to either runtime (done).
+3. **Tokens:** vaults, FA2 and ERC-20 deposit and claims (done; tokens are
+   permissionless).
 4. **Wallet and services:** port them to the Tezos X node.
-5. **Later:** unshield-and-call, contract-submitted proofs, permissionless
-   tokens.
+5. **Later:** unshield-and-call, contract-submitted proofs.
 
 ## Decisions (2026-12-03)
 
@@ -277,9 +297,9 @@ proof alone.
 | Tez accounting | TzEL is a ledger of its own, like each runtime: value is burned on entry and minted on exit (revised: no cross-runtime ledger exists to hold it) |
 | Payloads for observers | Shipped in the sequencer's blueprint feed, DAL as fallback; archiving optional |
 | Relayer fees | One `producer_fee` per proof, no kernel rule |
-| Proof verification | WASM verifier as reference, priced at its worst-case PVM tick cost (~4.6e9 ticks in the instrumented kernel build, priced within the 10M gas each proof attempt costs); two or three proofs per kernel run; native substitution in node fast paths as an optional node optimisation; a PVM primitive later, as a protocol change |
+| Proof verification | WASM verifier as reference, priced at its worst-case PVM tick cost (measured at a pinned revision, see the Tezos X repository; priced within the 10M gas each proof attempt costs); two or three proofs per kernel run; native substitution in node fast paths as an optional node optimisation; a PVM primitive later, as a protocol change |
 
-## Implementation status (2026-12-03)
+## Implementation status (December 2026)
 
 The runtime is implemented on top of Tezos X master:
 
@@ -287,6 +307,13 @@ The runtime is implemented on top of Tezos X master:
   `RuntimeId::Tzel` with its NAC routes and journal, blueprint tag 2,
   payload staging, unshield payouts, receipts and state root, forced
   inclusion, the `tezosx_tzel_prevalidate` entrypoint.
+- **Tokens:** the ERC-20 vault (`0xff…20`) and the FA2 vault
+  (`KT1TFoKCSiXprwLDx6cSsvtZmzuADgbkpkUP`), installed by the kernel; the
+  `/vault/*` routes; a permissionless asset registry; per-asset supply;
+  token unshields to claims, paid out by the vaults.
+- **Batches:** a batch operation (tag 3) whose members are covered by one
+  aggregate root, verified once (`aggregation.md`); the zone takes batches
+  of 16 for now.
 - **EVM node:** `tzel_sendRawOperation` and `tzel_getPayload`, the TzEL
   pool, inclusion in blueprints and preconfirmed blocks, payload staging.
   The sequencer accepts an operation only once its DAL node
@@ -306,7 +333,6 @@ The runtime is implemented on top of Tezos X master:
   process blueprints within the DAL reveal window, and rollup operators
   must run a DAL node serving the slots TzEL payloads use. The sequencer
   needs `experimental_features.tzel_dal_node`.
-- **Not yet:** tokens (vaults, claims), the gateway's caller-identity
-  change (§5.1 of the detailed spec, needed for vault deposits) and tez
-  unshields to Michelson contracts, and the native verifier substitution
-  in the nodes' fast paths (§6.1; nodes currently run the WASM verifier).
+- **Not yet:** tez unshields to Michelson contracts and to `tz4` accounts,
+  and the native verifier substitution in the nodes' fast paths (§6.1;
+  nodes currently run the WASM verifier).
