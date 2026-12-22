@@ -26,6 +26,12 @@ The `n` nullifiers are pairwise distinct. The prover's private witness includes 
   - `v_note`, `fee` and `producer_fee` are each a u64: the guest range checks them byte by byte, as it does a Transfer's or an Unshield's values.
   - There is no balance inside the proof: the amounts are public, and the kernel debits them.
 
+**Don't-care cells in the Shield.** Two witness cells of the Shield are hinted but never constrain anything, and the prover may set them as it likes:
+- **The deposit note's route, `n[12]`.** The Shield does not call `note_asset`: it writes the public `asset_new` into the note's asset cells `n[10..12]` directly, and there is no balance to route the note into. The note's commitment (`output_cm`) reads only `d_j`, `v`, `rseed`, `auth_root`, `I`, `nk_tag` and the asset, never the route cell, so `n[12]` is not read at all, not even checked to be a bit.
+- **The producer note's route, `pr`** (the fourth value `verify_output(0, 0)` returns). `note_asset` checks that it is a bit, but with a zero primary asset the note's asset is `(1 + b) · 0 = 0`, tez, whatever the bit. The Shield discards `pr`.
+
+Neither cell reaches a hash, a balance, a range check or a public output. Two witnesses that differ only in them prove the same statement, with the same sighash, commitments and `pubkey_hash`, so they let a prover do nothing it could not do otherwise. They are left as they are on purpose: constraining them would change the Shield's program, its program hash and the proof shapes the leanVM fork pins.
+
 ## Public input
 
 The proof's public input is two cells holding the statement's **sighash**. Each cell is 16 bytes little-endian: bytes 0 to 16 of the digest, then bytes 16 to 32. The sighash is one Keccak-256 hash of the statement's public outputs, in order, followed by a 16-byte trailer:

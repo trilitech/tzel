@@ -32,36 +32,22 @@ pub const MAX_NULLIFIERS_PER_TX: usize = 5;
 pub const ZERO: F = [0u8; 32];
 
 /// Canonical tez asset tag. The multiasset commitment scheme binds an
-/// asset field inside every note commitment. `ASSET_TEZ` is reserved
-/// for tez (felt 0) — every commitment built against the tez bridge
-/// uses this constant. Non-tez assets are FA2 tokens reached through
-/// per-asset L1 ticketer contracts; their `asset_id` is derived from
-/// the ticketer's L1 address via `derive_asset_id` so an L2 commitment
-/// transparently identifies which L1 contract may release the
-/// underlying token on exit. The kernel's bridge config carries an
-/// explicit `Vec<AssetEntry>` registry — only entries in that list are
-/// accepted for shield (deposit) and unshield (exit). Producer fees
-/// stay tez permanently (liquidity argument for DAL inclusion).
+/// asset field inside every note commitment; `ASSET_TEZ` (32 zero bytes)
+/// is tez's. Every other asset is a token the zone's vaults hold (an
+/// ERC-20 or an FA2 token), and the zone derives its id as
+/// `H("tzel:asset:" ‖ token_ref ‖ ";k=" ‖ dec(k))`, where `k` is the
+/// asset's decimal shift (see `specs/tezosx-detailed.md` §6). Producer
+/// fees are always tez.
 pub const ASSET_TEZ: F = ZERO;
 
-/// Domain-separated derivation of an L2 asset_id from its L1 ticketer
-/// contract address. Using a hash of the ticketer means two FA2
-/// tokens served by different ticketers cannot collide on asset_id,
-/// and the L1 → L2 binding is structural rather than registered. The
-/// tez bridge keeps `asset_id = ASSET_TEZ` (ZERO) for backward
-/// compatibility with everywhere ZERO is treated as "tez" in commits
-/// and the 2-accumulator constraint.
+/// `H("tzel:asset:" ‖ ticketer)`: the asset id of the rollup-era ticketer
+/// bridge, kept for the fixtures and interop scenarios built on it. It is
+/// NOT the zone's derivation (which appends `";k=" ‖ dec(k)`, see
+/// [`ASSET_TEZ`]); a wallet must take a token's id from the zone.
 ///
-/// SAFETY NOTE: `derive_asset_id` hashes raw bytes — if the caller
-/// passes `" KT1..."` (leading whitespace) vs `"KT1..."` they get
-/// DIFFERENT asset_ids, and any L1 deposit from the canonical
-/// ticketer wouldn't match the non-canonical registry entry. Today
-/// every production caller passes already-canonical strings
-/// (`transfer.sender.to_base58_check()`, registry constants), so this is safe. Future entry points reading
-/// ticketer strings from untrusted sources (CLI args, JSON config,
-/// env vars) MUST canonicalize via `validate_l1_ticketer_canonical`
-/// before hashing — otherwise a stranded-funds bug is one
-/// whitespace-padded paste away.
+/// It hashes raw bytes: `" KT1..."` (leading whitespace) and `"KT1..."`
+/// give different ids, so a string from an untrusted source must go
+/// through `validate_l1_ticketer_canonical` first.
 pub fn derive_asset_id(ticketer: &str) -> F {
     let mut buf = Vec::with_capacity(11 + ticketer.len());
     buf.extend_from_slice(b"tzel:asset:");
