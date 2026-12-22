@@ -3112,6 +3112,11 @@ pub fn tzel_wallet_entry() {
 struct DetectServiceCli {
     #[arg(short, long, default_value = "watch.json")]
     wallet: String,
+    /// Address to listen on. Requests must carry the bearer token of
+    /// `<wallet>.api-token` (made on first start, mode 0600); on a loopback
+    /// address they must also name a loopback host (`127.0.0.1`, `::1` or
+    /// `localhost`), which keeps web pages from reaching the service through
+    /// DNS rebinding.
     #[arg(long, default_value = "127.0.0.1:8789")]
     bind: String,
     #[arg(long, default_value_t = 5)]
@@ -3122,6 +3127,173 @@ struct DetectServiceCli {
 struct DetectServiceState {
     wallet: String,
     sync_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+/// How the detection service authenticates a request: the bearer token,
+/// and whether the Host must be a loopback name (a loopback bind).
+#[derive(Clone)]
+struct DetectServiceAuth {
+    token: std::sync::Arc<String>,
+    loopback_only: bool,
+}
+
+/// The file of the detection service's API token: next to its wallet.
+fn detect_service_token_path(wallet: &str) -> PathBuf {
+    PathBuf::from(format!("{}.api-token", wallet_sidecar_base(wallet)))
+}
+
+/// The detection service's bearer token: read from `path`, or made there
+/// (32 random bytes, hex, mode 0600) on first start. A token file others
+/// can read is refused.
+fn load_or_create_detect_service_token(path: &Path) -> Result<String, String> {
+    if !path.exists() {
+        let token = hex::encode(random_felt());
+        write_private_file_once(path, token.as_bytes(), "detection service API token")?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|e| format!("read API token {}: {}", path.display(), e))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "API token {} is readable by others (mode {:o}); chmod 600 it, or delete it \
+                 to make a new one",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    let token = std::fs::read_to_string(path)
+        .map_err(|e| format!("read API token {}: {}", path.display(), e))?
+        .trim()
+        .to_string();
+    if token.len() < 32 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!(
+            "API token {} is malformed (delete it to make a new one)",
+            path.display()
+        ));
+    }
+    Ok(token)
+}
+
+/// Whether every address `bind` names is a loopback one. A name that
+/// cannot be resolved counts as not loopback (the bind fails anyway).
+fn bind_is_loopback(bind: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    match bind.to_socket_addrs() {
+        Ok(addrs) => {
+            let addrs: Vec<_> = addrs.collect();
+            !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether the authority `host` (a Host header: a name or address, with an
+/// optional port) names this machine's loopback: `127.0.0.1`, `[::1]` or
+/// `localhost`.
+fn host_is_loopback(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((addr, port)) if port.is_empty() || is_port_suffix(port) => addr,
+            _ => return false,
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if is_port_suffix(&format!(":{port}")) => name,
+            Some(_) => return false,
+            None => host,
+        }
+    };
+    name == "127.0.0.1" || name == "::1" || name.eq_ignore_ascii_case("localhost")
+}
+
+fn is_port_suffix(s: &str) -> bool {
+    s.strip_prefix(':')
+        .is_some_and(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Equality of two byte strings in time that depends on their lengths
+/// only, not on where they differ.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+/// Why the detection service refuses a request with these headers, if it
+/// does: a non-loopback Host on a loopback bind (403), or a missing or
+/// wrong bearer token (401). `/healthz` needs no token.
+fn detect_service_refusal(
+    auth: &DetectServiceAuth,
+    path: &str,
+    host: Option<&str>,
+    authorization: Option<&str>,
+) -> Option<(axum::http::StatusCode, &'static str)> {
+    use axum::http::StatusCode;
+    if auth.loopback_only && !host.is_some_and(host_is_loopback) {
+        return Some((StatusCode::FORBIDDEN, "host not allowed"));
+    }
+    if path == "/healthz" {
+        return None;
+    }
+    let presented = authorization
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    match presented {
+        Some(t) if constant_time_eq(t.as_bytes(), auth.token.as_bytes()) => None,
+        _ => Some((StatusCode::UNAUTHORIZED, "missing or wrong bearer token")),
+    }
+}
+
+async fn detect_service_authenticate(
+    axum::extract::State(auth): axum::extract::State<DetectServiceAuth>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // Decided before the await: a borrow of the request (whose body is not
+    // `Sync`) must not live across it.
+    let refusal = {
+        let headers = request.headers();
+        let header =
+            |name: axum::http::header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+        // HTTP/2 names the host in the URI's authority, HTTP/1.1 in Host.
+        let host = request
+            .uri()
+            .authority()
+            .map(|a| a.as_str())
+            .or_else(|| header(axum::http::header::HOST));
+        detect_service_refusal(
+            &auth,
+            request.uri().path(),
+            host,
+            header(axum::http::header::AUTHORIZATION),
+        )
+    };
+    if let Some((status, why)) = refusal {
+        return (status, why).into_response();
+    }
+    next.run(request).await
+}
+
+/// The detection service's routes, behind its authentication.
+fn detect_service_router(state: DetectServiceState, auth: DetectServiceAuth) -> axum::Router {
+    axum::Router::new()
+        .route("/healthz", axum::routing::get(detect_service_healthz))
+        .route("/v1/status", axum::routing::get(detect_service_get_status))
+        .route("/v1/sync", axum::routing::post(detect_service_post_sync))
+        .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            auth,
+            detect_service_authenticate,
+        ))
 }
 
 #[derive(Serialize)]
@@ -3210,11 +3382,28 @@ async fn run_detect_service(cli: DetectServiceCli) -> Result<(), String> {
         }
     });
 
-    let app = axum::Router::new()
-        .route("/healthz", axum::routing::get(detect_service_healthz))
-        .route("/v1/status", axum::routing::get(detect_service_get_status))
-        .route("/v1/sync", axum::routing::post(detect_service_post_sync))
-        .with_state(state);
+    let token_path = detect_service_token_path(&cli.wallet);
+    let token = load_or_create_detect_service_token(&token_path)?;
+    eprintln!(
+        "tzel-detect: API requests need `Authorization: Bearer <token>`, the token in {}",
+        token_path.display()
+    );
+    let loopback_only = bind_is_loopback(&cli.bind);
+    if !loopback_only {
+        eprintln!(
+            "tzel-detect: warning — listening on a non-loopback address ({}): anyone who can \
+             reach it and holds the token sees this wallet's incoming notes, over plain HTTP. \
+             Prefer 127.0.0.1 behind a TLS proxy.",
+            cli.bind
+        );
+    }
+    let app = detect_service_router(
+        state,
+        DetectServiceAuth {
+            token: std::sync::Arc::new(token),
+            loopback_only,
+        },
+    );
 
     let listener = tokio::net::TcpListener::bind(&cli.bind)
         .await
@@ -12342,5 +12531,191 @@ mod proving_tests {
         let err =
             generate_proof_via_service("http://prover.example.com", "run_shield", &[]).unwrap_err();
         assert!(err.contains("--insecure-http"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod detect_service_auth_tests {
+    use super::*;
+    use std::io::Read as _;
+
+    #[test]
+    fn loopback_hosts() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:8789",
+            "localhost",
+            "LocalHost:1",
+            "[::1]",
+            "[::1]:8789",
+        ] {
+            assert!(host_is_loopback(host), "{host}");
+        }
+        for host in [
+            "evil.example",
+            "evil.example:8789",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example:8789",
+            "127.0.0.2",
+            "0.0.0.0:8789",
+            "::1",
+            "[::1]x",
+            "[::2]:8789",
+            "localhost:",
+            "localhost:port",
+            "localhost:123456",
+            "",
+        ] {
+            assert!(!host_is_loopback(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn loopback_binds() {
+        assert!(bind_is_loopback("127.0.0.1:8789"));
+        assert!(bind_is_loopback("[::1]:8789"));
+        assert!(!bind_is_loopback("0.0.0.0:8789"));
+        assert!(!bind_is_loopback("[::]:8789"));
+        assert!(!bind_is_loopback("192.0.2.1:8789"));
+        assert!(!bind_is_loopback("not an address"));
+    }
+
+    #[test]
+    fn token_comparison() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    fn auth(loopback_only: bool) -> DetectServiceAuth {
+        DetectServiceAuth {
+            token: std::sync::Arc::new("t".repeat(64)),
+            loopback_only,
+        }
+    }
+
+    #[test]
+    fn refusals() {
+        use axum::http::StatusCode;
+        let good = format!("Bearer {}", "t".repeat(64));
+        let a = auth(true);
+        assert_eq!(
+            detect_service_refusal(&a, "/v1/status", Some("127.0.0.1:8789"), Some(&good)),
+            None
+        );
+        assert_eq!(
+            detect_service_refusal(&a, "/v1/status", Some("127.0.0.1:8789"), None).map(|r| r.0),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        let wrong = format!("Bearer {}", "u".repeat(64));
+        assert_eq!(
+            detect_service_refusal(&a, "/v1/sync", Some("localhost"), Some(&wrong)).map(|r| r.0),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        let bare = "t".repeat(64);
+        assert_eq!(
+            detect_service_refusal(&a, "/v1/sync", Some("localhost"), Some(&bare)).map(|r| r.0),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        // A rebinding page: right token or not, a foreign Host is refused.
+        assert_eq!(
+            detect_service_refusal(&a, "/v1/status", Some("evil.example:8789"), Some(&good))
+                .map(|r| r.0),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            detect_service_refusal(&a, "/v1/status", None, Some(&good)).map(|r| r.0),
+            Some(StatusCode::FORBIDDEN)
+        );
+        // Health needs no token, but still a loopback Host.
+        assert_eq!(
+            detect_service_refusal(&a, "/healthz", Some("127.0.0.1"), None),
+            None
+        );
+        assert_eq!(
+            detect_service_refusal(&a, "/healthz", Some("evil.example"), None).map(|r| r.0),
+            Some(StatusCode::FORBIDDEN)
+        );
+        // A non-loopback bind takes any Host, never a missing token.
+        let open = auth(false);
+        assert_eq!(
+            detect_service_refusal(&open, "/v1/status", Some("wallet.lan:8789"), Some(&good)),
+            None
+        );
+        assert_eq!(
+            detect_service_refusal(&open, "/v1/status", Some("wallet.lan:8789"), None).map(|r| r.0),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    #[test]
+    fn token_file_is_made_once_and_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = dir.path().join("watch.json");
+        let path = detect_service_token_path(wallet.to_str().unwrap());
+        assert!(path.to_str().unwrap().ends_with("watch.json.api-token"));
+        let token = load_or_create_detect_service_token(&path).unwrap();
+        assert_eq!(token.len(), 64);
+        assert_eq!(load_or_create_detect_service_token(&path).unwrap(), token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = load_or_create_detect_service_token(&path).unwrap_err();
+            assert!(err.contains("readable by others"), "{err}");
+            assert!(!err.contains(&token), "the token must not be printed");
+        }
+    }
+
+    /// The status line of a raw HTTP/1.1 request to `addr`.
+    fn status_of(addr: std::net::SocketAddr, request: &str) -> String {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = stream.read_to_string(&mut out);
+        out.lines().next().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn the_service_checks_host_and_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = DetectServiceState {
+            // No wallet there: an authenticated status request fails in
+            // the handler (500), past the authentication.
+            wallet: dir.path().join("missing.json").to_str().unwrap().into(),
+            sync_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        };
+        let app = detect_service_router(state, auth(true));
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        runtime.spawn(async move { axum::serve(listener, app).await });
+
+        let request = |path: &str, host: &str, token: Option<&str>| {
+            let auth = token
+                .map(|t| format!("Authorization: Bearer {t}\r\n"))
+                .unwrap_or_default();
+            status_of(
+                addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n"),
+            )
+        };
+        let token = "t".repeat(64);
+        let local = format!("127.0.0.1:{}", addr.port());
+        assert!(request("/healthz", &local, None).contains(" 200 "));
+        assert!(request("/v1/status", &local, None).contains(" 401 "));
+        assert!(request("/v1/status", &local, Some("nope")).contains(" 401 "));
+        assert!(request("/v1/status", &local, Some(&token)).contains(" 500 "));
+        assert!(request("/v1/status", "evil.example", Some(&token)).contains(" 403 "));
+        assert!(request("/healthz", "evil.example", None).contains(" 403 "));
+        runtime.shutdown_background();
     }
 }

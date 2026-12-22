@@ -90,6 +90,24 @@ Endpoints:
 - `GET /v1/status`
 - `POST /v1/sync`
 
+`/v1/status` and `/v1/sync` need a bearer token. On first start the service
+makes one, 32 random bytes in hex, in `<wallet>.api-token` next to the watch
+wallet (mode 0600; a token file others can read is refused), and logs that
+file's path, never the token:
+
+```bash
+curl -H "Authorization: Bearer $(cat alice.watch.json.api-token)" \
+  http://127.0.0.1:8789/v1/status
+```
+
+On a loopback `--bind` (the default `127.0.0.1:8789`) every request, `/healthz`
+included, must also name a loopback host (`127.0.0.1`, `[::1]` or
+`localhost`, with an optional port) in its `Host` header: a web page that
+rebinds its own domain to 127.0.0.1 is refused (403). A non-loopback
+`--bind` takes any `Host`, still needs the token, and logs a warning: the
+service speaks plain HTTP, so put it behind a TLS proxy rather than expose
+it.
+
 `/v1/status` returns sanitized watch state:
 
 - `detect` mode returns candidate matches
