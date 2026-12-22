@@ -1,9 +1,11 @@
 # Proof aggregation: batches of zk TzEL transactions
 
 Status: December 2026. The batch format, its verifier and the aggregator are
-implemented and tested in this repository. The Tezos X zone does not take
-batches yet: its TzEL runtime verifies each transaction's proof alone
-(`DirectProofVerifier::validate`).
+implemented and tested in this repository, and the Tezos X zone takes
+batches: a batch operation (tag 3) carries its members' public values, and
+its DAL payload carries one root over them, which the zone's runtime
+verifies once (`verify_batch_root`, through `validate_aggregate_batch`)
+before applying the members ("Batches in the zone" below).
 
 ## Idea
 
@@ -60,8 +62,10 @@ TzEL program is compiled padded to `2^15` instructions, the shield's own size
 (`zkdsl_compiler::compile_padded`, in `circuit::compile` and in
 `verifier/build.rs`; `tzel_circuit::PROGRAM_LOG_SIZE`, leanVM's `TZEL_KBC`).
 The padding changes the transfers' and unshields' bytecodes and so their IVs,
-and with them the program hashes `ProgramHashes::leanvm` pins (the shield's is
-unchanged). Their in-guest cost and their zk proofs' sizes stay as they were.
+and with them the program hashes `ProgramHashes::leanvm` pins (the padding
+left the shield's unchanged; the shield's hash changed later, when the
+Shield gained its in-guest range check of its amounts). Their in-guest cost
+and their zk proofs' sizes stay as they were.
 
 **The program table.** The tree's statements carry a fixed table of 16 slots
 (`batch_wire::BATCH_TABLE_SLOTS`): slot `j < 11` holds the zk IV of the
@@ -269,21 +273,27 @@ cut.
 
 ## Open points
 
-- **Batches in the zone.** The Tezos X runtime (`tezosx-tzel-runtime`) takes a
-  batch operation whose payload carries the root section and each member's
-  notes. It rebuilds each member's statement from the member's operation and
-  calls `validate_aggregate_batch` with those. A batch has 16 members, each
-  paying a sixteenth of the root's verification; the root is verified in the
-  batch's own run and the members are applied in the following runs. Who
-  aggregates (a publisher role, or the sequencer) is still open.
+- **Batches in the zone (built).** The Tezos X runtime
+  (`tezosx-tzel-runtime`) takes a batch operation, `[3, members]`, each
+  member a shield, transfer or unshield laid out as a single operation; its
+  DAL payload (`"TZELBAT1"`) carries the root section and each member's
+  notes. The runtime rebuilds each member's statement from the member's
+  operation and verifies the root against those with
+  `validate_aggregate_batch` (`verify_batch_root`), in the batch's own run;
+  the members are then applied, as covered by the root, in the runs that
+  follow. The zone currently takes batches of 16, each member paying a
+  sixteenth of the root's verification; the batch size and its gas and
+  fee constants are the zone's and may change. Who aggregates (a publisher
+  role, or the sequencer) is still open.
 - **The table is fixed.** Adding a program, or changing one, changes the
   table's digest, the pinned program hashes and the batch format's meaning: a
   version bump. The table has 5 free slots.
 - **Verification cost.** A batch verifier decompresses and prepares the
   guests' bytecodes (about 5.7 MB each, prepared) and the 11 programs' on
   first use. `tools/batch-wasm-bench` measures the cold and warm costs in
-  WASM (December 2026, leanVM 1f341ba878, and the same on 5306b7e6e2 on
-  upstream ce9d18fe26): a mixed batch of 4 or 16 (a leaf root) takes 1.77e9 /
+  WASM (December 2026, at TzEL e8bfdd5, before the Shield's range check:
+  leanVM 1f341ba878, and the same on 5306b7e6e2 on upstream ce9d18fe26; not
+  re-measured on 8b31aa7fd4): a mixed batch of 4 or 16 (a leaf root) takes 1.77e9 /
   1.79e9 instructions cold and 9.0e8 / 9.2e8 warm; of 64 (a node root) 2.15e9
   cold and 1.29e9 warm, whatever its mix of programs. A single proof takes
   about 5.4e8 to 5.6e8. The root is about 233 to 255 KB.
