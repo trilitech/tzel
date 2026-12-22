@@ -136,7 +136,7 @@ sudo ./scripts/install_tzel_binaries.sh --skip-build --prefix /usr/local
 
 ## Multiasset Notes
 
-Watch wallets are multi-asset-aware as of the Phase E multiasset upgrade:
+Watch wallets handle every asset the zone carries, tez and tokens:
 
 - The encrypted note payload does NOT carry `asset_id` — that would force a
   wire-format bump and a circuit change. Instead, recovery iterates the candidate
@@ -147,11 +147,8 @@ Watch wallets are multi-asset-aware as of the Phase E multiasset upgrade:
   is `H("tzel:asset:" || token_ref ";k=" k)` (`specs/tezosx-detailed.md` §6.2),
   so each exponent of a token is a candidate of its own.
 - Both view-mode and outgoing-mode watchers do this iteration (`view_record_for_note`
-  and `outgoing_record_for_note` in the wallet codebase). Pre-fix watchers hardcoded
-  `ASSET_TEZ` and silently dropped every FA2 note — bugs W1/W2, fixed in commit
-  `6973d82`. Watch-mode UX was broken (auditors / outgoing-history viewers lost
-  visibility of FA2 receipts and sends), though there was no fund loss because
-  full wallets always iterated candidate assets.
+  and `outgoing_record_for_note` in the wallet codebase), as full wallets do, so a
+  watcher sees token receipts and sends (ERC-20 and FA2) as well as tez ones.
 - The `tzel-detect` daemon supports all three watch modes (Detect, View, Outgoing).
   The binary name only telegraphs the most-restricted mode; the daemon logs the
   loaded watch wallet's mode at startup (one of `DETECT mode` / `VIEW mode` /

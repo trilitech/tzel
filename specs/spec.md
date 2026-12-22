@@ -559,7 +559,7 @@ outgoing_ct     —   185 bytes   ChaCha20-Poly1305(role:1 || v:8 || rseed:32 ||
 
 ## Transaction Format
 
-A TzEL operation is two parts (`specs/tezosx-detailed.md` §1): the Tezos X transaction, which carries the public outputs (as below) and a reference to a DAL payload (its pages, length and hash), a few hundred bytes; and the payload, published on the DAL, which carries the proof and the output notes. In a batch, the members' proofs are replaced by one aggregate root of about 232 to 253 KB for the whole batch. Proof sizes are those of zk proofs at rate 1/16 (`circuit/BENCH.md`), compressed.
+A TzEL operation is two parts (`specs/tezosx-detailed.md` §1): the Tezos X transaction, which carries the public outputs (as below) and a reference to a DAL payload (its pages, length and hash), a few hundred bytes; and the payload, published on the DAL, which carries the proof and the output notes. In a batch, the members' proofs are replaced by one aggregate root of about 233 to 255 KB for the whole batch. Proof sizes are those of zk proofs at rate 1/16 (`circuit/BENCH.md`), compressed.
 
 ### Shield
 
