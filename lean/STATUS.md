@@ -16,7 +16,7 @@ Every statement hash is now `keccak256(fields ‖ le64(low) ‖ tag)`
 * The owner tag is taken over the 16-byte LMS `I`, and the LMS layouts are new.
 * Amounts are 16-byte fields.
 * The guest requires a primary non-tez asset.
-* Proofs are plain, not zero-knowledge.
+* Transaction proofs are zero-knowledge: the prover app proves with `prove_zk`.
 
 Note encryption, its KDF, and the key derivations are unchanged.
 Nothing in `lean/` has been edited, so everything still builds. But the

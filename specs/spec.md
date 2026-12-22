@@ -283,8 +283,10 @@ Consumes N private notes and creates exactly 4 new private note slots (Phase C):
 | slot | purpose | asset |
 |------|---------|-------|
 | `cm_1` | recipient note | sender-chosen (either `ASSET_TEZ` or the witness-declared primary non-tez asset `A`) |
-| `cm_2` | change for `cm_1`'s asset | matches `cm_1`'s asset |
-| `cm_3` | second change (for the OTHER asset under the 2-asset balance) | matches the other asset, OR is a zero-value placeholder for pure single-asset transfers |
+| `cm_2` | change | `ASSET_TEZ` or `A` |
+| `cm_3` | second change | `ASSET_TEZ` or `A`, or a zero-value placeholder |
+
+The circuit only requires each of `cm_1`, `cm_2` and `cm_3` to carry `ASSET_TEZ` or `A`, and the two per-asset balances to close. Which change slot holds which asset is a wallet convention (the reference wallet puts the change of `cm_1`'s asset in `cm_2` and the other asset's change in `cm_3`), not a rule the circuit or the zone enforces; a verifier MUST NOT rely on it.
 | `cm_4` | producer fee | permanently `ASSET_TEZ` (DAL slot publisher liquidity argument; asserted in-circuit) |
 
 The guest is compiled once per input count, `1 <= N <= MAX_INPUTS = 5` (the same bound applies to unshield), so a transfer of `N` inputs is proved by the `N`-input transfer program; `N` is also in the sighash's trailer. The program hash names the kind and is the same for every `N` (see [Statement](#statement)). Each input independently carries a hidden asset, but the circuit's witness pins a single "primary non-tez asset" `A` per transaction so the per-asset balance equations close over exactly two accumulators.
@@ -789,7 +791,10 @@ The commitment tree is a left-right Keccak-256 Merkle tree (the auth key tree is
 
 - **Commitment tree position `pos`:** MUST satisfy `0 <= pos < 2^TREE_DEPTH` (TREE_DEPTH=48). The guest takes the position as a `u64` and rejects it if `pos >= 2^TREE_DEPTH`; the same `u64` feeds the nullifier. This prevents alias nullifiers via `pos = real_pos + k*2^TREE_DEPTH`.
 - **Auth tree key index `key_idx`:** MUST satisfy `0 <= key_idx < 2^AUTH_DEPTH` (AUTH_DEPTH=15). The circuit rejects out-of-range indices. This prevents aliasing of auth tree leaves.
-- **Values `v`:** MUST be u64. Arithmetic uses u128 to prevent overflow. The guest range-checks every value and fee to 64 bits; values are hashed as 16-byte fields (8 bytes little-endian, 8 zero bytes) or in a trailer, become public outputs as 32-byte little-endian values, and the verifier checks that integer public outputs fit in 64 bits.
+- **Values `v`:** MUST be u64. Arithmetic uses u128 to prevent overflow. Values are hashed as 16-byte fields (8 bytes little-endian, 8 zero bytes) or in a trailer, and become public outputs as 32-byte little-endian values.
+  - In a Transfer or an Unshield, the guest range-checks every value and fee to 64 bits (its balance check).
+  - In a Shield, the guest does NOT range-check `v_note`, `fee` or `producer_fee`: they are public cells, u64 only because the sighash binds them. A proof whose amount cell is wider than 64 bits proves a sighash over that wider cell, which no verifier that rebuilds the sighash from u64 amounts computes.
+  - Every verifier (the zone, and anything that checks a statement) MUST therefore rebuild the sighash and the commitments from u64 amounts, never from the cells or felts it is given: each integer public output is converted with `felt_to_u64`, which refuses a felt with any nonzero byte above the low 8, and the sighash is recomputed from the resulting `u64`s (as `statement_of_preimage` in `verifier/src/programs.rs` does).
 
 ### Memo-Hash Preimage
 
