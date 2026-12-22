@@ -34,6 +34,11 @@ adapter layer.
   no public-account key: `tzel-wallet deposit` saves the pending pool and
   prints the call (a `cast send` command, or JSON with `--json`).
 
+- **Tokens** (ERC-20 and FA2) enter and leave through the zone's two vaults
+  (`specs/tezosx-detailed.md` §6–7). The wallet prints those calls too:
+  `cast send` for the ERC-20 vault, `octez-client transfer` for the FA2
+  vault (see [Tokens](#tokens-erc-20-and-fa2) below).
+
 A profile is saved next to the wallet:
 
 ```bash
@@ -47,6 +52,111 @@ tzel-wallet --wallet alice.json profile init \
 
 Without the `--dal-*` options the wallet can sync and read balances but not
 submit operations.
+
+### Tokens (ERC-20 and FA2)
+
+A token asset is a token and an exponent `k` (0 to 57): its notes, pools and
+claims count **units** of `10^k` base units, and its id is
+`H("tzel:asset:" || token_ref ";k=" k)`, with `token_ref` either
+`ethereum:0x<lowercase address>` or `tezos:<KT1>#<token_id>`. A different `k`
+is a different asset, so holders of a token should agree on one. The wallet
+recommends `k = max(0, decimals - 6)`: a unit is then 10^-6 token, and a note
+holds up to about 1.8·10^13 tokens. Fees are always tez.
+
+The commands:
+
+| Command | What it does |
+|---|---|
+| `token add --token <ref> [--decimals D] [--k K] [--name N]` | Track an asset (k defaults to the recommendation for `--decimals`). |
+| `token list` | Tracked assets, and the ones the zone has registered. |
+| `token register --token <asset>` | The vault's `register` call (optional: a deposit registers too). |
+| `deposit-token --token <asset> --amount <base units>` or `--tokens <decimal>` | A fresh pool, and the calls that fund it (below). |
+| `deposit --pubkey-hash <pkh> --amount <mutez>` | More tez into a pool the wallet has, e.g. for a token shield's fees. |
+| `shield` / `send` / `unshield ... --asset <asset>` | As for tez, with amounts in units of the asset. |
+| `claims [--recipient R]` | The claims the zone holds for the recipients of this wallet's token unshields. |
+| `claim --token <asset> --recipient R` | The vault's `claim` call, which pays a claim. Anyone may send it. |
+
+`<asset>` is a name given to `token add`, an asset reference
+`<token_ref>;k=<k>`, or a hex asset_id.
+
+How a token moves:
+
+- **Deposit.** The vault takes `amount` base units from the depositor,
+  credits `floor(amount / 10^k)` units to the pool and refunds the rest in
+  the same operation. `deposit-token` makes the pool, saves it, refuses an
+  amount below one unit or above `2^64 - 1` units, and prints the calls. It
+  also prints a tez deposit into the **same pool**: a token shield draws its
+  units from the token's pool and its fee and producer fee from the tez
+  pool at the same pubkey_hash. By default that deposit is the current fee
+  quote plus the producer fee (`--fee-deposit` to choose, `0` to skip and
+  top up later with `deposit --pubkey-hash`). The tez deposit is an EVM
+  gateway call, like `deposit`.
+- **Shield, transfer.** `--asset` picks the token. A transfer or unshield
+  spends notes of the token for the amount and tez notes for the fees, at
+  most five notes in all, with change of each.
+- **Unshield.** A token unshield must go to a recipient of the token's home
+  runtime: `ethereum:0x…` for an ERC-20, `tezos:tz1…` for an FA2. The wallet
+  checks, before proving, that the zone has registered the asset, that the
+  recipient is of its runtime, and that the recipient's claim stays within
+  `2^64 - 1` units. The zone then leaves a claim instead of paying.
+- **Claim.** `claims` lists the pending ones; `claim` prints the vault call
+  that pays `units · 10^k` base units to the recipient. Anyone may send it.
+
+#### ERC-20 walkthrough
+
+```bash
+# Track USDC (6 decimals: k = 0).
+tzel-wallet --wallet alice.json token add \
+  --token ethereum:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48 --decimals 6 --name usdc
+
+# A pool funded with 25 USDC; prints three `cast send` commands: the token's
+# approve, the ERC-20 vault's deposit(address,uint8,uint256,bytes32), and the
+# tez deposit for the fees. Send them in order (add your key options).
+tzel-wallet --wallet alice.json deposit-token --token usdc --tokens 25
+
+# Once they are applied: shield, send, unshield (amounts in units).
+tzel-wallet --wallet alice.json shield --pubkey-hash <pkh> --asset usdc
+tzel-wallet --wallet alice.json sync
+tzel-wallet --wallet alice.json send --to bob.address.json --amount 10000000 --asset usdc
+tzel-wallet --wallet alice.json unshield --amount 5000000 --asset usdc \
+  --recipient ethereum:0x1111111111111111111111111111111111111111
+
+# After the unshield is applied: the claim, and the vault call that pays it
+# (claim(address,uint8,address) on the ERC-20 vault).
+tzel-wallet --wallet alice.json claims
+tzel-wallet --wallet alice.json claim --token usdc \
+  --recipient ethereum:0x1111111111111111111111111111111111111111
+```
+
+The ERC-20 vault is `0xff00000000000000000000000000000000000020`.
+
+#### FA2 walkthrough
+
+```bash
+# Track token 0 of an FA2 contract with 18 decimals (k = 12).
+tzel-wallet --wallet alice.json token add \
+  --token tezos:KT1BEqzn5Wx8uJrZNvuS9DVHmLvG9td3fDLi#0 --decimals 18 --name tkn
+
+# A pool funded with 1.5 tokens, from tz1… (the tokens' owner). Prints three
+# `octez-client transfer` commands (update_operators adding the vault, the
+# vault's %deposit, update_operators removing the vault again) and the tez
+# deposit for the fees. Add `-E <endpoint>` of the zone's Michelson runtime.
+tzel-wallet --wallet alice.json deposit-token --token tkn --tokens 1.5 \
+  --source tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx
+
+tzel-wallet --wallet alice.json shield --pubkey-hash <pkh> --asset tkn
+tzel-wallet --wallet alice.json sync
+tzel-wallet --wallet alice.json unshield --amount 1000000 --asset tkn \
+  --recipient tezos:tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx
+
+# The vault's %claim, sent from any account.
+tzel-wallet --wallet alice.json claims
+tzel-wallet --wallet alice.json claim --token tkn \
+  --recipient tezos:tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx --source alice
+```
+
+The FA2 vault is `KT1TFoKCSiXprwLDx6cSsvtZmzuADgbkpkUP`. FA2 tokens that call
+a receiver hook on the vault are not supported (their deposits fail).
 
 ### One wallet, one host
 

@@ -22,6 +22,9 @@ This directory is the entry point for the project documentation.
 
 - [../apps/README.md](../apps/README.md)
   - the wallets, and how `tzel-wallet` reaches the zone
+  - [tokens](../apps/README.md#tokens-erc-20-and-fa2): ERC-20 and FA2
+    deposits through the zone's vaults, token shields, transfers and
+    unshields, and claims, with a walkthrough per token kind
 - [wallet_detection_service.md](./wallet_detection_service.md)
   - watch-only `tzel-wallet` flow and `tzel-detect`, including
     multiasset note recovery (view + outgoing watch modes try every
@@ -31,7 +34,9 @@ This directory is the entry point for the project documentation.
 
 - `tzel-wallet`
   - the zone's wallet: reads the zone through a node's JSON-RPC,
-    publishes payloads on the DAL, submits operations to the sequencer
+    publishes payloads on the DAL, submits operations to the sequencer;
+    prints the deposit and claim calls of tez and of ERC-20 and FA2 tokens
+    for the user's public account to sign
 - `tzel-detect`
   - watch-only service built on the same wallet model
 

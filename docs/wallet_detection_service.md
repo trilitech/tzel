@@ -143,7 +143,9 @@ Watch wallets are multi-asset-aware as of the Phase E multiasset upgrade:
   assets (tez first, then each asset the zone registers under `/tzel/state/asset/`,
   read at every sync) and recomputes
   the note commitment under each candidate `asset_id`. The asset whose commitment
-  matches the on-chain `cm` is the asset that note carries.
+  matches the on-chain `cm` is the asset that note carries. A token asset's id
+  is `H("tzel:asset:" || token_ref ";k=" k)` (`specs/tezosx-detailed.md` §6.2),
+  so each exponent of a token is a candidate of its own.
 - Both view-mode and outgoing-mode watchers do this iteration (`view_record_for_note`
   and `outgoing_record_for_note` in the wallet codebase). Pre-fix watchers hardcoded
   `ASSET_TEZ` and silently dropped every FA2 note — bugs W1/W2, fixed in commit
