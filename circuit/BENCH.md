@@ -27,6 +27,11 @@ zstd, which barely shrinks them).
 
 At 1/16 proofs are 45 to 48% smaller and took 4 to 21% longer to prove (under that load).
 
+The Shield's u64 range check on its three public amounts (`u64_bytes`, after these runs) costs 166 cycles: XOR 666 → 687,
+MUL 822 → 894, SET 2341 → 2342, DEREF 808 → 880 (JUMP and KECCAK unchanged), memory 6839 → 7026 cells (still `2^13`),
+and its zk proof at 1/16 grew from 140.6 to 140.9 KiB. Its prove time did not move beyond the noise (2.42 s before,
+2.33 s after, the median of 7 at a load average of 16).
+
 The rest of this file measures plain proofs.
 
 ## Statements (`guests/tzel.py`)
