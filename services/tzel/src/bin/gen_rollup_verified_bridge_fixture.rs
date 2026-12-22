@@ -437,8 +437,7 @@ fn generate_shield_proof(
     ]);
 
     let proof = proof_from_bundle(generate_stark_bundle("run_shield.executable.json", &args)?);
-    DirectProofVerifier::verified(false, program_hashes.clone())
-        .validate(&proof, CircuitKind::Shield)?;
+    DirectProofVerifier::verified(program_hashes.clone()).validate(&proof, CircuitKind::Shield)?;
     Ok(proof)
 }
 
@@ -616,7 +615,7 @@ fn generate_transfer_proof(
         "run_transfer.executable.json",
         &args,
     )?);
-    DirectProofVerifier::verified(false, program_hashes.clone())
+    DirectProofVerifier::verified(program_hashes.clone())
         .validate(&proof, CircuitKind::Transfer)?;
     Ok((proof, cm_3, enc_3))
 }
@@ -740,7 +739,7 @@ fn generate_unshield_proof(
         "run_unshield.executable.json",
         &args,
     )?);
-    DirectProofVerifier::verified(false, program_hashes.clone())
+    DirectProofVerifier::verified(program_hashes.clone())
         .validate(&proof, CircuitKind::Unshield)?;
     Ok(proof)
 }

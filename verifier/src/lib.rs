@@ -19,18 +19,13 @@ pub struct DirectProofVerifier {
 
 impl DirectProofVerifier {
     /// A verifier of the programs `program_hashes` names.
-    ///
-    /// `allow_unverified` is a leftover of the trust-me-bro proofs, which no longer exist: it must be `false`, and
-    /// is otherwise ignored (no proof is ever accepted unverified). Kept so that callers such as the Tezos X runtime
-    /// (`verified_leanvm(false)`) keep compiling.
-    pub fn verified(allow_unverified: bool, program_hashes: ProgramHashes) -> Self {
-        debug_assert!(!allow_unverified, "TzEL has no unverified proofs");
+    pub fn verified(program_hashes: ProgramHashes) -> Self {
         Self { program_hashes }
     }
 
-    /// A verifier of the canonical programs ([`leanvm_program_hashes`]); see [`Self::verified`] for the flag.
-    pub fn verified_leanvm(allow_unverified: bool) -> Self {
-        Self::verified(allow_unverified, leanvm_program_hashes())
+    /// A verifier of the canonical programs ([`leanvm_program_hashes`]).
+    pub fn verified_leanvm() -> Self {
+        Self::verified(leanvm_program_hashes())
     }
 
     pub fn from_kernel_config(config: &KernelVerifierConfig) -> Result<Self, String> {
@@ -39,10 +34,7 @@ impl DirectProofVerifier {
                 "verified_program_hashes do not match canonical leanVM program hashes".into(),
             );
         }
-        Ok(Self::verified(
-            false,
-            config.verified_program_hashes.clone(),
-        ))
+        Ok(Self::verified(config.verified_program_hashes.clone()))
     }
 
     pub fn validate(&self, proof: &Proof, circuit: CircuitKind) -> Result<(), String> {
@@ -278,7 +270,7 @@ mod tests {
 
     #[test]
     fn test_direct_verifier_validate_checks_shape_then_program() {
-        let verified = DirectProofVerifier::verified(false, sample_hashes());
+        let verified = DirectProofVerifier::verified(sample_hashes());
         let err = verified
             .validate(&sample_stark_proof(vec![]), CircuitKind::Shield)
             .unwrap_err();
@@ -354,7 +346,7 @@ mod tests {
     #[test]
     fn test_verified_real_bridge_fixture_proofs_validate() {
         let fixture = verified_bridge_fixture();
-        let verifier = DirectProofVerifier::verified(false, fixture.program_hashes.clone());
+        let verifier = DirectProofVerifier::verified(fixture.program_hashes.clone());
 
         verifier
             .validate(&fixture.shield.proof, CircuitKind::Shield)
@@ -442,7 +434,7 @@ mod tests {
 
     #[test]
     fn test_stark_proofs_validate_through_direct_verifier() {
-        let verifier = DirectProofVerifier::verified_leanvm(false);
+        let verifier = DirectProofVerifier::verified_leanvm();
         let transfer = prove_witness(&tzel_circuit::sample::random_transfer(7, 2));
         verifier
             .validate(&transfer, CircuitKind::Transfer)

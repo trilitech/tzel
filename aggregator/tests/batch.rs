@@ -176,7 +176,7 @@ fn a_mixed_batch_round_trips() {
             );
         }
         let circuits: Vec<_> = members.iter().map(circuit).collect();
-        let verifier = DirectProofVerifier::verified_leanvm(false);
+        let verifier = DirectProofVerifier::verified_leanvm();
         assert_eq!(
             verifier
                 .validate_aggregate_batch(&batch.members, &circuits, &batch.root)
@@ -204,7 +204,7 @@ fn a_mixed_batch_round_trips() {
             unshield: [3; 32],
         };
         assert!(
-            DirectProofVerifier::verified(false, other)
+            DirectProofVerifier::verified(other)
                 .validate_aggregate_batch(&batch.members, &circuits, &batch.root)
                 .is_err()
         );
@@ -273,7 +273,7 @@ fn an_altered_statement_is_refused() {
 /// and through the message's.
 #[test]
 fn a_valid_root_over_other_expected_members_is_refused() {
-    let verifier = DirectProofVerifier::verified_leanvm(false);
+    let verifier = DirectProofVerifier::verified_leanvm();
     for (members, batch) in [(small(), small_batch()), (mixed(), mixed_batch())] {
         let circuits: Vec<_> = members.iter().map(circuit).collect();
         verifier
