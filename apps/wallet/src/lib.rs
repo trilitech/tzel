@@ -2872,7 +2872,7 @@ struct UserCli {
     /// pinned program hash and the statement the wallet built, and
     /// verified, before it is used.
     ///
-    /// See tzel-infra/docs/proving-service-api.md for the API contract.
+    /// The API contract is the reprove service's (services/tzel).
     #[arg(long, global = true)]
     proving_service_url: Option<String>,
 
@@ -4580,7 +4580,7 @@ fn generate_proof(
 // proof bundle is ready. Returns the bundle, as `generate_proof` does when
 // spawning `reprove` locally; `ProveConfig::make_proof` verifies either.
 //
-// API contract (see tzel-infra/docs/proving-service-api.md):
+// API contract (the reprove service in services/tzel):
 //   POST {url}/v1/jobs    {"program_hash": "<64-hex>", "arguments": [...]}
 //     → 202 {"job_id": "...", "status": "queued", ...}
 //   GET  {url}/v1/jobs/{id}?wait=30
