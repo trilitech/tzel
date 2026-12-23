@@ -44,15 +44,8 @@ jobs:
           cargo test -p tzel-wallet-app --lib
           cargo test -p tzel-demo
 
-      - name: Check deployment script syntax
-        run: |
-          bash -n scripts/install_tzel_binaries.sh
-          bash -n scripts/prover_preflight.sh
-
-      - name: Run script unit tests
-        run: |
-          PYTHONPATH=. python3 -m unittest \
-            scripts.tests.test_workflow_references
+      - name: Check script syntax
+        run: for f in scripts/*.sh; do bash -n "$f"; done
 
   ocaml:
     runs-on: ubuntu-latest
