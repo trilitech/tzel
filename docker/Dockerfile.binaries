@@ -1,16 +1,14 @@
 # syntax=docker/dockerfile:1.7
 #
-# Binary-distribution image for the tzel runtime artifacts. Published
-# as ghcr.io/<owner>/tzel-binaries:<tag> from
-# .github/workflows/release-binaries.yml. Not meant to be run on its
-# own — downstream image builds (in tzel-infra: wallet daemon,
-# proving-service) consume it via `COPY --from=...`.
+# Binary-distribution image, published as ghcr.io/<owner>/tzel-binaries:<tag>
+# by .github/workflows/release-binaries.yml. Not meant to be run on its own:
+# downstream image builds copy binaries out of it (`COPY --from=...`).
 #
 # What's inside:
 #   /usr/local/bin/tzel-wallet           — wallet CLI
 #   /usr/local/bin/tzel-detect           — wallet auto-detect daemon
-#   /usr/local/bin/reprove               — leanVM ZK STARK prover binary (apps/prover)
-#   /usr/local/bin/gen-proof-bench-args  — proving-service helper
+#   /usr/local/bin/reprove               — leanVM zk prover CLI (apps/prover)
+#   /usr/local/bin/gen-proof-bench-args  — sample witness arguments for reprove
 #   /opt/tzel/VERSION                    — commit SHA + build timestamp
 #
 # The image runs `cat /opt/tzel/VERSION` by default so a smoke

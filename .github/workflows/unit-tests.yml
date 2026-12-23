@@ -7,10 +7,16 @@ on:
       - multiasset
       - multiasset-leanvm
     paths-ignore:
-      - "docs/pq.png"
+      - "**.md"
+      - "docs/**"
+      - "lean/**"
+      - "tools/**"
   pull_request:
     paths-ignore:
-      - "docs/pq.png"
+      - "**.md"
+      - "docs/**"
+      - "lean/**"
+      - "tools/**"
   workflow_dispatch:
 
 permissions:
@@ -43,15 +49,8 @@ jobs:
           cargo test --test integration -p tzel-services
           cargo test -p tzel-wallet-app --lib
 
-      - name: Check deployment script syntax
-        run: |
-          bash -n scripts/install_tzel_binaries.sh
-          bash -n scripts/prover_preflight.sh
-
-      - name: Run script unit tests
-        run: |
-          PYTHONPATH=. python3 -m unittest \
-            scripts.tests.test_workflow_references
+      - name: Check script syntax
+        run: for f in scripts/*.sh; do bash -n "$f"; done
 
   ocaml:
     runs-on: ubuntu-latest

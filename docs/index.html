@@ -811,7 +811,7 @@
         <div>
           <h3>How the stack runs.<br>A Tezos X zone plus DAL.</h3>
           <p>TzEL is designed as a zone of Tezos X: a runtime of the Tezos X kernel next to its Michelson and EVM runtimes. Users deposit from a public account, transact privately inside the zone, and unshield to a Tezos or EVM account.</p>
-          <p>Shielded transactions carry zero-knowledge STARK proofs, and those proofs are large enough that Tezos's data availability layer is a natural place to post them.</p>
+          <p>Shielded transactions carry zero-knowledge STARK proofs, aggregated in batches. A batch's root proof and its encrypted notes are large enough that Tezos's data availability layer is a natural place to post them.</p>
         </div>
         <div class="feature-visual">
           <span class="dim">execution:</span> <span class="hl">Tezos X zone</span><br>
@@ -819,7 +819,7 @@
           <span class="dim">availability:</span> <span class="hl">Tezos DAL</span><br>
           <span class="dim">transactions:</span> <span class="hl">shielded zone txs</span><br>
           <br>
-          <span class="hl">large proofs, posted on the DAL</span>
+          <span class="hl">proofs and notes, posted on the DAL</span>
         </div>
       </div>
 
@@ -857,7 +857,7 @@
           &nbsp;&nbsp;build <span class="hl">STARK proof</span><br>
           <br>
           <span class="dim">zone:</span><br>
-          &nbsp;&nbsp;verify proof and transaction<br>
+          &nbsp;&nbsp;verify the batch's aggregate proof<br>
           <br>
           <span class="hl">no spend key leaves the wallet</span>
         </div>

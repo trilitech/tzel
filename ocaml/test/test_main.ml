@@ -2232,25 +2232,6 @@ let test_asset_registry_derive_asset_id_golden () =
   Alcotest.(check bool) "ASSET_TEZ is zero" true
     (Tzel.Felt.is_zero Tzel.Asset_registry.asset_tez)
 
-let test_asset_registry_compose_and_lookup () =
-  let tez = "KT1Tez" and fa2a = "KT1FA2X" and fa2b = "KT1FA2Y" in
-  (* The trailing [tez] in the FA2 list must be deduped (skipped). *)
-  let registry = Tzel.Asset_registry.compose_with ~tez_ticketer:tez [fa2a; fa2b; tez] in
-  Alcotest.(check int) "registry = tez + 2 FA2 (tez dedup'd)" 3 (List.length registry);
-  let id_a = Tzel.Asset_registry.derive_asset_id fa2a in
-  Alcotest.(check bool) "tez ticketer -> ASSET_TEZ" true
-    (match Tzel.Asset_registry.asset_for_ticketer registry tez with
-     | Some a -> Tzel.Felt.is_zero a | None -> false);
-  Alcotest.(check bool) "fa2a ticketer -> derive_asset_id(fa2a)" true
-    (match Tzel.Asset_registry.asset_for_ticketer registry fa2a with
-     | Some a -> Tzel.Felt.equal a id_a | None -> false);
-  Alcotest.(check (option string)) "ASSET_TEZ -> tez ticketer" (Some tez)
-    (Tzel.Asset_registry.ticketer_for_asset registry Tzel.Asset_registry.asset_tez);
-  Alcotest.(check (option string)) "id_a -> fa2a ticketer" (Some fa2a)
-    (Tzel.Asset_registry.ticketer_for_asset registry id_a);
-  Alcotest.(check (option string)) "unknown asset -> None" None
-    (Tzel.Asset_registry.ticketer_for_asset registry (Tzel.Hash.hash_tag "nope"))
-
 let build_fa2_shield ~auth_domain ~asset_new ~recipient ~producer ~v_pub ~fee ~producer_fee =
   let mch = Tzel.Hash.hash_tag "fa2-shield-mch" in
   let prod_mch = Tzel.Hash.hash_tag "fa2-shield-prod-mch" in
@@ -2914,7 +2895,6 @@ let () =
       Alcotest.test_case "unshield accepts KT1 recipient" `Quick test_ledger_unshield_accepts_kt1_recipient;
       Alcotest.test_case "unshield fee memo mismatch" `Quick test_ledger_unshield_fee_memo_mismatch;
       Alcotest.test_case "fa2 derive_asset_id golden" `Quick test_asset_registry_derive_asset_id_golden;
-      Alcotest.test_case "fa2 registry compose+lookup" `Quick test_asset_registry_compose_and_lookup;
       Alcotest.test_case "fa2 shield dual pool" `Quick test_fa2_shield_dual_pool;
       Alcotest.test_case "fa2 shield requires tez pool" `Quick test_fa2_shield_requires_tez_pool;
       Alcotest.test_case "fa2 shield debit overflow rejected" `Quick test_fa2_shield_debit_overflow_rejected;

@@ -406,9 +406,7 @@ A migration needs:
 * **Drift / CI:** `MANIFEST.toml` and `scripts/drift_check.sh`, and
   `.github/workflows/lean.yml` (drift, build plus axiom audit plus smoke
   vector, difftest).
-* **Rocq removed:** `coq/`, `ocaml/coq_driver/` and
-  `.github/workflows/coq.yml` are deleted. The rest of `ocaml/` still builds
-  with `dune build`.
+* **Rocq removed:** the earlier Rocq model is deleted.
 
 ## Findings
 
@@ -437,30 +435,6 @@ A migration needs:
   one of the tag constants `0x01..0x04`. This is preimage resistance for
   four fixed targets. It is cryptographically mild, but it is an assumption
   the Rocq model did not state.
-* **Documentation drift** (all items below fixed in the protocol docs,
-  2026-12-09, with the rewrite of `README.md`, `specs/spec.md` and
-  `docs/whitepaper.tex` for leanVM):
-  * Fixed: `specs/spec.md` §Transfer/§Unshield headings, `docs/whitepaper.tex`
-    §Transfer and the top-level `README.md` ("Spend up to 7 notes",
-    `N=7` benchmarks) said `1 ≤ N ≤ 7`. The guest has `MAX_INPUTS = 5`;
-    the docs now say `1 ≤ N ≤ 5`.
-  * Fixed: `docs/whitepaper.tex` §Transfer described three outputs and an
-    `[…, cm_1, cm_2, cm_3, mh_1, mh_2, mh_3]` public vector. §Unshield
-    described a single optional change note and omitted `asset_pub` from
-    the public outputs. They now describe the guest's 4 outputs, two
-    optional change slots and `asset_pub` (and the shield vector now lists
-    `asset_new`).
-  * Fixed: `specs/spec.md` §Shield ("debits `v + fee` from `(X, pubkey_hash)`")
-    and the top-level README said an FA2 shield's public fee comes from the
-    FA2 pool. They (and the whitepaper §Shield, which said the same) now
-    follow the kernel (`core/src/lib.rs`, `core/src/kernel_wire.rs`):
-    `fee + producer_fee` come from the tez pool.
-  * Fixed: `specs/spec.md` §"Aggregated Deposit Pools" said
-    `HashMap<pubkey_hash, u64>`. It now says pools are keyed by
-    `(asset_id, pubkey_hash)`.
-  * Fixed: the spec and whitepaper referred to "Cairo" circuits. They now
-    describe the leanVM guest; "Cairo" remains only where the history is
-    explained (the output-preimage framing and the felt bound).
 
 ## Not done / deferred
 
