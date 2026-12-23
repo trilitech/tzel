@@ -1,0 +1,84 @@
+name: lean model
+
+# Lean 4 model of the TzEL circuits (lean/). Two jobs:
+#
+# - drift:    lean/scripts/drift_check.sh re-hashes the modeled leanVM guest
+#             and SDK sources at lean/MANIFEST.toml's [leanvm] commit 5be051f
+#             of trilitech/leanVM (not the root Cargo.toml's) and
+#             compares them with lean/MANIFEST.toml, so a circuit edit forces
+#             a re-review of the Lean Impl mirror. PENDING MIGRATION: TzEL now
+#             builds the zkDSL guest (circuit/), which the model does not
+#             describe yet; the check also pins circuit/guests/tzel.py,
+#             circuit/HASHES.md and hashes/src/lib.rs.
+# - build:    `lake build` (Mathlib from its cache) of the Spec / Impl theory
+#             and of the `tzel-conformance` executable, then the axiom audit
+#             (no sorry / admit / native_decide; standard axioms only) and
+#             the chain-step smoke vector.
+
+on:
+  push:
+    branches: [main, multiasset-leanvm]
+    paths:
+      - "lean/**"
+      - "Cargo.toml"
+      - "circuit/**"
+      - "hashes/**"
+      - ".github/workflows/lean.yml"
+  pull_request:
+    paths:
+      - "lean/**"
+      - "Cargo.toml"
+      - "circuit/**"
+      - "hashes/**"
+      - ".github/workflows/lean.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lean-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+
+      - name: Drift check (circuit SHAs vs lean/MANIFEST.toml)
+        run: ./lean/scripts/drift_check.sh
+
+  build:
+    runs-on: ubuntu-latest
+    needs: drift
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+
+      - name: Install Lean, fetch the Mathlib cache, lake build
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee  # v1.7.1
+        with:
+          lake-package-directory: lean
+          auto-config: "false"
+          build: "true"
+          use-mathlib-cache: "true"
+
+      - name: Axiom audit
+        run: ./lean/scripts/check_axioms.sh
+
+      - name: Smoke run (LM-OTS chain step on zero inputs)
+        # x = 0, auth_pub_seed = 0 (I = 0^16), q = i = j = 0 hashes 55 zero
+        # bytes (I || u32be(0) || u16be(0) || u8(0) || x) under BLAKE2s-256;
+        # cross-checked against Python's hashlib.blake2s(b"\0" * 55).
+        run: |
+          z=0000000000000000000000000000000000000000000000000000000000000000
+          out=$(./lean/.lake/build/bin/tzel-conformance chain_step "$z" "$z" 0 0 0)
+          echo "lean lmots chain step: $out"
+          expected="ef90fc0f87eefcb19db2c62cafc318efa19a08288fa32c34b2d81585b4daf30d"
+          if [[ "$out" != "$expected" ]]; then
+            echo "::error::expected $expected, got $out"
+            exit 1
+          fi
+

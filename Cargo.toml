@@ -1,15 +1,99 @@
 [workspace]
 resolver = "2"
 members = [
-  "apps/demo",
-  "apps/ledger",
+  "aggregator",
+  "apps/prover",
   "apps/wallet",
+  "circuit",
   "core",
+  "hashes",
   "services/tzel",
-  "tezos/rollup-kernel",
   "verifier",
 ]
 
-[patch.crates-io]
-starknet-ff = { path = "third_party/patched-crates/starknet-ff-0.3.7" }
-lambdaworks-math = { path = "third_party/patched-crates/lambdaworks-math-0.13.0" }
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+semicolon_if_nothing_returned = "warn"
+match_bool = "warn"
+needless_pass_by_value = "warn"
+redundant_pub_crate = "allow"
+too_long_first_doc_paragraph = "allow"
+unused_peekable = "allow"
+tuple_array_conversions = "allow"
+transmute_undefined_repr = "allow"
+cognitive_complexity = "allow"
+
+[workspace.dependencies]
+# Upstream leanVM (leanEthereum/leanVM), as a library: the zkDSL compiler, the ISA, the portable verifier and the
+# provers. The TzEL guest and its host code live in `circuit/`. Bumping the rev can change the compiled programs and
+# so their Fiat-Shamir IVs; the pinned program-hash tests in tzel-verifier catch that.
+isa = { git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+lean-verifier = { package = "verifier", git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+zkdsl_compiler = { git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+keccak256 = { git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+lean-primitives = { package = "primitives", git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+lean-vm-core = { package = "lean_vm_core", git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+dispatch = { git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+lean-aggregation = { package = "aggregation", git = "https://github.com/leanEthereum/leanVM", rev = "ce9d18fe2679781bd3e575182234dc4372b176ea" }
+libc = "0.2"
+proptest = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+rand = "0.9"
+rand_chacha = "0.9"
+rand_core = { version = "0.9", default-features = false }
+thiserror = { version = "2", default-features = false }
+tikv-jemallocator = "0.7"
+tracing = "0.1.26"
+tracing-forest = { version = "0.3.0", features = ["ansi", "smallvec"] }
+tracing-subscriber = { version = "0.3.23", features = ["std", "env-filter"] }
+
+
+# FrodoKEM is ~100x slower unoptimized (keygen/encaps/decaps each expand a
+# 976x976 matrix with SHAKE128), which makes debug-mode wallet
+# tests impractically slow. Optimize the KEM, its hash, and tzel-core (where
+# the KEM's generic code is monomorphized) even in dev. opt-level does not
+# turn off debug assertions or overflow checks.
+[profile.dev.package.frodo-kem]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.tzel-core]
+opt-level = 3
+
+# tzel-verifier's build script compiles the TzEL guest and leanVM's batch tree guests (`2^19` instructions each,
+# compiled to a fixed point): minutes unoptimized, seconds optimized. Build scripts and their dependencies are
+# unoptimized by default in every profile.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3
+
+# leanVM in zk mode with the aggregation of zk proofs, at F192 (upstream #1160: E = K[y]/(y^3 + y + 1) over
+# K = GF(2^64), plain WHIR, the WHIR query grind alone): the fork's branch `zk-agg` at 8b31aa7fd4 (tag
+# `zk-agg-2026-12-19` plus the shield's new shape), on upstream ce9d18fe26, with the mixed aggregation trees (one root over every TzEL program,
+# `aggregation::tree::mixed`). Every leanVM crate comes from it, so the prover, the compiler and the verifier agree.
+# The prover is upstream's one prover (`dispatch::TieredProver`); this build does not enable its `cpu_tiers`, so it
+# proves in the base tier, without the CPU's carry-less multiply. The series before the rebase is tagged
+# `zk-agg-pre-2026-12-19` (1f341ba878); the F128 series `zk-agg-f128-final` (in TzEL too, at b8cb8bd).
+[patch."https://github.com/leanEthereum/leanVM"]
+isa = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+verifier = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+zkdsl_compiler = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+keccak256 = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+primitives = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+lean_vm_core = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+dispatch = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+aggregation = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }

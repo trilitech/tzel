@@ -2,8 +2,5 @@
 
 (library
  (name tzel)
- (foreign_stubs (language c) (names blake2s_stubs mlkem_stubs))
- (c_library_flags
-  -Lvendor/mlkem-native/test/build
-  -lmlkem768)
+ (foreign_stubs (language c) (names blake2s_stubs))
  (libraries mirage-crypto hex cstruct yojson digestif))

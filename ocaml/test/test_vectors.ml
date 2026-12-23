@@ -5,24 +5,27 @@
 
    Deterministic (tested via byte-exact comparison):
    - BLAKE2s with the active protocol personalizations
+   - The Keccak-256 statement hashes (circuit/HASHES.md), through the
+     outputs below
    - Full key hierarchy from master_sk
-   - Per-address: d_j, nk_spend, nk_tag, auth_root/auth_pub_seed (depth-16 XMSS tree), owner_tag
-   - ML-KEM 64-byte seed derivation
-   - ML-KEM keygen_det: ek and dk bytes from seed (FIPS 203 deterministic)
-   - ML-KEM encaps_derand: ss and ct from (ek, coins) (deterministic given coins)
+   - Per-address: d_j, nk_spend, nk_tag, auth_root/auth_pub_seed (height-15 LMS tree), owner_tag
+   - KEM 64-byte seed derivation
+   - KEM keygen_det: ek and dk bytes from seed (FIPS 203 deterministic)
+   - KEM encaps_derand: ss and ct from (ek, coins) (deterministic given coins)
    - ChaCha20-Poly1305 encryption (deterministic given key/nonce/plaintext)
    - Detection tag computation
    - memo_ct_hash (H_memo over encrypted note fields)
-   - WOTS+ keygen, sign (from seed, no randomness)
+   - LMS / LM-OTS: identifier and seed derivation, OTS public keys, leaves,
+     deterministic signatures, interior node hashing
    - Merkle roots from leaves
    - Note commitments, nullifiers
-   - Sighash fold
+   - Transfer / unshield / shield sighashes
    - Account IDs
    - Canonical wire encoding byte layout
    - Cross-implementation encrypt: full pipeline with derand encaps
 
    NOT testable via static vectors (malleable/randomized):
-   - ML-KEM randomized encaps (different each run by design)
+   - KEM randomized encaps (different each run by design)
    - STARK proofs (verified via verify_proof, not byte comparison)
    - Any operation that uses /dev/urandom internally
 
@@ -57,6 +60,19 @@ let json_int j = match j with `Int n -> n | _ -> failwith "expected int"
 let json_list j = match j with `List l -> l | _ -> failwith "expected list"
 let json_assoc j = match j with `Assoc a -> a | _ -> failwith "expected assoc"
 let json_field key j = List.assoc key (json_assoc j)
+
+(* Deriving an address builds its full depth-15 LMS tree (millions of
+   Keccak hashes); several sections use the same address, so build each
+   once. *)
+let address_cache = Hashtbl.create 4
+let derive_address master_sk j =
+  let key = (Bytes.to_string master_sk, j) in
+  match Hashtbl.find_opt address_cache key with
+  | Some a -> a
+  | None ->
+    let a = Tzel.Keys.derive_address (Tzel.Keys.derive master_sk) j in
+    Hashtbl.replace address_cache key a;
+    a
 
 let check_hex msg expected actual_bytes =
   Alcotest.(check string) msg expected (hex_of_bytes actual_bytes)
@@ -94,11 +110,10 @@ let test_key_hierarchy_vectors json =
 let test_address_vectors json =
   let kh = json_field "key_hierarchy" json in
   let master_sk = felt_of_hex (json_string (json_field "master_sk" kh)) in
-  let keys = Tzel.Keys.derive master_sk in
   let addrs = json_list (json_field "addresses" json) in
   List.iteri (fun i v ->
     let j = json_int (json_field "j" v) in
-    let addr = Tzel.Keys.derive_address keys j in
+    let addr = derive_address master_sk j in
     let prefix = Printf.sprintf "addr[%d]" i in
     check_hex (prefix ^ ".d_j") (json_string (json_field "d_j" v)) addr.d_j;
     check_hex (prefix ^ ".nk_spend") (json_string (json_field "nk_spend" v)) addr.nk_spend;
@@ -109,45 +124,45 @@ let test_address_vectors json =
     check_hex (prefix ^ ".owner_tag") (json_string (json_field "owner_tag" v)) owner_tag
   ) addrs
 
-(* ── ML-KEM seed derivation ── *)
+(* ── KEM seed derivation ── *)
 
-let test_mlkem_seed_vectors json =
-  let seeds = json_list (json_field "mlkem_seeds" json) in
+let test_kem_seed_vectors json =
+  let seeds = json_list (json_field "kem_seeds" json) in
   List.iteri (fun i v ->
     let kind = json_string (json_field "kind" v) in
     let root = felt_of_hex (json_string (json_field "root" v)) in
     let j = json_int (json_field "j" v) in
     let expected = json_string (json_field "seed" v) in
     let actual = match kind with
-      | "view" -> Tzel.Mlkem.derive_view_seed root j
-      | "detect" -> Tzel.Mlkem.derive_detect_seed root j
-      | _ -> failwith ("unknown mlkem seed kind: " ^ kind) in
-    check_hex (Printf.sprintf "mlkem_seed[%d]" i) expected actual
+      | "view" -> Tzel.Kem.derive_view_seed root j
+      | "detect" -> Tzel.Kem.derive_detect_seed root j
+      | _ -> failwith ("unknown kem seed kind: " ^ kind) in
+    check_hex (Printf.sprintf "kem_seed[%d]" i) expected actual
   ) seeds
 
-(* ── ML-KEM deterministic keygen ── *)
+(* ── KEM deterministic keygen ── *)
 
-let test_mlkem_keygen_vectors json =
-  let vectors = json_list (json_field "mlkem_keygen" json) in
+let test_kem_keygen_vectors json =
+  let vectors = json_list (json_field "kem_keygen" json) in
   List.iteri (fun i v ->
-    let prefix = Printf.sprintf "mlkem_keygen[%d]" i in
+    let prefix = Printf.sprintf "kem_keygen[%d]" i in
     let view_seed = bytes_of_hex (json_string (json_field "view_seed" v)) in
-    let (ek_v, _dk_v) = Tzel.Mlkem.keygen_det view_seed in
+    let (ek_v, _dk_v) = Tzel.Kem.keygen_det view_seed in
     check_hex (prefix ^ ".ek_v") (json_string (json_field "ek_v" v)) ek_v;
     let detect_seed = bytes_of_hex (json_string (json_field "detect_seed" v)) in
-    let (ek_d, _dk_d) = Tzel.Mlkem.keygen_det detect_seed in
+    let (ek_d, _dk_d) = Tzel.Kem.keygen_det detect_seed in
     check_hex (prefix ^ ".ek_d") (json_string (json_field "ek_d" v)) ek_d
   ) vectors
 
-(* ── ML-KEM deterministic encaps ── *)
+(* ── KEM deterministic encaps ── *)
 
-let test_mlkem_encaps_derand_vectors json =
-  let vectors = json_list (json_field "mlkem_encaps_derand" json) in
+let test_kem_encaps_derand_vectors json =
+  let vectors = json_list (json_field "kem_encaps_derand" json) in
   List.iteri (fun i v ->
-    let prefix = Printf.sprintf "mlkem_encaps[%d]" i in
+    let prefix = Printf.sprintf "kem_encaps[%d]" i in
     let ek = bytes_of_hex (json_string (json_field "ek" v)) in
     let coins = bytes_of_hex (json_string (json_field "coins" v)) in
-    let (ss, ct) = Tzel.Mlkem.encaps_derand ek coins in
+    let (ss, ct) = Tzel.Kem.encaps_derand ek coins in
     check_hex (prefix ^ ".ss") (json_string (json_field "ss" v)) ss;
     check_hex (prefix ^ ".ct") (json_string (json_field "ct" v)) ct
   ) vectors
@@ -202,10 +217,10 @@ let test_cross_impl_encrypt_vectors json =
   let ek_d = bytes_of_hex (json_string (json_field "ek_d" v)) in
   let coins_v = bytes_of_hex (json_string (json_field "coins_v" v)) in
   let coins_d = bytes_of_hex (json_string (json_field "coins_d" v)) in
-  let (ss_v, ct_v) = Tzel.Mlkem.encaps_derand ek_v coins_v in
+  let (ss_v, ct_v) = Tzel.Kem.encaps_derand ek_v coins_v in
   check_hex "ss_v" (json_string (json_field "ss_v" v)) ss_v;
   check_hex "ct_v" (json_string (json_field "ct_v" v)) ct_v;
-  let (ss_d, ct_d) = Tzel.Mlkem.encaps_derand ek_d coins_d in
+  let (ss_d, ct_d) = Tzel.Kem.encaps_derand ek_d coins_d in
   check_hex "ss_d" (json_string (json_field "ss_d" v)) ss_d;
   check_hex "ct_d" (json_string (json_field "ct_d" v)) ct_d;
   let value = Int64.of_string (json_string (json_field "v" v)) in
@@ -221,28 +236,48 @@ let test_cross_impl_encrypt_vectors json =
   let mch = Tzel.Encoding.compute_memo_ct_hash enc in
   check_hex "memo_ct_hash" (json_string (json_field "memo_ct_hash" v)) mch
 
-(* ── WOTS+ ── *)
+(* ── LMS / LM-OTS ── *)
 
-let test_wots_vectors json =
-  let vectors = json_list (json_field "wots" json) in
+let test_lms_vectors json =
+  let vectors = json_list (json_field "lms" json) in
+  Alcotest.(check bool) "lms vectors present" true (vectors <> []);
   List.iteri (fun i v ->
-    let seed = felt_of_hex (json_string (json_field "seed" v)) in
-    let pub_seed = felt_of_hex (json_string (json_field "auth_pub_seed" v)) in
-    let key_idx = 0 in
-    let expected_leaf = json_string (json_field "leaf" v) in
-    let pk = Tzel.Wots.keygen ~seed ~pub_seed ~key_idx in
-    let leaf = Tzel.Wots.pk_to_leaf ~pub_seed ~key_idx pk in
-    let prefix = Printf.sprintf "wots[%d]" i in
-    check_hex (prefix ^ ".leaf") expected_leaf leaf;
-    (try
-       let sighash = felt_of_hex (json_string (json_field "sighash" v)) in
-       let expected_sig = json_list (json_field "signature" v) in
-       let sig_vals = Tzel.Wots.sign ~seed ~pub_seed ~key_idx sighash in
-       List.iteri (fun j expected_chain ->
-         check_hex (Printf.sprintf "%s.sig[%d]" prefix j)
-           (json_string expected_chain) sig_vals.(j)
-       ) expected_sig
-     with Not_found -> ())
+    let prefix = Printf.sprintf "lms[%d]" i in
+    let field k = json_string (json_field k v) in
+    let ask_j = felt_of_hex (field "ask_j") in
+    let key_idx = json_int (json_field "key_idx" v) in
+    let auth_pub_seed = Tzel.Lms.derive_auth_pub_seed ask_j in
+    check_hex (prefix ^ ".secret_seed") (field "secret_seed")
+      (Tzel.Lms.derive_auth_secret_seed ask_j);
+    check_hex (prefix ^ ".auth_pub_seed") (field "auth_pub_seed") auth_pub_seed;
+    let ots_pk_hash = Tzel.Lms.auth_ots_public_key_hash ask_j key_idx in
+    check_hex (prefix ^ ".ots_pk_hash") (field "ots_pk_hash") ots_pk_hash;
+    let leaf = Tzel.Lms.auth_leaf_hash ask_j key_idx in
+    check_hex (prefix ^ ".leaf") (field "leaf") leaf;
+    (match Tzel.Lms.auth_leaf_from_ots_pk_hash auth_pub_seed key_idx ots_pk_hash with
+     | Ok l -> check_hex (prefix ^ ".leaf_from_k") (field "leaf") l
+     | Error e -> Alcotest.fail e);
+    let sighash = felt_of_hex (field "sighash") in
+    let expected_sig =
+      Array.of_list (List.map (fun s -> felt_of_hex (json_string s))
+                       (json_list (json_field "signature" v))) in
+    Alcotest.(check int) (prefix ^ ".signature length")
+      Tzel.Lms.auth_sig_felts (Array.length expected_sig);
+    let sig_vals = Tzel.Lms.auth_sign ask_j key_idx sighash in
+    Array.iteri (fun j expected ->
+      check_hex (Printf.sprintf "%s.sig[%d]" prefix j)
+        (hex_of_bytes expected) sig_vals.(j)) expected_sig;
+    (match Tzel.Lms.auth_recover_leaf auth_pub_seed key_idx sighash expected_sig with
+     | Ok l -> check_hex (prefix ^ ".recovered_leaf") (field "leaf") l
+     | Error e -> Alcotest.fail e);
+    let interior = json_field "interior" v in
+    let ifield k = json_string (json_field k interior) in
+    let node =
+      Tzel.Lms.auth_tree_node_hash auth_pub_seed
+        (json_int (json_field "level" interior))
+        (json_int (json_field "parent_idx" interior))
+        (felt_of_hex (ifield "left")) (felt_of_hex (ifield "right")) in
+    check_hex (prefix ^ ".interior.node") (ifield "node") node
   ) vectors
 
 (* ── Merkle ── *)
@@ -287,12 +322,51 @@ let test_note_vectors json =
 
 let test_sighash_vectors json =
   let vectors = json_list (json_field "sighash" json) in
+  Alcotest.(check bool) "sighash vectors present" true (vectors <> []);
   List.iteri (fun i v ->
-    let items = List.map (fun j -> felt_of_hex (json_string j))
-      (json_list (json_field "items" v)) in
-    let expected = json_string (json_field "result" v) in
-    let result = Tzel.Hash.sighash_fold items in
-    check_hex (Printf.sprintf "sighash[%d]" i) expected result
+    let felt k = felt_of_hex (json_string (json_field k v)) in
+    let felts k = List.map (fun j -> felt_of_hex (json_string j))
+        (json_list (json_field k v)) in
+    let amount k = Int64.of_int (json_int (json_field k v)) in
+    let nth4 k = match felts k with
+      | [a; b; c; d] -> (a, b, c, d)
+      | _ -> failwith (k ^ ": expected 4 values") in
+    let result =
+      match json_string (json_field "kind" v) with
+      | "transfer" ->
+        let (cm_1, cm_2, cm_3, cm_4) = nth4 "cms" in
+        let (memo_ct_hash_1, memo_ct_hash_2, memo_ct_hash_3, memo_ct_hash_4) =
+          nth4 "memo_ct_hashes" in
+        Tzel.Transaction.transfer_sighash {
+          auth_domain = felt "auth_domain"; root = felt "root";
+          nullifiers = felts "nullifiers"; fee = amount "fee";
+          cm_1; cm_2; cm_3; cm_4;
+          memo_ct_hash_1; memo_ct_hash_2; memo_ct_hash_3; memo_ct_hash_4;
+        }
+      | "unshield" ->
+        Tzel.Transaction.unshield_sighash {
+          auth_domain = felt "auth_domain"; root = felt "root";
+          nullifiers = felts "nullifiers"; v_pub = amount "v_pub";
+          asset_pub = felt "asset_pub"; fee = amount "fee";
+          recipient_id = felt "recipient";
+          cm_change = felt "cm_change";
+          memo_ct_hash_change = felt "memo_ct_hash_change";
+          cm_change_2 = felt "cm_change_2";
+          memo_ct_hash_change_2 = felt "memo_ct_hash_change_2";
+          cm_fee = felt "cm_fee"; memo_ct_hash_fee = felt "memo_ct_hash_fee";
+        }
+      | "shield" ->
+        Tzel.Transaction.shield_sighash ~auth_domain:(felt "auth_domain")
+          ~pubkey_hash:(felt "pubkey_hash") ~v_pub:(amount "v_note")
+          ~fee:(amount "fee") ~producer_fee:(amount "producer_fee")
+          ~cm_new:(felt "cm_note") ~cm_producer:(felt "cm_producer")
+          ~memo_ct_hash:(felt "memo_ct_hash_note")
+          ~producer_memo_ct_hash:(felt "memo_ct_hash_producer")
+          ~asset_new:(felt "asset_new")
+      | k -> failwith ("unknown sighash kind: " ^ k)
+    in
+    check_hex (Printf.sprintf "sighash[%d]" i)
+      (json_string (json_field "result" v)) result
   ) vectors
 
 (* ── Account IDs ── *)
@@ -320,8 +394,7 @@ let test_wire_encoding_vectors json =
   let expected_nm = json_string (json_field "note_memo" v) in
   (* Reconstruct from the same master_sk *)
   let master_sk = Tzel.Felt.of_u64 12345 in
-  let keys = Tzel.Keys.derive master_sk in
-  let addr = Tzel.Keys.derive_address keys 0 in
+  let addr = derive_address master_sk 0 in
   let pa_wire : Tzel.Encoding.payment_address_wire = {
     d_j = addr.d_j; auth_root = addr.auth_root; auth_pub_seed = addr.auth_pub_seed; nk_tag = addr.nk_tag;
     ek_v = addr.ek_v; ek_d = addr.ek_d;
@@ -329,9 +402,9 @@ let test_wire_encoding_vectors json =
   check_hex "payment_address" expected_pa (Tzel.Encoding.encode_payment_address pa_wire);
   (* For enc/pn/nm, use the same deterministic pattern *)
   let enc : Tzel.Encoding.encrypted_note = {
-    ct_d = Bytes.init 1088 (fun i -> Char.chr (i mod 256));
+    ct_d = Bytes.init Tzel.Encoding.kem_ct_size (fun i -> Char.chr (i mod 256));
     tag = 42;
-    ct_v = Bytes.init 1088 (fun i -> Char.chr ((i + 50) mod 256));
+    ct_v = Bytes.init Tzel.Encoding.kem_ct_size (fun i -> Char.chr ((i + 50) mod 256));
     nonce = Bytes.make 12 '\xAA';
     encrypted_data = Bytes.init 1080 (fun i -> Char.chr ((i + 100) mod 256));
     outgoing_ct = Bytes.make Tzel.Encoding.outgoing_recovery_ct_size '\xBB';
@@ -370,14 +443,14 @@ let () =
     "blake2s",          [ run "vectors" test_blake2s_vectors ];
     "key_hierarchy",    [ run "vectors" test_key_hierarchy_vectors ];
     "addresses",        [ run "vectors" test_address_vectors ];
-    "mlkem_seeds",      [ run "vectors" test_mlkem_seed_vectors ];
-    "mlkem_keygen",     [ run "vectors" test_mlkem_keygen_vectors ];
-    "mlkem_encaps",     [ run "vectors" test_mlkem_encaps_derand_vectors ];
+    "kem_seeds",      [ run "vectors" test_kem_seed_vectors ];
+    "kem_keygen",     [ run "vectors" test_kem_keygen_vectors ];
+    "kem_encaps",     [ run "vectors" test_kem_encaps_derand_vectors ];
     "chacha20",         [ run "vectors" test_chacha20_vectors ];
     "detection_tags",   [ run "vectors" test_detection_tag_vectors ];
     "memo_ct_hash",     [ run "vectors" test_memo_ct_hash_vectors ];
     "cross_impl",       [ run "vectors" test_cross_impl_encrypt_vectors ];
-    "wots",             [ run "vectors" test_wots_vectors ];
+    "lms",              [ run "vectors" test_lms_vectors ];
     "merkle",           [ run "vectors" test_merkle_vectors ];
     "notes",            [ run "vectors" test_note_vectors ];
     "sighash",          [ run "vectors" test_sighash_vectors ];

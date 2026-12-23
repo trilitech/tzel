@@ -1,0 +1,14 @@
+# Host of the root search: tools/batch-wasm-bench's host, its `verify_batch` instructions per input (wasmtime fuel,
+# a fresh instance per input), plus the fail-open guest's counters when the guest exports them.
+#   cargo +1.97.1 run --release -- <guest.wasm> <input>...
+[package]
+name = "tzel-root-search-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wasmtime = { version = "=29.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
+anyhow = "1"
+
+[workspace]

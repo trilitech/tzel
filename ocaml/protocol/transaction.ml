@@ -1,12 +1,12 @@
 (* Transaction types for TzEL — canonical (multiasset, post pubkey_hash
    redesign).
 
-   Public-output shapes match the Rust circuit / kernel EXACTLY (see
-   core::{shield,transfer,unshield}_sighash in core/src/lib.rs and the
-   in-circuit folds in cairo/src/{shield,transfer,unshield}.cairo):
+   Public-output shapes match the Rust kernel EXACTLY (see
+   core::{shield,transfer,unshield}_public_outputs and
+   core::{shield,transfer,unshield}_sighash in core/src/lib.rs):
    - Shield:   [auth_domain, pubkey_hash, v_pub, fee, producer_fee,
-                asset_new, asset_producer, cm_new, cm_producer,
-                memo_ct_hash, producer_memo_ct_hash]
+                cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash,
+                asset_new]
    - Transfer: [auth_domain, root, nf_0..nf_{N-1}, fee,
                 cm_1, cm_2, cm_3, cm_4,
                 memo_ct_hash_1, memo_ct_hash_2, memo_ct_hash_3, memo_ct_hash_4]
@@ -17,17 +17,14 @@
 
    Multiasset: the asset fields carry real L2 asset_ids. A shield's
    [asset_new] is the asset of the recipient note (ASSET_TEZ for a tez
-   shield, derive_asset_id(ticketer) for an FA2 shield); [asset_producer]
-   is always ASSET_TEZ because the producer fee is pinned to tez. An
-   unshield's [asset_pub] is the asset being released to L1. The fold
-   ORDER of these fields matches the deployed circuit exactly; an earlier
-   version of this file silently dropped them, which the per-flow sighash
-   conformance test (test below) now catches.
+   shield, derive_asset_id(ticketer) for an FA2 shield); the producer
+   note is always tez, which the statement fixes, so it has no field. An
+   unshield's [asset_pub] is the asset being released to L1.
 
-   Sighashes use the sighash_fold primitive (BLAKE2s with personalization
-   "sighSP__"). The leading type tag is 0x01 / 0x02 / 0x03 respectively
-   for transfer / unshield / shield, providing cross-construction domain
-   separation. *)
+   Each sighash is ONE Keccak hash of the kind's public outputs, in the
+   order above (circuit/HASHES.md, Hash.sighash): amounts are 16-byte
+   fields (u64 little-endian, then zeros), and the trailer holds the kind
+   (1 transfer, 2 unshield, 3 shield) and the input count. *)
 
 (* Canonical tez asset tag (matches Cairo ASSET_TEZ / Rust ASSET_TEZ). *)
 let asset_tez : Felt.t = Felt.zero
@@ -38,12 +35,11 @@ type shield_public = {
   v_pub : int64;
   fee : int64;
   producer_fee : int64;
-  asset_new : Felt.t;
-  asset_producer : Felt.t;
   cm_new : Felt.t;
   cm_producer : Felt.t;
   memo_ct_hash : Felt.t;
   producer_memo_ct_hash : Felt.t;
+  asset_new : Felt.t;
 }
 
 type transfer_public = {
@@ -100,86 +96,65 @@ type output_desc = {
   memo_ct_hash : Felt.t;
 }
 
-(* Compute the deposit-pool pubkey_hash.
-   pubkey_hash = fold(0x04, auth_domain, auth_root, auth_pub_seed, blind) *)
+(* The deposit pool's pubkey_hash, H(auth_domain || auth_root || I ||
+   blind) (core::deposit_pubkey_hash). *)
 let deposit_pubkey_hash ~auth_domain ~auth_root ~auth_pub_seed ~blind =
-  let items =
-    [
-      Felt.of_int 0x04;
-      auth_domain;
-      auth_root;
-      auth_pub_seed;
-      blind;
-    ]
-  in
-  Hash.sighash_fold items
+  Hash.pubkey_hash ~auth_domain ~auth_root ~auth_pub_seed ~blind
 
-(* Compute the in-circuit shield sighash bound by the WOTS+ signature.
-   sighash = fold(0x03, auth_domain, pubkey_hash, v_pub, fee, producer_fee,
-                  asset_new, asset_producer, cm_new, cm_producer,
-                  memo_ct_hash, producer_memo_ct_hash)
-   The two asset fields are bound because they are public at the L1 bridge
-   boundary; they match core::shield_sighash. *)
+let u64 = Hash.u64_field
+
+(* The shield sighash bound by the LM-OTS signature (core::shield_sighash):
+   kind 3, no inputs, fields [auth_domain, pubkey_hash, v_pub, fee,
+   producer_fee, cm_new, cm_producer, memo_ct_hash, producer_memo_ct_hash,
+   asset_new]. *)
 let shield_sighash ~auth_domain ~pubkey_hash ~(v_pub : int64) ~(fee : int64)
-    ~(producer_fee : int64) ~asset_new ~asset_producer ~cm_new ~cm_producer
-    ~memo_ct_hash ~producer_memo_ct_hash =
-  let items =
+    ~(producer_fee : int64) ~cm_new ~cm_producer ~memo_ct_hash
+    ~producer_memo_ct_hash ~asset_new =
+  Hash.sighash ~kind:Hash.kind_shield ~n_inputs:0
     [
-      Felt.of_int 0x03;
-      auth_domain;
-      pubkey_hash;
-      Felt.of_u64 (Int64.to_int v_pub);
-      Felt.of_u64 (Int64.to_int fee);
-      Felt.of_u64 (Int64.to_int producer_fee);
-      asset_new;
-      asset_producer;
-      cm_new;
-      cm_producer;
-      memo_ct_hash;
-      producer_memo_ct_hash;
+      auth_domain; pubkey_hash; u64 v_pub; u64 fee; u64 producer_fee;
+      cm_new; cm_producer; memo_ct_hash; producer_memo_ct_hash; asset_new;
     ]
-  in
-  Hash.sighash_fold items
 
-(* Compute sighash for transfer:
-   fold(0x01, auth_domain, root, nf_0..nf_{N-1}, fee,
-        cm_1, cm_2, cm_3, cm_4, mh_1, mh_2, mh_3, mh_4) *)
+let shield_public_sighash (pub : shield_public) =
+  shield_sighash ~auth_domain:pub.auth_domain ~pubkey_hash:pub.pubkey_hash
+    ~v_pub:pub.v_pub ~fee:pub.fee ~producer_fee:pub.producer_fee
+    ~cm_new:pub.cm_new ~cm_producer:pub.cm_producer
+    ~memo_ct_hash:pub.memo_ct_hash
+    ~producer_memo_ct_hash:pub.producer_memo_ct_hash ~asset_new:pub.asset_new
+
+(* The transfer sighash (core::transfer_sighash): kind 1, N inputs. *)
 let transfer_sighash (pub : transfer_public) =
-  let items =
-    [Felt.of_int 0x01; pub.auth_domain; pub.root]
-    @ pub.nullifiers
-    @ [
-        Felt.of_u64 (Int64.to_int pub.fee);
-        pub.cm_1; pub.cm_2; pub.cm_3; pub.cm_4;
-        pub.memo_ct_hash_1; pub.memo_ct_hash_2;
-        pub.memo_ct_hash_3; pub.memo_ct_hash_4;
-      ]
-  in
-  Hash.sighash_fold items
+  Hash.sighash ~kind:Hash.kind_transfer
+    ~n_inputs:(List.length pub.nullifiers)
+    ([pub.auth_domain; pub.root]
+     @ pub.nullifiers
+     @ [
+         u64 pub.fee;
+         pub.cm_1; pub.cm_2; pub.cm_3; pub.cm_4;
+         pub.memo_ct_hash_1; pub.memo_ct_hash_2;
+         pub.memo_ct_hash_3; pub.memo_ct_hash_4;
+       ])
 
-(* Compute sighash for unshield:
-   fold(0x02, auth_domain, root, nf_0..nf_{N-1}, v_pub, asset_pub, fee,
-        recipient_id, cm_change, mh_change, cm_change_2, mh_change_2,
-        cm_fee, mh_fee) *)
+(* The unshield sighash (core::unshield_sighash): kind 2, N inputs. *)
 let unshield_sighash (pub : unshield_public) =
-  let items =
-    [Felt.of_int 0x02; pub.auth_domain; pub.root]
-    @ pub.nullifiers
-    @ [
-        Felt.of_u64 (Int64.to_int pub.v_pub);
-        pub.asset_pub;
-        Felt.of_u64 (Int64.to_int pub.fee);
-        pub.recipient_id;
-        pub.cm_change; pub.memo_ct_hash_change;
-        pub.cm_change_2; pub.memo_ct_hash_change_2;
-        pub.cm_fee; pub.memo_ct_hash_fee;
-      ]
-  in
-  Hash.sighash_fold items
+  Hash.sighash ~kind:Hash.kind_unshield
+    ~n_inputs:(List.length pub.nullifiers)
+    ([pub.auth_domain; pub.root]
+     @ pub.nullifiers
+     @ [
+         u64 pub.v_pub;
+         pub.asset_pub;
+         u64 pub.fee;
+         pub.recipient_id;
+         pub.cm_change; pub.memo_ct_hash_change;
+         pub.cm_change_2; pub.memo_ct_hash_change_2;
+         pub.cm_fee; pub.memo_ct_hash_fee;
+       ])
 
 (* Build a shield transaction. The pubkey_hash names the deposit-balance
    pool the shield drains; the recipient and producer notes are picked at
-   shield time and bound by the in-circuit WOTS+ signature (not modeled in
+   shield time and bound by the in-circuit LM-OTS signature (not modeled in
    this OCaml mirror — it trusts that the corresponding STARK has already
    validated). *)
 let build_shield ?(asset_new = asset_tez) ~auth_domain ~pubkey_hash
@@ -195,9 +170,9 @@ let build_shield ?(asset_new = asset_tez) ~auth_domain ~pubkey_hash
     auth_domain;
     pubkey_hash;
     v_pub; fee; producer_fee;
-    asset_new; asset_producer = asset_tez;
     cm_new = note.cm; cm_producer = producer_note.cm;
     memo_ct_hash; producer_memo_ct_hash;
+    asset_new;
   } in
   (pub, note, producer_note)
 
@@ -211,17 +186,19 @@ let build_output ?(asset = asset_tez) ~(d_j : Felt.t) ~(auth_root : Felt.t)
 
 (* Build transfer public outputs and sighash.
    [out1] = recipient (slot 1), [out2] = change_1 (slot 2),
-   [out3] = producer-fee (slot 4).  This helper drives a single-asset
-   transfer, so slot 3 (the second-asset change_2) is left empty
-   (Felt.zero); each note still binds its own asset via its commitment. *)
+   [out3] = change_2 (slot 3), [out4] = producer-fee (slot 4).
+   Every slot carries a real note with a real encrypted note: Rust's
+   apply_transfer appends all four and binds memo_ct_hash(enc_3), so a
+   single-asset transfer fills slot 3 with a zero-value tez change note
+   (what the Rust wallet emits), never with (cm = 0, mh = 0). Each note
+   binds its own asset via its commitment. *)
 let build_transfer_public ~auth_domain ~root ~nullifiers ~(fee : int64)
-    ~(out1 : Note.t) ~(out2 : Note.t) ~(out3 : Note.t)
-    ~memo_ct_hash_1 ~memo_ct_hash_2 ~memo_ct_hash_3 =
+    ~(out1 : Note.t) ~(out2 : Note.t) ~(out3 : Note.t) ~(out4 : Note.t)
+    ~memo_ct_hash_1 ~memo_ct_hash_2 ~memo_ct_hash_3 ~memo_ct_hash_4 =
   let pub = {
     auth_domain; root; nullifiers; fee;
-    cm_1 = out1.cm; cm_2 = out2.cm; cm_3 = Felt.zero; cm_4 = out3.cm;
-    memo_ct_hash_1; memo_ct_hash_2;
-    memo_ct_hash_3 = Felt.zero; memo_ct_hash_4 = memo_ct_hash_3;
+    cm_1 = out1.cm; cm_2 = out2.cm; cm_3 = out3.cm; cm_4 = out4.cm;
+    memo_ct_hash_1; memo_ct_hash_2; memo_ct_hash_3; memo_ct_hash_4;
   } in
   let sighash = transfer_sighash pub in
   (pub, sighash)
@@ -247,15 +224,13 @@ let build_unshield_public ?(asset_pub = asset_tez) ~auth_domain ~root ~nullifier
   let sighash = unshield_sighash pub in
   (pub, sighash)
 
-(* Sign all inputs with WOTS+ *)
+(* Sign all inputs with LM-OTS (one-time key [key_idx] of each input's
+   LMS auth tree). Each signature is C || y[0..133]. *)
 let sign_inputs (inputs : spend_input list) sighash =
-  List.map (fun inp ->
-    let wots_seed = Keys.derive_auth_key_seed inp.ask_j inp.key_idx in
-    let sig_vals = Wots.sign ~seed:wots_seed ~pub_seed:inp.auth_pub_seed ~key_idx:inp.key_idx sighash in
-    (inp, sig_vals)
-  ) inputs
+  List.map (fun inp -> (inp, Lms.auth_sign inp.ask_j inp.key_idx sighash)) inputs
 
-(* Verify a single WOTS+ input signature *)
+(* Verify a single LM-OTS input signature against the input's LMS leaf *)
 let verify_input_sig (inp : spend_input) (sig_vals : Felt.t array) sighash =
   let leaf = Keys.auth_leaf_hash inp.ask_j inp.key_idx in
-  Wots.verify ~pub_seed:inp.auth_pub_seed ~key_idx:inp.key_idx sig_vals sighash leaf
+  Lms.verify_against_leaf ~auth_pub_seed:inp.auth_pub_seed ~key_idx:inp.key_idx
+    sig_vals sighash leaf

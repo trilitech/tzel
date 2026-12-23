@@ -1,70 +1,30 @@
 # Documentation Map
 
-This directory is the entry point for the project documentation.
+Read in this order:
 
-## Start Here
+1. [../README.md](../README.md): project overview, quick start, workspace
+   layout
+2. [../specs/spec.md](../specs/spec.md): protocol definition
+3. [../specs/tezosx-detailed.md](../specs/tezosx-detailed.md): TzEL as a zone
+   of Tezos X: wire format, durable layout, fees, RPCs (the high-level design
+   and its decisions are in [../specs/tezosx.md](../specs/tezosx.md))
+4. [../apps/README.md](../apps/README.md): `tzel-wallet` and how it reaches
+   the zone; [tokens](../apps/README.md#tokens-erc-20-and-fa2): ERC-20 and
+   FA2 deposits through the zone's vaults, token operations and claims
+5. [wallet_detection_service.md](./wallet_detection_service.md): watch-only
+   wallets and the `tzel-detect` service, including multiasset note recovery
 
-- [../README.md](../README.md)
-  - project overview, local quick start, workspace layout
-  - also explains the split between the local developer wallet stack
-    (`sp-client` + `sp-ledger`) and the rollup wallet stack (`tzel-wallet`)
-- [../specs/spec.md](../specs/spec.md)
-  - protocol definition
-- [../specs/security.md](../specs/security.md)
-  - security notes and known limitations
-- [whitepaper.tex](./whitepaper.tex)
-  - lite whitepaper for readers who want the motivation, architecture, and
-    security model without the full normative encoding spec
+Also:
 
-## Tutorials And Guides
+- [../specs/aggregation.md](../specs/aggregation.md): aggregating zk user
+  proofs into one root per batch
+- [../specs/security.md](../specs/security.md): security notes and known
+  limitations
+- [../specs/rationale.md](../specs/rationale.md): design rationale
+- [whitepaper.tex](./whitepaper.tex): lite whitepaper (motivation,
+  architecture, security model), built with the landing page
+  [index.html](./index.html) by `.github/workflows/whitepaper.yml`
 
-- [ushuaianet_tutorial.md](./ushuaianet_tutorial.md)
-  - step-by-step `tzel-wallet` tutorial for the Ushuaianet
-    `deposit -> shield -> send -> unshield` flow, with the current burned
-    `100000` mutez rollup fee plus a private DAL-producer fee note;
-    includes a `Multiasset / FA2 Flows` section covering the `--asset`
-    CLI flag and the FA2-shield-requires-tez-pool rule
-- [wallet_detection_service.md](./wallet_detection_service.md)
-  - watch-only `tzel-wallet` flow and `tzel-detect`, including
-    multiasset note recovery (view + outgoing watch modes iterate
-    the candidate-asset registry)
-- [multiasset_deployment.md](./multiasset_deployment.md)
-  - operator-side runbook for deploying / registering / removing FA2
-    bridge ticketers and the `COMPILE_TIME_FA2_BRIDGES` kernel constant
-
-## Wallets
-
-- `sp-client`
-  - local developer/test wallet that talks to `sp-ledger`
-- `tzel-wallet`
-  - rollup-backed wallet that talks to a rollup node, an optional
-    `tzel-operator` HTTP submission broker, and L1 tooling
-- `tzel-detect`
-  - watch-only service built on the same rollup-backed wallet model
-
-## Deployment Docs
-
-- [../ops/shadownet/README.md](../ops/shadownet/README.md)
-  - public ops host setup (rollup node + DAL node + `tzel-operator`)
-- [../ops/prover/README.md](../ops/prover/README.md)
-  - prover deployment layout
-
-## Component Docs
-
-- [../tezos/rollup-kernel/README.md](../tezos/rollup-kernel/README.md)
-  - rollup kernel build, storage layout, and local sandbox smokes
-
-## Website Assets
-
-- [index.html](./index.html)
-  - landing page
-- [pq.png](./pq.png)
-  - landing page image asset
-
-## Suggested Reading Order
-
-1. [../README.md](../README.md)
-2. [../specs/spec.md](../specs/spec.md)
-3. [ushuaianet_tutorial.md](./ushuaianet_tutorial.md)
-4. [../ops/shadownet/README.md](../ops/shadownet/README.md)
-5. [wallet_detection_service.md](./wallet_detection_service.md)
+The standalone smart-rollup deployment that preceded the zone (its kernel,
+operator, bridge contracts, runbooks and tutorial) is preserved at the git
+tag `standalone-rollup-final`.

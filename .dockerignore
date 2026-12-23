@@ -1,19 +1,10 @@
-# Build artifacts — both the workspace target/ and the separate
-# apps/prover crate's target/ are built fresh inside the image.
-target/
-apps/prover/target/
-cairo/target/
+# Build artifacts — built fresh inside the image.
+**/target/
 ocaml/_build/
-ocaml/vendor/mlkem-native/test/build/
-fuzz/target/
-services/reprover/target/
-tools/wasm-opscan/target/
+lean/.lake/
 
-# Git metadata — revision info is passed via --build-arg, so the
-# image build doesn't need .git/.
+# Git metadata — revision info is passed via --build-arg.
 .git/
-.gitignore
-.gitattributes
 
 # Editor / dev-tool noise
 .vscode/
@@ -22,12 +13,8 @@ tools/wasm-opscan/target/
 .envrc
 *.swp
 *~
-
-# OS noise
 .DS_Store
-Thumbs.db
+.claude/
 
-# CI / repo-only files (not needed inside the image)
+# Repo-only files
 .github/
-findings.md
-new_findings.md

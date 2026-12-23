@@ -1,0 +1,41 @@
+# WASM side of the batch benchmark: tzel-verifier's batch and single-proof verifications, exported for a host that
+# counts WASM instructions (wasmtime fuel). Built like the zone kernel's verifier: full LTO, one codegen unit.
+#   cargo +1.99.0 build --release --target wasm32-unknown-unknown
+[package]
+name = "tzel-batch-wasm-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tzel-verifier = { path = "../../../verifier" }
+tzel-core = { path = "../../../core" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2.17", features = ["custom"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# The verifier's build script compiles the guests: optimize it.
+[profile.release.build-override]
+opt-level = 3
+
+[workspace]
+
+# The workspace's leanVM patch (root Cargo.toml): the verifier is built on the same leanVM as the zone's.
+[patch."https://github.com/leanEthereum/leanVM"]
+isa = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+verifier = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+zkdsl_compiler = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+keccak256 = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+primitives = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+lean_vm_core = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+dispatch = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }
+aggregation = { git = "https://github.com/trilitech/leanVM", rev = "8b31aa7fd4a8e15e1f8f5628f05a8f994dfddb2b" }

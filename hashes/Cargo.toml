@@ -1,0 +1,14 @@
+[package]
+name = "tzel-hashes"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+description = "TzEL's hash layer over Keccak-256 (circuit/HASHES.md)"
+license = "MIT"
+
+[lib]
+name = "tzel_hashes"
+path = "src/lib.rs"
+
+[dependencies]
+sha3 = "0.11"

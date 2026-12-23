@@ -6,71 +6,53 @@
 
 > **WARNING: This project is under active development. Neither the cryptographic scheme nor the implementation should be assumed secure. Do not use for real value. See `specs/spec.md` for the protocol definition used by the code in this repository.**
 
-Privacy on blockchains today relies on elliptic curve cryptography that quantum computers will break. TzEL replaces every elliptic curve with post-quantum alternatives — BLAKE2s hashing, ML-KEM-768 lattice-based encryption, Winternitz-style one-time spend authorization verified inside the STARK, and recursive STARK proofs — with reference proofs around 300 KB and verification around 32--34 ms on an AWS `c8g.16xlarge`.
+Privacy on blockchains today relies on elliptic curve cryptography that quantum computers will break. TzEL replaces every elliptic curve with post-quantum alternatives: hashes, unstructured-lattice encryption, hash-based one-time signatures and STARK proofs.
+
+TzEL is being built as a **zone of Tezos X**: a runtime of the Tezos X kernel (`tezosx-tzel-runtime`, in the Tezos X repository) next to its Michelson and EVM runtimes. Users deposit tez from a public account of either runtime, or ERC-20 and FA2 tokens through the zone's vaults, transact privately inside the zone, and unshield tez to a Tezos or EVM account, or tokens to a claim the token's vault pays out. This repository holds the protocol, the circuits, the proof verifier and the shared state-transition library the runtime links (`tzel-core`, `tzel-verifier`), the aggregator, the wallet, and the specs.
 
 ### Features
 
-- **Post-quantum end-to-end.** No elliptic curves anywhere. BLAKE2s for commitments and nullifiers, ML-KEM-768 for encrypted memos, Winternitz-style one-time signatures for spend authorization (verified inside the STARK), and recursive STARKs for proofs.
-- **~300 KB recursive zero-knowledge proofs.** Two-level recursive STARKs (Cairo AIR -> Stwo circuit reprover) with ZK blinding.
-- **Delegated proving with spend-bound authorization.** Outsource proof generation to an untrusted server. Each spend uses a fresh one-time hash-signature key from a Merkle tree, and the signature is verified inside the STARK, so the prover cannot redirect funds by changing outputs. On an AWS `c8g.16xlarge`, the depth-48 recursive prover measured `4.856s` for shield, `5.235s` for transfer `N=2`, `7.746s` for transfer `N=7`, `5.259s` for unshield `N=2`, and `7.632s` for unshield `N=7`.
-- **Fuzzy message detection.** ML-KEM-based detection keys let a lightweight indexer flag likely-incoming transactions without being able to read them.
+- **Post-quantum end-to-end.** No elliptic curves anywhere. Keccak-256 for commitments, nullifiers and every hash in the circuits (`circuit/HASHES.md`; BLAKE2s for client-side key derivation), FrodoKEM-976 for encrypted memos, LMS / LM-OTS one-time signatures (RFC 8554 structure over the Keccak hash layer) for spend authorization (verified inside the STARK), and hash-based STARKs (leanVM) for proofs.
+- **~140-162 KiB zero-knowledge STARK proofs from leanVM.** The circuits are one zkDSL guest (`circuit/guests/tzel.py`) compiled for upstream [leanEthereum/leanVM](https://github.com/leanEthereum/leanVM) (pinned by git revision in `Cargo.toml`) into 11 programs, one per operation and input count. The verifier checks each proof against the program compiled into it, with the transaction's sighash as public input. A transaction's proof is a single zk-mode proof at rate 1/16, with no recursion or wrapping; the zone takes it under one aggregation layer (below).
+- **Delegated proving with spend-bound authorization.** Outsource proof generation to an untrusted server. Each spend uses a fresh one-time hash-signature key from a Merkle tree, and the signature is verified inside the STARK, so the prover cannot redirect funds by changing outputs.
+- **Fuzzy message detection.** FrodoKEM-based detection keys let a lightweight indexer flag likely-incoming transactions without being able to read them.
 - **Diversified addresses.** Generate unlimited unlinkable addresses from a single master key.
-- **1 KB encrypted memos.** End-to-end encrypted with ML-KEM-768 + ChaCha20-Poly1305.
-- **Flexible N->4 transfers.** Spend up to 7 notes in a single proof and produce a recipient, up to two change notes (one per asset under the multiasset 2-accumulator design), and a DAL-producer fee note without dummy notes.
-- **Multiasset.** Tez and FA2 tokens are both bridgeable; each FA2 ticketer KT1 deterministically maps to an L2 `asset_id = H("tzel:asset:" || ticketer_kt1)`. The on-chain commitment hides which asset a note carries, so rare-asset transactions blend with the common-asset crowd. See [docs/multiasset_deployment.md](./docs/multiasset_deployment.md).
+- **1 KB encrypted memos.** End-to-end encrypted with FrodoKEM-976 + ChaCha20-Poly1305.
+- **Flexible N->4 transfers.** Spend 1 to 5 notes in a single proof and produce four outputs: a recipient, two change notes (one per asset under the multiasset 2-accumulator design; an unused one is a zero-value note), and a DAL-producer fee note. Every transfer publishes all four, so the output count reveals nothing.
+- **Multiasset.** Notes carry an `asset_id`; the protocol, circuits and state transitions handle any number of assets, with fees always in tez. The on-chain commitment hides which asset a note carries, so rare-asset transactions blend with the common-asset crowd. Tokens enter through the zone's vaults, one per token runtime: ERC-20 tokens of the EVM runtime and FA2 tokens of the Michelson runtime (`specs/tezosx-detailed.md` §6–7). An asset is a token and an exponent `k`, counted in units of `10^k` base units; the zone registers it under `/tzel/state/asset/`, and a token unshield leaves a claim the token's vault pays. The wallet's token commands are in [apps/README.md](apps/README.md#tokens-erc-20-and-fa2).
+- **Aggregated batches.** An aggregator (`aggregator/`, CLI `tzel-aggregate`) folds a batch of them, any mix of shields, transfers and unshields, into one plain leanVM root proof, so the zone verifies one root per batch instead of every proof (`specs/aggregation.md`). The zone takes only batches, of 1 to 16 operations, and verifies no user proof itself: a lone operation is a batch of one, whose root the wallet proves over its own proof (about 9 s and 0.9 GB on a desktop CPU). Fees fall with the batch size: a two-input transfer pays about 21,000 mutez alone at 1 gwei, 2,200 in a batch of 16.
 
 ### How it works
 
 A UTXO-based private transaction system where:
-- **Deposits** credit an aggregated rollup pool keyed by `(asset_id, pubkey_hash)` where `pubkey_hash = H(auth_domain, auth_root, auth_pub_seed, blind)` and `asset_id` is determined by the L1 ticketer that emitted the deposit (tez or any registered FA2). Multiple L1 tickets from the same ticketer to `deposit:<hex(pubkey_hash)>` add to the same balance. `shield` debits the asset pool by `v + fee` (or `v + fee + producer_fee` for tez shields) and mints recipient + producer-fee notes (the producer fee is always tez; for FA2 shields the kernel separately debits `producer_fee` from the user's tez pool at the same `pubkey_hash`). The proof's in-circuit WOTS+ signature, verified under the recipient's auth tree, binds the entire request payload — including the chosen asset — so a delegated prover cannot redirect funds.
-- **Transfers** spend 1-7 private notes and create a recipient, up to two change notes, and a DAL-producer fee note (always tez)
-- **Withdrawals** (unshield) destroy private notes, emit an L1 outbox transfer through the bridge ticketer registered for the unshielded asset (`tz1/tz2/tz3` or `KT1` recipient), and create a DAL-producer fee note plus optional change notes
-- **Every shield / transfer / unshield burns at least 100000 mutez (0.1 tez)**, with a simple per-level stepped fee under congestion in the current rollup deployment
-- **Every shield / transfer / unshield also creates a separate private DAL-producer fee note** (permanently tez, regardless of the transaction's primary asset)
-- Every spend is proven with a **zero-knowledge STARK** that verifies the **WOTS+ signature inside the circuit** — the proof itself proves spend authorization
+- **Deposits** credit an aggregated pool keyed by `(asset_id, pubkey_hash)` where `pubkey_hash = H(auth_domain, auth_root, auth_pub_seed, blind)`. A deposit is a call from a public account to the runtime's gateway (`http://tzel/deposit/<hex(pubkey_hash)>`, carrying tez); several deposits to the same pool add up. `shield` mints a recipient note and a producer-fee note. The burned fee and the producer fee are always tez. A tez shield debits `v + fee + producer_fee` from the `(ASSET_TEZ, pubkey_hash)` pool. A shield of another asset debits `v` from the `(asset_id, pubkey_hash)` pool and `fee + producer_fee` from the user's tez pool at the same `pubkey_hash`. The proof's in-circuit LMS signature, verified under the recipient's auth tree, binds the entire request payload — including the chosen asset — so a delegated prover cannot redirect funds.
+- **Transfers** spend 1-5 private notes and always create four notes: a recipient, two change notes (zero-value when unused), and a producer fee note (always tez)
+- **Withdrawals** (unshield) destroy private notes, creating a producer fee note plus optional change notes. A tez withdrawal pays a public account, `tezos:<tz1|tz2|tz3>` (an implicit account; `tz4` and `KT1` are refused) or `ethereum:0x<address>` (not a precompile or system address). A token withdrawal leaves a claim for a recipient in the token's home runtime, which the token's vault pays out
+- **Every operation burns a fee** priced in EVM gas at the block's base fee (`specs/tezosx-detailed.md` §9), and **creates a private producer-fee note** for whoever published its payload on the DAL (permanently tez, regardless of the transaction's primary asset)
+- An operation travels in two parts: its public values go to the sequencer (`tzel_sendRawOperation`), and its **payload** (proof and encrypted notes) is published on the DAL
+- Every spend is proven with a **zero-knowledge STARK** that verifies the **LMS signature inside the circuit** — the proof itself proves spend authorization
 
 ## Quick start
 
 ```bash
 # Build everything
-cargo build --release -p tzel-wallet-app -p tzel-ledger-app
-cd apps/prover && cargo build --release && cd ../..
-cd cairo && scarb build && cd ..
+cargo build --release -p tzel-wallet-app -p tzel-prover-app
 
-# Run the ledger with proof verification (verified mode)
-# If you launch it from elsewhere, also pass --executables-dir /abs/path/to/cairo/target/dev
-target/release/sp-ledger --port 8080 --reprove-bin apps/prover/target/release/reprove &
+# The zone wallet: keys, a zone profile (see apps/README.md), sync and balance.
+target/release/tzel-wallet -w alice.json init
+target/release/tzel-wallet -w alice.json sync
+target/release/tzel-wallet -w alice.json balance
 
-# Run the developer/test wallet harness. The shield path is rollup-only
-# (see `tzel-wallet shield --pubkey-hash <hex> --amount <v>` against a
-# configured rollup profile); the demo `sp-client` exposes scan, balance,
-# transfer, and unshield against the standalone `sp-ledger`.
-target/release/sp-client -w alice.json keygen
-target/release/sp-client -w producer.json keygen
-target/release/sp-client -w producer.json address | sed -n '2,$p' > producer-address.json
-target/release/sp-client -w alice.json scan -l http://localhost:8080
-target/release/sp-client -w alice.json balance
-
-# Run the STARK proofs (requires ~13 GB RAM)
+# Run the STARK proofs
 ./apps/prover/bench.sh
 ```
 
-For deployment-oriented installs with standard paths instead of a workspace checkout:
+`./scripts/install_tzel_binaries.sh --prefix /usr/local` builds and installs
+`tzel-wallet`, `tzel-detect` and `reprove`. The wallet and its zone profile are
+described in `apps/README.md`, the watch-only detection service in
+`docs/wallet_detection_service.md`, and the rest of the docs in `docs/README.md`.
 
-- docs map: `docs/README.md`
-- ops host (rollup node + DAL node + `tzel-operator`): `ops/shadownet/README.md`
-- prover layout: `ops/prover/README.md`
-- watch-only detection service: `docs/wallet_detection_service.md`
-- shared binary installer: `./scripts/install_tzel_binaries.sh --prefix /usr/local --executables-dir /opt/tzel/cairo/target/dev`
-- live public-box smoke: `TZEL_SMOKE_L1_RECIPIENT=tz1... ./scripts/shadownet_live_e2e_smoke.sh /etc/tzel/shadownet.env`
-
-> **WARNING:** The ledger refuses to start unless you pass either `--reprove-bin` (verified STARK proofs) or `--trust-me-bro` (development only, no cryptographic verification). In verified mode it also authenticates the expected `run_shield` / `run_transfer` / `run_unshield` executable hashes from `--executables-dir` (default `cairo/target/dev`). `--trust-me-bro` is never appropriate for real value.
->
-> **REFERENCE IMPLEMENTATION NOTE:** `sp-ledger` is a localhost demo / reference implementation of the proof, nullifier, root, commitment, pubkey_hash binding, deposit-pool, and memo-hash checks. Its `/deposit` endpoint credits an aggregated pool keyed by `pubkey_hash` and `/shield` debits one — both demo-only and unauthenticated, not appropriate for a real public endpoint. The wallet's primary shield path is `tzel-wallet shield --pubkey-hash <hex> --amount <v>` against a configured rollup profile.
->
-> **DEVELOPER WALLET NOTE:** `sp-client` is a developer/reference CLI used for local testing, demos, and integration flows. It persists plaintext secrets and wallet state in local JSON files and is not intended to be a hardened end-user wallet.
-
-For local testing and fast integration loops, `--trust-me-bro` is useful: `sp-client` skips STARK proving and `sp-ledger` accepts unverified bundles so you can exercise the state-transition checks quickly. Keep that mode on localhost only and switch back to `--reprove-bin` for any path where proof verification actually matters.
+> **WARNING:** `tzel-wallet` persists plaintext secrets and wallet state in local JSON files. It is a reference wallet, not a hardened end-user wallet. Every proof it publishes is a real leanVM zk proof; there is no unverified mode.
 
 ## Architecture
 
@@ -79,16 +61,16 @@ For local testing and fast integration loops, `--trust-me-bro` is useful: `sp-cl
 | User Wallet                                             |
 |                                                         |
 | master_sk --> Key Derivation --> Build Transaction      |
-|              + WOTS+ sign sighash      |                |
+|              + LMS sign sighash        |                |
 |                     +------------------+--------------+ |
 |                     | Delegated Prover (untrusted)    | |
 | witness data:       |                                 | |
-| nk_spend, d_j, --> | Cairo AIR proof                 | |
+| nk_spend, d_j, --> | leanVM: TzEL zkDSL program     | |
 | v, rseed, paths,    |      |                          | |
-| wots_sig            | Stwo circuit reprover           | |
+| auth_sig            | STARK prover (zk mode)          | |
 |                     |      |                          | |
-|                     | ZK proof (~300 KB)             | |
-|                     | (WOTS+ sig verified in-circuit) | |
+|                     | proof (~140-162 KiB)            | |
+|                     | (LMS sig verified in-circuit)   | |
 |                     +------+--------------------------+ |
 |                            |                            |
 |                      proof | (public outputs: auth      |
@@ -97,17 +79,20 @@ For local testing and fast integration loops, `--trust-me-bro` is useful: `sp-cl
 |                            |  hashes, recipient hashes) |
 |                            v                            |
 +-----------------------+---+-----------------------------+
-                        | proof + note_data
+                        | aggregated alone or with others (1..16)
+                        | batch -> sequencer
+                        | payload (root + notes) -> DAL
                         v
 +---------------------------------------------------------+
-| On-chain Contract                                       |
+| Tezos X kernel: the TzEL runtime                        |
 |                                                         |
-|  * Verify STARK proof (spend auth already proven)       |
+|  * Verify one aggregate root per batch of 1..16         |
+|    user proofs (spend auth already proven)              |
 |  * Check nullifiers not in global NF_set                |
 |  * Check root in historical anchor set                  |
 |  * Append new commitments to Merkle tree T              |
-|  * Credit per-pool aggregated balances on L1 deposits   |
-|  * Queue / emit L1 withdrawals                          |
+|  * Credit per-pool balances on gateway deposits         |
+|  * Pay unshields to Michelson or EVM accounts           |
 +---------------------------------------------------------+
 ```
 
@@ -122,21 +107,21 @@ master_sk
 |   +-- ask_base
 |       +-- ask_j       -- per-address auth secret (never leaves wallet)
 |           +-- auth_pub_seed_j
-|           +-- auth_root_j -- Merkle root of 65536 one-time WOTS+ keys
+|           +-- auth_root_j -- LMS root of 32768 one-time LM-OTS keys
 |
 +-- incoming_seed
 |   +-- dsk
 |   |   +-- d_j         -- per-address diversifier
 |   +-- view_root
-|   |   +-- seed_v_j    -- per-address ML-KEM viewing key seed
+|   |   +-- seed_v_j    -- per-address FrodoKEM viewing key seed
 |   +-- detect_root
-|       +-- seed_d_j    -- per-address ML-KEM detection key seed
+|       +-- seed_d_j    -- per-address FrodoKEM detection key seed
 |
 +-- outgoing_seed       -- sender-side recovery key for created outputs
 ```
 
 - **nk_spend** given to the prover (can generate proof but not sign)
-- **ask** never leaves the wallet (derives one-time WOTS+ signing keys)
+- **ask** never leaves the wallet (derives one-time LM-OTS signing keys)
 - **auth_root** and **auth_pub_seed** are bound into the commitment, stay private on-chain
 - **d_j** identifies which address a note was sent to
 - **outgoing_seed** decrypts sender-recovery ciphertexts only for outputs this wallet created
@@ -144,83 +129,100 @@ master_sk
 ## Note structure
 
 ```
-owner_tag = H_owner(auth_root, auth_pub_seed, nk_tag)
-cm = H_commit(d_j, v, rcm, owner_tag)   -- commitment (in Merkle tree)
-nf = H_nf(nk_spend, H_nf(cm, pos))      -- nullifier (prevents double-spend)
+owner_tag = H_owner(auth_root, nk_tag, I)              -- I: the LMS key identifier
+cm = H_commit(d_j, asset_id, rcm, owner_tag; v)         -- commitment (in Merkle tree); v in the trailer
+nf = H_nf(nk_spend, cm; pos)                            -- nullifier (prevents double-spend); pos in the trailer
 ```
 
 ## Project structure
 
 ```
-docs/                   Site assets
-specs/                  Protocol spec and shared test vectors
-apps/                   Thin shells (wallet, ledger, prover, demo)
-tezos/                  Tezos-specific integration targets
-  rollup-kernel/        Tezos smart-rollup kernel scaffold
-core/                   Shared deterministic Rust protocol/state layer
-verifier/               Shared Rust proof-verification bridge
-services/               Rust libraries used by the shells and tests
-  reprover/             STARK reproving binary/library
-  tzel/                 Shell-facing Rust service crate
-cairo/                  Cairo circuits and executable build
-ocaml/                  Independent OCaml implementation
-  protocol/             Pure protocol modules
-  services/             Ledger/prover service modules
+docs/                   Docs map, whitepaper, detection-service guide,
+                        landing page
+specs/                  Protocol spec, zone design, shared test vectors
+apps/                   Thin shells (wallet, prover)
+core/                   Shared deterministic protocol/state layer,
+                        linked by the zone's runtime
+verifier/               Proof and batch-root verification, linked by
+                        the zone's runtime
+aggregator/             Batch aggregation (tzel-aggregate)
+circuit/                The zkDSL TzEL guest, its hosts and HASHES.md
+hashes/                 The Keccak hash layer (tzel-hashes), shared by
+                        core and the circuit
+services/tzel/          Rust service crate used by the shells and tests
+ocaml/                  Independent OCaml implementation (cross-checked
+                        against the Rust one in CI)
+fuzz/                   cargo-fuzz targets
+lean/                   Lean 4 formal model of the circuits (pending
+                        migration: it models the old RISC-V guest)
+tools/                  Measurement tools (batch-wasm-bench, root-search)
+                        and the leanVM rebase script
+scripts/, docker/       Binary installer, OCaml test runner, release image
 ```
+
+The circuits are in `circuit/`: the zkDSL guest `circuit/guests/tzel.py`, the
+hosts that build its witnesses, and the argument-file parser of the prover.
+The verifier compiles the guest into its program table at build time
+(`verifier/build.rs`). leanVM's crates are upstream leanEthereum/leanVM's,
+patched (`[patch]` in `Cargo.toml`) to the trilitech/leanVM fork's `zk-agg`
+branch at the pinned revision: upstream with the fork's zk and aggregation
+patches on top. It needs Rust 1.97 or later (`rust-toolchain.toml` pins
+1.99.0).
 
 ## Running benchmarks
 
 ```bash
 ./apps/prover/bench.sh
-./apps/prover/bench.sh --depth 16
 ```
 
-Latest reference numbers for the depth-48 recursive prover on an AWS `c8g.16xlarge`:
+The script proves and verifies shield, unshield (`N=1`, `N=5`) and transfer
+(`N=1`, `N=2`, `N=5`) and prints prove time, verify time, peak RSS and proof
+size.
 
-| Proof | Total prove time | Verify time | Peak RSS | Proof size |
-| --- | ---: | ---: | ---: | ---: |
-| Shield | `4.856s` | `32ms` | `13.19 GiB` | `297.6 KiB` |
-| Transfer `N=2` | `5.235s` | `32ms` | `16.66 GiB` | `289.5 KiB` |
-| Transfer `N=7` | `7.746s` | `32ms` | `24.96 GiB` | `289.2 KiB` |
-| Unshield `N=2` | `5.259s` | `32ms` | `16.59 GiB` | `289.4 KiB` |
-| Unshield `N=7` | `7.632s` | `34ms` | `24.76 GiB` | `301.3 KiB` |
+Proving times are in `circuit/BENCH.md` (about 2 to 5 s per zk proof at rate
+1/16 on a loaded machine).
 
-## Rollup kernel MVP
+Known figures for the current stack (zkDSL guest on leanVM, zk proofs at rate 1/16):
 
-The shared deterministic Rust layer is in `core/`.
-Both the HTTP ledger path and the rollup-kernel MVP are meant to call that same
-logic rather than fork state-transition code.
+| Quantity | Value | Source |
+| --- | ---: | --- |
+| Proof size (zstd-compressed `proof_bytes`, zk, rate 1/16) | about 140 KiB (`N=1`) to 162 KiB (`N=3..5`) | `circuit/BENCH.md` |
+| Note data per output | 32,895 bytes | `specs/spec.md`, "On-Chain Note Data" |
+| Verification in the WASM PVM, one batch root | 1.25e10 ticks cold for one member, up to 1.30e10 for 16; worst adversarial root found 1.321e10, bound 1.4e10 (20,289,320 gas); measured at a pinned revision (see the Tezos X repository) | `specs/tezosx-detailed.md` §9.1 |
+| Batch root size | about 216 KB (1 member) to 252 KB (16 members) | measured |
+| Proving a 1-member root | about 9 s, 0.9 GB, desktop CPU | measured |
+| Burned fee per member, 2-input transfer, 1 gwei | 21,246 / 11,067 / 5,976 / 2,158 mutez in a batch of 1 / 2 / 4 / 16 | `specs/tezosx-detailed.md` §9.2 |
 
-The Tezos smart-rollup kernel scaffold lives in
-`tezos/rollup-kernel/`.
+## The Tezos X zone
 
-It:
-- reads raw inbox messages from the WASM host
-- persists basic durable state for inbox stats and the last message seen
-- decodes Tezos Data Encoding inbox messages into shared TzEL request types
-- treats `transfer` as the only fully internal rollup transaction, with bridge-`deposit` + `shield` handling rollup ingress and `unshield` (which directly emits an L1-outbox transfer to the requested tz/KT1 recipient) handling egress
-- applies the shared transition logic from `tzel-core`
-- persists path-addressed durable state for notes, per-pool deposit balances, applied-shield commitments, roots, nullifiers, withdrawal queue, bridge ticketer, verifier config, and the commitment-tree frontier
-- verifies proofs through the shared verifier path without linking prover code
+The zone's runtime, `tezosx-tzel-runtime`, is developed on top of Tezos X
+master, in the Tezos X repository. It links `tzel-core` (state transitions) and `tzel-verifier` (proof
+verification) from this one. Its wire format, durable layout, fees and RPCs
+are specified in `specs/tezosx-detailed.md`.
 
-Build it with:
+The wallet (`tzel-wallet`, `apps/wallet/src/zone.rs`) speaks to the zone
+directly: it aggregates each operation alone into a batch of one,
+publishes the batch's payload on the DAL, sends the batch to an EVM node
+with `tzel_sendRawOperation` (or prints the L1 call that forces it through
+the delayed inbox, `--force-l1`), and reads the zone's state with the
+node's `stateValue` RPC.
 
-```bash
-./scripts/build_rollup_kernel_release.sh
-```
+The standalone smart-rollup deployment that preceded the zone (its kernel,
+operator, bridge contracts and ops scripts) was removed; it is preserved at
+the git tag `standalone-rollup-final`.
 
 ## Known limitations
 
 See `specs/security.md` for the full security notes and operational caveats. Key items:
 
 - **Active development** -- protocol and implementation are not audited for production use
-- **Reference ledger is localhost-only** -- `sp-ledger` is a demo/reference verifier for the protocol checks, not a real authenticated server
-- **`sp-client` is a developer/test harness** -- it is useful for local testing and fixtures, not as a hardened end-user wallet
-- **WOTS+ key reuse compromises funds** -- unlike multi-use signature schemes, reusing a WOTS+ key lets an attacker forge signatures and steal funds
-- **One-time key exhaustion** -- each address has 65536 signing keys; rotate addresses before exhaustion
+- **`tzel-wallet` is a reference wallet** -- it keeps plaintext secrets in local files and is not a hardened end-user wallet
+- **One-time key reuse compromises funds** -- unlike multi-use signature schemes, reusing an LM-OTS key lets an attacker forge signatures and steal funds
+- **One-time key exhaustion** -- each address has 32768 signing keys; rotate addresses before exhaustion
 - **N is not private** -- nullifier count reveals input count
 - **Detection is honest-sender** -- malicious sender can bypass detection
 
 ## License
 
-Copyright (c) 2026 Arthur Breitman. All rights reserved.
+MIT License — see [LICENSE](LICENSE).
+Copyright (c) 2026 Arthur Breitman.

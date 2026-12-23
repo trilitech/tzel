@@ -1,48 +1,28 @@
-name: site (landing page + whitepaper + wallet)
+name: site (landing page + whitepaper)
 
-# Builds the site bundle: landing page, whitepaper PDF (xelatex),
-# wallet page (docs/wallet.html), and wallet install script
-# (docs/wallet-install.sh).
-#
-# Two-environment publishing model:
-#   1. Staging  — https://trilitech.github.io/tzel/   (auto, every push to main)
-#   2. Production — https://tzel.tezos.com  (only on `site-v*` tag push)
-#
-# Tagging workflow for a production release:
-#
-#   git tag site-v2026.05.07      # date-based; suffix `-2`, `-3`, ... for re-deploys
-#   git push origin site-v2026.05.07
-#
-# Tag prefix is `site-v*` to keep the release-binaries.yml `v*` tag
-# namespace distinct — pushing a `vX.Y.Z` binary release tag will not
-# trigger a site deploy, and vice versa.
-#
-# Pages source is set to "GitHub Actions" (build_type = workflow).
-# Rollback to legacy /docs deploy:
-#
-#   gh api repos/trilitech/tzel/pages -X PUT \
-#     -f build_type=legacy \
-#     -f source[branch]=main -f source[path]=/docs
-#
-# Only index.html and the generated whitepaper.pdf are published.
-# Other docs/ files are reached via the repo browser on github.com.
+# Builds the site (docs/index.html and the whitepaper PDF) and publishes it:
+#   - staging, https://trilitech.github.io/tzel/: every push to main;
+#   - production, https://tzel.tezos.com: a `site-v*` tag push, e.g.
+#     `git tag site-v2026.05.07 && git push origin site-v2026.05.07`
+#     (suffix -2, -3, ... for re-deploys). The prefix keeps it apart from
+#     release-binaries.yml's `v*` tags.
 
 on:
   push:
-    # No `paths:` filter here on purpose. We want a `site-v*` tag push
-    # to always trigger a production build, even when the tagged
-    # commit doesn't itself touch docs/ — the operator's intent is
-    # "ship the current state of the site," not "ship because the
-    # last commit changed docs."
+    # Branch pushes build only when the site's sources change. GitHub does
+    # not evaluate `paths:` for tag pushes, so a `site-v*` tag always ships
+    # the site.
     branches: [main]
     tags:
       - "site-v*"
+    paths:
+      - "docs/index.html"
+      - "docs/whitepaper.tex"
+      - ".github/workflows/whitepaper.yml"
   pull_request:
     paths:
       - "docs/index.html"
       - "docs/whitepaper.tex"
-      - "docs/wallet.html"
-      - "docs/wallet-install.sh"
       - ".github/workflows/whitepaper.yml"
   workflow_dispatch:
 
@@ -51,8 +31,7 @@ permissions:
   pages: write
   id-token: write
 
-# Pages-deploy concurrency: don't cancel an in-flight deploy with a
-# fresher commit; let the running deploy finish first.
+# Let a running deploy finish before the next one starts.
 concurrency:
   group: pages-${{ github.ref }}
   cancel-in-progress: false
@@ -62,16 +41,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        # Pinned to commit SHA rather than @v6 so a tag retag cannot
-        # silently change what we run. Bump by re-resolving the v6
-        # tag against the upstream actions/checkout repo.
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
 
       - name: Install TeX Live (xelatex + latexmk + common packages)
-        # Stock Ubuntu apt repos rather than a third-party LaTeX action,
-        # so the dependency chain is just GitHub-maintained actions/*
-        # plus apt. ~3-5 min install per cold run; transparent
-        # provenance.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -82,21 +54,14 @@ jobs:
             latexmk
 
       - name: Compile whitepaper with xelatex
-        # Manual \begin{thebibliography} (no biber/biblatex), so two
-        # xelatex passes resolve all citations. latexmk schedules them.
         working-directory: docs
         run: latexmk -xelatex -interaction=nonstopmode -halt-on-error whitepaper.tex
 
       - name: Stage Pages bundle
-        # Bundle: landing page, whitepaper PDF, wallet page, install script.
-        # The rest of docs/ stays out of the published site — readers
-        # reach those files via the public repo on github.com.
         run: |
           mkdir -p _site
           cp docs/index.html _site/index.html
           cp docs/whitepaper.pdf _site/whitepaper.pdf
-          cp docs/wallet.html _site/wallet.html
-          cp docs/wallet-install.sh _site/wallet-install.sh
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9  # v5.0.0
@@ -104,13 +69,7 @@ jobs:
           path: _site
 
   deploy:
-    # STAGING — https://trilitech.github.io/tzel/
-    #
-    # Auto-publishes on every push to main (and on workflow_dispatch
-    # from main). Explicitly skips PR builds (which run for CI
-    # feedback only) and tag pushes (which target production, not
-    # staging — Pages would otherwise overwrite staging with
-    # whatever older commit the tag points at).
+    # Staging: branch pushes and dispatches only (not PRs, not tags).
     if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/heads/')
     needs: build
     runs-on: ubuntu-latest
@@ -123,21 +82,7 @@ jobs:
         uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128  # v5.0.0
 
   deploy-s3:
-    # PRODUCTION — https://tzel.tezos.com
-    #
-    # Triggered by `site-v*` tag pushes only. The tag is the audit
-    # trail: `git tag site-v2026.05.07 <sha>` records exactly which
-    # commit shipped to prod, and re-pushing or moving the tag
-    # re-runs this job. Rollback = delete the bad tag, re-tag a
-    # known-good SHA, push.
-    #
-    # Two-tier publishing model:
-    #   * Every main push  → staging (deploy job)
-    #   * Every site-v* tag → production (this job)
-    #
-    # The workflow-level concurrency group (pages-${{ github.ref }})
-    # uses the ref, so staging pushes and prod tags don't fight each
-    # other; back-to-back tag pushes serialize on the same group key.
+    # Production: `site-v*` tags only. Rollback: re-tag a known-good commit.
     needs: build
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/site-v')
@@ -146,25 +91,16 @@ jobs:
       CF_DIST_ID: ${{ secrets.AWS_CLOUDFRONT_DISTRIBUTION_ID }}
     steps:
       - name: Download Pages artifact
-        # The Pages artifact uploaded by upload-pages-artifact@v5 is a
-        # regular GitHub artifact named `github-pages` containing a
-        # single `artifact.tar`. download-artifact@v4 (also v2 of the
-        # @actions/artifact API) reads it directly, no rebuild needed.
+        # The Pages artifact is a regular artifact holding artifact.tar.
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: github-pages
           path: _site
 
       - name: Extract artifact
-        # The tar's contents (index.html, whitepaper.pdf) sit at the
-        # root, so extracting into _site/ reproduces the layout the
-        # build job staged.
         run: tar -xf _site/artifact.tar -C _site && rm _site/artifact.tar
 
       - name: Configure AWS credentials
-        # Sets AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION
-        # env vars for subsequent `aws` calls. Pinned to a commit SHA
-        # for the same reason as the actions/* pins above.
         uses: aws-actions/configure-aws-credentials@ececac1a45f3b08a01d2dd070d28d111c5fe6722  # v4.1.0
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -172,19 +108,7 @@ jobs:
           aws-region: ${{ secrets.AWS_REGION }}
 
       - name: Upload index.html
-        # The bucket is shared with other static pages/docs, so we
-        # never use `aws s3 sync --delete` (it would prune anything
-        # at the root that isn't in _site/). Each file we manage is
-        # uploaded explicitly by name; unrelated keys in the bucket
-        # are left untouched.
-        #
-        # `--cache-control "no-cache"` ensures direct-to-bucket
-        # requests (no CDN, or CDN bypass) re-validate the landing
-        # page on every load instead of relying on browser heuristic
-        # caching. CloudFront TTLs are governed by the distribution;
-        # the invalidation step below busts the edge cache.
-        # `--content-type` is set explicitly because the AWS CLI
-        # otherwise infers from extension only on `sync`, not `cp`.
+        # The bucket is shared: upload each file by name, never `sync --delete`.
         run: |
           aws s3 cp _site/index.html \
             s3://${{ secrets.AWS_S3_BUCKET }}/index.html \
@@ -192,41 +116,13 @@ jobs:
             --content-type "text/html"
 
       - name: Upload whitepaper.pdf
-        # PDF is replaced wholesale on every deploy. No Cache-Control
-        # override: default behaviour is fine because the URL is
-        # stable and CloudFront invalidation (when configured)
-        # handles freshness at the edge.
         run: |
           aws s3 cp _site/whitepaper.pdf \
             s3://${{ secrets.AWS_S3_BUCKET }}/whitepaper.pdf \
             --content-type "application/pdf"
 
-      - name: Upload wallet page
-        # Uploaded as `wallet.html` (with extension) so the canonical
-        # URL is https://tzel.tezos.com/wallet.html.
-        run: |
-          aws s3 cp _site/wallet.html \
-            s3://${{ secrets.AWS_S3_BUCKET }}/wallet.html \
-            --cache-control "no-cache" \
-            --content-type "text/html"
-
-      - name: Upload wallet-install.sh
-        # no-cache so every `curl | sh` fetches the latest version.
-        # Content-type must be set explicitly; S3 cannot infer it from
-        # the file extension when the key has no extension (not the case
-        # here, but good practice regardless).
-        run: |
-          aws s3 cp _site/wallet-install.sh \
-            s3://${{ secrets.AWS_S3_BUCKET }}/wallet-install.sh \
-            --cache-control "no-cache" \
-            --content-type "text/x-shellscript; charset=utf-8"
-
       - name: Invalidate CloudFront cache
-        # Optional: only runs when AWS_CLOUDFRONT_DISTRIBUTION_ID is
-        # set, so the workflow works whether or not a CDN fronts the
-        # bucket. `/*` is one wildcard path = one billable invalidation
-        # (free tier covers 1000/month, well above any plausible deploy
-        # rate here).
+        # Only when a CloudFront distribution fronts the bucket.
         if: env.CF_DIST_ID != ''
         run: |
           aws cloudfront create-invalidation \

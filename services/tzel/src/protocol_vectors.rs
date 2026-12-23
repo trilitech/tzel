@@ -2,17 +2,17 @@ use crate::canonical_wire::{
     encode_encrypted_note, encode_note_memo, encode_payment_address, encode_published_note,
 };
 use crate::{
-    auth_key_seed, build_auth_tree, commit, derive_account, derive_address, derive_ask,
-    derive_auth_pub_seed, derive_kem_detect_seed, derive_kem_keys, derive_kem_view_seed,
+    auth_leaf_hash, auth_ots_public_key_hash, auth_sign, auth_tree_node_hash, build_auth_tree,
+    commit, derive_account, derive_address, derive_ask, derive_auth_pub_seed,
+    derive_auth_secret_seed, derive_kem_detect_seed, derive_kem_keys, derive_kem_view_seed,
     derive_nk_spend, derive_nk_tag, derive_note_aead_nonce, derive_rcm, hash, hash_merkle,
-    hash_two, kem_keygen_from_seed, memo_ct_hash, nullifier, owner_tag, sighash_fold, wots_pk,
-    wots_pk_to_leaf, wots_sign, Account, EncryptedNote, NoteMemo, PaymentAddress, ASSET_TEZ,
-    DETECT_K, ENCRYPTED_NOTE_BYTES, F, ML_KEM768_CIPHERTEXT_BYTES, NOTE_AEAD_NONCE_BYTES,
-    OUTGOING_RECOVERY_CT_BYTES, ZERO,
+    hash_two, kem_keygen_from_seed, memo_ct_hash, nullifier, owner_tag, shield_sighash,
+    transfer_sighash, unshield_sighash, Account, EncryptedNote, NoteMemo, PaymentAddress,
+    ASSET_TEZ, AUTH_TREE_SIZE, DETECT_K, ENCRYPTED_NOTE_BYTES, F, KEM_CIPHERTEXT_BYTES,
+    NOTE_AEAD_NONCE_BYTES, OUTGOING_RECOVERY_CT_BYTES, ZERO,
 };
 use blake2s_simd::Params;
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
-use ml_kem::{kem::TryDecapsulate, KeyExport};
 use serde_json::{json, Value};
 
 const MASTER_SK_INT: u64 = 12_345;
@@ -58,7 +58,7 @@ fn memo_text(s: &str) -> Vec<u8> {
 }
 
 fn encrypt_with_shared_secret(
-    ss_v_raw: &[u8; 32],
+    ss_v_raw: &[u8],
     v: u64,
     rseed: &F,
     memo: &[u8],
@@ -89,10 +89,11 @@ fn account() -> (F, Account) {
 fn merkle_root(depth: usize, leaves: &[F]) -> F {
     let mut zero_hashes = vec![ZERO];
     for level in 0..depth {
-        zero_hashes.push(hash_merkle(&zero_hashes[level], &zero_hashes[level]));
+        zero_hashes.push(hash_merkle(level, &zero_hashes[level], &zero_hashes[level]));
     }
 
     let mut level_nodes = leaves.to_vec();
+    #[allow(clippy::needless_range_loop)]
     for level in 0..depth {
         let mut next = Vec::new();
         let mut i = 0;
@@ -107,7 +108,7 @@ fn merkle_root(depth: usize, leaves: &[F]) -> F {
             } else {
                 zero_hashes[level]
             };
-            next.push(hash_merkle(&left, &right));
+            next.push(hash_merkle(level, &left, &right));
             i += 2;
             if i >= level_nodes.len() && !next.is_empty() {
                 break;
@@ -173,16 +174,14 @@ fn wire_fixture_payment_address() -> PaymentAddress {
         auth_root: felt_of_u64(2),
         auth_pub_seed: felt_of_u64(3),
         nk_tag: felt_of_u64(4),
-        ek_v: vec![0xA5; crate::canonical_wire::ML_KEM768_ENCAPSULATION_KEY_BYTES],
-        ek_d: vec![0x5A; crate::canonical_wire::ML_KEM768_ENCAPSULATION_KEY_BYTES],
+        ek_v: vec![0xA5; crate::canonical_wire::KEM_ENCAPSULATION_KEY_BYTES],
+        ek_d: vec![0x5A; crate::canonical_wire::KEM_ENCAPSULATION_KEY_BYTES],
     }
 }
 
 fn deterministic_wire_note() -> EncryptedNote {
-    let ct_d: Vec<u8> = (0..ML_KEM768_CIPHERTEXT_BYTES)
-        .map(|i| (i % 256) as u8)
-        .collect();
-    let ct_v: Vec<u8> = (0..ML_KEM768_CIPHERTEXT_BYTES)
+    let ct_d: Vec<u8> = (0..KEM_CIPHERTEXT_BYTES).map(|i| (i % 256) as u8).collect();
+    let ct_v: Vec<u8> = (0..KEM_CIPHERTEXT_BYTES)
         .map(|i| ((i + 50) % 256) as u8)
         .collect();
     let encrypted_data: Vec<u8> = (0..ENCRYPTED_NOTE_BYTES)
@@ -222,7 +221,7 @@ pub fn generate_protocol_v1_value() -> Value {
             (b"test".to_vec(), Some(*b"nkspSP__")),
             (b"test".to_vec(), Some(*b"nktgSP__")),
             (b"test".to_vec(), Some(*b"ownrSP__")),
-            (b"test".to_vec(), Some(*b"wotsSP__")),
+            (b"test".to_vec(), Some(*b"lmsCSP__")),
             (b"test".to_vec(), Some(*b"sighSP__")),
             (b"test".to_vec(), Some(*b"memoSP__")),
             (long_input.clone(), None),
@@ -271,7 +270,7 @@ pub fn generate_protocol_v1_value() -> Value {
             .collect(),
     );
 
-    let mlkem_seeds = Value::Array(
+    let kem_seeds = Value::Array(
         [0u32, 1]
             .into_iter()
             .flat_map(|j| {
@@ -295,7 +294,7 @@ pub fn generate_protocol_v1_value() -> Value {
             .collect(),
     );
 
-    let mlkem_keygen = Value::Array(
+    let kem_keygen = Value::Array(
         [0u32, 1]
             .into_iter()
             .map(|j| {
@@ -319,17 +318,16 @@ pub fn generate_protocol_v1_value() -> Value {
     let (ek_v_j0, dk_v_j0) = kem_keygen_from_seed(&view_seed_j0);
     let (ek_d_j0, _dk_d_j0) = kem_keygen_from_seed(&detect_seed_j0);
 
-    let mlkem_encaps_derand = {
+    let kem_encaps_derand = {
         let cases: [[u8; 32]; 3] = [[0u8; 32], [0xffu8; 32], raw_blake2s(b"encaps-coins", None)];
         Value::Array(
             cases
                 .into_iter()
                 .enumerate()
                 .map(|(case, coins)| {
-                    let coins_arr = ml_kem::array::Array::from(coins);
-                    let (ct, ss) = ek_v_j0.encapsulate_deterministic(&coins_arr);
-                    let ss_check = dk_v_j0.try_decapsulate(&ct).unwrap();
-                    assert_eq!(ss.as_slice(), ss_check.as_slice());
+                    let (ct, ss) = ek_v_j0.encapsulate_deterministic(&coins);
+                    let ss_check = dk_v_j0.decapsulate(&ct).unwrap();
+                    assert_eq!(ss, ss_check);
                     json!({
                         "case": case,
                         "ek": hex_bytes(ek_v_j0.to_bytes()),
@@ -398,10 +396,8 @@ pub fn generate_protocol_v1_value() -> Value {
     };
 
     let memo_ct_hash_value = {
-        let ct_d: Vec<u8> = (0..ML_KEM768_CIPHERTEXT_BYTES)
-            .map(|i| (i % 256) as u8)
-            .collect();
-        let ct_v: Vec<u8> = (0..ML_KEM768_CIPHERTEXT_BYTES)
+        let ct_d: Vec<u8> = (0..KEM_CIPHERTEXT_BYTES).map(|i| (i % 256) as u8).collect();
+        let ct_v: Vec<u8> = (0..KEM_CIPHERTEXT_BYTES)
             .map(|i| ((i + 100) % 256) as u8)
             .collect();
         let encrypted_data: Vec<u8> = (0..ENCRYPTED_NOTE_BYTES)
@@ -429,13 +425,12 @@ pub fn generate_protocol_v1_value() -> Value {
     let cross_impl_encrypt = {
         let coins_v = raw_blake2s(b"view-encaps-coins", None);
         let coins_d = raw_blake2s(b"detect-encaps-coins", None);
-        let (ct_v, ss_v) = ek_v_j0.encapsulate_deterministic(&ml_kem::array::Array::from(coins_v));
-        let (ct_d, ss_d) = ek_d_j0.encapsulate_deterministic(&ml_kem::array::Array::from(coins_d));
+        let (ct_v, ss_v) = ek_v_j0.encapsulate_deterministic(&coins_v);
+        let (ct_d, ss_d) = ek_d_j0.encapsulate_deterministic(&coins_d);
         let v = 42_000u64;
         let rseed = felt_of_u64(777);
         let memo = memo_text("cross-impl test");
-        let (nonce, encrypted_data) =
-            encrypt_with_shared_secret(ss_v.as_slice().try_into().unwrap(), v, &rseed, &memo);
+        let (nonce, encrypted_data) = encrypt_with_shared_secret(&ss_v, v, &rseed, &memo);
         let enc = EncryptedNote {
             ct_d: ct_d.to_vec(),
             tag: detection_tag_from_ss(ss_d.as_slice()),
@@ -467,26 +462,34 @@ pub fn generate_protocol_v1_value() -> Value {
         })
     };
 
-    let wots = {
+    let lms = {
         let sighash = hash(b"test-sighash");
         Value::Array(
-            [42u64, 100, 999]
+            [(42u64, 0u32), (100, 5), (999, (AUTH_TREE_SIZE - 1) as u32)]
                 .into_iter()
-                .map(|ask_value| {
+                .map(|(ask_value, key_idx)| {
                     let ask_j = felt_of_u64(ask_value);
-                    let key_idx = 0u32;
                     let auth_pub_seed = derive_auth_pub_seed(&ask_j);
-                    let seed = auth_key_seed(&ask_j, key_idx);
-                    let pk = wots_pk(&ask_j, key_idx);
-                    let signature = wots_sign(&ask_j, key_idx, &sighash).0;
+                    let ots_pk_hash = auth_ots_public_key_hash(&ask_j, key_idx);
+                    let signature = auth_sign(&ask_j, key_idx, &sighash);
+                    let left = hash(b"lms-left");
+                    let right = hash(b"lms-right");
                     json!({
                         "ask_j": hex_felt(&ask_j),
                         "key_idx": key_idx,
-                        "seed": hex_felt(&seed),
+                        "secret_seed": hex_felt(&derive_auth_secret_seed(&ask_j)),
                         "auth_pub_seed": hex_felt(&auth_pub_seed),
-                        "leaf": hex_felt(&wots_pk_to_leaf(&auth_pub_seed, key_idx, &pk)),
+                        "ots_pk_hash": hex_felt(&ots_pk_hash),
+                        "leaf": hex_felt(&auth_leaf_hash(&ask_j, key_idx)),
                         "sighash": hex_felt(&sighash),
                         "signature": signature.iter().map(hex_felt).collect::<Vec<_>>(),
+                        "interior": {
+                            "level": 3,
+                            "parent_idx": key_idx >> 4,
+                            "left": hex_felt(&left),
+                            "right": hex_felt(&right),
+                            "node": hex_felt(&auth_tree_node_hash(&auth_pub_seed, 3, key_idx >> 4, &left, &right)),
+                        },
                     })
                 })
                 .collect(),
@@ -544,47 +547,62 @@ pub fn generate_protocol_v1_value() -> Value {
         )
     };
 
+    // One hash of the public outputs per kind (circuit/HASHES.md).
     let sighash = {
-        let transfer_items = vec![
-            felt_of_u64(0x01),
-            hash(b"domain"),
-            hash(b"root"),
-            hash(b"nf0"),
-            hash(b"cm1"),
-            hash(b"cm2"),
-            ZERO,
-            ZERO,
-        ];
-        let unshield_items = vec![
-            felt_of_u64(0x02),
-            hash(b"domain"),
-            hash(b"root"),
-            hash(b"nf0"),
-            felt_of_u64(5000),
-            hash(b"bob"),
-            ZERO,
-            ZERO,
-        ];
-        let cases = vec![
-            vec![felt_of_u64(1), felt_of_u64(2), felt_of_u64(3)],
-            transfer_items,
-            unshield_items,
-        ];
-        Value::Array(
-            cases
-                .into_iter()
-                .map(|items| {
-                    let mut acc = items[0];
-                    for item in &items[1..] {
-                        acc = sighash_fold(&acc, item);
-                    }
-                    json!({
-                        "items": items.iter().map(hex_felt).collect::<Vec<_>>(),
-                        "result": hex_felt(&acc),
-                    })
-                })
-                .collect(),
-        )
+        let (domain, root, nf0) = (hash(b"domain"), hash(b"root"), hash(b"nf0"));
+        let (cm1, cm2, bob) = (hash(b"cm1"), hash(b"cm2"), hash(b"bob"));
+        let pkh = hash(b"pubkey_hash");
+        json!([
+            {
+                "kind": "transfer",
+                "auth_domain": hex_felt(&domain),
+                "root": hex_felt(&root),
+                "nullifiers": [hex_felt(&nf0)],
+                "fee": 100_000,
+                "cms": [hex_felt(&cm1), hex_felt(&cm2), hex_felt(&ZERO), hex_felt(&ZERO)],
+                "memo_ct_hashes": [hex_felt(&ZERO), hex_felt(&ZERO), hex_felt(&ZERO), hex_felt(&ZERO)],
+                "result": hex_felt(&transfer_sighash(
+                    &domain, &root, &[nf0], 100_000, &cm1, &cm2, &ZERO, &ZERO, &ZERO, &ZERO,
+                    &ZERO, &ZERO,
+                )),
+            },
+            {
+                "kind": "unshield",
+                "auth_domain": hex_felt(&domain),
+                "root": hex_felt(&root),
+                "nullifiers": [hex_felt(&nf0)],
+                "v_pub": 5000,
+                "asset_pub": hex_felt(&ASSET_TEZ),
+                "fee": 100_000,
+                "recipient": hex_felt(&bob),
+                "cm_change": hex_felt(&cm1),
+                "memo_ct_hash_change": hex_felt(&ZERO),
+                "cm_change_2": hex_felt(&ZERO),
+                "memo_ct_hash_change_2": hex_felt(&ZERO),
+                "cm_fee": hex_felt(&cm2),
+                "memo_ct_hash_fee": hex_felt(&ZERO),
+                "result": hex_felt(&unshield_sighash(
+                    &domain, &root, &[nf0], 5000, &ASSET_TEZ, 100_000, &bob, &cm1, &ZERO, &ZERO,
+                    &ZERO, &cm2, &ZERO,
+                )),
+            },
+            {
+                "kind": "shield",
+                "auth_domain": hex_felt(&domain),
+                "pubkey_hash": hex_felt(&pkh),
+                "v_note": 7000,
+                "fee": 100_000,
+                "producer_fee": 1,
+                "cm_note": hex_felt(&cm1),
+                "cm_producer": hex_felt(&cm2),
+                "memo_ct_hash_note": hex_felt(&ZERO),
+                "memo_ct_hash_producer": hex_felt(&ZERO),
+                "asset_new": hex_felt(&ASSET_TEZ),
+                "result": hex_felt(&shield_sighash(
+                    &domain, &pkh, 7000, 100_000, 1, &cm1, &cm2, &ZERO, &ZERO, &ASSET_TEZ,
+                )),
+            },
+        ])
     };
 
     let account_ids = {
@@ -623,14 +641,14 @@ pub fn generate_protocol_v1_value() -> Value {
         "blake2s": blake2s,
         "key_hierarchy": key_hierarchy,
         "addresses": addresses,
-        "mlkem_seeds": mlkem_seeds,
-        "mlkem_keygen": mlkem_keygen,
-        "mlkem_encaps_derand": mlkem_encaps_derand,
+        "kem_seeds": kem_seeds,
+        "kem_keygen": kem_keygen,
+        "kem_encaps_derand": kem_encaps_derand,
         "chacha20": chacha20,
         "detection_tags": detection_tags,
         "memo_ct_hash": memo_ct_hash_value,
         "cross_impl_encrypt": cross_impl_encrypt,
-        "wots": wots,
+        "lms": lms,
         "merkle": merkle,
         "notes": notes,
         "sighash": sighash,
@@ -662,14 +680,14 @@ mod tests {
             "blake2s",
             "key_hierarchy",
             "addresses",
-            "mlkem_seeds",
-            "mlkem_keygen",
-            "mlkem_encaps_derand",
+            "kem_seeds",
+            "kem_keygen",
+            "kem_encaps_derand",
             "chacha20",
             "detection_tags",
             "memo_ct_hash",
             "cross_impl_encrypt",
-            "wots",
+            "lms",
             "merkle",
             "notes",
             "sighash",
@@ -685,50 +703,47 @@ mod tests {
             Value::String(hex_felt(&felt_of_u64(MASTER_SK_INT)))
         );
         assert_eq!(generated["addresses"].as_array().unwrap().len(), 3);
-        assert_eq!(generated["mlkem_seeds"].as_array().unwrap().len(), 4);
-        assert_eq!(generated["mlkem_keygen"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            generated["mlkem_encaps_derand"].as_array().unwrap().len(),
-            3
-        );
-        assert_eq!(generated["wots"].as_array().unwrap().len(), 3);
+        assert_eq!(generated["kem_seeds"].as_array().unwrap().len(), 4);
+        assert_eq!(generated["kem_keygen"].as_array().unwrap().len(), 2);
+        assert_eq!(generated["kem_encaps_derand"].as_array().unwrap().len(), 3);
+        assert_eq!(generated["lms"].as_array().unwrap().len(), 3);
 
         assert_eq!(
-            generated["mlkem_keygen"][0]["view_seed"],
-            generated["mlkem_seeds"][0]["seed"]
+            generated["kem_keygen"][0]["view_seed"],
+            generated["kem_seeds"][0]["seed"]
         );
         assert_eq!(
-            generated["mlkem_keygen"][0]["detect_seed"],
-            generated["mlkem_seeds"][1]["seed"]
+            generated["kem_keygen"][0]["detect_seed"],
+            generated["kem_seeds"][1]["seed"]
         );
         assert_eq!(
             generated["cross_impl_encrypt"]["view_seed"],
-            generated["mlkem_keygen"][0]["view_seed"]
+            generated["kem_keygen"][0]["view_seed"]
         );
         assert_eq!(
             generated["cross_impl_encrypt"]["detect_seed"],
-            generated["mlkem_keygen"][0]["detect_seed"]
+            generated["kem_keygen"][0]["detect_seed"]
         );
         assert_eq!(
             generated["cross_impl_encrypt"]["ek_v"],
-            generated["mlkem_keygen"][0]["ek_v"]
+            generated["kem_keygen"][0]["ek_v"]
         );
         assert_eq!(
             generated["cross_impl_encrypt"]["ek_d"],
-            generated["mlkem_keygen"][0]["ek_d"]
+            generated["kem_keygen"][0]["ek_d"]
         );
     }
 
     #[test]
     fn test_merkle_root_handles_empty_and_sparse_prefixes() {
-        let zero1 = hash_merkle(&ZERO, &ZERO);
-        let zero2 = hash_merkle(&zero1, &zero1);
+        let zero1 = hash_merkle(0, &ZERO, &ZERO);
+        let zero2 = hash_merkle(1, &zero1, &zero1);
         assert_eq!(merkle_root(2, &[]), zero2);
 
         let leaves = [felt_of_u64(1), felt_of_u64(2), felt_of_u64(3)];
-        let level0_left = hash_merkle(&leaves[0], &leaves[1]);
-        let level0_right = hash_merkle(&leaves[2], &ZERO);
-        let expected = hash_merkle(&level0_left, &level0_right);
+        let level0_left = hash_merkle(0, &leaves[0], &leaves[1]);
+        let level0_right = hash_merkle(0, &leaves[2], &ZERO);
+        let expected = hash_merkle(1, &level0_left, &level0_right);
         assert_eq!(merkle_root(2, &leaves), expected);
     }
 
