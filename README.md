@@ -4,25 +4,23 @@
 
 **Post-quantum private transactions with STARK proofs.**
 
-> **TzEL is now being developed as a zone of Tezos X**, a runtime of the Tezos X kernel, instead of the standalone smart rollup this repository used to ship (kept at the tag `standalone-rollup-final`). This repository holds the protocol, circuits, verifier, aggregator, wallet and specs the zone builds on. Stay tuned.
-
 > **WARNING: This project is under active development. Neither the cryptographic scheme nor the implementation should be assumed secure. Do not use for real value. See `specs/spec.md` for the protocol definition used by the code in this repository.**
 
-Privacy on blockchains today relies on elliptic curve cryptography that quantum computers will break. TzEL replaces every elliptic curve with post-quantum alternatives — Keccak-256 hashing in the circuits (BLAKE2s client-side), FrodoKEM-976 unstructured-lattice encryption, LMS hash-based one-time spend authorization (RFC 8554 structure) verified inside the STARK, and STARK proofs from leanVM. Proofs are zero-knowledge (leanVM's zk mode, rate 1/16) and about 140 to 162 KiB.
+Privacy on blockchains today relies on elliptic curve cryptography that quantum computers will break. TzEL replaces every elliptic curve with post-quantum alternatives: hashes, unstructured-lattice encryption, hash-based one-time signatures and STARK proofs.
 
-TzEL is being built as a **zone of Tezos X**: a runtime of the Tezos X kernel (`tezosx-tzel-runtime`, in the Tezos X repository) next to its Michelson and EVM runtimes. Users deposit tez from a public account of either runtime, or ERC-20 and FA2 tokens through the zone's vaults, transact privately inside the zone, and unshield tez to a Tezos or EVM account, or tokens to a claim the token's vault pays out. This repository holds the protocol, the circuits, the proof verifier, the shared state-transition library the runtime links (`tzel-core`, `tzel-verifier`), the wallet, and the specs.
+TzEL is being built as a **zone of Tezos X**: a runtime of the Tezos X kernel (`tezosx-tzel-runtime`, in the Tezos X repository) next to its Michelson and EVM runtimes. Users deposit tez from a public account of either runtime, or ERC-20 and FA2 tokens through the zone's vaults, transact privately inside the zone, and unshield tez to a Tezos or EVM account, or tokens to a claim the token's vault pays out. This repository holds the protocol, the circuits, the proof verifier and the shared state-transition library the runtime links (`tzel-core`, `tzel-verifier`), the aggregator, the wallet, and the specs.
 
 ### Features
 
-- **Post-quantum end-to-end.** No elliptic curves anywhere. Keccak-256 for commitments, nullifiers and every hash in the circuits (`circuit/HASHES.md`), FrodoKEM-976 for encrypted memos, LMS / LM-OTS one-time signatures (RFC 8554 structure over the Keccak hash layer) for spend authorization (verified inside the STARK), and hash-based STARKs (leanVM) for proofs.
-- **~140-162 KiB zero-knowledge STARK proofs from leanVM.** The circuits are one zkDSL guest (`circuit/guests/tzel.py`) compiled for upstream [leanEthereum/leanVM](https://github.com/leanEthereum/leanVM) (pinned by git revision in `Cargo.toml`) into 11 programs, one per operation and input count. The verifier checks each proof against the program compiled into it, with the transaction's sighash as public input. A transaction's proof is a single proof, with no recursion or wrapping; the zone takes it under one aggregation layer above the users' proofs (below). Proofs are made in leanVM's zk mode, at rate 1/16.
+- **Post-quantum end-to-end.** No elliptic curves anywhere. Keccak-256 for commitments, nullifiers and every hash in the circuits (`circuit/HASHES.md`; BLAKE2s for client-side key derivation), FrodoKEM-976 for encrypted memos, LMS / LM-OTS one-time signatures (RFC 8554 structure over the Keccak hash layer) for spend authorization (verified inside the STARK), and hash-based STARKs (leanVM) for proofs.
+- **~140-162 KiB zero-knowledge STARK proofs from leanVM.** The circuits are one zkDSL guest (`circuit/guests/tzel.py`) compiled for upstream [leanEthereum/leanVM](https://github.com/leanEthereum/leanVM) (pinned by git revision in `Cargo.toml`) into 11 programs, one per operation and input count. The verifier checks each proof against the program compiled into it, with the transaction's sighash as public input. A transaction's proof is a single zk-mode proof at rate 1/16, with no recursion or wrapping; the zone takes it under one aggregation layer (below).
 - **Delegated proving with spend-bound authorization.** Outsource proof generation to an untrusted server. Each spend uses a fresh one-time hash-signature key from a Merkle tree, and the signature is verified inside the STARK, so the prover cannot redirect funds by changing outputs.
 - **Fuzzy message detection.** FrodoKEM-based detection keys let a lightweight indexer flag likely-incoming transactions without being able to read them.
 - **Diversified addresses.** Generate unlimited unlinkable addresses from a single master key.
 - **1 KB encrypted memos.** End-to-end encrypted with FrodoKEM-976 + ChaCha20-Poly1305.
 - **Flexible N->4 transfers.** Spend 1 to 5 notes in a single proof and produce four outputs: a recipient, two change notes (one per asset under the multiasset 2-accumulator design; an unused one is a zero-value note), and a DAL-producer fee note. Every transfer publishes all four, so the output count reveals nothing.
 - **Multiasset.** Notes carry an `asset_id`; the protocol, circuits and state transitions handle any number of assets, with fees always in tez. The on-chain commitment hides which asset a note carries, so rare-asset transactions blend with the common-asset crowd. Tokens enter through the zone's vaults, one per token runtime: ERC-20 tokens of the EVM runtime and FA2 tokens of the Michelson runtime (`specs/tezosx-detailed.md` §6–7). An asset is a token and an exponent `k`, counted in units of `10^k` base units; the zone registers it under `/tzel/state/asset/`, and a token unshield leaves a claim the token's vault pays. The wallet's token commands are in [apps/README.md](apps/README.md#tokens-erc-20-and-fa2).
-- **Aggregated batches.** User proofs are zero-knowledge, at rate 1/16. An aggregator (`aggregator/`, CLI `tzel-aggregate`) folds a batch of them, any mix of shields, transfers and unshields, into one plain leanVM root proof, so the zone verifies one root per batch instead of every proof (`specs/aggregation.md`). The zone takes only batches, of 1 to 16 operations, and verifies no user proof itself: a lone operation is a batch of one, whose root the wallet proves over its own proof (about 9 s and 0.9 GB on a desktop CPU). Fees fall with the batch size: a two-input transfer pays about 21,000 mutez alone at 1 gwei, 2,200 in a batch of 16.
+- **Aggregated batches.** An aggregator (`aggregator/`, CLI `tzel-aggregate`) folds a batch of them, any mix of shields, transfers and unshields, into one plain leanVM root proof, so the zone verifies one root per batch instead of every proof (`specs/aggregation.md`). The zone takes only batches, of 1 to 16 operations, and verifies no user proof itself: a lone operation is a batch of one, whose root the wallet proves over its own proof (about 9 s and 0.9 GB on a desktop CPU). Fees fall with the batch size: a two-input transfer pays about 21,000 mutez alone at 1 gwei, 2,200 in a batch of 16.
 
 ### How it works
 
@@ -140,22 +138,26 @@ nf = H_nf(nk_spend, cm; pos)                            -- nullifier (prevents d
 
 ```
 docs/                   Docs map, whitepaper, detection-service guide,
-                        site assets
-specs/                  Protocol spec and shared test vectors
+                        landing page
+specs/                  Protocol spec, zone design, shared test vectors
 apps/                   Thin shells (wallet, prover, demo)
-core/                   Shared deterministic Rust protocol/state layer,
+core/                   Shared deterministic protocol/state layer,
                         linked by the zone's runtime
-verifier/               Shared Rust proof-verification bridge
-services/               Rust libraries used by the shells and tests
-  tzel/                 Shell-facing Rust service crate
-ocaml/                  Independent OCaml implementation
-  protocol/             Pure protocol modules
-  services/             Ledger service module
+verifier/               Proof and batch-root verification, linked by
+                        the zone's runtime
+aggregator/             Batch aggregation (tzel-aggregate)
 circuit/                The zkDSL TzEL guest, its hosts and HASHES.md
 hashes/                 The Keccak hash layer (tzel-hashes), shared by
                         core and the circuit
+services/tzel/          Rust service crate used by the shells and tests
+ocaml/                  Independent OCaml implementation (cross-checked
+                        against the Rust one in CI)
+fuzz/                   cargo-fuzz targets
 lean/                   Lean 4 formal model of the circuits (pending
                         migration: it models the old RISC-V guest)
+tools/                  Measurement tools (batch-wasm-bench, root-search,
+                        wasm-opscan) and the leanVM rebase script
+scripts/, docker/       Binary installer, OCaml test runner, release image
 ```
 
 The circuits are in `circuit/`: the zkDSL guest `circuit/guests/tzel.py`, the
@@ -186,7 +188,6 @@ Known figures for the current stack (zkDSL guest on leanVM, zk proofs at rate 1/
 | --- | ---: | --- |
 | Proof size (zstd-compressed `proof_bytes`, zk, rate 1/16) | about 140 KiB (`N=1`) to 162 KiB (`N=3..5`) | `circuit/BENCH.md` |
 | Note data per output | 32,895 bytes | `specs/spec.md`, "On-Chain Note Data" |
-| Verification, WASM verifier (wasmtime fuel) | 2.9e8 to 3.2e8 instructions; heap peak 9.5 MB (plain proofs; historical) | `specs/tezosx-detailed.md` §9.1 |
 | Verification in the WASM PVM, one batch root | 1.25e10 ticks cold for one member, up to 1.30e10 for 16; worst adversarial root found 1.321e10, bound 1.4e10 (20,289,320 gas); measured at a pinned revision (see the Tezos X repository) | `specs/tezosx-detailed.md` §9.1 |
 | Batch root size | about 216 KB (1 member) to 252 KB (16 members) | measured |
 | Proving a 1-member root | about 9 s, 0.9 GB, desktop CPU | measured |
