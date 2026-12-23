@@ -41,7 +41,6 @@ COMPONENTS=(
   "verifier|cargo test -p tzel-verifier --lib --no-run --message-format=json|$ROOT/verifier/src||measure"
   "services|cargo test --lib -p tzel-services --no-run --message-format=json|$ROOT/services/tzel/src||measure"
   "wallet|cargo test -p tzel-wallet-app --lib --no-run --message-format=json|$ROOT/apps/wallet/src||measure"
-  "demo|cargo test -p tzel-demo --no-run --message-format=json|$ROOT/apps/demo/src||measure"
   "prover-app|cargo test -p tzel-prover-app --bin reprove --no-run --message-format=json|$ROOT/apps/prover/src||measure"
 )
 

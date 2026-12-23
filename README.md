@@ -145,7 +145,7 @@ nf = H_nf(nk_spend, cm; pos)                            -- nullifier (prevents d
 docs/                   Docs map, whitepaper, detection-service guide,
                         site assets
 specs/                  Protocol spec and shared test vectors
-apps/                   Thin shells (wallet, prover, demo)
+apps/                   Thin shells (wallet, prover)
 core/                   Shared deterministic Rust protocol/state layer,
                         linked by the zone's runtime
 verifier/               Shared Rust proof-verification bridge

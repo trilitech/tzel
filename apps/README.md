@@ -6,7 +6,6 @@ This directory contains the thin user-facing shells:
   - `tzel-wallet`, the wallet of the Tezos X zone
   - `tzel-detect`, the watch-only detection service companion
 - `prover/` for `reprove`
-- `demo/` for the standalone demo binary
 
 The shells are intentionally kept outside the implementation directories so
 they stay separate from any particular language. Today they call the shared
