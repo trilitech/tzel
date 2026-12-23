@@ -125,7 +125,7 @@ theorem shield_sighash_binding (hS : Inj2 P.sigh) (hU : Function.Injective P.ofU
 The circuit cannot see pool balances; the kernel debits them from the public
 outputs.  The rule modelled here is whitepaper §"Fee model" (the public fee
 and the producer fee are always tez) as implemented by the reference kernel
-(`core/src/kernel_wire.rs` `ShieldReq`, `core/src/lib.rs` shield debit): a tez
+(`core/src/lib.rs` `ShieldReq` and the shield debit in `prepare_shield`): a tez
 shield debits `v + fee + producer_fee` from `(ASSET_TEZ, pkh)`; a shield of
 `X ≠ tez` debits `v` from `(X, pkh)` and `fee + producer_fee` from
 `(ASSET_TEZ, pkh)`.  NOTE: `specs/spec.md` §"Shield" ("debits `v + fee` from
