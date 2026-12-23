@@ -3,7 +3,6 @@
 pub mod batch_wire;
 pub mod canonical_wire;
 pub mod kem;
-pub mod kernel_wire;
 pub mod l1_address;
 pub mod lms;
 #[cfg(test)]

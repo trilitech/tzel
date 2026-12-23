@@ -8,7 +8,7 @@
 //!
 //! - the kind is the one whose program hash the preimage holds, which the
 //!   caller has checked against the circuit the request is for
-//!   (`validate_stark_circuit`);
+//!   (`DirectProofVerifier`);
 //! - the input count follows from the number of public outputs, which the
 //!   ledger checks against the request's nullifiers.
 //!
