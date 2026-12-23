@@ -1850,14 +1850,24 @@ fn load_wallet(path: &str) -> Result<WalletFile, String> {
 
 fn load_private_json<T: DeserializeOwned>(path: &str, label: &str) -> Result<T, String> {
     warn_if_wallet_permissions_are_too_open(path);
+    read_json(Path::new(path), label)
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path, label: &str) -> Result<T, String> {
     let data = std::fs::read_to_string(path).map_err(|e| format!("read {}: {}", label, e))?;
     serde_json::from_str(&data).map_err(|e| format!("parse {}: {}", label, e))
 }
 
-fn save_private_json<T: Serialize>(path: &str, value: &T, label: &str) -> Result<(), String> {
+/// Durably replace the private (0600) file `output_path` with `value` as
+/// JSON: fsync a temporary file, rename it into place, then fsync the
+/// directory, so the new state survives a crash once this returns.
+fn write_private_json<T: Serialize>(
+    output_path: &Path,
+    value: &T,
+    label: &str,
+) -> Result<(), String> {
     let data =
         serde_json::to_string_pretty(value).map_err(|e| format!("serialize {}: {}", label, e))?;
-    let output_path = std::path::Path::new(path);
     let (tmp, mut file) = create_private_temp_file(output_path, label)?;
     file.write_all(data.as_bytes())
         .map_err(|e| format!("write {} tmp: {}", label, e))?;
@@ -1889,22 +1899,11 @@ fn save_wallet_checked(path: &str, w: &WalletFile, reserved: &[(u32, u32)]) -> R
             check_reserved_keys_against_floor(&host, reserved)?;
         }
     }
-    let data = serde_json::to_string_pretty(w).map_err(|e| format!("serialize: {}", e))?;
-    // Durable write: fsync temp file, rename atomically, then fsync the parent
-    // directory so one-time LM-OTS state survives crashes before submit returns.
-    // Write to the resolved path: renaming onto a symlink would replace the
-    // link with a regular file, splitting one wallet (and its lock and floor)
-    // into two, the stale one free to reuse one-time keys.
-    let resolved = wallet_sidecar_base(path);
-    let wallet_path = std::path::Path::new(&resolved);
-    let (tmp, mut file) = create_private_temp_file(wallet_path, "wallet")?;
-    file.write_all(data.as_bytes())
-        .map_err(|e| format!("write tmp: {}", e))?;
-    file.sync_all().map_err(|e| format!("fsync tmp: {}", e))?;
-    drop(file);
-    std::fs::rename(&tmp, wallet_path).map_err(|e| format!("rename: {}", e))?;
-    set_wallet_permissions(wallet_path)?;
-    sync_parent_dir(wallet_path)?;
+    // Durable, so one-time LM-OTS state survives crashes before submit
+    // returns. Write to the resolved path: renaming onto a symlink would
+    // replace the link with a regular file, splitting one wallet (and its
+    // lock and floor) into two, the stale one free to reuse one-time keys.
+    write_private_json(Path::new(&wallet_sidecar_base(path)), w, "wallet")?;
     save_wallet_auth_floor(path, &w.wallet_auth_floor())
 }
 
@@ -1913,7 +1912,7 @@ fn load_watch_wallet(path: &str) -> Result<WatchWalletFile, String> {
 }
 
 fn save_watch_wallet(path: &str, watch: &WatchWalletFile) -> Result<(), String> {
-    save_private_json(path, watch, "watch wallet")
+    write_private_json(Path::new(path), watch, "watch wallet")
 }
 
 /// Write the wallet's floors: its sidecar and the host-wide one. Called by
@@ -1925,7 +1924,7 @@ fn save_watch_wallet(path: &str, watch: &WatchWalletFile) -> Result<(), String> 
 fn save_wallet_auth_floor(path: &str, floor: &WalletAuthFloor) -> Result<(), String> {
     let mut sidecar = floor.clone();
     sidecar.host_id = host_install_id()?;
-    write_auth_floor_file(&wallet_auth_floor_path(path), &sidecar, "wallet auth floor")?;
+    write_private_json(&wallet_auth_floor_path(path), &sidecar, "wallet auth floor")?;
     save_host_auth_floor_locked(floor)
 }
 
@@ -2016,24 +2015,6 @@ fn host_install_id() -> Result<Option<String>, String> {
     read_host_install_id()?
         .map(Some)
         .ok_or_else(|| format!("host install ID {} vanished", path.display()))
-}
-
-fn write_auth_floor_file(
-    floor_path: &Path,
-    floor: &WalletAuthFloor,
-    label: &str,
-) -> Result<(), String> {
-    let data =
-        serde_json::to_string_pretty(floor).map_err(|e| format!("serialize {}: {}", label, e))?;
-    let (tmp, mut file) = create_private_temp_file(floor_path, label)?;
-    file.write_all(data.as_bytes())
-        .map_err(|e| format!("write {} tmp: {}", label, e))?;
-    file.sync_all()
-        .map_err(|e| format!("fsync {} tmp: {}", label, e))?;
-    drop(file);
-    std::fs::rename(&tmp, floor_path).map_err(|e| format!("rename {}: {}", label, e))?;
-    set_wallet_permissions(floor_path)?;
-    sync_parent_dir(floor_path)
 }
 
 /// The next LM-OTS key index the wallet would sign with for `addr_index`: the
@@ -2385,7 +2366,7 @@ fn save_host_auth_floor_locked(floor: &WalletAuthFloor) -> Result<(), String> {
         None => floor.clone(),
     };
     merged.host_id = None;
-    write_auth_floor_file(&path, &merged, "host-wide LMS floor")
+    write_private_json(&path, &merged, "host-wide LMS floor")
 }
 
 /// Durably create the private (0600) file `path` holding `data`, unless it
@@ -2516,8 +2497,7 @@ fn sync_parent_dir(_path: &std::path::Path) -> Result<(), String> {
 }
 
 fn load_address(path: &str) -> Result<PaymentAddress, String> {
-    let data = std::fs::read_to_string(path).map_err(|e| format!("read address: {}", e))?;
-    serde_json::from_str(&data).map_err(|e| format!("parse address: {}", e))
+    read_json(Path::new(path), "address")
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -2577,8 +2557,7 @@ fn default_network_profile_path(wallet_path: &str) -> PathBuf {
 }
 
 fn load_network_profile(path: &Path) -> Result<ZoneProfile, String> {
-    let data = std::fs::read_to_string(path).map_err(|e| format!("read network profile: {}", e))?;
-    serde_json::from_str(&data).map_err(|e| format!("parse network profile: {}", e))
+    read_json(path, "network profile")
 }
 
 fn display_network_profile_json(profile: &ZoneProfile) -> String {
@@ -2588,16 +2567,7 @@ fn display_network_profile_json(profile: &ZoneProfile) -> String {
 fn save_network_profile(path: &Path, profile: &ZoneProfile) -> Result<(), String> {
     profile.validate()?;
     profile.check_transport(insecure_http_override())?;
-    let data =
-        serde_json::to_string_pretty(profile).map_err(|e| format!("serialize profile: {}", e))?;
-    let (tmp, mut file) = create_private_temp_file(path, "network profile")?;
-    file.write_all(data.as_bytes())
-        .map_err(|e| format!("write profile tmp: {}", e))?;
-    file.sync_all()
-        .map_err(|e| format!("fsync profile tmp: {}", e))?;
-    drop(file);
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename profile: {}", e))?;
-    sync_parent_dir(path)
+    write_private_json(path, profile, "network profile")
 }
 
 fn load_required_network_profile(wallet_path: &str) -> Result<ZoneProfile, String> {
@@ -2672,12 +2642,15 @@ fn outgoing_recovery_plaintext(
     }
 }
 
-fn build_output_note_inner(
+/// A fresh output note of `value` units of `asset_id` for `address`, with
+/// its outgoing-recovery ciphertext under `outgoing_seed`.
+fn build_output_note(
     address: &PaymentAddress,
     value: u64,
     asset_id: &F,
     memo: Option<&[u8]>,
-    outgoing: Option<(&F, OutgoingNoteRole)>,
+    outgoing_seed: &F,
+    role: OutgoingNoteRole,
 ) -> Result<PreparedOutputNote, String> {
     let rseed = random_felt();
     let rcm = derive_rcm(&rseed);
@@ -2686,42 +2659,10 @@ fn build_output_note_inner(
     let otag = owner_tag(&address.auth_root, &address.auth_pub_seed, &address.nk_tag);
     let cm = commit(&address.d_j, value, asset_id, &rcm, &otag);
     let mut enc = encrypt_note(value, &rseed, memo, &ek_v, &ek_d);
-    if let Some((outgoing_seed, role)) = outgoing {
-        let recovery = outgoing_recovery_plaintext(address, role, value, rseed);
-        enc.outgoing_ct = encrypt_outgoing_recovery(outgoing_seed, &cm, &recovery);
-    }
+    let recovery = outgoing_recovery_plaintext(address, role, value, rseed);
+    enc.outgoing_ct = encrypt_outgoing_recovery(outgoing_seed, &cm, &recovery);
     let mh = memo_ct_hash(&enc);
     Ok(PreparedOutputNote { cm, enc, mh, rseed })
-}
-
-fn build_output_note_with_outgoing(
-    address: &PaymentAddress,
-    value: u64,
-    memo: Option<&[u8]>,
-    outgoing_seed: &F,
-    role: OutgoingNoteRole,
-) -> Result<PreparedOutputNote, String> {
-    // Backwards-compatible v1 wrapper: tez asset. Multi-asset callers
-    // (shield, eventually transfer/unshield) use
-    // `build_output_note_with_outgoing_asset`.
-    build_output_note_inner(
-        address,
-        value,
-        &ASSET_TEZ,
-        memo,
-        Some((outgoing_seed, role)),
-    )
-}
-
-fn build_output_note_with_outgoing_asset(
-    address: &PaymentAddress,
-    value: u64,
-    asset_id: &F,
-    memo: Option<&[u8]>,
-    outgoing_seed: &F,
-    role: OutgoingNoteRole,
-) -> Result<PreparedOutputNote, String> {
-    build_output_note_inner(address, value, asset_id, memo, Some((outgoing_seed, role)))
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -2869,7 +2810,7 @@ struct UserCli {
     cmd: UserCmd,
 }
 
-// ── Phase events (upstream patch ④) ────────────────────────────────────
+// ── Phase events ───────────────────────────────────────────────────
 //
 // Emit one JSON Lines record per progress milestone on stderr. The
 // daemon parses these line-by-line and drives the `JobPhase` watch
@@ -2953,7 +2894,7 @@ macro_rules! phase_event {
     }};
 }
 
-// ── JSON output mode (upstream patch ①) ────────────────────────────────
+// ── JSON output mode ───────────────────────────────────────────────
 //
 // The `--json` flag flips a process-global atomic. `user_out!` chooses
 // between `println!` (default) and a queued JSON envelope emitted at
@@ -3962,7 +3903,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         },
     };
 
-    // Upstream patch ①: propagate --json into the process-global flag so
+    // Propagate --json into the process-global flag so
     // the 14 subcommand handlers' `user_out!` calls pick it up without
     // needing a per-call parameter.
     set_json_mode(cli.json);
@@ -3970,8 +3911,6 @@ fn run_user(cli: UserCli) -> Result<(), String> {
 
     let pc = ProveConfig {
         reprove_bin: cli.reprove_bin,
-        // Upstream patch ②: propagate --proving-service-url (declared by
-        // patch ① on UserCli) into ProveConfig.
         proving_service_url: cli.proving_service_url,
     };
 
@@ -4108,10 +4047,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         } => {
             let route = forced.route()?;
             let profile = load_required_network_profile(&cli.wallet)?;
-            let asset_id = match asset {
-                None => ASSET_TEZ,
-                Some(ref value) => resolve_asset_arg(&cli.wallet, value)?,
-            };
+            let asset_id = resolve_asset_arg(&cli.wallet, asset.as_deref())?;
             let fee = FeeChoice {
                 requested: None,
                 allow_above_max: allow_fee_above_max,
@@ -4138,10 +4074,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         } => {
             let route = forced.route()?;
             let profile = load_required_network_profile(&cli.wallet)?;
-            let asset_id = match asset {
-                None => ASSET_TEZ,
-                Some(ref value) => resolve_asset_arg(&cli.wallet, value)?,
-            };
+            let asset_id = resolve_asset_arg(&cli.wallet, asset.as_deref())?;
             let fee = FeeChoice {
                 requested: fee,
                 allow_above_max: allow_fee_above_max,
@@ -4171,10 +4104,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         } => {
             let route = forced.route()?;
             let profile = load_required_network_profile(&cli.wallet)?;
-            let asset_id = match asset {
-                None => ASSET_TEZ,
-                Some(ref value) => resolve_asset_arg(&cli.wallet, value)?,
-            };
+            let asset_id = resolve_asset_arg(&cli.wallet, asset.as_deref())?;
             let fee = FeeChoice {
                 requested: fee,
                 allow_above_max: allow_fee_above_max,
@@ -4199,7 +4129,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         }
         UserCmd::Watch { cmd } => run_watch_wallet(&cli.wallet, cmd),
     };
-    // Upstream patch ④: phase event — terminal failure. The daemon picks
+    // Phase event: terminal failure. The daemon picks
     // this up from stderr and flips the JobPhase to Failed; the human
     // error message is the CLI's existing stderr write (eprintln in the
     // bin entry point).
@@ -4217,7 +4147,7 @@ fn run_user(cli: UserCli) -> Result<(), String> {
         });
     }
 
-    // Upstream patch ①: emit the accumulated JSON envelope exactly once
+    // Emit the accumulated JSON envelope exactly once
     // on success. On error we fall through so the caller's error handler
     // reports via stderr + non-zero exit.
     if outcome.is_ok() && json_mode() {
@@ -4599,7 +4529,7 @@ fn generate_proof(
 
     let proof_file = tempfile::NamedTempFile::new().map_err(|e| format!("tempfile: {}", e))?;
 
-    // Upstream patch ④: phase event — local reprove subprocess about to
+    // Phase event: local reprove subprocess about to
     // start. We don't have a job_id (subprocess), and the program_hash
     // requires a separate `reprove --program-hash` invocation that the
     // local path skips, so emit empty strings for those fields.
@@ -4642,7 +4572,7 @@ fn generate_proof(
         serde_json::from_str(&bundle_json).map_err(|e| format!("parse proof: {}", e))?;
 
     let proof_kb = bundle.proof_bytes.len() / 1024;
-    // Upstream patch ④: phase event — proof bundle parsed.
+    // Phase event: proof bundle parsed.
     phase_event!("proving_finished", {
         "proof_bytes": bundle.proof_bytes.len() as u64,
         "public_outputs": bundle.output_preimage.len() as u32,
@@ -4658,7 +4588,7 @@ fn generate_proof(
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-// Proving via HTTP proving-service (upstream patch ②)
+// Proving via HTTP proving-service
 // ═══════════════════════════════════════════════════════════════════════
 //
 // POST the witness to a proving-service endpoint and long-poll until the
@@ -4748,7 +4678,7 @@ fn generate_proof_via_service(
         .ok_or_else(|| format!("proving-service: POST {} missing job_id", url))?
         .to_string();
 
-    // Upstream patch ④: phase event — job created on the proving-service,
+    // Phase event: job created on the proving-service,
     // we are about to wait on it.
     let proving_started_at = std::time::Instant::now();
     phase_event!("proving_started", {
@@ -4789,7 +4719,7 @@ fn generate_proof_via_service(
                 })?;
                 let bundle: VerifyProofBundle = serde_json::from_value(bundle_value.clone())
                     .map_err(|e| format!("parse proof bundle: {}", e))?;
-                // Upstream patch ④: phase event — proof bundle delivered.
+                // Phase event: proof bundle delivered.
                 phase_event!("proving_finished", {
                     "proof_bytes": bundle.proof_bytes.len() as u64,
                     "public_outputs": bundle.output_preimage.len() as u32,
@@ -4942,7 +4872,6 @@ fn cmd_keygen(path: &str, at_tree_size: Option<u64>) -> Result<(), String> {
         reserved_keys: vec![],
     };
     save_wallet(path, &w)?;
-    // Upstream patch ①.
     user_out!(
         json: {
             "created" => true,
@@ -4959,7 +4888,6 @@ fn cmd_address(path: &str) -> Result<(), String> {
     let (state, addr) = w.next_address()?;
 
     save_wallet(path, &w)?;
-    // Upstream patch ①.
     user_out!(
         json: {
             "index" => state.index,
@@ -5135,8 +5063,7 @@ fn write_json_stdout_or_file<T: Serialize>(
     let data = serde_json::to_string_pretty(value).map_err(|e| format!("serialize json: {}", e))?;
     if let Some(path) = out {
         check_export_destination(wallet_path, path, force)?;
-        save_private_json(path, value, "export")?;
-        // Upstream patch ①.
+        write_private_json(Path::new(path), value, "export")?;
         user_out!(
             json: {
                 "wrote" => true,
@@ -5195,7 +5122,6 @@ fn cmd_watch_init(path: &str, material_path: &str, force: bool) -> Result<(), St
     let material = load_watch_material(material_path)?;
     let watch = WatchWalletFile::from_material(material);
     save_watch_wallet(path, &watch)?;
-    // Upstream patch ①.
     user_out!(
         json: {
             "created" => true,
@@ -5234,7 +5160,7 @@ fn cmd_watch_sync(path: &str, profile: &ZoneProfile) -> Result<(), String> {
     let summary = sync_watch_wallet_once(path, profile)?;
     let watch = load_watch_wallet(path)?;
     let status = watch.status();
-    // Upstream patch ①: consolidate the mode-specific prints into a single
+    // Consolidate the mode-specific prints into a single
     // JSON object while preserving the original human text for each mode.
     if json_mode() {
         user_json_put("found", serde_json::json!(summary.found));
@@ -5315,7 +5241,6 @@ fn cmd_watch_show(path: &str) -> Result<(), String> {
     let watch = load_watch_wallet(path)?;
     let status = watch.status();
     if json_mode() {
-        // Upstream patch ①.
         user_json_put(
             "status",
             serde_json::to_value(&status).unwrap_or(serde_json::Value::Null),
@@ -5348,26 +5273,20 @@ fn run_watch_wallet(path: &str, cmd: UserWatchCmd) -> Result<(), String> {
     }
 }
 
-fn detect_service_status(path: &str) -> Result<WatchWalletStatus, String> {
-    Ok(load_watch_wallet(path)?.status())
-}
-
-fn detect_service_sync_once(path: &str, profile: &ZoneProfile) -> Result<WatchSyncSummary, String> {
-    let _lock = acquire_wallet_lock(path)?;
-    sync_watch_wallet_once(path, profile)
-}
-
 pub fn run_detection_service_once(
     path: &str,
 ) -> Result<(WatchWalletStatus, WatchSyncSummary), String> {
     let profile = load_required_network_profile(path)?;
-    let summary = detect_service_sync_once(path, &profile)?;
-    let status = detect_service_status(path)?;
+    let summary = {
+        let _lock = acquire_wallet_lock(path)?;
+        sync_watch_wallet_once(path, &profile)?
+    };
+    let status = load_detection_service_status(path)?;
     Ok((status, summary))
 }
 
 pub fn load_detection_service_status(path: &str) -> Result<WatchWalletStatus, String> {
-    detect_service_status(path)
+    Ok(load_watch_wallet(path)?.status())
 }
 
 pub fn validate_detection_service_wallet(path: &str) -> Result<(), String> {
@@ -6713,9 +6632,10 @@ mod tests {
 
         let (ek_v, _, ek_d, _) = w.kem_keys(0);
         let address = w.addresses[0].payment_address(&ek_v, &ek_d);
-        let note = build_output_note_with_outgoing(
+        let note = build_output_note(
             &address,
             91,
+            &ASSET_TEZ,
             Some(b"not in outgoing view"),
             &outgoing_seed,
             OutgoingNoteRole::TransferRecipient,
@@ -6769,7 +6689,7 @@ mod tests {
         let outgoing_seed = w.account().outgoing_seed;
         let (ek_v, _, ek_d, _) = w.kem_keys(0);
         let address = w.addresses[0].payment_address(&ek_v, &ek_d);
-        let note = build_output_note_with_outgoing_asset(
+        let note = build_output_note(
             &address,
             91,
             &fa2_asset,
@@ -6802,9 +6722,10 @@ mod tests {
         let (ek_v, _, ek_d, _) = w.kem_keys(0);
         let address = w.addresses[0].payment_address(&ek_v, &ek_d);
         let value = 91;
-        let note = build_output_note_with_outgoing(
+        let note = build_output_note(
             &address,
             value,
+            &ASSET_TEZ,
             Some(b"not in outgoing view"),
             &outgoing_seed,
             OutgoingNoteRole::TransferRecipient,
@@ -6849,9 +6770,10 @@ mod tests {
         let outgoing_seed = w.account().outgoing_seed;
         let (ek_v, _, ek_d, _) = w.kem_keys(0);
         let address = w.addresses[0].payment_address(&ek_v, &ek_d);
-        let note = build_output_note_with_outgoing(
+        let note = build_output_note(
             &address,
             12,
+            &ASSET_TEZ,
             None,
             &outgoing_seed,
             OutgoingNoteRole::ProducerFee,
@@ -9865,7 +9787,7 @@ fn cmd_sync_watch(
     checkpoint_every: usize,
 ) -> Result<(), String> {
     let interval = std::time::Duration::from_secs(interval_secs.max(1));
-    // Upstream patch ①: this is a loop; emit the banner on stderr when
+    // This is a loop; emit the banner on stderr when
     // --json is set so automation callers see only per-iteration output.
     if json_mode() {
         eprintln!(
@@ -10646,7 +10568,7 @@ fn cmd_shield(
     ctx: &OpContext,
 ) -> Result<(), String> {
     let (pc, route) = (ctx.prove, &ctx.route);
-    // Upstream patch ④: phase event — entered the shield path, deposit
+    // Phase event: entered the shield path, deposit
     // selection / witness build is about to start.
     phase_event!("op_started", {
         "kind": "shield",
@@ -10801,7 +10723,7 @@ fn cmd_shield(
     let recipient = recipient_state.payment_address(&ek_v_recipient, &ek_d_recipient);
 
     let outgoing_seed = w.account().outgoing_seed;
-    let note_recipient = build_output_note_with_outgoing_asset(
+    let note_recipient = build_output_note(
         &recipient,
         amount,
         &asset_id,
@@ -10811,9 +10733,10 @@ fn cmd_shield(
     )?;
     // Producer-fee note is permanently tez (liquidity argument; see
     // whitepaper §"Multiasset" fee rationale).
-    let note_producer = build_output_note_with_outgoing(
+    let note_producer = build_output_note(
         &producer_address,
         producer_fee,
+        &ASSET_TEZ,
         Some(b"dal"),
         &outgoing_seed,
         OutgoingNoteRole::ProducerFee,
@@ -10981,7 +10904,7 @@ fn cmd_send(
     ctx: &OpContext,
 ) -> Result<(), String> {
     let (pc, route) = (ctx.prove, &ctx.route);
-    // Upstream patch ④: phase event — entered the transfer path.
+    // Phase event: entered the transfer path.
     phase_event!("op_started", {
         "kind": "transfer",
         "amount": amount,
@@ -11030,7 +10953,7 @@ fn cmd_send(
     }
 
     // Recipient gets `amount` of `recipient_asset_id`.
-    let note_1 = build_output_note_with_outgoing_asset(
+    let note_1 = build_output_note(
         &recipient,
         amount,
         &recipient_asset_id,
@@ -11045,7 +10968,7 @@ fn cmd_send(
     // change_1 carries the primary refund — same asset as the
     // recipient (FA2 refund for FA2 transfers, tez refund for tez
     // transfers).
-    let note_2 = build_output_note_with_outgoing_asset(
+    let note_2 = build_output_note(
         &change_address,
         change_primary,
         &recipient_asset_id,
@@ -11056,16 +10979,18 @@ fn cmd_send(
     // change_2 carries the tez refund (only non-zero for FA2 transfers
     // that also spent tez to pay fees; tez transfers leave this as
     // a zero-value placeholder).
-    let note_3 = build_output_note_with_outgoing(
+    let note_3 = build_output_note(
         &change_address,
         change_tez,
+        &ASSET_TEZ,
         None,
         &outgoing_seed,
         OutgoingNoteRole::TransferChange,
     )?;
-    let note_4 = build_output_note_with_outgoing(
+    let note_4 = build_output_note(
         producer_address,
         profile.producer_fee,
+        &ASSET_TEZ,
         Some(b"dal"),
         &outgoing_seed,
         OutgoingNoteRole::ProducerFee,
@@ -11262,7 +11187,6 @@ fn cmd_send(
             submit_to_zone(profile, &batch, route)
         })?;
 
-    // Upstream patch ①.
     let cm_1_hex = hex::encode(note_1.cm);
     let cm_2_hex = hex::encode(note_2.cm);
     // producer_cm reports note_4 (the producer-fee note), not note_3
@@ -11302,7 +11226,7 @@ fn cmd_unshield_zone(
     ctx: &OpContext,
 ) -> Result<(), String> {
     let (pc, route) = (ctx.prove, &ctx.route);
-    // Upstream patch ④: phase event — entered the unshield path.
+    // Phase event: entered the unshield path.
     phase_event!("op_started", {
         "kind": "unshield",
         "amount": amount,
@@ -11363,7 +11287,7 @@ fn cmd_unshield_zone(
         let (change_state, _change_addr) = w.next_address()?;
         let (ek_v_c, _, ek_d_c, _) = w.kem_keys(change_state.index);
         let change_address = change_state.payment_address(&ek_v_c, &ek_d_c);
-        let note = build_output_note_with_outgoing_asset(
+        let note = build_output_note(
             &change_address,
             change_primary,
             &exit_asset_id,
@@ -11390,9 +11314,10 @@ fn cmd_unshield_zone(
         let (change_state, _change_addr) = w.next_address()?;
         let (ek_v_c, _, ek_d_c, _) = w.kem_keys(change_state.index);
         let change_address = change_state.payment_address(&ek_v_c, &ek_d_c);
-        let note = build_output_note_with_outgoing(
+        let note = build_output_note(
             &change_address,
             change_tez,
+            &ASSET_TEZ,
             None,
             &outgoing_seed,
             OutgoingNoteRole::UnshieldChange,
@@ -11409,9 +11334,10 @@ fn cmd_unshield_zone(
     } else {
         (ZERO, None, None)
     };
-    let producer_note = build_output_note_with_outgoing(
+    let producer_note = build_output_note(
         producer_address,
         profile.producer_fee,
+        &ASSET_TEZ,
         Some(b"dal"),
         &outgoing_seed,
         OutgoingNoteRole::ProducerFee,
@@ -11627,7 +11553,7 @@ fn cmd_unshield_zone(
             submit_to_zone(profile, &batch, route)
         })?;
 
-    // Upstream patch ①: emit a structured envelope.
+    // Emit a structured envelope.
     let change_cm_hex = if change_primary > 0 {
         Some(hex::encode(cm_change))
     } else {
@@ -13191,7 +13117,7 @@ mod network_profile_tests {
     ///
     /// The hot-path target is `apply_scan_feed_recover_batch` (the
     /// per-batch recover function `cmd_sync` calls), not the
-    /// legacy `apply_scan_feed` (used only by the dead `cmd_scan` path).
+    /// test-only `apply_scan_feed`.
     /// That's the function the rayon `par_iter` was added to in B2; this
     /// test pins the contract for the function callers actually hit.
     #[test]

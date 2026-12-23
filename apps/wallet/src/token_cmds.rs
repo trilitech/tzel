@@ -40,9 +40,12 @@ fn find_tracked<'a>(w: &'a WalletFile, value: &str) -> Option<(TokenAsset, &'a T
     })
 }
 
-/// The asset_id of an `--asset` argument: `tez` (or empty, `0`), a name
+/// The asset_id of an `--asset` argument: absent, `tez` (or empty, `0`), a name
 /// given to `token add`, an `asset_ref` (`<token>;k=<k>`), or a hex asset_id.
-pub(super) fn resolve_asset_arg(wallet_path: &str, value: &str) -> Result<F, String> {
+pub(super) fn resolve_asset_arg(wallet_path: &str, value: Option<&str>) -> Result<F, String> {
+    let Some(value) = value else {
+        return Ok(ASSET_TEZ);
+    };
     let value = value.trim();
     if value.is_empty() || value.eq_ignore_ascii_case("tez") || value == "0" {
         return Ok(ASSET_TEZ);
@@ -1214,7 +1217,10 @@ mod tests {
         let w = load_wallet(path).unwrap();
         assert_eq!(w.tokens.len(), 1);
         assert_eq!(w.tokens[0].asset_ref, ERC20_REF);
-        assert_eq!(resolve_asset_arg(path, "usdc").unwrap(), erc20.asset_id());
+        assert_eq!(
+            resolve_asset_arg(path, Some("usdc")).unwrap(),
+            erc20.asset_id()
+        );
 
         // ERC-20: 1.5 tokens, fees deposited in tez into the same pool.
         cmd_deposit_token(

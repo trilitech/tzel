@@ -311,10 +311,6 @@ pub(crate) mod wire {
 
 use wire::{BatchPayload, DalRef, Operation, Segment};
 
-fn published_note(cm: &F, enc: &tzel_services::EncryptedNote) -> Result<Vec<u8>, String> {
-    encode_published_note(cm, enc)
-}
-
 /// A batch member before aggregation: its operation, the notes it
 /// publishes (in the zone's order) and its zk proof.
 #[derive(Debug)]
@@ -352,8 +348,8 @@ pub(crate) fn shield_operation(req: &ShieldReq) -> Result<Member, String> {
             mh_producer: memo_ct_hash(&req.producer_enc),
         }),
         notes: vec![
-            published_note(&req.client_cm, &req.client_enc)?,
-            published_note(&req.producer_cm, &req.producer_enc)?,
+            encode_published_note(&req.client_cm, &req.client_enc)?,
+            encode_published_note(&req.producer_cm, &req.producer_enc)?,
         ],
         proof: proof_bundle(&req.proof)?,
     })
@@ -366,7 +362,7 @@ pub(crate) fn transfer_operation(req: &TransferReq) -> Result<Member, String> {
     let notes = cms
         .iter()
         .zip(encs)
-        .map(|(cm, enc)| published_note(cm, enc))
+        .map(|(cm, enc)| encode_published_note(cm, enc))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Member {
         op: Operation::Transfer(wire::Transfer {
@@ -388,7 +384,7 @@ pub(crate) fn unshield_operation(req: &UnshieldReq, asset_pub: F) -> Result<Memb
     let mut change = |cm: &F, enc: &Option<tzel_services::EncryptedNote>| -> Result<F, String> {
         match enc {
             Some(enc) => {
-                notes.push(published_note(cm, enc)?);
+                notes.push(encode_published_note(cm, enc)?);
                 Ok(memo_ct_hash(enc))
             }
             None => Ok(ZERO),
@@ -396,7 +392,7 @@ pub(crate) fn unshield_operation(req: &UnshieldReq, asset_pub: F) -> Result<Memb
     };
     let mh_c1 = change(&req.cm_change, &req.enc_change)?;
     let mh_c2 = change(&req.cm_change_2, &req.enc_change_2)?;
-    notes.push(published_note(&req.cm_fee, &req.enc_fee)?);
+    notes.push(encode_published_note(&req.cm_fee, &req.enc_fee)?);
     Ok(Member {
         op: Operation::Unshield(wire::Unshield {
             root: req.root,
@@ -1310,17 +1306,13 @@ const READ_BATCH: usize = 256;
 const MAX_PREALLOCATED_LEAVES: usize = 1 << 16;
 
 impl<S: DurableSource> DurableZone<S> {
-    fn tree_size_or_zero(&self, block: u64) -> Result<u64, String> {
-        Ok(u64_value(self.source.value(path::TREE_SIZE, block)?, path::TREE_SIZE)?.unwrap_or(0))
-    }
-
     /// The first block in `(lo, hi]` whose tree size is above `index`,
     /// knowing that the size at `lo` is not and the size at `hi` is. Tree
     /// sizes only grow.
     fn first_block_above(&self, mut lo: u64, mut hi: u64, index: u64) -> Result<u64, String> {
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
-            if self.tree_size_or_zero(mid)? > index {
+            if self.tree_size(mid)? > index {
                 hi = mid;
             } else {
                 lo = mid;
@@ -1349,8 +1341,9 @@ impl<S: DurableSource> ZoneState for DurableZone<S> {
         })
     }
 
+    /// Zero before the first note.
     fn tree_size(&self, block: u64) -> Result<u64, String> {
-        self.tree_size_or_zero(block)
+        Ok(u64_value(self.source.value(path::TREE_SIZE, block)?, path::TREE_SIZE)?.unwrap_or(0))
     }
 
     fn tree_root(&self, block: u64) -> Result<F, String> {
@@ -1381,7 +1374,7 @@ impl<S: DurableSource> ZoneState for DurableZone<S> {
     }
 
     fn notes_since(&self, block: u64, cursor: usize, limit: usize) -> Result<ZoneFeed, String> {
-        let size = self.tree_size_or_zero(block)?;
+        let size = self.tree_size(block)?;
         let cursor_u64 = cursor as u64;
         if cursor_u64 > size {
             return Err(format!(
@@ -1395,7 +1388,7 @@ impl<S: DurableSource> ZoneState for DurableZone<S> {
         // Block 0 holds no TzEL operation (the runtime is activated by a
         // later block), so its size is a lower bound to search from.
         let mut lo = 0u64;
-        if self.tree_size_or_zero(lo)? > next {
+        if self.tree_size(lo)? > next {
             return Err("the zone's tree is not empty at block 0".into());
         }
         'blocks: while next < size && notes.len() < limit {
@@ -1441,7 +1434,7 @@ impl<S: DurableSource> ZoneState for DurableZone<S> {
                     next += 1;
                 }
             }
-            let after = self.tree_size_or_zero(b)?;
+            let after = self.tree_size(b)?;
             if next != after {
                 return Err(format!(
                     "receipts of block {} end at note {}, but its tree has {}",
@@ -2363,7 +2356,7 @@ mod tests {
             "4fdc23760ed8a9c597cccb2cafb707e380f5319f5d17e3fb8d631775545d2301"
         );
         // A published note is the size the runtime requires.
-        assert_eq!(published_note(&[1; 32], &e).unwrap().len(), 32_895);
+        assert_eq!(encode_published_note(&[1; 32], &e).unwrap().len(), 32_895);
     }
 
     fn dal_ref() -> DalRef {
@@ -2566,7 +2559,7 @@ mod tests {
         assert_eq!(u.mh_fee, memo_ct_hash(&enc(1)));
         assert_eq!(
             member.notes,
-            vec![published_note(&[6; 32], &enc(1)).unwrap()]
+            vec![encode_published_note(&[6; 32], &enc(1)).unwrap()]
         );
         assert_eq!(member.op.notes(), member.notes.len());
         assert_eq!(member.proof.proof_bytes, vec![0xaa; 10]);
@@ -2960,7 +2953,7 @@ mod tests {
                     for k in 0..n {
                         let cm = [(first + k as u64 + 1) as u8; 32];
                         leaves.push(cm);
-                        notes.push(published_note(&cm, &enc(cm[0])).unwrap());
+                        notes.push(encode_published_note(&cm, &enc(cm[0])).unwrap());
                         edits.push((path::leaf(first + k as u64), Some(cm.to_vec())));
                     }
                     size += n as u64;
