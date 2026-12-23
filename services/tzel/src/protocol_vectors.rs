@@ -93,6 +93,7 @@ fn merkle_root(depth: usize, leaves: &[F]) -> F {
     }
 
     let mut level_nodes = leaves.to_vec();
+    #[allow(clippy::needless_range_loop)]
     for level in 0..depth {
         let mut next = Vec::new();
         let mut i = 0;

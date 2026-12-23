@@ -1287,7 +1287,7 @@ impl WalletFile {
             })
             .map(|(i, n)| (i, n.v))
             .collect();
-        indexed.sort_by(|a, b| b.1.cmp(&a.1));
+        indexed.sort_by_key(|a| std::cmp::Reverse(a.1));
         let mut sum = 0u128;
         let mut selected = vec![];
         for (i, v) in indexed {
@@ -3545,6 +3545,7 @@ enum UserWatchCmd {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum UserProfileCmd {
     /// Save the profile of the Tezos X zone this wallet uses.
     Init {
@@ -4515,10 +4516,7 @@ fn parse_asset_id_hex(value: &str) -> Result<F, String> {
         ));
     }
     let padded = format!("{:0>64}", body);
-    if padded
-        .chars()
-        .any(|c| !matches!(c, '0'..='9' | 'a'..='f' | 'A'..='F'))
-    {
+    if padded.chars().any(|c: char| !c.is_ascii_hexdigit()) {
         return Err("asset_id must be hex (0-9, a-f) only".into());
     }
     let bytes = hex::decode(&padded).map_err(|e| format!("invalid asset_id hex: {}", e))?;
@@ -8263,7 +8261,7 @@ mod tests {
         for level in 0..depth {
             path.push(nodes[idx ^ 1]);
             let mut next = Vec::with_capacity(nodes.len() / 2);
-            for (node_idx, pair) in nodes.chunks_exact(2).enumerate() {
+            for (node_idx, pair) in nodes.as_chunks::<2>().0.iter().enumerate() {
                 next.push(auth_tree_node_hash(
                     pub_seed,
                     level as u32,
@@ -8960,7 +8958,7 @@ mod tests {
         // stamped.
         let pubkey_hash = felt_tag(b"stamp-isolation-pkh");
         let fa2_asset = derive_asset_id("KT1StampIsolationFA2");
-        let mut deposits = vec![
+        let mut deposits = [
             PendingDeposit {
                 asset_id: ASSET_TEZ,
                 pubkey_hash,
@@ -9605,9 +9603,10 @@ const DEFAULT_CHECKPOINT_EVERY: usize = 250;
 /// below to inject "create the sentinel between commit K and commit 2K"
 /// without racing on a real fs touch.
 #[cfg(test)]
-static SYNC_CHECKPOINT_HOOK: std::sync::OnceLock<
-    std::sync::Mutex<Option<Box<dyn Fn(&str, usize) + Send + 'static>>>,
-> = std::sync::OnceLock::new();
+type SyncCheckpointHook = Box<dyn Fn(&str, usize) + Send + 'static>;
+#[cfg(test)]
+static SYNC_CHECKPOINT_HOOK: std::sync::OnceLock<std::sync::Mutex<Option<SyncCheckpointHook>>> =
+    std::sync::OnceLock::new();
 
 #[cfg(test)]
 fn set_sync_checkpoint_hook<F>(hook: F)
@@ -10709,7 +10708,7 @@ fn cmd_shield(
         .ok_or_else(|| {
             format!(
                 "deposit pool (asset_id {}, {}) not found or already drained",
-                hex::encode(&asset_id),
+                hex::encode(asset_id),
                 pubkey_hash_hex(&pubkey_hash),
             )
         })?;
@@ -10993,6 +10992,7 @@ fn cmd_shield(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_send(
     path: &str,
     profile: &ZoneProfile,
@@ -11286,11 +11286,11 @@ fn cmd_send(
         })?;
 
     // Upstream patch ①.
-    let cm_1_hex = hex::encode(&note_1.cm);
-    let cm_2_hex = hex::encode(&note_2.cm);
+    let cm_1_hex = hex::encode(note_1.cm);
+    let cm_2_hex = hex::encode(note_2.cm);
     // producer_cm reports note_4 (the producer-fee note), not note_3
     // (the change_2 tez-refund note).
-    let cm_4_hex = hex::encode(&note_4.cm);
+    let cm_4_hex = hex::encode(note_4.cm);
     // `change` historically reported the tez refund. With multi-
     // asset transfers we have two refunds (primary and tez); preserve
     // the existing JSON key by reporting the primary-asset refund
@@ -11652,12 +11652,12 @@ fn cmd_unshield_zone(
 
     // Upstream patch ①: emit a structured envelope.
     let change_cm_hex = if change_primary > 0 {
-        Some(hex::encode(&cm_change))
+        Some(hex::encode(cm_change))
     } else {
         None
     };
     let change_2_cm_hex = if change_tez > 0 {
-        Some(hex::encode(&cm_change_2))
+        Some(hex::encode(cm_change_2))
     } else {
         None
     };
@@ -11686,7 +11686,7 @@ fn cmd_unshield_zone(
             "nullifiers" => nullifiers_hex,
             "change_cm" => change_cm_hex,
             "change_2_cm" => change_2_cm_hex,
-            "producer_cm" => hex::encode(&producer_note.cm),
+            "producer_cm" => hex::encode(producer_note.cm),
             "asset_id" => hex::encode(exit_asset_id),
             "outbox_note" => &outbox_note,
         },

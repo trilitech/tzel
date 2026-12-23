@@ -3,11 +3,8 @@ mod bundle;
 pub mod programs;
 
 #[cfg(feature = "single-proof")]
-use tzel_core::kernel_wire::{kernel_proof_to_host, KernelStarkProof};
-use tzel_core::{
-    kernel_wire::KernelVerifierConfig, validate_single_task_program_hash, CircuitKind,
-    ProgramHashes, Proof,
-};
+use tzel_core::Proof;
+use tzel_core::{validate_single_task_program_hash, CircuitKind, ProgramHashes, F};
 
 pub use bundle::{announced_log_inv_rate, ProofBundle, LEANVM_PROOF_MAGIC, ZERO_KNOWLEDGE};
 pub use programs::{output_preimage, statement_of_preimage, Statement};
@@ -30,45 +27,31 @@ impl DirectProofVerifier {
         Self::verified(leanvm_program_hashes())
     }
 
-    pub fn from_kernel_config(config: &KernelVerifierConfig) -> Result<Self, String> {
-        if config.verified_program_hashes != leanvm_program_hashes() {
-            return Err(
-                "verified_program_hashes do not match canonical leanVM program hashes".into(),
-            );
-        }
-        Ok(Self::verified(config.verified_program_hashes.clone()))
-    }
-
     /// Verify one transaction's zk proof of `circuit`. Only with the `single-proof` feature: a verifier of
     /// aggregate roots alone never verifies a transaction's proof.
     #[cfg(feature = "single-proof")]
     pub fn validate(&self, proof: &Proof, circuit: CircuitKind) -> Result<(), String> {
         check_proof_shape(proof)?;
-        validate_stark_circuit(proof, circuit, &self.program_hashes)?;
-        verify_stark_bundle(proof)
-    }
-
-    #[cfg(feature = "single-proof")]
-    pub fn validate_kernel(
-        &self,
-        proof: &KernelStarkProof,
-        circuit: CircuitKind,
-    ) -> Result<(), String> {
-        let host_proof = kernel_proof_to_host(proof);
-        self.validate(&host_proof, circuit)
+        let Proof::Stark {
+            proof_bytes,
+            output_preimage,
+        } = proof;
+        check_program(output_preimage, circuit, &self.program_hashes)?;
+        ProofBundle::from_proof_parts(proof_bytes.clone(), output_preimage.clone())
+            .verify()
+            .map_err(stringify_bundle_verify_error)
     }
 
     /// Check an aggregate batch's root against the members the caller is about to apply: `expected` holds each
-    /// member's output preimage, in batch order, built by the caller from the member's operation (as the
-    /// single-proof path's statement is), and `circuits` each member's circuit. Each preimage must name its
-    /// circuit's program (as [`Self::validate`] checks a single proof's), and the root must prove every member
+    /// member's output preimage, in batch order, built by the caller from the member's operation, and `circuits`
+    /// each member's circuit. Each preimage must name its circuit's program, and the root must prove every member
     /// (`batch::verify_aggregate_batch`). Returns each member's statement, in order.
     ///
     /// Nothing about the members is taken from the batch: a root over other statements, or the same in another
     /// order, is refused.
     pub fn validate_aggregate_batch(
         &self,
-        expected: &[Vec<tzel_core::F>],
+        expected: &[Vec<F>],
         circuits: &[CircuitKind],
         root: &tzel_core::batch_wire::BatchRoot,
     ) -> Result<Vec<Statement>, String> {
@@ -80,23 +63,15 @@ impl DirectProofVerifier {
             ));
         }
         for (preimage, circuit) in expected.iter().zip(circuits) {
-            validate_single_task_program_hash(
-                preimage,
-                circuit.expected_program_hash(&self.program_hashes),
-            )
-            .map_err(|e| {
-                format!(
-                    "invalid output_preimage for {} circuit: {e}",
-                    circuit.name()
-                )
-            })?;
+            check_program(preimage, *circuit, &self.program_hashes)?;
         }
         batch::verify_aggregate_batch(expected, root).map_err(stringify_bundle_verify_error)
     }
 }
 
 /// A proof's shape: non-empty proof bytes and output preimage.
-pub fn check_proof_shape(proof: &Proof) -> Result<(), String> {
+#[cfg(feature = "single-proof")]
+fn check_proof_shape(proof: &Proof) -> Result<(), String> {
     let Proof::Stark {
         proof_bytes,
         output_preimage,
@@ -110,37 +85,20 @@ pub fn check_proof_shape(proof: &Proof) -> Result<(), String> {
     Ok(())
 }
 
-pub fn validate_stark_circuit(
-    proof: &Proof,
+/// The output preimage names `circuit`'s program among `hashes`.
+fn check_program(
+    output_preimage: &[F],
     circuit: CircuitKind,
     hashes: &ProgramHashes,
 ) -> Result<(), String> {
-    let Proof::Stark {
-        output_preimage, ..
-    } = proof;
     validate_single_task_program_hash(output_preimage, circuit.expected_program_hash(hashes))
         .map(|_| ())
         .map_err(|e| {
             format!(
-                "invalid output_preimage for {} circuit: {}",
-                circuit.name(),
-                e
+                "invalid output_preimage for {} circuit: {e}",
+                circuit.name()
             )
         })
-}
-
-#[cfg(feature = "single-proof")]
-fn verify_stark_bundle(proof: &Proof) -> Result<(), String> {
-    let Proof::Stark {
-        proof_bytes,
-        output_preimage,
-    } = proof;
-
-    let bundle = ProofBundle {
-        proof_bytes: proof_bytes.clone(),
-        output_preimage: output_preimage.clone(),
-    };
-    bundle.verify().map_err(stringify_bundle_verify_error)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -159,9 +117,7 @@ pub fn leanvm_program_hashes() -> ProgramHashes {
     ProgramHashes::leanvm()
 }
 
-pub fn compute_executable_program_hash(
-    executable_path: &std::path::Path,
-) -> Result<tzel_core::F, String> {
+pub fn compute_executable_program_hash(executable_path: &std::path::Path) -> Result<F, String> {
     let kind = CircuitKind::from_executable_path(executable_path)?;
     let hashes = leanvm_program_hashes();
     Ok(*kind.expected_program_hash(&hashes))
@@ -173,7 +129,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use serde::Deserialize;
-    use tzel_core::{felt_to_u64, u64_to_felt, F};
+    use tzel_core::{felt_to_u64, u64_to_felt, Proof, F};
 
     use super::*;
 
@@ -235,6 +191,7 @@ mod tests {
         assert!(programs::bytecode(3, 1).is_err());
     }
 
+    #[cfg(feature = "single-proof")]
     #[test]
     fn test_check_proof_shape_rejects_malformed_stark_proofs() {
         check_proof_shape(&Proof::Stark {
@@ -259,20 +216,25 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_stark_circuit_binds_expected_program_hash() {
+    fn test_check_program_binds_expected_program_hash() {
         let hashes = sample_hashes();
-        let proof = sample_stark_proof(vec![f(1), f(4), hashes.transfer, f(99), f(100)]);
-        validate_stark_circuit(&proof, CircuitKind::Transfer, &hashes).unwrap();
+        let preimage = [f(1), f(4), hashes.transfer, f(99), f(100)];
+        check_program(&preimage, CircuitKind::Transfer, &hashes).unwrap();
 
-        let err = validate_stark_circuit(&proof, CircuitKind::Shield, &hashes).unwrap_err();
+        let err = check_program(&preimage, CircuitKind::Shield, &hashes).unwrap_err();
         assert!(err.contains("invalid output_preimage for shield circuit"));
         assert!(err.contains("unexpected circuit program hash"));
     }
 
     #[cfg(feature = "single-proof")]
     #[test]
-    fn test_verify_stark_bundle_rejects_invalid_proof_bytes_without_metadata() {
-        let err = verify_stark_bundle(&sample_stark_proof(vec![f(1), f(5), f(22), f(99), f(100)]))
+    fn test_validate_rejects_invalid_proof_bytes() {
+        let hashes = leanvm_program_hashes();
+        let err = DirectProofVerifier::verified(hashes.clone())
+            .validate(
+                &sample_stark_proof(vec![f(1), f(4), hashes.transfer, f(99), f(100)]),
+                CircuitKind::Transfer,
+            )
             .unwrap_err();
         assert!(err.contains("not a standard zstd frame"), "{err}");
     }
@@ -292,41 +254,6 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("unexpected circuit program hash"), "{err}");
-    }
-
-    #[cfg(feature = "single-proof")]
-    #[test]
-    fn test_direct_verifier_validate_kernel_uses_host_conversion() {
-        let hashes = leanvm_program_hashes();
-        let verifier = DirectProofVerifier::from_kernel_config(&KernelVerifierConfig {
-            auth_domain: f(77),
-            verified_program_hashes: hashes.clone(),
-        })
-        .unwrap();
-
-        let err = verifier
-            .validate_kernel(
-                &KernelStarkProof {
-                    proof_bytes: vec![1, 2, 3],
-                    output_preimage: vec![f(1), f(4), hashes.transfer, f(99), f(100)],
-                },
-                CircuitKind::Transfer,
-            )
-            .unwrap_err();
-        assert!(err.contains("not a standard zstd frame"), "{err}");
-    }
-
-    #[test]
-    fn test_from_kernel_config_rejects_mismatched_program_hashes() {
-        let err = DirectProofVerifier::from_kernel_config(&KernelVerifierConfig {
-            auth_domain: f(77),
-            verified_program_hashes: sample_hashes(),
-        })
-        .unwrap_err();
-        assert!(
-            err.contains("verified_program_hashes do not match canonical leanVM program hashes"),
-            "unexpected error: {err}"
-        );
     }
 
     #[test]
@@ -407,15 +334,15 @@ mod tests {
     #[test]
     fn test_verified_real_bridge_fixture_rejects_tampered_output_preimage() {
         let fixture = verified_bridge_fixture();
-        let mut proof = fixture.transfer.proof.clone();
-
         let Proof::Stark {
-            output_preimage, ..
-        } = &mut proof;
-        output_preimage[0] = f(999);
+            proof_bytes,
+            output_preimage,
+        } = fixture.transfer.proof.clone();
+        let mut bundle = ProofBundle::from_proof_parts(proof_bytes, output_preimage);
+        bundle.output_preimage[0] = f(999);
 
-        let err = verify_stark_bundle(&proof).unwrap_err();
-        assert!(err.contains("circuit verification FAILED"));
+        let err = bundle.verify().unwrap_err().to_string();
+        assert!(err.contains("circuit verification FAILED"), "{err}");
     }
 
     /// A proof of `witness` as the prover app makes it: the bundle of the

@@ -145,7 +145,7 @@ nf = H_nf(nk_spend, cm; pos)                            -- nullifier (prevents d
 docs/                   Docs map, whitepaper, detection-service guide,
                         site assets
 specs/                  Protocol spec and shared test vectors
-apps/                   Thin shells (wallet, prover, demo)
+apps/                   Thin shells (wallet, prover)
 core/                   Shared deterministic Rust protocol/state layer,
                         linked by the zone's runtime
 verifier/               Shared Rust proof-verification bridge
@@ -173,7 +173,7 @@ patches on top. It needs Rust 1.97 or later (`rust-toolchain.toml` pins
 ## Running benchmarks
 
 ```bash
-./apps/prover/bench.sh            # depth 48, the only depth the guest supports
+./apps/prover/bench.sh
 ```
 
 The script proves and verifies shield, unshield (`N=1`, `N=5`) and transfer

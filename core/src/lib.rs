@@ -3,7 +3,6 @@
 pub mod batch_wire;
 pub mod canonical_wire;
 pub mod kem;
-pub mod kernel_wire;
 pub mod l1_address;
 pub mod lms;
 #[cfg(test)]
@@ -40,14 +39,13 @@ pub const ZERO: F = [0u8; 32];
 /// fees are always tez.
 pub const ASSET_TEZ: F = ZERO;
 
-/// `H("tzel:asset:" ‖ ticketer)`: the asset id of the rollup-era ticketer
-/// bridge, kept for the fixtures and interop scenarios built on it. It is
-/// NOT the zone's derivation (which appends `";k=" ‖ dec(k)`, see
-/// [`ASSET_TEZ`]); a wallet must take a token's id from the zone.
+/// `H("tzel:asset:" ‖ asset_ref)`. The zone's token asset id is this hash of
+/// `asset_ref = token_ref ";k=" dec(k)` (see [`ASSET_TEZ`]); the fixtures and
+/// interop scenarios also use it on a bare KT1 address.
 ///
 /// It hashes raw bytes: `" KT1..."` (leading whitespace) and `"KT1..."`
-/// give different ids, so a string from an untrusted source must go
-/// through `validate_l1_ticketer_canonical` first.
+/// give different ids, so a string from an untrusted source must be
+/// canonicalized first (`validate_l1_ticketer_canonical` for a KT1).
 pub fn derive_asset_id(ticketer: &str) -> F {
     let mut buf = Vec::with_capacity(11 + ticketer.len());
     buf.extend_from_slice(b"tzel:asset:");
@@ -105,91 +103,6 @@ pub fn validate_l1_ticketer_canonical(ticketer: &str) -> Result<String, String> 
     Ok(canonical)
 }
 
-/// One registered bridge endpoint. The kernel's `BridgeConfig` carries
-/// a `Vec<AssetEntry>` and refuses to credit deposits or release
-/// withdrawals for any asset not in the list. Entry 0 is conventionally
-/// the tez bridge (`asset_id = ASSET_TEZ`); subsequent entries are FA2
-/// bridges with `asset_id = derive_asset_id(ticketer)`.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AssetEntry {
-    /// L2 asset identity carried in commitments and sighashes.
-    pub asset_id: F,
-    /// L1 contract address of the ticketer that mints/burns this asset's
-    /// tickets. Both deposits (mint) and exits (burn) route through it.
-    pub ticketer: String,
-}
-
-impl AssetEntry {
-    /// The canonical tez entry for index 0 of any bridge config.
-    /// asset_id is fixed at ASSET_TEZ regardless of the ticketer
-    /// address, because every pre-multiasset commitment in the system
-    /// hardcodes ZERO for tez.
-    pub fn tez(ticketer: String) -> Self {
-        Self {
-            asset_id: ASSET_TEZ,
-            ticketer,
-        }
-    }
-
-    /// An FA2 entry whose asset_id is derived from its ticketer
-    /// address (one ticketer = one asset).
-    pub fn fa2(ticketer: String) -> Self {
-        let asset_id = derive_asset_id(&ticketer);
-        Self { asset_id, ticketer }
-    }
-}
-
-/// The asset registry: the tez entry first, then one entry per FA2
-/// ticketer.
-///
-/// Defense-in-depth: skips any FA2 ticketer string that equals the
-/// `tez_ticketer`. The registry's `find`-based lookups return the
-/// first match, so if the tez ticketer appeared again as an FA2
-/// entry, FA2 deposits at that address would silently route to the
-/// tez pool. Skipping (rather than erroring) keeps the function
-/// total: a misconfigured list falls back to the safe "this address
-/// only serves tez" interpretation rather than failing.
-pub fn compose_asset_registry_with<S: AsRef<str>>(
-    tez_ticketer: &str,
-    fa2_ticketers: &[S],
-) -> Vec<AssetEntry> {
-    let mut entries = Vec::with_capacity(1 + fa2_ticketers.len());
-    entries.push(AssetEntry::tez(tez_ticketer.to_string()));
-    for fa2 in fa2_ticketers {
-        if fa2.as_ref() == tez_ticketer {
-            // Skip: this address is already the tez ticketer.
-            // Including it as FA2 would expose first-match lookup
-            // ordering as a security property.
-            continue;
-        }
-        entries.push(AssetEntry::fa2(fa2.as_ref().to_string()));
-    }
-    entries
-}
-
-/// Look up the L1 ticketer address that mints/burns tickets for a
-/// given asset_id. Used by the outbox dispatcher (E.4). Returns None
-/// if the asset is not in the registry — the caller (kernel) MUST
-/// treat this as a hard error (refuse to emit the outbox message,
-/// surface a kernel-result Error).
-pub fn ticketer_for_asset<'a>(registry: &'a [AssetEntry], asset_id: &F) -> Option<&'a str> {
-    registry
-        .iter()
-        .find(|entry| &entry.asset_id == asset_id)
-        .map(|entry| entry.ticketer.as_str())
-}
-
-/// Look up the asset_id served by a given L1 ticketer address. Used
-/// by the deposit dispatcher: when a ticket transfer arrives, the
-/// kernel matches the sender ticketer to a registered asset (or
-/// rejects the deposit). Returns None when the ticketer is not in
-/// the registry.
-pub fn asset_for_ticketer<'a>(registry: &'a [AssetEntry], ticketer: &str) -> Option<&'a F> {
-    registry
-        .iter()
-        .find(|entry| entry.ticketer == ticketer)
-        .map(|entry| &entry.asset_id)
-}
 /// Number of bits used in the cheap-detection tag attached to every
 /// note. A watcher's `detect(enc, dk_d)` performs a full FrodoKEM-976
 /// decapsulation, hashes the resulting shared secret, takes
@@ -222,8 +135,6 @@ pub const OUTGOING_RECOVERY_PLAINTEXT_BYTES: usize = 1 + 8 + (5 * 32);
 pub const OUTGOING_RECOVERY_CT_BYTES: usize = OUTGOING_RECOVERY_PLAINTEXT_BYTES + 16;
 pub const MAX_VALID_ROOTS: usize = 4096;
 pub const MIN_TX_FEE: u64 = 100_000;
-pub const BASE_PRIVATE_TXS_PER_LEVEL: u64 = 2;
-pub const MAX_DYNAMIC_FEE_STEP: u32 = 6;
 
 /// Generate a random valid felt252 (251-bit value).
 #[cfg(not(target_arch = "wasm32"))]
@@ -234,7 +145,7 @@ pub fn random_felt() -> F {
     f
 }
 pub const MEMO_SIZE: usize = 1024;
-/// Must match TREE_DEPTH in merkle.cairo (default Scarb feature: depth48).
+/// The note commitment tree's depth, the guest's (`circuit/guests/tzel.py`).
 pub const DEPTH: usize = 48;
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -291,8 +202,8 @@ pub mod hex_f_vec {
     use super::F;
     use serde::{self, Deserialize, Deserializer, Serialize, Serializer};
 
-    pub fn serialize<S: Serializer>(v: &Vec<F>, s: S) -> Result<S::Ok, S::Error> {
-        let hexes: Vec<String> = v.iter().map(|f| hex::encode(f)).collect();
+    pub fn serialize<S: Serializer>(v: &[F], s: S) -> Result<S::Ok, S::Error> {
+        let hexes: Vec<String> = v.iter().map(hex::encode).collect();
         hexes.serialize(s)
     }
 
@@ -323,24 +234,6 @@ pub mod hex_bytes {
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let s = String::deserialize(d)?;
         hex::decode(&s).map_err(serde::de::Error::custom)
-    }
-}
-
-pub mod hex_bytes_opt {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(b: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
-        match b {
-            Some(bytes) => s.serialize_some(&hex::encode(bytes)),
-            None => s.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
-        let maybe = Option::<String>::deserialize(d)?;
-        maybe
-            .map(|s| hex::decode(&s).map_err(serde::de::Error::custom))
-            .transpose()
     }
 }
 
@@ -431,6 +324,7 @@ pub fn deposit_pubkey_hash(auth_domain: &F, auth_root: &F, auth_pub_seed: &F, bl
 /// cm_recipient, cm_producer, mh_recipient, mh_producer, asset_recipient)`
 /// against the deposit pool keyed by `pubkey_hash`. The producer note's asset
 /// is not a field: the statement fixes it to tez.
+#[allow(clippy::too_many_arguments)]
 pub fn shield_sighash(
     auth_domain: &F,
     pubkey_hash: &F,
@@ -467,7 +361,6 @@ pub fn shield_sighash(
 }
 
 pub const DEPOSIT_RECIPIENT_PREFIX: &str = "deposit:";
-pub const PUBLIC_BALANCE_KEY_PREFIX: &str = "public:";
 
 /// Build the canonical L1-bridge recipient string for a deposit-pool pubkey
 /// hash. The bridge contract emits an L1 Transfer with this string; the
@@ -475,10 +368,6 @@ pub const PUBLIC_BALANCE_KEY_PREFIX: &str = "public:";
 /// balance entry. Multiple L1 tickets to the same string aggregate.
 pub fn deposit_recipient_string(pubkey_hash: &F) -> String {
     format!("{}{}", DEPOSIT_RECIPIENT_PREFIX, hex::encode(pubkey_hash))
-}
-
-pub fn is_deposit_recipient_string(value: &str) -> bool {
-    parse_deposit_recipient_pubkey_hash(value).is_ok()
 }
 
 pub fn parse_deposit_recipient_pubkey_hash(value: &str) -> Result<F, String> {
@@ -497,43 +386,10 @@ pub fn parse_deposit_recipient_pubkey_hash(value: &str) -> Result<F, String> {
     Ok(pubkey_hash)
 }
 
-pub fn public_balance_key(owner: &str, label: &str) -> Result<String, String> {
-    if owner.is_empty() {
-        return Err("public balance owner must not be empty".into());
-    }
-    // The parser splits at the first ':', so an owner holding one would make
-    // two (owner, label) pairs share a key.
-    if owner.contains(':') {
-        return Err("public balance owner must not contain ':'".into());
-    }
-    if label.is_empty() {
-        return Err("public balance label must not be empty".into());
-    }
-    Ok(format!("{}{}:{}", PUBLIC_BALANCE_KEY_PREFIX, owner, label))
-}
-
-pub fn parse_public_balance_key(value: &str) -> Option<(&str, &str)> {
-    let rest = value.strip_prefix(PUBLIC_BALANCE_KEY_PREFIX)?;
-    let (owner, label) = rest.split_once(':')?;
-    if owner.is_empty() || label.is_empty() {
-        return None;
-    }
-    Some((owner, label))
-}
-
 /// Validate and canonicalize an L1 withdrawal recipient address.
 ///
 /// Accepts Implicit (`tz1`/`tz2`/`tz3`; not `tz4`) and Originated (`KT1`) Tezos
-/// addresses in their canonical b58check form. Both `tez_bridge_ticketer.tz`
-/// and `fa2_bridge_ticketer.tz` declare `(contract %receiver unit)` in `%burn`:
-///   - **tez_bridge_ticketer**: `%burn` executes `TRANSFER_TOKENS` with `unit`
-///     parameter to `%receiver`.
-///   - **fa2_bridge_ticketer**: `%burn` resolves `%receiver` via `ADDRESS` and
-///     calls the underlying FA2 `%transfer` with `to_ = recv_addr`.
-///Note that on L1, the rollup outbox target type is `contract unit`, so any
-/// implicit account or any originated `KT1` contract whose default entrypoint
-/// has type `unit` can receive withdrawals. Leading/trailing whitespace is
-/// trimmed for ergonomics.
+/// addresses in their b58check form. Leading/trailing whitespace is trimmed.
 pub fn validate_l1_withdrawal_recipient(value: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -1270,6 +1126,12 @@ impl MerkleTree {
     }
 }
 
+impl Default for MerkleTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // Note (wallet-side)
 // ═══════════════════════════════════════════════════════════════════════
@@ -1320,8 +1182,9 @@ pub struct BootloaderTaskOutput<'a> {
     pub public_outputs: &'a [F],
 }
 
-/// Parse the privacy bootloader output preimage for the common TzEL case:
-/// exactly one authenticated Cairo task.
+/// Parse an output preimage: one task, `[1, size, program_hash, task
+/// outputs...]` (the Cairo bootloader's output layout, which TzEL's
+/// statements keep).
 pub fn parse_single_task_output_preimage(
     output_preimage: &[F],
 ) -> Result<BootloaderTaskOutput<'_>, String> {
@@ -1364,8 +1227,8 @@ pub fn parse_single_task_output_preimage(
     })
 }
 
-/// Validate that the verified bootloader output preimage corresponds to the
-/// expected TzEL circuit executable, not just any Cairo task.
+/// Validate that an output preimage names the expected program and return
+/// its public outputs.
 pub fn validate_single_task_program_hash<'a>(
     output_preimage: &'a [F],
     expected_program_hash: &F,
@@ -1479,7 +1342,7 @@ impl CircuitKind {
         }
     }
 
-    pub fn expected_program_hash<'a>(self, hashes: &'a ProgramHashes) -> &'a F {
+    pub fn expected_program_hash(self, hashes: &ProgramHashes) -> &F {
         match self {
             CircuitKind::Shield => &hashes.shield,
             CircuitKind::Transfer => &hashes.transfer,
@@ -1508,22 +1371,6 @@ impl CircuitKind {
             )),
         }
     }
-}
-
-/// Demo HTTP ledger / operator deposit request: a `deposit:<hex>` recipient
-/// string and the deposit amount. The recipient string encodes the
-/// deposit-pool `pubkey_hash`; multiple deposits to the same string
-/// aggregate.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DepositReq {
-    pub recipient: String,
-    pub amount: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DepositResp {
-    /// The pool's balance after this deposit lands.
-    pub balance: u64,
 }
 
 /// Payment address — everything a sender needs to create a note for the recipient.
@@ -1560,9 +1407,9 @@ pub struct PaymentAddress {
 /// or change the asset without the wallet's signing key.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShieldReq {
-    /// L2 asset_id whose pool this shield is draining. The Cairo
-    /// circuit binds this into `cm_new`'s preimage; the kernel uses it
-    /// to look up the correct `(asset_id, pubkey_hash)` deposit pool.
+    /// L2 asset_id whose pool this shield is draining. The circuit binds
+    /// this into `cm_new`'s preimage; the ledger uses it to look up the
+    /// `(asset_id, pubkey_hash)` deposit pool.
     /// Default = ASSET_TEZ for backward compatibility with serialized
     /// pre-multiasset requests.
     #[serde(with = "hex_f", default)]
@@ -1723,44 +1570,11 @@ pub struct NotesFeedResp {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TreeInfoResp {
-    #[serde(with = "hex_f")]
-    pub root: F,
-    pub size: usize,
-    pub depth: usize,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MerklePathResp {
     #[serde(with = "hex_f_vec")]
     pub siblings: Vec<F>,
     #[serde(with = "hex_f")]
     pub root: F,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NullifiersResp {
-    #[serde(with = "hex_f_vec")]
-    pub nullifiers: Vec<F>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ConfigResp {
-    #[serde(with = "hex_f")]
-    pub auth_domain: F,
-    #[serde(default = "default_required_tx_fee")]
-    pub required_tx_fee: u64,
-}
-
-pub const fn default_required_tx_fee() -> u64 {
-    MIN_TX_FEE
-}
-
-pub fn required_tx_fee_for_private_tx_count(accepted_private_txs_in_level: u64) -> u64 {
-    let step = accepted_private_txs_in_level
-        .saturating_sub(BASE_PRIVATE_TXS_PER_LEVEL.saturating_sub(1))
-        .min(MAX_DYNAMIC_FEE_STEP as u64) as u32;
-    MIN_TX_FEE.saturating_mul(1u64 << step)
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1940,6 +1754,12 @@ impl Ledger {
 
     pub fn unshield(&mut self, req: &UnshieldReq) -> Result<UnshieldResp, String> {
         apply_unshield(self, req)
+    }
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -2195,7 +2015,7 @@ pub fn prepare_shield<S: LedgerState>(
     if state.has_applied_shield(&req.client_cm)? {
         return Err(format!(
             "shield replay: cm {} already applied",
-            hex::encode(&req.client_cm)
+            hex::encode(req.client_cm)
         ));
     }
     req.client_enc
@@ -2249,13 +2069,13 @@ pub fn prepare_shield<S: LedgerState>(
                 if idx == 0 {
                     format!(
                         "no deposit pool for (asset_id {}, pubkey_hash {}); submit an L1 bridge deposit first",
-                        hex::encode(&pool_asset_id),
-                        hex::encode(&req.pubkey_hash),
+                        hex::encode(pool_asset_id),
+                        hex::encode(req.pubkey_hash),
                     )
                 } else {
                     format!(
                         "no tez deposit pool at pubkey_hash {} — non-tez shields require a separate tez pool to fund fee + producer_fee ({})",
-                        hex::encode(&req.pubkey_hash),
+                        hex::encode(req.pubkey_hash),
                         required_debit,
                     )
                 }
@@ -2784,22 +2604,7 @@ mod tests {
 
     const TEST_L1_RECIPIENT: &str = "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx";
 
-    // Found by a Schematic Super supertest: ("a", "b:c") and ("a:b", "c")
-    // used to share the key "public:a:b:c".
-    #[test]
-    fn public_balance_key_refuses_owner_colons() {
-        assert!(public_balance_key("a:b", "c").is_err());
-        let key = public_balance_key("a", "b:c").unwrap();
-        assert_eq!(parse_public_balance_key(&key), Some(("a", "b:c")));
-    }
-
-    proptest! {
-        #[test]
-        fn public_balance_key_roundtrips(owner in "[^:]{1,40}", label in ".{1,40}") {
-            let key = public_balance_key(&owner, &label).unwrap();
-            prop_assert_eq!(parse_public_balance_key(&key), Some((owner.as_str(), label.as_str())));
-        }
-    }
+    proptest! {}
 
     fn truncate_felt(mut f: F) -> F {
         f[31] &= 0x07;
@@ -4071,12 +3876,6 @@ mod tests {
         let key = deposit_recipient_string(&u(42));
         let parsed = parse_deposit_recipient_pubkey_hash(&key).unwrap();
         assert_eq!(parsed, u(42));
-        assert!(is_deposit_recipient_string(&key));
-        assert!(!is_deposit_recipient_string(&format!(
-            "{}{}",
-            DEPOSIT_RECIPIENT_PREFIX,
-            "00".repeat(31)
-        )));
     }
 
     #[test]
@@ -4123,7 +3922,7 @@ mod tests {
         assert!(ledger
             .deposit_balances
             .get(&ASSET_TEZ)
-            .map_or(true, |inner| !inner.contains_key(&pubkey_hash)));
+            .is_none_or(|inner| !inner.contains_key(&pubkey_hash)));
         // Debiting an absent pool errors.
         let err = ledger
             .debit_deposit(&ASSET_TEZ, &pubkey_hash, 1)
@@ -5893,18 +5692,6 @@ mod tests {
     }
 
     #[test]
-    fn test_required_tx_fee_for_private_tx_count_steps_up_after_two_transactions() {
-        assert_eq!(required_tx_fee_for_private_tx_count(0), MIN_TX_FEE);
-        assert_eq!(required_tx_fee_for_private_tx_count(1), MIN_TX_FEE);
-        assert_eq!(required_tx_fee_for_private_tx_count(2), MIN_TX_FEE * 2);
-        assert_eq!(required_tx_fee_for_private_tx_count(3), MIN_TX_FEE * 4);
-        assert_eq!(
-            required_tx_fee_for_private_tx_count(100),
-            MIN_TX_FEE * (1u64 << MAX_DYNAMIC_FEE_STEP)
-        );
-    }
-
-    #[test]
     fn test_apply_shield_uses_state_required_fee() {
         let (_acc, addr, _dk_v, _dk_d, _nk_spend) = sample_address_bundle(0x8A, 0);
         let mut state =
@@ -6257,25 +6044,9 @@ mod tests {
         let key = deposit_recipient_string(&pubkey_hash);
 
         assert!(key.starts_with(DEPOSIT_RECIPIENT_PREFIX));
-        assert!(is_deposit_recipient_string(&key));
-        assert!(!is_deposit_recipient_string(&hex::encode(pubkey_hash)));
-        assert!(!is_deposit_recipient_string(&key.to_uppercase()));
-    }
-
-    #[test]
-    fn test_public_balance_key_round_trips_owner_and_label() {
-        let key = public_balance_key("tz1owner", "alice").unwrap();
-        assert_eq!(key, "public:tz1owner:alice");
-        assert_eq!(parse_public_balance_key(&key), Some(("tz1owner", "alice")));
-    }
-
-    #[test]
-    fn test_public_balance_key_rejects_missing_owner_or_label() {
-        assert!(public_balance_key("", "alice").is_err());
-        assert!(public_balance_key("tz1owner", "").is_err());
-        assert_eq!(parse_public_balance_key("public::alice"), None);
-        assert_eq!(parse_public_balance_key("public:tz1owner:"), None);
-        assert_eq!(parse_public_balance_key("alice"), None);
+        assert_eq!(parse_deposit_recipient_pubkey_hash(&key), Ok(pubkey_hash));
+        assert!(parse_deposit_recipient_pubkey_hash(&hex::encode(pubkey_hash)).is_err());
+        assert!(parse_deposit_recipient_pubkey_hash(&key.to_uppercase()).is_err());
     }
 
     #[test]
@@ -6564,45 +6335,12 @@ mod tests {
         );
     }
 
-    // ─── Phase E.5: registry routing helpers ───────────────────────
-
-    /// Two compose_asset_registry calls with the same tez ticketer
-    /// produce the same registry. Verifies the helper is pure.
-    #[test]
-    fn test_compose_asset_registry_deterministic() {
-        let a = compose_asset_registry_with("KT1Tez", &["KT1FA2A", "KT1FA2B"]);
-        let b = compose_asset_registry_with("KT1Tez", &["KT1FA2A", "KT1FA2B"]);
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 3);
-        assert_eq!(a[0].asset_id, ASSET_TEZ);
-        assert_ne!(a[1].asset_id, ASSET_TEZ);
-        assert_ne!(a[2].asset_id, ASSET_TEZ);
-        assert_ne!(a[1].asset_id, a[2].asset_id);
-    }
-
-    /// ticketer_for_asset / asset_for_ticketer are inverse lookups
-    /// over a Vec<AssetEntry>. Tests both directions.
-    #[test]
-    fn test_registry_lookups_invert() {
-        let registry = compose_asset_registry_with("KT1Tez", &["KT1FA2X"]);
-        let fa2_id = registry[1].asset_id;
-        assert_eq!(ticketer_for_asset(&registry, &ASSET_TEZ), Some("KT1Tez"));
-        assert_eq!(ticketer_for_asset(&registry, &fa2_id), Some("KT1FA2X"));
-        assert_eq!(asset_for_ticketer(&registry, "KT1Tez"), Some(&ASSET_TEZ));
-        assert_eq!(asset_for_ticketer(&registry, "KT1FA2X"), Some(&fa2_id));
-        // Unknown assets / tickers return None.
-        let bogus = u(0xC0FFEE);
-        assert_eq!(ticketer_for_asset(&registry, &bogus), None);
-        assert_eq!(asset_for_ticketer(&registry, "KT1Unknown"), None);
-    }
-
     /// FA2 deposits should land in their own pool, isolated from
     /// the tez pool — a tez shield must not be able to drain FA2
     /// liquidity and vice versa.
     #[test]
     fn test_fa2_deposit_isolated_from_tez_pool() {
-        let registry = compose_asset_registry_with("KT1Tez", &["KT1FA2"]);
-        let fa2_id = registry[1].asset_id;
+        let fa2_id = derive_asset_id("KT1FA2");
         let mut ledger = Ledger::new();
         let alice = hash(b"alice-pubkey-hash");
         let recipient = deposit_recipient_string(&alice);
@@ -6630,52 +6368,6 @@ mod tests {
             Some(1_000),
             "FA2 pool unaffected by tez deposit"
         );
-    }
-
-    /// Outbox dispatch must pick the FA2 ticketer when asset_pub is
-    /// a registered FA2 asset_id, and the tez ticketer when asset_pub
-    /// is ASSET_TEZ. This is the contract that prepare_unshield_outbox
-    /// in the kernel relies on.
-    #[test]
-    fn test_outbox_dispatch_picks_correct_ticketer() {
-        let registry = compose_asset_registry_with("KT1Tez", &["KT1FA2A", "KT1FA2B"]);
-        let fa2_a = registry[1].asset_id;
-        let fa2_b = registry[2].asset_id;
-
-        assert_eq!(ticketer_for_asset(&registry, &ASSET_TEZ).unwrap(), "KT1Tez");
-        assert_eq!(ticketer_for_asset(&registry, &fa2_a).unwrap(), "KT1FA2A");
-        assert_eq!(ticketer_for_asset(&registry, &fa2_b).unwrap(), "KT1FA2B");
-    }
-
-    /// AssetEntry::tez is always asset_id = ASSET_TEZ regardless of the
-    /// ticketer string supplied. This preserves the property that every
-    /// pre-multiasset commitment (which hardcoded asset = ZERO for tez)
-    /// continues to match the registered tez bridge after the registry
-    /// is populated.
-    #[test]
-    fn test_asset_entry_tez_fixes_asset_id_to_zero() {
-        let entry = AssetEntry::tez("KT1Tezzz".into());
-        assert_eq!(entry.asset_id, ASSET_TEZ);
-        assert_eq!(entry.asset_id, ZERO);
-        assert_eq!(entry.ticketer, "KT1Tezzz");
-    }
-
-    /// AssetEntry::fa2 derives asset_id from the ticketer address —
-    /// different ticketer addresses produce different asset_ids
-    /// (one-ticketer-per-asset is structural, not registered).
-    #[test]
-    fn test_asset_entry_fa2_distinct_per_ticketer() {
-        let a = AssetEntry::fa2("KT1AAA".into());
-        let b = AssetEntry::fa2("KT1BBB".into());
-        assert_ne!(
-            a.asset_id, b.asset_id,
-            "two FA2 ticketers must have distinct asset_ids"
-        );
-        assert_ne!(
-            a.asset_id, ASSET_TEZ,
-            "FA2 asset_id must not collide with tez"
-        );
-        assert_eq!(a.asset_id, derive_asset_id("KT1AAA"));
     }
 
     /// `apply_transfer` does not constrain asset values directly; the
@@ -6812,30 +6504,6 @@ mod tests {
             prop_assert_ne!(derive_asset_id(&t), ASSET_TEZ);
         }
 
-        /// AssetEntry::tez ALWAYS sets asset_id = ASSET_TEZ
-        /// regardless of the ticketer string. This is the property
-        /// that preserves backward-compatibility with every
-        /// pre-multiasset commitment in the system (each was built
-        /// with asset=ZERO=ASSET_TEZ). If the tez bridge's address
-        /// changed on a network reset, the *asset_id* stays the
-        /// same — only `ticketer_for_asset(registry, ASSET_TEZ)`
-        /// returns the new address.
-        #[test]
-        fn prop_asset_entry_tez_fixes_asset_id_at_zero(t in arb_ticketer()) {
-            let entry = AssetEntry::tez(t.clone());
-            prop_assert_eq!(entry.asset_id, ASSET_TEZ);
-            prop_assert_eq!(entry.ticketer, t);
-        }
-
-        /// AssetEntry::fa2 derives asset_id from the ticketer
-        /// directly via derive_asset_id. No surprise mutations.
-        #[test]
-        fn prop_asset_entry_fa2_matches_derive(t in arb_ticketer()) {
-            let entry = AssetEntry::fa2(t.clone());
-            prop_assert_eq!(entry.asset_id, derive_asset_id(&t));
-            prop_assert_eq!(entry.ticketer, t);
-        }
-
         /// commit() is sensitive to the asset field: changing JUST
         /// the asset between two otherwise-identical calls produces
         /// distinct commitments. Without this, an attacker could
@@ -6881,180 +6549,9 @@ mod tests {
             prop_assert_eq!(cm_1, cm_2);
         }
 
-        /// compose_asset_registry_with always produces:
-        ///   - tez entry at index 0 with asset_id = ASSET_TEZ
-        ///   - subsequent entries are the FA2 list with duplicates of
-        ///     the tez ticketer SKIPPED (defensive guard from
-        ///     compose_asset_registry_with — see X4 fix)
-        ///   - tez ticketer string preserved on entry 0
-        ///   - non-skipped FA2 entries appear in order with the
-        ///     correct derived asset_id
-        #[test]
-        fn prop_compose_asset_registry_shape(
-            tez in arb_ticketer(),
-            fa2 in prop::collection::vec(arb_ticketer(), 0..5),
-        ) {
-            let registry = compose_asset_registry_with(&tez, &fa2);
-
-            // Length = 1 (tez) + number of FA2 entries that are NOT
-            // equal to the tez ticketer (the X4 defense skips
-            // duplicates rather than letting first-match ordering
-            // mask the FA2 entry).
-            let expected_kept: Vec<&String> =
-                fa2.iter().filter(|f| f.as_str() != tez.as_str()).collect();
-            prop_assert_eq!(registry.len(), 1 + expected_kept.len());
-            prop_assert_eq!(registry[0].asset_id, ASSET_TEZ);
-            prop_assert_eq!(registry[0].ticketer.as_str(), tez.as_str());
-            for (i, fa2_addr) in expected_kept.iter().enumerate() {
-                prop_assert_eq!(registry[i + 1].ticketer.as_str(), fa2_addr.as_str());
-                prop_assert_eq!(registry[i + 1].asset_id, derive_asset_id(fa2_addr));
-            }
-        }
-
-        /// ticketer_for_asset and asset_for_ticketer are inverse
-        /// lookups: for any entry in the registry, looking up by
-        /// asset returns the ticketer, looking up by ticketer
-        /// returns the asset. Property holds across arbitrary FA2
-        /// lists.
-        #[test]
-        fn prop_registry_lookups_are_inverses(
-            tez in arb_ticketer(),
-            fa2 in prop::collection::vec(arb_ticketer(), 0..4),
-        ) {
-            // Skip cases with duplicate strings (would mean two
-            // entries share an asset_id; the linear scan returns
-            // the first match, which is the documented behavior
-            // but breaks invertibility for the duplicates).
-            let mut all = vec![tez.clone()];
-            all.extend_from_slice(&fa2);
-            let unique: std::collections::HashSet<&str> =
-                all.iter().map(|s| s.as_str()).collect();
-            prop_assume!(unique.len() == all.len());
-
-            let registry = compose_asset_registry_with(&tez, &fa2);
-            for entry in &registry {
-                let resolved_ticketer = ticketer_for_asset(&registry, &entry.asset_id);
-                let resolved_asset = asset_for_ticketer(&registry, &entry.ticketer);
-                prop_assert_eq!(resolved_ticketer, Some(entry.ticketer.as_str()));
-                prop_assert_eq!(resolved_asset, Some(&entry.asset_id));
-            }
-        }
-
-        /// Lookups MUST return None for inputs not in the registry.
-        /// This is the "fail-closed" property the kernel's deposit
-        /// dispatcher and outbox dispatcher both rely on.
-        #[test]
-        fn prop_registry_lookups_miss_unknown(
-            tez in arb_ticketer(),
-            fa2 in prop::collection::vec(arb_ticketer(), 0..3),
-            stranger in arb_ticketer(),
-        ) {
-            // Stranger must not collide with any registered ticketer.
-            let mut all = vec![tez.clone()];
-            all.extend_from_slice(&fa2);
-            prop_assume!(!all.iter().any(|s| s == &stranger));
-            let registry = compose_asset_registry_with(&tez, &fa2);
-            prop_assert_eq!(asset_for_ticketer(&registry, &stranger), None);
-
-            // For ticketer_for_asset we need an asset_id that's not
-            // any of the registered ones. derive_asset_id(stranger)
-            // is guaranteed distinct from each by the collision-
-            // freeness property, and != ASSET_TEZ by the never-tez
-            // property.
-            let stranger_asset = derive_asset_id(&stranger);
-            prop_assert_eq!(ticketer_for_asset(&registry, &stranger_asset), None);
-        }
     }
 
     // ─── Adversarial edge cases ────────────────────────────────────
-
-    /// Edge case: tez ticketer also appears in the FA2 list. The
-    /// composed registry has two entries for the same ticketer
-    /// Phase E.5 defense-in-depth: `compose_asset_registry_with`
-    /// silently SKIPS any FA2 ticketer that equals the tez ticketer
-    /// (rather than including it as a duplicate entry whose
-    /// `asset_id` would derive to a value distinct from ASSET_TEZ).
-    /// Earlier behaviour created a registry where the same ticketer
-    /// string appeared twice with DIFFERENT asset_ids and the
-    /// `find`-based lookups silently masked the FA2 entry behind
-    /// the tez entry — making first-match ordering a security
-    /// property. The new behaviour makes that misconfiguration
-    /// un-shootable.
-    #[test]
-    fn test_tez_ticketer_in_fa2_list_is_skipped_not_duplicated() {
-        let tez = "KT1Tez";
-        let registry = compose_asset_registry_with(tez, &[tez]);
-        assert_eq!(
-            registry.len(),
-            1,
-            "duplicate tez address in FA2 list must be skipped, leaving only the tez entry",
-        );
-        assert_eq!(registry[0].asset_id, ASSET_TEZ);
-        assert_eq!(registry[0].ticketer, tez);
-
-        // asset_for_ticketer resolves the tez address to ASSET_TEZ.
-        assert_eq!(asset_for_ticketer(&registry, tez), Some(&ASSET_TEZ));
-        // ticketer_for_asset for the would-be FA2-derived asset_id
-        // now returns None — the address is bound to tez only.
-        assert_eq!(ticketer_for_asset(&registry, &ASSET_TEZ), Some(tez));
-        assert_eq!(
-            ticketer_for_asset(&registry, &derive_asset_id(tez)),
-            None,
-            "skipped FA2 entry must not be reachable via its derived asset_id",
-        );
-    }
-
-    /// Edge case: duplicate FA2 ticketers in the list. The composed
-    /// registry has duplicate (asset_id, ticketer) pairs. Lookups
-    /// return the first match by linear scan.
-    #[test]
-    fn test_duplicate_fa2_ticketers_are_idempotent_under_lookup() {
-        let tez = "KT1Tez";
-        let fa2 = "KT1Dup";
-        let registry = compose_asset_registry_with(tez, &[fa2, fa2, fa2]);
-        assert_eq!(registry.len(), 4);
-        // All FA2 entries share the same asset_id (deterministic
-        // derivation).
-        let dup_id = derive_asset_id(fa2);
-        for i in 1..4 {
-            assert_eq!(registry[i].asset_id, dup_id);
-            assert_eq!(registry[i].ticketer, fa2);
-        }
-        // Lookups still work — just resolve to the first match.
-        assert_eq!(ticketer_for_asset(&registry, &dup_id), Some(fa2));
-        assert_eq!(asset_for_ticketer(&registry, fa2), Some(&dup_id));
-    }
-
-    /// Edge case: empty FA2 list = tez-only registry. Lookups for
-    /// any non-tez asset_id MUST return None.
-    #[test]
-    fn test_empty_fa2_list_yields_tez_only_registry() {
-        let registry = compose_asset_registry_with::<&str>("KT1Tez", &[]);
-        assert_eq!(registry.len(), 1);
-        let arbitrary_fa2_asset = derive_asset_id("KT1Foo");
-        assert_eq!(ticketer_for_asset(&registry, &arbitrary_fa2_asset), None);
-        assert_eq!(asset_for_ticketer(&registry, "KT1Foo"), None);
-    }
-
-    /// Edge case: a long ticketer string. The `derive_asset_id`
-    /// helper itself is length-agnostic — it just hashes bytes.
-    /// The kernel-wire decoder caps the ticketer field at
-    /// `MAX_ACCOUNT_ID_BYTES = 128` (real Tezos addresses are 36
-    /// bytes; the headroom is for hypothetical future formats),
-    /// but the pure `derive_asset_id` path can be exercised with
-    /// any length. We test at 1024 bytes to confirm there's no
-    /// internal cap inside `derive_asset_id` that would silently
-    /// truncate or fail for long inputs — even though such
-    /// strings would be refused at the wire boundary in practice.
-    #[test]
-    fn test_very_long_ticketer_string_works() {
-        let huge: String = std::iter::repeat('A').take(1024).collect();
-        let asset_id = derive_asset_id(&huge);
-        assert_ne!(asset_id, ASSET_TEZ);
-        let registry = compose_asset_registry_with("KT1Tez", &[huge.clone()]);
-        assert_eq!(registry.len(), 2);
-        assert_eq!(asset_for_ticketer(&registry, &huge), Some(&asset_id));
-    }
 
     /// Phase E.5 regression: `validate_l1_ticketer_canonical` must
     /// accept canonical KT1/tz addresses verbatim, REJECT
@@ -7134,18 +6631,6 @@ mod tests {
             asset_id_naive, asset_id_direct,
             "non-canonical input must hash differently — confirms why the validator is needed",
         );
-    }
-
-    /// Edge case: a registry of size 1 (only tez). The compose
-    /// helper short-circuits the iteration over fa2; we verify the
-    /// result still has every invariant the kernel depends on.
-    #[test]
-    fn test_singleton_registry_invariants() {
-        let registry = compose_asset_registry_with::<&str>("KT1Tez", &[]);
-        assert_eq!(registry.len(), 1);
-        // Tez round-trip.
-        assert_eq!(ticketer_for_asset(&registry, &ASSET_TEZ), Some("KT1Tez"));
-        assert_eq!(asset_for_ticketer(&registry, "KT1Tez"), Some(&ASSET_TEZ));
     }
 
     /// Edge case: per-asset deposit pool isolation under ARBITRARY

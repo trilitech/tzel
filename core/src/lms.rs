@@ -775,6 +775,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn rfc8554_tc2_signatures_reproduce_and_verify() {
         let cases: [(
             LmotsParams,

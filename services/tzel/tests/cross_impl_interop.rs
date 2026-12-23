@@ -284,7 +284,7 @@ fn test_ocaml_wallet_scenario_applies_on_rust_ledger() {
         None,
         "tez pool should be drained"
     );
-    assert!(ledger.deposit_balances.get(&ASSET_TEZ).is_none());
+    assert!(!ledger.deposit_balances.contains_key(&ASSET_TEZ));
     assert_final_state("tez flow", &ledger, &scenario.expected);
 }
 
@@ -387,6 +387,9 @@ fn assert_err_contains<T: std::fmt::Debug>(what: &str, res: Result<T, String>, n
 
 /// Fresh ledger with the scenario's tez shield pool funded to cover the
 /// exact debit of `step`.
+/// A change to a scenario step, for the negative cases.
+type Mutation<T> = Box<dyn Fn(&mut T)>;
+
 fn funded_ledger(scenario: &InteropScenario, step: &InteropShieldStep) -> (Ledger, ShieldReq) {
     let mut ledger = Ledger::with_auth_domain(scenario.auth_domain);
     let (pubkey_hash, req) = shield_req(step, &ASSET_TEZ, &scenario.auth_domain);
@@ -412,7 +415,7 @@ fn test_ocaml_scenario_negative_shields_rejected_by_rust_ledger() {
         scenario.shield.fee, MIN_TX_FEE,
         "scenario fee sits at the floor"
     );
-    let cases: Vec<(&str, Box<dyn Fn(&mut InteropShieldStep)>, &str)> = vec![
+    let cases: Vec<(&str, Mutation<InteropShieldStep>, &str)> = vec![
         (
             "fee one below floor",
             Box::new(|s| s.fee = MIN_TX_FEE - 1),
@@ -466,7 +469,7 @@ fn test_ocaml_scenario_negative_spends_rejected_by_rust_ledger() {
         ledger
     };
 
-    let transfer_cases: Vec<(&str, Box<dyn Fn(&mut InteropTransferStep)>, &str)> = vec![
+    let transfer_cases: Vec<(&str, Mutation<InteropTransferStep>, &str)> = vec![
         (
             "transfer fee one below floor",
             Box::new(|s| s.fee = MIN_TX_FEE - 1),
@@ -506,7 +509,7 @@ fn test_ocaml_scenario_negative_spends_rejected_by_rust_ledger() {
         );
     }
 
-    let unshield_cases: Vec<(&str, Box<dyn Fn(&mut InteropUnshieldStep)>, &str)> = vec![
+    let unshield_cases: Vec<(&str, Mutation<InteropUnshieldStep>, &str)> = vec![
         (
             "unshield fee one below floor",
             Box::new(|s| s.fee = MIN_TX_FEE - 1),

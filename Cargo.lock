@@ -2217,13 +2217,11 @@ dependencies = [
  "dispatch",
  "hex",
  "isa",
- "lean_vm_core",
  "primitives",
  "serde_json",
  "tzel-circuit",
  "tzel-core",
  "tzel-verifier",
- "verifier",
 ]
 
 [[package]]
@@ -2262,17 +2260,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tzel-demo"
-version = "0.2.0"
-dependencies = [
- "blake2s_simd",
- "chacha20poly1305",
- "hex",
- "rand",
- "tzel-core",
-]
-
-[[package]]
 name = "tzel-hashes"
 version = "0.1.0"
 dependencies = [
@@ -2286,7 +2273,6 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
- "lean_vm_core",
  "serde_json",
  "tracing",
  "tracing-subscriber",
@@ -2318,7 +2304,6 @@ dependencies = [
  "anyhow",
  "hex",
  "isa",
- "lean_vm_core",
  "serde",
  "serde_json",
  "sha3",
