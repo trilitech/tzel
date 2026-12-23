@@ -39,14 +39,13 @@ pub const ZERO: F = [0u8; 32];
 /// fees are always tez.
 pub const ASSET_TEZ: F = ZERO;
 
-/// `H("tzel:asset:" ‖ ticketer)`: the asset id of the rollup-era ticketer
-/// bridge, kept for the fixtures and interop scenarios built on it. It is
-/// NOT the zone's derivation (which appends `";k=" ‖ dec(k)`, see
-/// [`ASSET_TEZ`]); a wallet must take a token's id from the zone.
+/// `H("tzel:asset:" ‖ asset_ref)`. The zone's token asset id is this hash of
+/// `asset_ref = token_ref ";k=" dec(k)` (see [`ASSET_TEZ`]); the fixtures and
+/// interop scenarios also use it on a bare KT1 address.
 ///
 /// It hashes raw bytes: `" KT1..."` (leading whitespace) and `"KT1..."`
-/// give different ids, so a string from an untrusted source must go
-/// through `validate_l1_ticketer_canonical` first.
+/// give different ids, so a string from an untrusted source must be
+/// canonicalized first (`validate_l1_ticketer_canonical` for a KT1).
 pub fn derive_asset_id(ticketer: &str) -> F {
     let mut buf = Vec::with_capacity(11 + ticketer.len());
     buf.extend_from_slice(b"tzel:asset:");
