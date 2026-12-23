@@ -34,7 +34,7 @@ Never use `verifier-failopen` as a verifier.
 
 ## Build
 
-    T=$HOME/src/trilitech/tzel/target-rootsearch   # or ROOT_SEARCH_TARGET
+    T=$(git rev-parse --show-toplevel)/target/root-search   # or ROOT_SEARCH_TARGET
     (cd ../batch-wasm-bench/guest && CARGO_TARGET_DIR=$T/wasm-ref cargo +1.99.0 build --release --target wasm32-unknown-unknown)
     (cd guest-failopen && CARGO_TARGET_DIR=$T/wasm-failopen cargo +1.99.0 build --release --target wasm32-unknown-unknown)
     (cd host && CARGO_TARGET_DIR=$T/host cargo +1.97.1 build --release)
