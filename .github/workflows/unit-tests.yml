@@ -7,10 +7,16 @@ on:
       - multiasset
       - multiasset-leanvm
     paths-ignore:
-      - "docs/pq.png"
+      - "**.md"
+      - "docs/**"
+      - "lean/**"
+      - "tools/**"
   pull_request:
     paths-ignore:
-      - "docs/pq.png"
+      - "**.md"
+      - "docs/**"
+      - "lean/**"
+      - "tools/**"
   workflow_dispatch:
 
 permissions:
