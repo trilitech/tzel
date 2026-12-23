@@ -166,20 +166,6 @@ fn main() -> Result<()> {
     let output_preimage =
         tzel_verifier::output_preimage(public.kind, &public_felts(&public.fields));
 
-    // INSECURE SANDBOX/CI ONLY (gated by --cfg tzel_insecure_sandbox; no
-    // prod build sets it).
-    #[cfg(tzel_insecure_sandbox)]
-    if std::env::var("TZEL_PROVE_MODE").as_deref() == Ok("stub") {
-        eprintln!("INSECURE SANDBOX stub: witness check only, no proving");
-        let bundle =
-            ProofBundle::from_proof_parts(b"kernel-test-skip-verify".to_vec(), output_preimage);
-        if let Some(path) = &cli.output {
-            fs::write(path, serde_json::to_string(&bundle)?)?;
-        }
-        eprintln!("stub bundle written (no proof generated)");
-        return Ok(());
-    }
-
     let (bundle, prove_ms, verify_ms, cycles) = prove_and_package(&witness, output_preimage)?;
 
     let proof_size = bundle.proof_bytes.len();
