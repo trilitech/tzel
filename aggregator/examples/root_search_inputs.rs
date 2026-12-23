@@ -22,13 +22,28 @@ fn main() -> anyhow::Result<()> {
     // Every program: transfers of 1 to 5 inputs, unshields of 1 to 5, the shield.
     let mut every: Vec<Transaction> = Vec::new();
     for k in 1..=5 {
-        every.push(tx(prove_transaction(&sample::random_transfer(10 + k as u64, k)).unwrap()));
-        every.push(tx(prove_transaction(&sample::random_unshield(20 + k as u64, k)).unwrap()));
+        every.push(tx(prove_transaction(&sample::random_transfer(
+            10 + k as u64,
+            k,
+        ))
+        .unwrap()));
+        every.push(tx(prove_transaction(&sample::random_unshield(
+            20 + k as u64,
+            k,
+        ))
+        .unwrap()));
     }
     let mut rng = Seeded::new(3);
     let (domain, asset) = (rng.value(), rng.value());
-    every.push(tx(prove_transaction(&sample::shield(&mut rng, domain, 400_000, asset, 100_000, 1)).unwrap()));
-    for (name, pool) in [("transfer5", &transfer5), ("unshield5", &unshield5), ("every", &every)] {
+    every.push(tx(prove_transaction(&sample::shield(
+        &mut rng, domain, 400_000, asset, 100_000, 1,
+    ))
+    .unwrap()));
+    for (name, pool) in [
+        ("transfer5", &transfer5),
+        ("unshield5", &unshield5),
+        ("every", &every),
+    ] {
         for n in [1usize, 16] {
             let members: Vec<Transaction> = (0..n).map(|i| pool[i % pool.len()].clone()).collect();
             let (batch, report) = aggregate(&members)?;
