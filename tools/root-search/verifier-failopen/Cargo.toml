@@ -1,0 +1,13 @@
+[package]
+name = "verifier"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Portable single-threaded verifier for leanVM execution proofs: std only, no explicit SIMD, no unsafe"
+
+
+[features]
+# Test-only entry points for the provers' tests (`verify_zk_point_opening`); never enable in production.
+test-hooks = []
+
+[dependencies]

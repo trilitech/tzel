@@ -1,0 +1,483 @@
+//! WHIR opening.
+
+use crate::field::{E, K, powers};
+use crate::hash::Digest;
+use crate::layout::{MAX_STACKED_LOG, MIN_STACKED_LOG};
+use crate::multilinear::{eq_eval, multilinear_eval};
+use crate::transcript::{Transcript, sumcheck};
+use crate::value::Value;
+use crate::{VerifierError, require};
+
+/// The smallest `log_inv_rate` a proof can use, its code rate being `2^-log_inv_rate`.
+pub const MIN_LOG_INV_RATE: usize = 1;
+/// The largest `log_inv_rate` a proof can use.
+pub const MAX_LOG_INV_RATE: usize = 4;
+/// Level 0's fold count, which is also the number of lanes a level-0 leaf holds, `2^INITIAL_FOLDING_FACTOR`.
+pub const INITIAL_FOLDING_FACTOR: usize = 6;
+/// Every later level's fold count.
+pub const SUBSEQUENT_FOLDING_FACTOR: usize = 4;
+/// Bits the domain shrinks by after level 0's fold.
+pub const RS_DOMAIN_INITIAL_REDUCTION_FACTOR: usize = 3;
+/// Bits the domain shrinks by after every later fold.
+pub const RS_DOMAIN_SUBSEQUENT_REDUCTION_FACTOR: usize = 1;
+/// Folding stops once at most this many variables remain: the final level is sent in clear.
+pub const RESIDUAL_MAX_LOG: usize = 5;
+/// Before each level's query message: its positions and, below the final level, the level's lambda.
+pub const QUERY_GRINDING_BITS: u32 = 17;
+
+// A fold raises the rate by its size minus the domain's reduction (`derive_config`).
+const _: () = assert!(RS_DOMAIN_INITIAL_REDUCTION_FACTOR <= INITIAL_FOLDING_FACTOR);
+const _: () = assert!(RS_DOMAIN_SUBSEQUENT_REDUCTION_FACTOR <= SUBSEQUENT_FOLDING_FACTOR);
+// The recursion guest rotates the terminal point left by the lane fold to index it by witness coordinate, and the
+// residual segment is what the last lane challenges rotate past, so the residual may never be longer than that fold
+// (`aggregation`'s placeholder emitter re-checks this per derived candidate).
+const _: () = assert!(RESIDUAL_MAX_LOG <= INITIAL_FOLDING_FACTOR);
+
+#[rustfmt::skip]
+const WHIR_QUERIES: [[&[usize]; MAX_STACKED_LOG - MIN_STACKED_LOG + 1]; MAX_LOG_INV_RATE - MIN_LOG_INV_RATE + 1] = [
+    [&[223,56,30], &[223,56,31], &[223,56,32], &[223,56,32], &[223,56,32,22], &[223,56,32,22], &[224,56,32,23], &[224,56,32,23], &[224,56,32,23,17], &[224,56,32,23,17], &[224,56,32,23,18], &[225,56,32,23,18], &[225,56,32,23,18,14], &[225,56,32,23,18,14], &[226,56,32,23,18,14]],
+    [&[112,45,27], &[112,45,28], &[112,45,28], &[112,45,28], &[112,45,28,20], &[112,45,28,20], &[112,45,28,21], &[112,45,28,21], &[112,45,28,21,16], &[112,45,28,21,16], &[112,45,28,21,16], &[112,45,28,21,16], &[112,45,28,21,16,13], &[113,45,28,21,16,14], &[113,45,28,21,17,14]],
+    [&[75,37,24], &[75,37,25], &[75,38,25], &[75,38,25], &[75,38,25,18], &[75,38,25,19], &[75,38,25,19], &[75,38,25,19], &[75,38,25,19,15], &[75,38,25,19,15], &[75,38,25,19,15], &[75,38,25,19,15], &[75,38,25,19,15,13], &[75,38,25,19,15,13], &[75,38,25,19,16,13]],
+    [&[56,32,22], &[56,32,22], &[56,32,23], &[56,32,23], &[56,32,23,17], &[56,32,23,17], &[56,32,23,18], &[56,32,23,18], &[56,32,23,18,14], &[56,32,23,18,14], &[56,32,23,18,14], &[56,32,23,18,15], &[56,32,23,18,15,12], &[57,32,23,18,15,12], &[57,33,23,18,15,12]],
+];
+
+pub struct WhirConfig {
+    pub log_inv_rates: Vec<usize>,
+    pub folds: Vec<usize>,
+    pub queries: &'static [usize],
+    /// Coefficients each level-0 lane carries past its power of two: `queries[0] + ZK_PADDING_EXTRA` in zk mode
+    /// (`doc/zk-mode.md`, "The zk layout"), zero in a plain proof.
+    pub padding: usize,
+}
+
+/// A zk-mode level 0 pads each lane by its query count plus this many coefficients (`doc/zk-mode.md`, "The zk
+/// layout"). Lemma K'1 needs only as many as the opened points; the two more keep the derivation's fixed point.
+pub const ZK_PADDING_EXTRA: usize = 2;
+
+/// A zk-mode level 0's padding multiplier `M(x) = What_kappa(x + s)` at a point, from `What_i(x)` and `What_i(s)` for
+/// `i <= kappa`, `s` the first basis element past the domain. `What_kappa` is F_2-linear, so
+/// `What_kappa(x + s) = What_kappa(x) + What_kappa(s)`, nonzero on the domain (`doc/zk-mode.md`, "Commit").
+pub fn zk_padding_factor(what_x: &[K], what_s: &[K]) -> K {
+    let kappa = what_x.len() - 1;
+    what_x[kappa] + what_s[kappa]
+}
+
+/// The zk mode's query counts: level 0 analysed at the padded degree, at the least fixed point of the padding
+/// (`tests/whir_table`'s `whir_zk_query_table_matches_the_search` pins them), `None` where the padded code clears the
+/// target at no threshold.
+#[rustfmt::skip]
+const WHIR_QUERIES_ZK: [[Option<&[usize]>; MAX_STACKED_LOG - MIN_STACKED_LOG + 1]; MAX_LOG_INV_RATE - MIN_LOG_INV_RATE + 1] = [
+    [None, Some(&[272,56,31]), Some(&[243,56,32]), Some(&[233,56,32]), Some(&[228,56,32,22]), Some(&[226,56,32,22]), Some(&[225,56,32,23]), Some(&[224,56,32,23]), Some(&[224,56,32,23,17]), Some(&[224,56,32,23,17]), Some(&[224,56,32,23,18]), Some(&[225,56,32,23,18]), Some(&[225,56,32,23,18,14]), Some(&[225,56,32,23,18,14]), Some(&[226,56,32,23,18,14])],
+    [Some(&[121,45,27]), Some(&[116,45,28]), Some(&[114,45,28]), Some(&[113,45,28]), Some(&[112,45,28,20]), Some(&[112,45,28,20]), Some(&[112,45,28,21]), Some(&[112,45,28,21]), Some(&[112,45,28,21,16]), Some(&[112,45,28,21,16]), Some(&[112,45,28,21,16]), Some(&[112,45,28,21,16]), Some(&[112,45,28,21,16,13]), Some(&[113,45,28,21,16,14]), Some(&[113,45,28,21,17,14])],
+    [Some(&[77,37,24]), Some(&[76,37,25]), Some(&[75,38,25]), Some(&[75,38,25]), Some(&[75,38,25,18]), Some(&[75,38,25,19]), Some(&[75,38,25,19]), Some(&[75,38,25,19]), Some(&[75,38,25,19,15]), Some(&[75,38,25,19,15]), Some(&[75,38,25,19,15]), Some(&[75,38,25,19,15]), Some(&[75,38,25,19,15,13]), Some(&[75,38,25,19,15,13]), Some(&[75,38,25,19,16,13])],
+    [Some(&[57,32,22]), Some(&[57,32,22]), Some(&[56,32,23]), Some(&[56,32,23]), Some(&[56,32,23,17]), Some(&[56,32,23,17]), Some(&[56,32,23,18]), Some(&[56,32,23,18]), Some(&[56,32,23,18,14]), Some(&[56,32,23,18,14]), Some(&[56,32,23,18,14]), Some(&[56,32,23,18,15]), Some(&[56,32,23,18,15,12]), Some(&[57,32,23,18,15,12]), Some(&[57,33,23,18,15,12])],
+];
+
+/// The tabulated zk-mode query counts at stacked size `log_n` and rate, `None` outside the admitted shapes.
+#[doc(hidden)]
+pub fn whir_zk_queries(log_n: usize, log_inv_rate: usize) -> Option<&'static [usize]> {
+    WHIR_QUERIES_ZK
+        .get(log_inv_rate.checked_sub(MIN_LOG_INV_RATE)?)?
+        .get(log_n.checked_sub(MIN_STACKED_LOG)?)
+        .copied()
+        .flatten()
+}
+
+/// [`derive_config`] for a zk-mode commitment: the padded level 0's query counts and its padding.
+pub fn derive_zk_config(log_n: usize, log_inv_rate: usize) -> Result<WhirConfig, VerifierError> {
+    let queries = whir_zk_queries(log_n, log_inv_rate).ok_or(VerifierError::WhirShape)?;
+    let config = derive_config(log_n, log_inv_rate)?;
+    require(queries.len() == config.folds.len(), VerifierError::QueryCountLadder)?;
+    Ok(WhirConfig {
+        queries,
+        padding: queries[0] + ZK_PADDING_EXTRA,
+        ..config
+    })
+}
+
+/// The tabulated query counts at stacked size `log_n` and rate, `None` outside the admitted shapes.
+#[doc(hidden)]
+pub fn whir_queries(log_n: usize, log_inv_rate: usize) -> Option<&'static [usize]> {
+    WHIR_QUERIES
+        .get(log_inv_rate.checked_sub(MIN_LOG_INV_RATE)?)?
+        .get(log_n.checked_sub(MIN_STACKED_LOG)?)
+        .copied()
+}
+
+/// The opening shape at this size and rate: the ladder geometry, then the tabulated query counts.
+pub fn derive_config(log_n: usize, log_inv_rate: usize) -> Result<WhirConfig, VerifierError> {
+    let queries = whir_queries(log_n, log_inv_rate).ok_or(VerifierError::WhirShape)?;
+    let mut folds = vec![INITIAL_FOLDING_FACTOR];
+    let mut log_inv_rates = vec![log_inv_rate];
+    let mut remaining = log_n - INITIAL_FOLDING_FACTOR;
+    while remaining > RESIDUAL_MAX_LOG {
+        let reduction = if folds.len() == 1 {
+            RS_DOMAIN_INITIAL_REDUCTION_FACTOR
+        } else {
+            RS_DOMAIN_SUBSEQUENT_REDUCTION_FACTOR
+        };
+        log_inv_rates.push(log_inv_rates[log_inv_rates.len() - 1] + folds[folds.len() - 1] - reduction);
+        let fold = SUBSEQUENT_FOLDING_FACTOR.min(remaining);
+        remaining -= fold;
+        folds.push(fold);
+    }
+    require(queries.len() == folds.len(), VerifierError::QueryCountLadder)?;
+    Ok(WhirConfig {
+        log_inv_rates,
+        folds,
+        queries,
+        padding: 0,
+    })
+}
+
+/// Regroup a level's leaf words into the E values they encode, three per lane.
+fn ext_row(words: &[K]) -> Vec<E> {
+    words
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&[c0, c1, c2]| E::new(c0.0, c1.0, c2.0))
+        .collect()
+}
+
+/// `count` positions in a block of `2^depth` rows, `192 / depth` from each challenge.
+fn sample_queries(transcript: &mut Transcript, depth: usize, count: usize) -> Vec<u64> {
+    let per_word = 192 / depth;
+    let mut result = Vec::with_capacity(count);
+    while result.len() < count {
+        let sample = transcript.sample();
+        let limbs = [sample.c0, sample.c1, sample.c2, 0];
+        for chunk in 0..per_word.min(count - result.len()) {
+            // The `depth` bits at `chunk * depth` of the 192-bit integer, which may straddle two limbs.
+            let (limb, shift) = (chunk * depth / 64, chunk * depth % 64);
+            let window = (limbs[limb] as u128 | (limbs[limb + 1] as u128) << 64) >> shift;
+            result.push(window as u64 & ((1 << depth) - 1));
+        }
+    }
+    result
+}
+
+/// The subspace polynomials' normalizers. The subspaces are spanned by powers of x, so every one lies in K.
+pub fn subspace_roots(log_n: usize) -> Vec<K> {
+    let mut roots = vec![K::ONE];
+    let mut layer: Vec<K> = (1..=log_n).map(|i| K(1 << i)).collect();
+    for _ in 0..log_n {
+        let root = roots[roots.len() - 1];
+        for value in &mut layer {
+            *value = value.square() + root * *value;
+        }
+        roots.push(layer.remove(0));
+    }
+    roots
+}
+
+/// The normalized subspace polynomials `What_i = W_i / W_i(beta_i)` for `i <= mu`, at points of the RS domain.
+pub struct Subspace {
+    roots: Vec<K>,
+    inverses: Vec<K>,
+}
+
+impl Subspace {
+    pub fn new(mu: usize) -> Self {
+        let roots = subspace_roots(mu);
+        let inverses = roots.iter().map(|value| value.inv()).collect();
+        Self { roots, inverses }
+    }
+
+    /// `What_i(x)` for `i <= mu`, by `W_(i+1) = W_i^2 + W_i(beta_i) W_i`.
+    pub fn at(&self, x: K) -> Vec<K> {
+        let mut basis = x;
+        let mut values = Vec::with_capacity(self.roots.len());
+        for (&root, &inverse) in self.roots.iter().zip(&self.inverses) {
+            values.push(basis * inverse);
+            basis = basis.square() + root * basis;
+        }
+        values
+    }
+}
+
+/// `X_c(x) = prod_{i: c_i = 1} What_i(x)` for every `c < count`, from `What_i(x)` (Annex D's novel basis).
+fn novel_basis(what: &[K], count: usize) -> Vec<K> {
+    let mut basis = vec![K::ONE];
+    for &value in what {
+        if basis.len() >= count {
+            break;
+        }
+        let doubled: Vec<K> = basis.iter().map(|&b| b * value).collect();
+        basis.extend(doubled);
+    }
+    assert!(
+        basis.len() >= count,
+        "the novel basis needs What_i for every bit of its indices"
+    );
+    basis.truncate(count);
+    basis
+}
+
+/// `P(x) = sum_c p_c X_c(x)`, `p` the coefficients in the novel basis.
+fn novel_eval(coefficients: &[E], what: &[K]) -> E {
+    let basis = novel_basis(what, coefficients.len());
+    coefficients.iter().zip(basis).map(|(&p, b)| p * b).sum()
+}
+
+/// One opened row, its lanes in eq_kernel order, folded round by round as the prover folds the lanes: round `j`
+/// takes lanes `2m` and `2m + 1` to `(1 + alpha_j) v_2m + alpha_j v_(2m+1)`.
+fn fold_row(mut values: Vec<E>, alphas: &[E]) -> E {
+    for &alpha in alphas {
+        let half = values.len() / 2;
+        for i in 0..half {
+            values[i] = values[2 * i] + alpha * (values[2 * i] + values[2 * i + 1]);
+        }
+        values.truncate(half);
+    }
+    assert_eq!(values.len(), 1, "one round per lane variable");
+    values[0]
+}
+
+/// The level's batched query claims, as one weight at `point`, of `message_log` coordinates: each query's novel-basis
+/// column weight (Annex D, `lem:colweight`), `prod_k (1 + p_k (1 + What_k(x_q)))`, scaled by its power of the level's
+/// batching challenge.
+fn induced_weight(message_log: usize, queries: &[u64], query_weights: &[E], point: &[E]) -> E {
+    let subspace = Subspace::new(message_log);
+    let mut total = E::ZERO;
+    for (&weight, &query) in query_weights.iter().zip(queries) {
+        let what = subspace.at(K(query));
+        let mut product = weight;
+        for (&challenge, &value) in point.iter().zip(&what) {
+            product *= E::ONE + challenge * (K::ONE + value);
+        }
+        total += product;
+    }
+    total
+}
+
+type WeightAt = Box<dyn Fn(&[E]) -> E>;
+
+/// One claim glued into the running claim, and the weight it owes back.
+///
+/// A level's batched queries and its OOD claim differ only in that weight: both are a power of the level's lambda
+/// times a function of the terminal point, restricted to the level's own message coordinates.
+struct GluedClaim {
+    scalar: E,         // the power of lambda it was glued with
+    fold_start: usize, // how many folds preceded the level
+    weight_at: WeightAt,
+}
+
+/// Verify the base-field multilevel opening with a one-point terminal check.
+///
+/// Each fold round is a degree-2 sumcheck round, its challenge folding the next lane variable of the oracle and of the
+/// weight, so the folds are the weight's point. A non-final level then commits the folded polynomial, and glues its
+/// OOD claim and its queries, each opened row folded as the lanes were. The final level sends the folded polynomial,
+/// checks the queries against it, and closes with a sumcheck over it. Level 0 commits the first `lanes` of its lanes,
+/// the others zero.
+///
+/// In zk mode (`zk`), level 0's lanes are padded (`doc/zk-mode.md`, "Commit"): right after level 0's fold rounds the
+/// prover sends the paddings folded as the lanes are, and each level-0 row also takes the padding's share off. Every
+/// message is in the clear: the zk stack's layout masks them (`doc/zk-mode.md`, "The zk layout"). The claim is a
+/// [`Value`], so that a plain walk may carry it over any arithmetic.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_whir<V: Value>(
+    transcript: &mut Transcript,
+    log_n: usize,
+    lanes: usize,
+    log_inv_rate: usize,
+    target: V,
+    root: Digest,
+    evaluate_basis: &dyn Fn(&[E]) -> E,
+    zk: bool,
+) -> Result<(), VerifierError> {
+    let config = if zk {
+        derive_zk_config(log_n, log_inv_rate)?
+    } else {
+        derive_config(log_n, log_inv_rate)?
+    };
+    let levels = config.folds.len();
+    // A zk-mode level 0 is never the final level: its folded lane would be sent whole.
+    require(!zk || levels > 1, VerifierError::WhirShape)?;
+
+    let mut claim = target;
+    let mut folds: Vec<E> = Vec::new();
+    let mut glued: Vec<GluedClaim> = Vec::new();
+    let mut current_root = root;
+
+    for (level, (&fold_count, &level_rate)) in config.folds.iter().zip(&config.log_inv_rates).enumerate() {
+        let (level_folds, folded) = sumcheck(transcript, claim, 3, &vec![None; fold_count])?;
+        claim = folded;
+        folds.extend(&level_folds);
+
+        // The folded padding, `npad` coefficients, sent before the next level's root.
+        let padfold: Vec<V> = if level == 0 && config.padding > 0 {
+            transcript.next_values(config.padding)?
+        } else {
+            Vec::new()
+        };
+
+        let mu = log_n - folds.len();
+        let final_level = level == levels - 1;
+        let depth = mu + level_rate;
+        // Level 0 committed the K witness, one leaf word per lane, its row behind the zero words of the lanes the
+        // commitment leaves out; every deeper level a folded E one, three words per lane. A zk-mode level-0 row is its
+        // salt, then the lanes (`doc/zk-mode.md`, "Commit").
+        let salt = if zk && level == 0 { crate::zk::SALT_WORDS } else { 0 };
+        let leaf_words = if level == 0 {
+            salt + (1 << fold_count)
+        } else {
+            3 << fold_count
+        };
+        let row_words = if level == 0 { salt + lanes } else { leaf_words };
+        // The opened rows' lanes in eq_kernel order: level 0's leaf image reversed, the salt dropped.
+        let lanes_of = |row: &[K]| -> Vec<E> {
+            if level == 0 {
+                row[salt..].iter().rev().map(|&word| E::from(word)).collect()
+            } else {
+                ext_row(row)
+            }
+        };
+
+        if final_level {
+            let residual = transcript.next_scalars(1 << mu)?;
+            transcript.grind_check(QUERY_GRINDING_BITS)?;
+            let queries = sample_queries(transcript, depth, config.queries[level]);
+            let words = transcript.merkle(current_root, depth, &queries, row_words, leaf_words)?;
+            if transcript.checks_values() {
+                let subspace = Subspace::new(mu);
+                for (&query, row) in queries.iter().zip(words) {
+                    require(
+                        fold_row(lanes_of(&row), &level_folds) == novel_eval(&residual, &subspace.at(K(query))),
+                        VerifierError::WhirFinalQuery,
+                    )?;
+                }
+            }
+            let (tail, claim) = sumcheck(transcript, claim, 3, &vec![None; mu])?;
+            // A public claim is checked with the values; a node's check is a row, made in a dry walk too.
+            if !transcript.checked() || (claim.public().is_some() && !transcript.checks_values()) {
+                return Ok(());
+            }
+            // Each glued claim is rebound at the terminal point: the folds drawn after it was made, then the tail.
+            let point = [&folds[..], &tail].concat();
+            let lane_folds = config.folds[0];
+            let mut weight = evaluate_basis(&[&point[lane_folds..], &point[..lane_folds]].concat());
+            for glued_claim in &glued {
+                weight += glued_claim.scalar * (glued_claim.weight_at)(&point[glued_claim.fold_start..]);
+            }
+            let terminal = weight * multilinear_eval(&residual, &tail)?;
+            return V::require_eq(V::from(terminal), claim, VerifierError::WhirTerminal);
+        }
+
+        let next_root = transcript.next_digest()?;
+        let ood_point = transcript.samples(mu);
+        let ood_value = transcript.next_scalar()?;
+        // The queries and lambda, one message.
+        transcript.grind_check(QUERY_GRINDING_BITS)?;
+        let queries = sample_queries(transcript, depth, config.queries[level]);
+        let lambda = transcript.sample();
+        let query_weights = powers(lambda, queries.len());
+        let words = transcript.merkle(current_root, depth, &queries, row_words, leaf_words)?;
+        let public: E = words
+            .iter()
+            .zip(&query_weights)
+            .map(|(row, &query_weight)| query_weight * fold_row(lanes_of(row), &level_folds))
+            .sum();
+        // A padded level 0's rows also take off the padding's share, `M(x) padfold(x)`, `M` the padding multiplier:
+        // `padfold` enters the batch linearly, its coefficients' weights summed over the queries first.
+        let mut batched = V::from(public);
+        if !padfold.is_empty() {
+            let subspace = Subspace::new(mu);
+            let what_shift = subspace.at(K(1 << depth));
+            let mut padfold_weights = vec![E::ZERO; padfold.len()];
+            for (&query, &query_weight) in queries.iter().zip(&query_weights) {
+                let what = subspace.at(K(query));
+                let at_padfold = query_weight * zk_padding_factor(&what, &what_shift);
+                for (weight, b) in padfold_weights.iter_mut().zip(novel_basis(&what, padfold.len())) {
+                    *weight += at_padfold * b;
+                }
+            }
+            for (&value, &weight) in padfold.iter().zip(&padfold_weights) {
+                batched += value * weight;
+            }
+        }
+        // The OOD claim takes lambda, the query batch lambda^2 times its own powers of lambda.
+        claim += V::from(lambda * ood_value);
+        glued.push(GluedClaim {
+            scalar: lambda,
+            fold_start: folds.len(),
+            weight_at: Box::new(move |x| eq_eval(&ood_point, x)),
+        });
+        let lambda2 = lambda * lambda;
+        claim += batched * lambda2;
+        glued.push(GluedClaim {
+            scalar: lambda2,
+            fold_start: folds.len(),
+            weight_at: Box::new(move |x| induced_weight(mu, &queries, &query_weights, x)),
+        });
+        current_root = next_root;
+    }
+
+    Err(VerifierError::WhirNoTerminalLevel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field::random_e;
+
+    /// `W_i(x) = prod_(u in span(1, x, ..., x^(i-1))) (x + u)`, straight from the definition.
+    fn vanishing(i: usize, x: K) -> K {
+        (0..1u64 << i).fold(K::ONE, |acc, u| acc * (x + K(u)))
+    }
+
+    fn reference_what(i: usize, x: K) -> K {
+        vanishing(i, x) * vanishing(i, K(1 << i)).inv()
+    }
+
+    /// `What_i(x)` and `P(x) = sum_c p_c X_c(x)` against the vanishing polynomials multiplied out.
+    #[test]
+    fn novel_basis_matches_the_vanishing_products() {
+        let mut next = random_e(0x2545_F491_4F6C_DD1D);
+        let mu = 4;
+        let subspace = Subspace::new(mu);
+        let coefficients: Vec<E> = (0..(1 << mu) + 3).map(|_| next()).collect();
+        for x in [K(0), K(5), K(1 << mu), K(next().c0)] {
+            let what = subspace.at(x);
+            for (i, &value) in what.iter().enumerate() {
+                assert_eq!(value, reference_what(i, x), "What_{i}({x:?})");
+            }
+            let expected = coefficients
+                .iter()
+                .enumerate()
+                .map(|(c, &p)| {
+                    (0..=mu)
+                        .filter(|i| c >> i & 1 == 1)
+                        .fold(p, |acc, i| acc * reference_what(i, x))
+                })
+                .sum();
+            assert_eq!(novel_eval(&coefficients, &what), expected);
+        }
+    }
+
+    /// A row of lane values folds to the folded lane's value at its point.
+    #[test]
+    fn row_fold_is_the_folded_lane() {
+        let mut next = random_e(0x2545_F491_4F6C_DD1D);
+        let (mu, k) = (4, 3);
+        let subspace = Subspace::new(mu);
+        let mut lanes: Vec<Vec<E>> = (0..1 << k).map(|_| (0..1 << mu).map(|_| next()).collect()).collect();
+        let alphas: Vec<E> = (0..k).map(|_| next()).collect();
+        let points: Vec<K> = (0..4).map(|_| K(next().c0)).collect();
+        let rows: Vec<Vec<E>> = points
+            .iter()
+            .map(|&x| lanes.iter().map(|lane| novel_eval(lane, &subspace.at(x))).collect())
+            .collect();
+        for &alpha in &alphas {
+            lanes = lanes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[f0, f1]| f0.iter().zip(f1).map(|(&a, &b)| a + alpha * (a + b)).collect())
+                .collect();
+        }
+        for (&x, row) in points.iter().zip(rows) {
+            assert_eq!(fold_row(row, &alphas), novel_eval(&lanes[0], &subspace.at(x)));
+        }
+    }
+}

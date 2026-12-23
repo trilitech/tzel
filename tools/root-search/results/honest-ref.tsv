@@ -1,0 +1,10 @@
+target-inputs/honest/mixed_16.members-batch	260490	VALID	1787992037	1.7880e9	155.27ms	mem 48 MiB
+target-inputs/honest/mixed_1.members-batch	216859	VALID	1739603215	1.7396e9	172.95ms	mem 47 MiB
+target-inputs/honest/transfers_16.members-batch	261162	VALID	1788338685	1.7883e9	128.38ms	mem 48 MiB
+target-inputs/honest/transfers_1.members-batch	216859	VALID	1739603215	1.7396e9	113.76ms	mem 47 MiB
+target-inputs/honest-heavy/every_16.members-batch	261546	VALID	1788254786	1.7883e9	118.69ms	mem 48 MiB
+target-inputs/honest-heavy/every_1.members-batch	216603	VALID	1739415427	1.7394e9	114.55ms	mem 47 MiB
+target-inputs/honest-heavy/transfer5_16.members-batch	262026	VALID	1787766628	1.7878e9	114.17ms	mem 48 MiB
+target-inputs/honest-heavy/transfer5_1.members-batch	216699	VALID	1739395371	1.7394e9	107.77ms	mem 47 MiB
+target-inputs/honest-heavy/unshield5_16.members-batch	262282	VALID	1787529968	1.7875e9	111.59ms	mem 48 MiB
+target-inputs/honest-heavy/unshield5_1.members-batch	215547	VALID	1738354592	1.7384e9	108.53ms	mem 47 MiB
