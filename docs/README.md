@@ -40,11 +40,6 @@ This directory is the entry point for the project documentation.
 - `tzel-detect`
   - watch-only service built on the same wallet model
 
-## Deployment Docs
-
-- [../ops/prover/README.md](../ops/prover/README.md)
-  - prover deployment layout
-
 ## Website Assets
 
 - [index.html](./index.html)

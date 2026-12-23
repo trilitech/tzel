@@ -49,13 +49,10 @@ target/release/tzel-wallet -w alice.json balance
 ./apps/prover/bench.sh
 ```
 
-For deployment-oriented installs with standard paths instead of a workspace checkout:
-
-- docs map: `docs/README.md`
-- the wallet and its zone profile: `apps/README.md`
-- prover layout: `ops/prover/README.md`
-- watch-only detection service: `docs/wallet_detection_service.md`
-- shared binary installer: `./scripts/install_tzel_binaries.sh --prefix /usr/local`
+`./scripts/install_tzel_binaries.sh --prefix /usr/local` builds and installs
+`tzel-wallet`, `tzel-detect` and `reprove`. The wallet and its zone profile are
+described in `apps/README.md`, the watch-only detection service in
+`docs/wallet_detection_service.md`, and the rest of the docs in `docs/README.md`.
 
 > **WARNING:** `tzel-wallet` persists plaintext secrets and wallet state in local JSON files. It is a reference wallet, not a hardened end-user wallet. Every proof it publishes is a real leanVM zk proof; there is no unverified mode.
 
