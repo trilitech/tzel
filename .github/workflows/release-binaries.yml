@@ -1,23 +1,14 @@
 name: tzel binaries image
 
-# Builds + publishes ghcr.io/<owner>/tzel-binaries:<tag> from
-# docker/Dockerfile.binaries. The image is a binary-distribution
-# artifact — not meant to be run on its own. Downstream tzel-infra
-# image builds (wallet daemon, operator, proving-service) consume it
-# via `COPY --from=ghcr.io/trilitech/tzel-binaries:<tag> ...` so they
-# don't rebuild the ~20 min Stwo crypto chain on every image rebuild.
+# Builds ghcr.io/<owner>/tzel-binaries:<tag> from docker/Dockerfile.binaries: a
+# binary-distribution image (tzel-wallet, tzel-detect, reprove,
+# gen-proof-bench-args) that downstream images copy binaries from with
+# `COPY --from=ghcr.io/trilitech/tzel-binaries:<tag> ...`, instead of
+# rebuilding the leanVM, FrodoKEM and LMS dependency graph.
 #
-# Triggers:
-#   - push of a tag matching `v*` (e.g. v0.3.0). Publishes to the
-#     matching version tag + `latest`.
-#   - `workflow_dispatch` — manual build for testing; pushes only if
-#     explicitly requested.
-#
-# The image is published to the GHCR namespace of the repo owner that
-# triggers the workflow. So a fork's manual dispatch publishes to
-# ghcr.io/<fork-owner>/tzel-binaries (handy for testing); the canonical
-# release lives at ghcr.io/trilitech/tzel-binaries once tags are pushed
-# upstream.
+# Triggers: a `v*` tag push (publishes the version tag, `latest` and
+# `sha-<rev>`), or workflow_dispatch (builds; pushes only if asked). The image
+# goes to the GHCR namespace of the repository owner that runs the workflow.
 
 on:
   push:
@@ -55,10 +46,7 @@ jobs:
           TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           echo "revision=$SHA" >> "$GITHUB_OUTPUT"
           echo "timestamp=$TS" >> "$GITHUB_OUTPUT"
-          # smoke_tag is the deterministic per-build tag we exec against
-          # in the smoke step. Always present in `tags`, so loading into
-          # the local daemon lets the next step run docker against it
-          # by name.
+          # smoke_tag, one of `tags`, names the image the smoke step runs.
           case "$GITHUB_REF" in
             refs/tags/v*)
               VERSION="${GITHUB_REF#refs/tags/}"
@@ -89,25 +77,15 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile.binaries
-          # linux/amd64 only — this is a binary-distribution image
-          # consumed by GCP-hosted server images. arm64 (Apple Silicon
-          # docker) is not a target today; downstream wallet-daemon
-          # bundle takes care of arm64 separately, and that image
-          # could continue to build the wallet CLI from source until
-          # an arm64 native runner is wired up here.
           platforms: linux/amd64
-          # `load: true` lands the image in the local daemon so the
-          # smoke step below can exec the binaries before we push.
-          # Compatible with `push: true` for single-platform builds.
+          # Loaded into the local daemon so the smoke step can run it
+          # before anything is pushed.
           load: true
           push: ${{ steps.tags.outputs.push == 'true' }}
           tags: ${{ steps.tags.outputs.tags }}
           build-args: |
             TZEL_REVISION=${{ github.sha }}
             TZEL_BUILD_TIMESTAMP=${{ steps.tags.outputs.timestamp }}
-          # GHA cache keeps the leanVM + FrodoKEM + LMS dep graph hot
-          # across runs — cold build is ~5-10 min; warm builds reuse
-          # ~everything.
           cache-from: type=gha,scope=tzel-binaries
           cache-to: type=gha,mode=max,scope=tzel-binaries
           labels: |
@@ -118,17 +96,11 @@ jobs:
       - name: Smoke binaries
         env:
           SMOKE_TAG: ${{ steps.tags.outputs.smoke_tag }}
-        # Catches the obvious "image assembled but doesn't run" classes
-        # of failure (renamed binary, missing runtime lib, wrong COPY
-        # source path) before anything ships under :latest. Each docker
-        # run is sub-second once the image is loaded.
+        # The image boots (default CMD prints /opt/tzel/VERSION) and every
+        # CLI starts (clap exits 0 on --help).
         run: |
           set -euo pipefail
-          # Default CMD reads /opt/tzel/VERSION — confirms the image
-          # boots and the manifest is in place.
           docker run --rm "$SMOKE_TAG"
-          # User-facing CLIs: clap exits 0 on --help, so a non-zero exit
-          # means the binary itself failed to start.
           for bin in tzel-wallet tzel-detect reprove; do
             echo "smoking $bin --help"
             docker run --rm --entrypoint "$bin" "$SMOKE_TAG" --help >/dev/null
@@ -145,13 +117,4 @@ jobs:
             echo "| pushed | \`${{ steps.tags.outputs.push }}\` |"
             echo "| revision | \`${{ steps.tags.outputs.revision }}\` |"
             echo "| build timestamp | \`${{ steps.tags.outputs.timestamp }}\` |"
-            echo ""
-            echo "Downstream consumption (in a tzel-infra Dockerfile):"
-            echo ""
-            echo "\`\`\`dockerfile"
-            echo "ARG TZEL_BINARIES=ghcr.io/trilitech/tzel-binaries:latest"
-            echo "FROM \${TZEL_BINARIES} AS tzel-bins"
-            echo "..."
-            echo "COPY --from=tzel-bins /usr/local/bin/reprove /usr/local/bin/reprove"
-            echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
