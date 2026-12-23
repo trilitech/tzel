@@ -3,7 +3,8 @@ name: Proof Roundtrips
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 4 * * *"
+    # Mondays, 04:00 UTC.
+    - cron: "0 4 * * 1"
 
 permissions:
   contents: read
