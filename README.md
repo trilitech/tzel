@@ -155,8 +155,8 @@ ocaml/                  Independent OCaml implementation (cross-checked
 fuzz/                   cargo-fuzz targets
 lean/                   Lean 4 formal model of the circuits (pending
                         migration: it models the old RISC-V guest)
-tools/                  Measurement tools (batch-wasm-bench, root-search,
-                        wasm-opscan) and the leanVM rebase script
+tools/                  Measurement tools (batch-wasm-bench, root-search)
+                        and the leanVM rebase script
 scripts/, docker/       Binary installer, OCaml test runner, release image
 ```
 
