@@ -22,7 +22,7 @@ deposit pools.
   wallet cryptography carry over. Two binding rules change outside the
   proof: asset identifiers (§2) and the unshield recipient (§3). Neither is
   computed inside the circuit, which takes both as opaque public values
-  (confirmed, `tezosx-detailed.md` F1). The circuits themselves have since
+  (`tezosx-detailed.md`, introduction). The circuits themselves have since
   moved to a zkDSL guest on leanVM with Keccak-256 statement hashes and zk
   proofs, for reasons of their own, with new program hashes.
 
