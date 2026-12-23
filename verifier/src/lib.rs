@@ -134,7 +134,7 @@ mod tests {
     use super::*;
 
     #[derive(Clone, Deserialize)]
-    struct VerifiedBridgeFixture {
+    struct VerifiedFlowFixture {
         program_hashes: ProgramHashes,
         shield: tzel_core::ShieldReq,
         transfer: tzel_core::TransferReq,
@@ -145,8 +145,8 @@ mod tests {
         u64_to_felt(v)
     }
 
-    fn verified_bridge_fixture() -> &'static VerifiedBridgeFixture {
-        static FIXTURE: OnceLock<VerifiedBridgeFixture> = OnceLock::new();
+    fn verified_flow_fixture() -> &'static VerifiedFlowFixture {
+        static FIXTURE: OnceLock<VerifiedFlowFixture> = OnceLock::new();
         FIXTURE.get_or_init(|| {
             serde_json::from_str(include_str!("../testdata/verified_flow.json"))
                 .expect("checked-in verified bridge fixture should parse")
@@ -283,8 +283,8 @@ mod tests {
 
     #[cfg(feature = "single-proof")]
     #[test]
-    fn test_verified_real_bridge_fixture_proofs_validate() {
-        let fixture = verified_bridge_fixture();
+    fn test_verified_flow_fixture_proofs_validate() {
+        let fixture = verified_flow_fixture();
         let verifier = DirectProofVerifier::verified(fixture.program_hashes.clone());
 
         verifier
@@ -299,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn test_verified_bridge_fixture_proofs_do_not_carry_verify_meta() {
+    fn test_verified_flow_fixture_proofs_do_not_carry_verify_meta() {
         let value: serde_json::Value =
             serde_json::from_str(include_str!("../testdata/verified_flow.json"))
                 .expect("checked-in verified bridge fixture should parse as JSON");
@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn test_proof_bundle_rejects_verifier_metadata_json() {
-        let fixture = verified_bridge_fixture();
+        let fixture = verified_flow_fixture();
         let Proof::Stark {
             proof_bytes,
             output_preimage,
@@ -332,8 +332,8 @@ mod tests {
 
     #[cfg(feature = "single-proof")]
     #[test]
-    fn test_verified_real_bridge_fixture_rejects_tampered_output_preimage() {
-        let fixture = verified_bridge_fixture();
+    fn test_verified_flow_fixture_rejects_tampered_output_preimage() {
+        let fixture = verified_flow_fixture();
         let Proof::Stark {
             proof_bytes,
             output_preimage,

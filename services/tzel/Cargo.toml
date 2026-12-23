@@ -24,8 +24,8 @@ name = "gen-proof-bench-args"
 path = "src/bin/gen_proof_bench_args.rs"
 
 [[bin]]
-name = "gen_rollup_verified_bridge_fixture"
-path = "src/bin/gen_rollup_verified_bridge_fixture.rs"
+name = "gen_verified_flow_fixture"
+path = "src/bin/gen_verified_flow_fixture.rs"
 
 [dependencies]
 tzel-core = { path = "../../core" }

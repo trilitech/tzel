@@ -18,7 +18,7 @@
 //! generator).
 //!
 //! Run with:
-//!     cargo run --release --bin gen_rollup_verified_bridge_fixture
+//!     cargo run --release --bin gen_verified_flow_fixture
 //!
 //! The binary builds the `reprove` prover (`apps/prover`, a no-op when it is
 //! up to date), then writes the fixture JSON in place. Proofs are zk-mode at
@@ -39,7 +39,7 @@ const TRANSFER_RECIPIENT_AMOUNT: u64 = 200_000;
 const UNSHIELD_AMOUNT: u64 = 99_999;
 
 #[derive(Serialize)]
-struct VerifiedBridgeFixture {
+struct VerifiedFlowFixture {
     #[serde(with = "hex_f")]
     auth_domain: F,
     program_hashes: ProgramHashes,
@@ -122,7 +122,7 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
-fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
+fn build_fixture() -> Result<VerifiedFlowFixture, String> {
     let auth_domain = fixture_auth_domain()?;
     let program_hashes = leanvm_program_hashes();
     let wallet = load_base_wallet_fixture()?;
@@ -310,7 +310,7 @@ fn build_fixture() -> Result<VerifiedBridgeFixture, String> {
         &tree,
     )?;
 
-    Ok(VerifiedBridgeFixture {
+    Ok(VerifiedFlowFixture {
         auth_domain,
         program_hashes,
         shield: ShieldReq {
