@@ -202,8 +202,8 @@ pub mod hex_f_vec {
     use super::F;
     use serde::{self, Deserialize, Deserializer, Serialize, Serializer};
 
-    pub fn serialize<S: Serializer>(v: &Vec<F>, s: S) -> Result<S::Ok, S::Error> {
-        let hexes: Vec<String> = v.iter().map(|f| hex::encode(f)).collect();
+    pub fn serialize<S: Serializer>(v: &[F], s: S) -> Result<S::Ok, S::Error> {
+        let hexes: Vec<String> = v.iter().map(hex::encode).collect();
         hexes.serialize(s)
     }
 
@@ -324,6 +324,7 @@ pub fn deposit_pubkey_hash(auth_domain: &F, auth_root: &F, auth_pub_seed: &F, bl
 /// cm_recipient, cm_producer, mh_recipient, mh_producer, asset_recipient)`
 /// against the deposit pool keyed by `pubkey_hash`. The producer note's asset
 /// is not a field: the statement fixes it to tez.
+#[allow(clippy::too_many_arguments)]
 pub fn shield_sighash(
     auth_domain: &F,
     pubkey_hash: &F,
@@ -388,16 +389,7 @@ pub fn parse_deposit_recipient_pubkey_hash(value: &str) -> Result<F, String> {
 /// Validate and canonicalize an L1 withdrawal recipient address.
 ///
 /// Accepts Implicit (`tz1`/`tz2`/`tz3`; not `tz4`) and Originated (`KT1`) Tezos
-/// addresses in their canonical b58check form. Both `tez_bridge_ticketer.tz`
-/// and `fa2_bridge_ticketer.tz` declare `(contract %receiver unit)` in `%burn`:
-///   - **tez_bridge_ticketer**: `%burn` executes `TRANSFER_TOKENS` with `unit`
-///     parameter to `%receiver`.
-///   - **fa2_bridge_ticketer**: `%burn` resolves `%receiver` via `ADDRESS` and
-///     calls the underlying FA2 `%transfer` with `to_ = recv_addr`.
-///Note that on L1, the rollup outbox target type is `contract unit`, so any
-/// implicit account or any originated `KT1` contract whose default entrypoint
-/// has type `unit` can receive withdrawals. Leading/trailing whitespace is
-/// trimmed for ergonomics.
+/// addresses in their b58check form. Leading/trailing whitespace is trimmed.
 pub fn validate_l1_withdrawal_recipient(value: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -1134,6 +1126,12 @@ impl MerkleTree {
     }
 }
 
+impl Default for MerkleTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // Note (wallet-side)
 // ═══════════════════════════════════════════════════════════════════════
@@ -1343,7 +1341,7 @@ impl CircuitKind {
         }
     }
 
-    pub fn expected_program_hash<'a>(self, hashes: &'a ProgramHashes) -> &'a F {
+    pub fn expected_program_hash(self, hashes: &ProgramHashes) -> &F {
         match self {
             CircuitKind::Shield => &hashes.shield,
             CircuitKind::Transfer => &hashes.transfer,
@@ -1758,6 +1756,12 @@ impl Ledger {
     }
 }
 
+impl Default for Ledger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LedgerState for Ledger {
     fn auth_domain(&self) -> Result<F, String> {
         Ok(self.auth_domain)
@@ -2010,7 +2014,7 @@ pub fn prepare_shield<S: LedgerState>(
     if state.has_applied_shield(&req.client_cm)? {
         return Err(format!(
             "shield replay: cm {} already applied",
-            hex::encode(&req.client_cm)
+            hex::encode(req.client_cm)
         ));
     }
     req.client_enc
@@ -2064,13 +2068,13 @@ pub fn prepare_shield<S: LedgerState>(
                 if idx == 0 {
                     format!(
                         "no deposit pool for (asset_id {}, pubkey_hash {}); submit an L1 bridge deposit first",
-                        hex::encode(&pool_asset_id),
-                        hex::encode(&req.pubkey_hash),
+                        hex::encode(pool_asset_id),
+                        hex::encode(req.pubkey_hash),
                     )
                 } else {
                     format!(
                         "no tez deposit pool at pubkey_hash {} — non-tez shields require a separate tez pool to fund fee + producer_fee ({})",
-                        hex::encode(&req.pubkey_hash),
+                        hex::encode(req.pubkey_hash),
                         required_debit,
                     )
                 }
@@ -3917,7 +3921,7 @@ mod tests {
         assert!(ledger
             .deposit_balances
             .get(&ASSET_TEZ)
-            .map_or(true, |inner| !inner.contains_key(&pubkey_hash)));
+            .is_none_or(|inner| !inner.contains_key(&pubkey_hash)));
         // Debiting an absent pool errors.
         let err = ledger
             .debit_deposit(&ASSET_TEZ, &pubkey_hash, 1)

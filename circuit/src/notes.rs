@@ -281,6 +281,7 @@ pub fn push_lms(s: &mut Streams, id: &LmsId, sig: &LmsSignature, msg: &Value) {
     s.push("lms_c", cells(&sig.c).to_vec());
     let mut steps = Vec::new();
     let mut ends = Vec::new();
+    #[allow(clippy::needless_range_loop)]
     for i in 0..LMOTS_P {
         let d = digits[i];
         let y = sig.y.get(i).copied().unwrap_or_default();

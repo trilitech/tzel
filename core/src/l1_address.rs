@@ -72,7 +72,7 @@ fn base58_encode(data: &[u8]) -> String {
     }
     let zeros = data.iter().take_while(|&&b| b == 0).count();
     let mut s = String::with_capacity(zeros + digits.len());
-    s.extend(std::iter::repeat('1').take(zeros));
+    s.extend(std::iter::repeat_n('1', zeros));
     s.extend(digits.iter().rev().map(|&d| ALPHABET[d as usize] as char));
     s
 }

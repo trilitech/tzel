@@ -60,7 +60,7 @@ fn build_auth_root_and_paths(ask_j: &F, prefix_len: usize) -> (F, F, Vec<Vec<F>>
             path.push(level[node_idx ^ 1]);
         }
         let mut next = Vec::with_capacity(level.len() / 2);
-        for (node_idx, pair) in level.chunks_exact(2).enumerate() {
+        for (node_idx, pair) in level.as_chunks::<2>().0.iter().enumerate() {
             next.push(auth_tree_node_hash(
                 &pub_seed,
                 depth as u32,
@@ -418,8 +418,8 @@ pub fn build_transfer_bench_witness(n_inputs: usize) -> BenchWitness {
 
 /// Mixed-asset transfer witness for the slow real-proof FA2 guard.
 ///
-/// Builds a 2-input transfer where input 0 carries tez (covering fee
-/// + producer + tez change) and input 1 carries a primary non-tez
+/// Builds a 2-input transfer where input 0 carries tez (covering the fee,
+/// the producer fee and the tez change) and input 1 carries a primary non-tez
 /// asset (becomes the recipient amount). Stress-tests the
 /// 2-accumulator per-asset balance constraint with BOTH lanes
 /// strictly positive — the configuration the pure-tez bench cannot
