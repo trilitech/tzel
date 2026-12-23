@@ -45,8 +45,8 @@ structure over Keccak-256), and validity is proved with zero-knowledge,
 hash-based STARKs from the leanVM zkVM. The protocol also separates spend
 authority from proof generation, allowing wallets to authorize exact
 transaction effects locally while outsourcing proof generation to an untrusted
-prover, and it lets an aggregator fold many users' proofs into one proof that
-the kernel checks once. Shielded transactions can move value from deposit
+prover, and it folds users' proofs, one or many, into one aggregate proof
+that the kernel checks once. Shielded transactions can move value from deposit
 pools into notes, transfer value between notes, and release value back to
 public accounts of either runtime. Notes carry a hidden asset identifier. The
 result is a shielded ledger whose archived note ciphertexts, spend
@@ -175,14 +175,16 @@ Unshield & 1--5 shielded input notes & a public tez credit to an EVM or Michelso
 
 Every shielded transaction pays two distinct resource prices. The first is a
 burned fee \(fee\), which prices the kernel's work and is recreated nowhere.
-It is gas-priced: the gas the operation consumes (a fixed part for
-verification and application, a part per spent input and a part per payload
-byte) times the Tezos~X base fee. It is burned rather than paid to the
+It is gas-priced, times the Tezos~X base fee: each operation pays its own
+gas (application, a part per spent input and a part per note byte), and the
+operations of a batch together pay the verification of the batch's one
+aggregate proof. Alone, a two-input transfer pays about 21,000~mutez at
+1~gwei; in a batch of sixteen, about 2,200. It is burned rather than paid to the
 sequencer, so that flooding blocks with private operations costs everyone,
 the sequencer included, the same. The second is a strictly positive private
 producer fee \(producer\_fee\), created as an ordinary shielded note intended
-for whoever publishes the transaction's payload on the DAL (the user, a
-relayer or an aggregator). The circuit proves that such a note exists and
+for whoever publishes the transaction's payload on the DAL (the user or an
+aggregator). The circuit proves that such a note exists and
 has positive value; the publisher enforces that it is payable to them as an
 inclusion policy before publishing. The burned fee and the producer fee price
 different resources and are therefore modeled separately.
@@ -286,14 +288,15 @@ formalized. A zero-knowledge proof reveals the program, its public input and the
 the run (table heights and rate); the guest is therefore written so that the
 instructions of a successful run do not depend on private witness values.
 Every user proof is made at rate \(1/16\), the only rate a mixed aggregation
-leaf admits, so that any proof accepted alone can also be aggregated;
+leaf admits, so that any valid user proof can be aggregated;
 verifiers read the rate a proof announces in its header and refuse any other
 before verifying it. Compressed, a user proof is about 140 to 162~KiB.
 
 \subsection{Aggregation}
 
 Verifying a proof inside the kernel is costly: about \(5.5 \times 10^8\) WASM
-instructions for one user proof. An \emph{aggregator} therefore collects
+instructions for one user proof. The kernel therefore verifies no user proof.
+An \emph{aggregator} collects
 users' transactions, with their zero-knowledge proofs, and proves one leanVM
 mixed aggregation tree over them, whatever their mix of programs: leaves of
 up to sixteen user proofs, nodes of up to sixteen children, and a single
@@ -312,17 +315,22 @@ chain. The verifier rebuilds each member's output preimage and sighash from
 the public values the operation carries (never from the aggregator), verifies
 the root once, and evaluates the root's deferred claims on the programs' and
 the tree guests' bytecodes, without which a root would be forgeable. The
-kernel never verifies the members' zero-knowledge proofs. A root is about 233
-to 255~KB, and verifying one in WASM costs about \(0.9\) to \(1.3 \times 10^9\)
-instructions once the guests are prepared, against \(5.5 \times 10^8\) per
-lone proof, for any batch of up to 64 members.
+kernel never verifies the members' zero-knowledge proofs. A root is about
+216~KB for one member and 252~KB for sixteen, and verifying one in WASM costs
+about \(0.9\) to \(1.3 \times 10^9\) instructions once the guests are
+prepared, for any batch of up to 64 members. In the kernel, cold, it costs
+about \(1.25 \times 10^{10}\) PVM ticks; the worst adversarial root found
+costs \(1.32 \times 10^{10}\), and the kernel prices every root at a bound
+of \(1.4 \times 10^{10}\) with a margin.
 
 The root attests only that each member has a valid proof of its program on
 its sighash. The kernel still runs every state check per member, and a member
-that fails one fails alone. Aggregation adds throughput and is never the only
-way in: a user can still submit an operation with its own proof, which the
-kernel then verifies alone, and an operation forced through the delayed inbox
-is always a lone one.
+that fails one fails alone. Every operation reaches the zone in a batch, of
+one to sixteen members, and anyone can aggregate: a user who wants no
+aggregator proves a root over its single proof (about 9~s and 0.9~GB on a
+desktop CPU) and sends a batch of one, which it can also force through the
+delayed inbox. An aggregator only lowers fees and adds throughput; it never
+gates access.
 
 \section{Keys, Addresses, and Capabilities}
 
@@ -971,18 +979,19 @@ ciphertexts decrypt to the same commitment preimage used inside the circuit.
 \section{Zone Verification, Batches and the DAL}
 
 The STARK proves private consistency. The zone's runtime still has to enforce
-public state-transition rules that are not handled inside the proof. For every
-operation, alone or a member of a batch, these include:
+public state-transition rules that are not handled inside the proof. Every
+operation is a member of a batch (a lone operation, of a batch of one). For
+every member, these include:
 
 \begin{itemize}
   \item proof verification against the pinned program of the operation and
         input count, on the sighash the kernel rebuilds from the operation's
-        public values, with the program hash expected for the operation type
-        (for a batch member, the batch root's verification over every
-        member's rebuilt statement);
+        public values, with the program hash expected for the operation type,
+        through the batch root's verification over every member's rebuilt
+        statement;
   \item \(auth\_domain\) matching the zone's authorization domain;
   \item the input root being in the window of recent roots (any past root,
-        for an operation forced through the delayed inbox);
+        for a batch forced through the delayed inbox);
   \item exact agreement between the public-output length and the number of
         published nullifiers;
   \item pairwise distinctness and global freshness of every published
@@ -1002,7 +1011,9 @@ operation, alone or a member of a batch, these include:
   \item the zone's supply of the asset covering every unshield and burned fee;
   \item enough remaining commitment-tree capacity for every output note before
         any balance, nullifier, or payout mutation is applied;
-  \item a burned fee at least the operation's gas at the current base fee.
+  \item a burned fee at least the operation's own gas at the current base
+        fee, the members' surpluses together covering the root's
+        verification.
 \end{itemize}
 
 These checks must be implemented and should be treated as part of the protocol.
@@ -1011,44 +1022,44 @@ tree. Without program binding, a verifier could accept a proof of some other
 program, or a proof of the \TzEL{} guest for a different operation (for
 example a transfer's outputs presented as a shield). Without note-data binding,
 a relayer could swap ciphertext fields after the proof was produced. The cheap
-state checks (fee, root, nullifiers, pools, supply) run before any proof is
-verified, so a replayed or stale operation costs no verification.
+state checks (fee, root, nullifiers, pools, supply) run before the batch's
+root is verified, so a replayed or stale operation costs no verification.
 
 Verifier parameters are not supplied by the operation. The verifier carries
 the eleven programs and the aggregation tree's guests compiled in, and the
 program hashes and the authorization domain are kernel constants, so a change
 to the guest requires a new verifier and a kernel upgrade. The runtime infers
-the expected operation from the operation's type, rebuilds its output
-preimage and sighash from the public values the operation carries, and checks
-the preimage's \(program\_hash\) against the constant for that operation. For
-a batch it does the same for every member and hands the rebuilt statements,
-with the root, to the batch verifier: an aggregator cannot graft a root onto
-other public values, exactly as a lone proof cannot be. A batch's members are
+the expected operation from each member's type, rebuilds its output preimage
+and sighash from the public values the member carries, checks the preimage's
+\(program\_hash\) against the constant for that operation, and hands the
+rebuilt statements, with the root, to the batch verifier: an aggregator
+cannot graft a root onto other public values. A batch's members are
 then applied in order, each one's state checks seeing the previous members'
 effects, and a member that fails a state check is skipped without affecting
 the others.
 
 The kernel runs in a Tezos smart rollup, so its verification is ordinary
 WASM code that a refutation game can replay tick by tick; L1 never sees a
-proof. Each verification is charged its worst-case cost, with a margin,
+proof. Each root verification is charged its worst-case cost, with a margin,
 against the kernel run's tick budget, which bounds the work of a disputed
-run: two or three lone proofs fit in one run, while a batch root's cost is
-shared among its members.
+run: one root fits in a run, and its cost is shared among its batch's
+members.
 
 The large proof and note payloads are why the Tezos DAL is structurally part of
 the design. The DAL is a companion data-availability network for rollups: it
 lets them publish large blobs without forcing them into L1 block bandwidth.
-That matters here because a user proof is about 140 to 162~KiB, a batch root
-about 233 to 255~KB, and each encrypted output note is 32,895 bytes (about
-32.9~KB). An operation's payload (its proof or its batch's root, and its notes)
-is therefore published on the DAL, and the Tezos~X transaction carries only the
+That matters here because a batch root is about 216 to 252~KB, and each
+encrypted output note is 32,895 bytes (about 32.9~KB). A batch's payload (its
+root and its members' notes) is therefore published on the DAL, and the Tezos~X transaction carries only the
 public values and a reference to the payload's pages with its length and
 hash; the kernel imports and checks the payload before applying the
 operation \cite{tezos-smart-rollups,tezos-dal}. Operations normally reach the
 kernel through the sequencer, which checks them before putting them in a
-block. A user the sequencer censors can post a small delayed-inbox message
-pointing to its published payload instead, which the usual delayed-inbox rules
-then force into a block; that lane takes lone operations only.
+block. A user the sequencer censors can send its batch (of at most four members,
+in practice its own batch of one) through the rollup's delayed bridge on L1
+instead, pointing to its published payload, and the usual delayed-inbox rules
+then force it into a block. That lane is a last resort: each message burns
+1~tez, and the zone admits at most six forced batches per L1 level.
 
 \TzEL{}'s post-quantum claims concern the shielded transaction layer. Tezos L1
 consensus, the Tezos~X runtimes, deposits and payouts, and DAL attestation are
@@ -1089,7 +1100,8 @@ harvest-now-decrypt-later attack against archived shielded data.
         member proves: the root is checked against statements the kernel
         rebuilds from the members' public values, and its claims bind each
         member's program, sighash and place in the batch. An aggregator can
-        only leave a transaction out, and the user can then submit it alone.
+        only leave a transaction out, and the user can then aggregate it
+        alone, as a batch of one.
 \end{itemize}
 
 \subsection{What still remains visible}
@@ -1171,26 +1183,27 @@ Each encrypted output note is roughly 32,895 bytes on chain:
   \item 185 bytes for the outgoing recovery ciphertext.
 \end{itemize}
 
-A lone operation's payload carries its proof, about 140 to 162~KiB
-compressed (the shield's and one-input proofs the smallest), and its notes;
-the two KEM ciphertexts per note make up nearly half of a transfer. The totals
-below are proof plus note data; the Tezos~X transaction itself carries only
-the public values and the payload reference, a few hundred bytes:
+A user's proof, about 140 to 162~KiB compressed, goes to its aggregator and
+never on chain. An operation sent alone, as a batch of one, has a payload of
+its batch's root, about 216~KB, and its notes; the two KEM ciphertexts per
+note make up over a third of a transfer's. The totals below are root plus
+note data; the Tezos~X transaction itself carries only the public values and
+the payload reference, a few hundred bytes:
 
 \begin{center}
 \begin{tabular}{>{\raggedright\arraybackslash}p{0.20\linewidth} >{\raggedright\arraybackslash}p{0.22\linewidth} >{\raggedright\arraybackslash}p{0.36\linewidth}}
 \toprule
 Transaction & Output note data & Approximate payload \\
 \midrule
-Shield & 2 notes & about 209 KB \\
-Transfer & 4 notes (recipient + two change slots + producer fee) & about 276--297 KB \\
-Unshield & 1--3 notes (producer fee + up to two change notes) & about 176--265 KB \\
+Shield & 2 notes & about 282 KB \\
+Transfer & 4 notes (recipient + two change slots + producer fee) & about 348 KB \\
+Unshield & 1--3 notes (producer fee + up to two change notes) & about 249--315 KB \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-In a batch the members' proofs are replaced by one root of about 233 to
-255~KB for the whole batch, so the notes are almost all of a batch's payload.
+A batch of sixteen shares one root of about 252~KB, so its members' notes
+are almost all of its payload.
 
 Those numbers are why DAL is not an optional add-on for this design. A system
 that wants shielded transactions with STARK proofs and post-quantum note
@@ -1207,7 +1220,7 @@ can. FrodoKEM is used where the protocol genuinely needs public-key delivery of
 incoming notes and watch-only detection. Hash-based, zero-knowledge STARK proofs
 of a zkDSL guest program, made with leanVM, replace pairing-based proof systems
 while keeping spend authorization inside the proof itself, and aggregation
-lets the kernel check one proof for a whole batch.
+lets the kernel check one proof for a whole batch, of one or many.
 
 The result is a shielded transaction protocol for Tezos~X that aims
 to protect the data most exposed to harvest-now-decrypt-later pressure: durable

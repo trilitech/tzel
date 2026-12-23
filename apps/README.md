@@ -25,11 +25,47 @@ adapter layer.
   Encrypted notes are not kept in the zone's state: a sync reads the
   receipts (`/common_world_state/tzel/current_receipts`) of every block
   that grew the note tree, so that node must keep the state of past blocks.
-- **Submission** publishes the operation's payload on the DAL
+- **Batches of one.** The zone verifies only aggregate roots, never a
+  user's own proof, so the wallet sends every shield, transfer and unshield
+  as a batch of one: it proves the operation, then aggregates that one proof
+  locally with `tzel-aggregator` (about 9 s and 0.9 GB on a desktop CPU;
+  the wallet reports the `aggregating` phase), and builds the `TZELBAT1`
+  payload (the root, about 216 KB, and the operation's notes: about 282 KB
+  for a shield, 348 KB for a transfer, three DAL slots).
+- **Submission** publishes the batch's payload on the DAL
   (`PayloadPublisher`; `OctezDalPublisher` uses a DAL node and an
-  `octez-client` key) and sends the operation with `tzel_sendRawOperation`
+  `octez-client` key) and sends the batch with `tzel_sendRawOperation`
   (`ZoneSubmitter`), retrying while the sequencer waits for the payload's
-  attestation.
+  attestation. The operation's receipt is named by its member hash,
+  `keccak256(batch hash ‖ u16 0)`, which the wallet prints.
+- **Fees.** A batch of one pays its own gas and the whole root's
+  verification: about 21,000 mutez at 1 gwei for a transfer (a member of a
+  batch of 16 would pay about 2,200). The fee is fixed in the proof before
+  aggregation, so the wallet quotes the worst member (five inputs) with the
+  largest root the zone allows, 21,764 mutez at 1 gwei, times its 1.5
+  margin. `--max-fee-mutez` (default 1,000,000) caps it.
+- **Forcing an operation through L1.** If the sequencer censors you,
+  `shield`, `send` and `unshield` take `--force-l1 --delayed-bridge <KT1>
+  --rollup-address <sr1>` (or `TZEL_DELAYED_BRIDGE`, `TZEL_ROLLUP_ADDRESS`).
+  The wallet proves and aggregates as usual and publishes the payload on the
+  DAL, but sends nothing to the sequencer: it prints the L1 call that hands
+  the batch to the rollup's delayed bridge, for you to send from any funded
+  L1 account (it burns 1 tez):
+
+  ```bash
+  tzel-wallet --wallet alice.json unshield --amount 500000     --recipient tezos:tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx     --force-l1 --delayed-bridge KT1… --rollup-address sr1…
+  # prints, with -d/-E from the profile:
+  # octez-client transfer 1 from <your account> to KT1…   #   --arg 'Pair "sr1…" 0x02f9…' --burn-cap 1
+  ```
+
+  With `--json`, the call is under `forced_call` (`command`,
+  `dal_published_level`, `send_before_level`). Send it once the payload's
+  slots are attested (a few L1 levels) and before `send_before_level`
+  (2,000 levels after publication): the zone drops a forced batch whose
+  slots are older. The zone takes at most 6 forced batches per L1 level;
+  if it is full, send again at a later level. The forced batch is applied
+  after the delayed-inbox timeout at the latest, against any past note-tree
+  root.
 - **Deposits** are EVM transactions to the runtime gateway. The wallet holds
   no public-account key: `tzel-wallet deposit` saves the pending pool and
   prints the call (a `cast send` command, or JSON with `--json`).
@@ -89,6 +125,7 @@ The commands:
 | `shield` / `send` / `unshield ... --asset <asset>` | As for tez, with amounts in units of the asset. |
 | `claims [--recipient R]` | The claims the zone holds for the recipients of this wallet's token unshields. |
 | `claim --token <asset> --recipient R` | The vault's `claim` call, which pays a claim. Anyone may send it. |
+| `claim --token <asset> --recipient R --to ADDR` | The vault's `claimTo` / `%claim_to`: the recipient itself has R's claim paid to `ADDR` instead, for a recipient the token refuses to pay. Only R can send it. |
 
 `<asset>` is a name given to `token add`, an asset reference
 `<token_ref>;k=<k>`, or a hex asset_id.
@@ -129,6 +166,21 @@ How a token moves:
   units. The zone then leaves a claim instead of paying.
 - **Claim.** `claims` lists the pending ones; `claim` prints the vault call
   that pays `units · 10^k` base units to the recipient. Anyone may send it.
+  If the token will not pay the recipient (a blocklist, an account it
+  cannot send to), the recipient itself sends `claim --to ADDR`: the
+  ERC-20 vault's `claimTo(address token, uint8 k, address to)` (selector
+  `0x8549b7f0`) or the FA2 vault's `%claim_to` (token, token id, k, to)
+  pays the sender's claim to `ADDR`. For FA2 the wallet sends it from the
+  recipient's address (`--source` defaults to it; an alias of it is
+  accepted).
+- **Storage limit on FA2 vault calls.** TzEL charges the keys a vault
+  call creates (an asset's record, a pool, a claim) to the caller as
+  delegated storage, which `octez-client`'s simulation does not see. Every
+  printed call to the FA2 vault (`%register`, `%deposit`, `%claim`,
+  `%claim_to`) therefore carries `--storage-limit 2000` (in
+  `multiple transfers`, `"storage-limit": "2000"` on the vault's
+  transfer). Keep it if you write the call yourself: without it the
+  operation fails for lack of storage. Only what is used is burned.
 
 #### ERC-20 walkthrough
 
@@ -179,10 +231,16 @@ tzel-wallet --wallet alice.json sync
 tzel-wallet --wallet alice.json unshield --amount 1000000 --asset tkn \
   --recipient tezos:tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx
 
-# The vault's %claim, sent from any account.
+# The vault's %claim, sent from any account (the command ends
+# `--burn-cap 1 --storage-limit 2000`).
 tzel-wallet --wallet alice.json claims
 tzel-wallet --wallet alice.json claim --token tkn \
   --recipient tezos:tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx --source alice
+
+# Or %claim_to: the recipient has its claim paid to another address.
+tzel-wallet --wallet alice.json claim --token tkn \
+  --recipient tezos:tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx \
+  --to tz1burnburnburnburnburnburnburjAYjjX
 ```
 
 The FA2 vault is `KT1TFoKCSiXprwLDx6cSsvtZmzuADgbkpkUP`. FA2 tokens that call
@@ -227,6 +285,7 @@ margin of 1,000) without the operation being applied, or as soon as another
 operation spends one of its notes. `tzel-wallet abandon-pending` lists the
 pending spends, and `abandon-pending <N> --yes` gives one up by hand. A spend
 given up could still be forced in through the L1 delayed inbox by anyone
-holding its bytes; it cannot double-spend (a new spend of the same notes and
+holding its bytes (a forced batch may use any past note-tree root, so the
+window does not bound it); it cannot double-spend (a new spend of the same notes and
 the old one share nullifiers, and only the first applied counts), but the
 payment it makes may still happen.
