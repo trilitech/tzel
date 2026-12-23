@@ -145,7 +145,7 @@ pub fn random_felt() -> F {
     f
 }
 pub const MEMO_SIZE: usize = 1024;
-/// Must match TREE_DEPTH in merkle.cairo (default Scarb feature: depth48).
+/// The note commitment tree's depth, the guest's (`circuit/guests/tzel.py`).
 pub const DEPTH: usize = 48;
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1182,8 +1182,9 @@ pub struct BootloaderTaskOutput<'a> {
     pub public_outputs: &'a [F],
 }
 
-/// Parse the privacy bootloader output preimage for the common TzEL case:
-/// exactly one authenticated Cairo task.
+/// Parse an output preimage: one task, `[1, size, program_hash, task
+/// outputs...]` (the Cairo bootloader's output layout, which TzEL's
+/// statements keep).
 pub fn parse_single_task_output_preimage(
     output_preimage: &[F],
 ) -> Result<BootloaderTaskOutput<'_>, String> {
@@ -1226,8 +1227,8 @@ pub fn parse_single_task_output_preimage(
     })
 }
 
-/// Validate that the verified bootloader output preimage corresponds to the
-/// expected TzEL circuit executable, not just any Cairo task.
+/// Validate that an output preimage names the expected program and return
+/// its public outputs.
 pub fn validate_single_task_program_hash<'a>(
     output_preimage: &'a [F],
     expected_program_hash: &F,
@@ -1406,9 +1407,9 @@ pub struct PaymentAddress {
 /// or change the asset without the wallet's signing key.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShieldReq {
-    /// L2 asset_id whose pool this shield is draining. The Cairo
-    /// circuit binds this into `cm_new`'s preimage; the kernel uses it
-    /// to look up the correct `(asset_id, pubkey_hash)` deposit pool.
+    /// L2 asset_id whose pool this shield is draining. The circuit binds
+    /// this into `cm_new`'s preimage; the ledger uses it to look up the
+    /// `(asset_id, pubkey_hash)` deposit pool.
     /// Default = ASSET_TEZ for backward compatibility with serialized
     /// pre-multiasset requests.
     #[serde(with = "hex_f", default)]
