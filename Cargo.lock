@@ -2217,13 +2217,11 @@ dependencies = [
  "dispatch",
  "hex",
  "isa",
- "lean_vm_core",
  "primitives",
  "serde_json",
  "tzel-circuit",
  "tzel-core",
  "tzel-verifier",
- "verifier",
 ]
 
 [[package]]
@@ -2275,7 +2273,6 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
- "lean_vm_core",
  "serde_json",
  "tracing",
  "tracing-subscriber",
@@ -2307,7 +2304,6 @@ dependencies = [
  "anyhow",
  "hex",
  "isa",
- "lean_vm_core",
  "serde",
  "serde_json",
  "sha3",
