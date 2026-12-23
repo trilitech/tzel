@@ -45,59 +45,42 @@ pub const ASSET_TEZ: F = ZERO;
 ///
 /// It hashes raw bytes: `" KT1..."` (leading whitespace) and `"KT1..."`
 /// give different ids, so a string from an untrusted source must be
-/// canonicalized first (`validate_l1_ticketer_canonical` for a KT1).
-pub fn derive_asset_id(ticketer: &str) -> F {
-    let mut buf = Vec::with_capacity(11 + ticketer.len());
+/// canonicalized first (`validate_kt1_canonical` for an FA2 contract).
+pub fn derive_asset_id(asset_ref: &str) -> F {
+    let mut buf = Vec::with_capacity(11 + asset_ref.len());
     buf.extend_from_slice(b"tzel:asset:");
-    buf.extend_from_slice(ticketer.as_bytes());
+    buf.extend_from_slice(asset_ref.as_bytes());
     hash(&buf)
 }
 
-/// Validate and canonicalize an L1 ticketer string before it's used
-/// to derive an asset_id. Mirrors `validate_l1_withdrawal_recipient`
-/// for ticketers: trims whitespace, then runs the b58check parser to
-/// reject non-canonical encodings (case-mismatched, padded,
-/// truncated). Returns the canonical form on success.
+/// Canonicalize an FA2 contract address read from an untrusted source
+/// (CLI argument, config, RPC response) before it goes into a `token_ref`:
+/// trims whitespace, requires an Originated (KT1) address, and requires
+/// the b58check round-trip to be exact. Returns the canonical string.
 ///
-/// Callers reading ticketers from UNTRUSTED sources (CLI args, JSON
-/// config, env vars, RPC responses) must run inputs through this
-/// validator before calling `derive_asset_id` or comparing against a
-/// registry. Without it, two semantically-identical-looking
-/// ticketers can produce different asset_ids and silently strand
-/// user funds.
-///
-/// Production callers that already produce canonical b58 strings
-/// (canonical b58check strings)
-/// do not need to call this — it's an idempotent no-op for those
-/// inputs. The defensive value is at the system boundary.
-pub fn validate_l1_ticketer_canonical(ticketer: &str) -> Result<String, String> {
-    let ticketer = ticketer.trim();
-    if ticketer.is_empty() {
-        return Err("L1 ticketer address must not be empty".into());
+/// Without it, two addresses that look the same (a trailing newline, a
+/// non-canonical encoding) give two different asset ids, and funds sent to
+/// the wrong one are stranded. Idempotent on canonical input.
+pub fn validate_kt1_canonical(address: &str) -> Result<String, String> {
+    let address = address.trim();
+    if address.is_empty() {
+        return Err("KT1 address must not be empty".into());
     }
-    let (parsed, canonical) = parse_l1_contract(ticketer)
-        .ok_or_else(|| format!("invalid L1 ticketer (b58check parse failed): {}", ticketer))?;
-    // Reject Implicit (tz1/tz2/tz3) ticketers. A ticketer mints
-    // and burns Tezos tickets, which only smart contracts (KT1) can
-    // do — Tezos's protocol-level Transfer.sender is statically
-    // typed `ContractKt1Hash`. Accepting an Implicit address here
-    // would just produce an asset_id that the kernel could never
-    // observe on the wire.
+    let (parsed, canonical) = parse_l1_contract(address)
+        .ok_or_else(|| format!("invalid KT1 address (b58check parse failed): {}", address))?;
+    // FA2 tokens are contracts: an Implicit (tz1/tz2/tz3) address cannot
+    // be one.
     if parsed != L1Contract::Originated {
         return Err(format!(
-            "L1 ticketer must be an Originated (KT1) address; got Implicit: {}",
-            ticketer,
+            "expected an Originated (KT1) address; got Implicit: {}",
+            address,
         ));
     }
-    // Re-emit via b58check to reject any encoding that parsed but
-    // doesn't round-trip exactly. This catches subtle variants the
-    // raw parser might accept but the canonical kernel-side
-    // comparison would later reject (e.g., differently-padded
-    // legacy formats).
-    if canonical != ticketer {
+    // Reject any encoding that parsed but does not round-trip exactly.
+    if canonical != address {
         return Err(format!(
-            "L1 ticketer is not in canonical b58check form: got {}, canonical {}",
-            ticketer, canonical,
+            "KT1 address is not in canonical b58check form: got {}, canonical {}",
+            address, canonical,
         ));
     }
     Ok(canonical)
@@ -6553,28 +6536,22 @@ mod tests {
 
     // ─── Adversarial edge cases ────────────────────────────────────
 
-    /// Phase E.5 regression: `validate_l1_ticketer_canonical` must
-    /// accept canonical KT1/tz addresses verbatim, REJECT
-    /// whitespace-padded variants, and REJECT garbage. The defensive
-    /// goal is that any caller routing untrusted input through this
-    /// validator before `derive_asset_id` cannot land on a
-    /// silently-divergent asset_id (e.g. a CLI paste with a trailing
-    /// newline would otherwise hash to a different value than the
-    /// kernel's canonical string).
+    /// `validate_kt1_canonical` accepts a canonical KT1 verbatim, trims
+    /// surrounding whitespace, and rejects Implicit addresses and garbage,
+    /// so untrusted input routed through it before `derive_asset_id`
+    /// cannot land on a divergent asset id.
     #[test]
-    fn test_validate_l1_ticketer_canonical_accepts_kt1_addresses() {
+    fn test_validate_kt1_canonical_accepts_kt1_addresses() {
         // KT1 (Originated) — canonical form passes round-trip.
         let kt1 = "KT1HbQepzV1nVGg8QVznG7z4RcHseD5kwqBn";
-        assert_eq!(validate_l1_ticketer_canonical(kt1).unwrap(), kt1,);
+        assert_eq!(validate_kt1_canonical(kt1).unwrap(), kt1,);
     }
 
     #[test]
-    fn test_validate_l1_ticketer_canonical_rejects_implicit_address() {
-        // tz1/tz2/tz3 are Implicit — a Tezos protocol-level Transfer
-        // cannot have an Implicit sender, so an Implicit ticketer
-        // would produce an asset_id the kernel could never observe.
+    fn test_validate_kt1_canonical_rejects_implicit_address() {
+        // tz1/tz2/tz3 are Implicit: not a contract, so not an FA2 token.
         let tz1 = "tz1KqTpEZ7Yob7QbPE4Hy4Wo8fHG8LhKxZSx";
-        let err = validate_l1_ticketer_canonical(tz1).unwrap_err();
+        let err = validate_kt1_canonical(tz1).unwrap_err();
         assert!(
             err.contains("Implicit"),
             "expected Implicit-rejection error, got: {}",
@@ -6583,42 +6560,37 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_l1_ticketer_canonical_normalizes_surrounding_whitespace() {
+    fn test_validate_kt1_canonical_normalizes_surrounding_whitespace() {
         let kt1 = "KT1HbQepzV1nVGg8QVznG7z4RcHseD5kwqBn";
         // Leading + trailing whitespace gets trimmed (matches the
         // ergonomics of `validate_l1_withdrawal_recipient`).
         assert_eq!(
-            validate_l1_ticketer_canonical(&format!("  {}  ", kt1)).unwrap(),
+            validate_kt1_canonical(&format!("  {}  ", kt1)).unwrap(),
             kt1,
         );
-        assert_eq!(
-            validate_l1_ticketer_canonical(&format!("{}\n", kt1)).unwrap(),
-            kt1,
-        );
+        assert_eq!(validate_kt1_canonical(&format!("{}\n", kt1)).unwrap(), kt1,);
     }
 
     #[test]
-    fn test_validate_l1_ticketer_canonical_rejects_garbage() {
+    fn test_validate_kt1_canonical_rejects_garbage() {
         // Empty string.
-        assert!(validate_l1_ticketer_canonical("").is_err());
-        assert!(validate_l1_ticketer_canonical("   ").is_err());
+        assert!(validate_kt1_canonical("").is_err());
+        assert!(validate_kt1_canonical("   ").is_err());
         // Random non-Tezos string.
-        assert!(validate_l1_ticketer_canonical("not-a-tezos-address").is_err());
+        assert!(validate_kt1_canonical("not-a-tezos-address").is_err());
         // Truncated KT1.
-        assert!(validate_l1_ticketer_canonical("KT1Hb").is_err());
+        assert!(validate_kt1_canonical("KT1Hb").is_err());
         // Wrong checksum (last char flipped).
-        assert!(validate_l1_ticketer_canonical("KT1HbQepzV1nVGg8QVznG7z4RcHseD5kwqBz").is_err(),);
+        assert!(validate_kt1_canonical("KT1HbQepzV1nVGg8QVznG7z4RcHseD5kwqBz").is_err(),);
     }
 
     #[test]
-    fn test_validate_l1_ticketer_canonical_preserves_derive_asset_id_outputs() {
-        // The whole point of canonicalizing: untrusted-input ticketers
-        // go through `validate_l1_ticketer_canonical` first, then
-        // `derive_asset_id` on the canonical form. The resulting
-        // asset_id MUST equal what the kernel would compute on the
-        // canonical string from L1's `to_b58check()`.
+    fn test_validate_kt1_canonical_preserves_derive_asset_id_outputs() {
+        // Untrusted input goes through `validate_kt1_canonical` first,
+        // then `derive_asset_id` on the canonical form: the result must
+        // equal the hash of the canonical b58check string.
         let raw = "  KT1HbQepzV1nVGg8QVznG7z4RcHseD5kwqBn\n";
-        let canonical = validate_l1_ticketer_canonical(raw).unwrap();
+        let canonical = validate_kt1_canonical(raw).unwrap();
         let asset_id_after = derive_asset_id(&canonical);
         let asset_id_direct = derive_asset_id("KT1HbQepzV1nVGg8QVznG7z4RcHseD5kwqBn");
         assert_eq!(asset_id_after, asset_id_direct);

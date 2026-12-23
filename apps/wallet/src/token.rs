@@ -84,7 +84,7 @@ impl TokenRef {
                 value
             )
         })?;
-        let contract = tzel_services::validate_l1_ticketer_canonical(contract)
+        let contract = tzel_services::validate_kt1_canonical(contract)
             .map_err(|e| format!("FA2 token contract: {e}"))?;
         let token_id = canonical_nat(token_id).map_err(|e| format!("FA2 token_id: {e}"))?;
         if nat_to_be32(&token_id).is_none() {

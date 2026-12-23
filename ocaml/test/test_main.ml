@@ -2217,10 +2217,10 @@ let test_ledger_unshield_fee_memo_mismatch () =
 
 (* ───────────────────────── Multiasset (FA2) ───────────────────────── *)
 
-(* A real KT1 ticketer whose derive_asset_id we pin against the Rust
-   core::derive_asset_id (computed via `derive_asset_id_cli`). If the OCaml
-   and Rust hashes ever diverge, FA2 commitments and withdrawal routing
-   would silently disagree across implementations. *)
+(* A real KT1 whose derive_asset_id we pin against the Rust
+   tzel_core::derive_asset_id of the same bare string. If the OCaml and
+   Rust hashes ever diverge, FA2 commitments and withdrawal routing would
+   silently disagree across implementations. *)
 let fa2_ticketer = "KT1BuEZtb68c1Q4yjtckcNjGELqWt56Xyesc"
 let fa2_asset_golden_hex =
   "4ee94a93b01b04fe33415f56165884e3ab20f3357a1fee5bc84412c7ccc9cc00"
