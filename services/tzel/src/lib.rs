@@ -1,7 +1,6 @@
 //! TzEL shared library: protocol vectors, interop scenarios, proof-bench arguments, and host-side glue over
 //! `tzel_core`.
 
-pub mod canonical_wire;
 pub mod interop_scenario;
 pub mod proof_bench;
 pub mod protocol_vectors;
