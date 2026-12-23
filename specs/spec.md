@@ -217,20 +217,22 @@ Canonical wire `version: 4`. The commitment is 5-ary; the encrypted note payload
 
 ## Transaction Types
 
-Shield, transfer and unshield are TzEL operations: a Tezos X transaction kind of their own (`specs/tezosx-detailed.md` §1), carrying the public outputs and a reference to a DAL payload that holds the proof and the notes. No account signs them and no account pays gas for them: the proof is the authorization, and fees come out of shielded value.
+Shield, transfer and unshield are TzEL operations, members of a batch: a Tezos X transaction kind of their own (`specs/tezosx-detailed.md` §1) that carries 1 to 16 members' public outputs and a reference to a DAL payload holding one aggregate root over the members' zk proofs and their notes. The zone verifies the root, never a member's own proof, so a lone operation is a batch of one, whose root its user (or any aggregator) makes over its single proof. No account signs them and no account pays gas for them: the proofs are the authorization, and fees come out of shielded value.
 
-Every operation MUST publish `fee >= required_fee`, a burned fee in mutez that prices the gas the operation consumes:
+Every operation MUST publish a burned fee in mutez, fixed in its statement before it is aggregated, that pays its own gas and its share of its batch's root:
 
 ```
-required_fee = ceil(gas × base_fee_per_gas / 10^12)    // mutez; 1 mutez = 10^12 wei
-gas          = a fixed part (verification and application)
-             + a part per spent input
-             + a part per payload byte
+fee(g)       = ceil(g × base_fee_per_gas / 10^12)       // mutez; 1 mutez = 10^12 wei
+own gas      = a part per published note byte, and two applications
+               (a fixed part, a part per note, a part per spent input)
+root gas     = the root's worst-case verification + a part per root byte
+coverage     : fee >= fee(own gas) for every member, and the members' surpluses
+               fee - fee(own gas) cover fee(root gas) in full
 ```
 
-`base_fee_per_gas` is the Tezos X block's base fee (the minimum base fee for an operation forced through the delayed inbox). The whole `fee` is burned: it is deducted from consumed value, recreated as no output, and paid to nobody, the sequencer included, so that flooding blocks costs everyone the same. A batch member pays its own gas with a share of the batch root's verification in place of a proof verification (`specs/aggregation.md`).
+So a batch of one pays its own gas and the whole root (about 21,000 mutez at 1 gwei), a member of a batch of 16 about a sixteenth of it (about 2,200 mutez); `specs/tezosx-detailed.md` §9 gives the constants. `base_fee_per_gas` is the Tezos X block's base fee (the minimum base fee when a forced batch is admitted). The whole `fee` of each applied member is burned: it is deducted from consumed value, recreated as no output, and paid to nobody, the sequencer included, so that flooding blocks costs everyone the same.
 
-Each private transaction also carries a distinct `producer_fee > 0` that is paid as an ordinary shielded tez note to whoever publishes its payload on the DAL (the user, a relayer or an aggregator). This is a separate resource price from the burned fee above.
+Each private transaction also carries a distinct `producer_fee > 0` that is paid as an ordinary shielded tez note to whoever publishes its payload on the DAL (the user or its aggregator). This is a separate resource price from the burned fee above.
 
 ### Shield (public -> private)
 
@@ -268,7 +270,7 @@ A deposit (an ordinary EVM or Michelson transaction of the depositor's public ac
 
 **Shield debits one or two pools.** For a tez shield (`asset_new == ASSET_TEZ`) the zone debits `v + fee + producer_fee` from `(ASSET_TEZ, pubkey_hash)`. For a token shield (`asset_new = X`), the zone debits `v` from `(X, pubkey_hash)` AND debits `fee + producer_fee` from `(ASSET_TEZ, pubkey_hash)`: the burned fee is tez, and the producer-fee output note is permanently tez (asserted in-circuit), so the zone must back both from the user's tez pool at the same `pubkey_hash`. **A token shield therefore requires the user to have BOTH a token pool AND a tez pool at the same `pubkey_hash`.** Without this split, a token shield would mint `producer_fee` tez out of nothing, backed only by other users' tez at unshield time. The user picks (recipient, value, fees, asset) at shield time. The zone:
 1. Checks the fee, the asset, that the shield was not applied, and the pools' funding (steps 3 and 4) before any proof work.
-2. Verifies the proof (which includes the in-circuit LMS sig and the in-circuit assertion that the producer note is tez), alone or through its batch's root, against the statement rebuilt from the operation's public values, `asset_new` included.
+2. Verifies the proof (which includes the in-circuit LMS sig and the in-circuit assertion that the producer note is tez) through its batch's root, against the statement rebuilt from the operation's public values, `asset_new` included.
 3. Reads `asset_balance = pool[(asset_new, pubkey_hash)]`. Rejects if it cannot cover the asset-side debit (`v + fee + producer_fee` for tez shields, `v` for token shields).
 4. For token shields ONLY: reads `tez_balance = pool[(ASSET_TEZ, pubkey_hash)]` and rejects if `tez_balance < fee + producer_fee`.
 5. Decrements the asset pool by the asset-side debit. For token shields, ALSO decrements the tez pool by `fee + producer_fee`. If either new balance is zero, that entry is removed.
@@ -369,21 +371,21 @@ output_preimage = [1, 3 + k, program_hash, k, public_outputs[0..k]]
 
 ### Verification
 
-A proof bundle carries `proof_bytes` and `output_preimage`. The reference verifier (`tzel_verifier::ProofBundle::verify`):
+A proof bundle carries `proof_bytes` and `output_preimage`. The reference verifier of a single proof (`tzel_verifier::ProofBundle::verify`, behind the verifier's default `single-proof` feature) is what wallets and aggregators run on a user's proof before aggregating it; the zone does not run it (below):
 
 1. zstd-decompresses `proof_bytes` (exactly one standard frame, at most 2 MiB of output) and strips the 4-byte magic `LVZ1`;
 2. parses `output_preimage`: the framing, the operation named by `program_hash`, `N` from `k`, integer outputs below `2^64`;
 3. rebuilds the sighash from the public outputs;
 4. verifies the zk-mode leanVM proof against the program of that operation and `N` (compiled into the verifier at build time from `circuit/guests/tzel.py`; its bytecode seeds the transcript), with the sighash as public input;
-5. requires the proof to be at rate 1/16 (`batch_wire::BATCH_USER_LOG_INV_RATE`), so that a proof accepted alone can always be aggregated: the rate the proof's header announces is checked before step 4, so a proof at another rate is refused unverified, and the verified rate after it.
+5. requires the proof to be at rate 1/16 (`batch_wire::BATCH_USER_LOG_INV_RATE`), so that a proof it accepts can always be aggregated: the rate the proof's header announces is checked before step 4, so a proof at another rate is refused unverified, and the verified rate after it.
 
-The verifier then checks the program hash for the operation type ([Program binding](#program-binding-all-proof-verified-transactions)) and the zone checks the public outputs against the operation.
+The verifier then checks the program hash for the operation type ([Program binding](#program-binding-all-proof-verified-transactions)), and its caller checks the public outputs against the operation.
 
-**Aggregation** (`specs/aggregation.md`): an aggregator proves one leanVM mixed tree over a batch of zk transaction proofs of any of the 11 programs, and a verifier checks its one root, a plain proof at rate 1/4, instead of each proof (`tzel_verifier::batch`). The batch's wire format carries the member count and the root only: the verifier's caller rebuilds each member's output preimage from the public values the member's operation carries, and the verifier checks the root against those statements, so an aggregator cannot pair a root with other public values. In the zone a batch operation carries its members' public values and one root, and the kernel verifies the root only, never the members' zk proofs, which do not reach the chain; a lone operation carries its own zk proof, which the kernel verifies.
+**Aggregation** (`specs/aggregation.md`): an aggregator proves one leanVM mixed tree over a batch of zk transaction proofs of any of the 11 programs, and a verifier checks its one root, a plain proof at rate 1/4, instead of each proof (`tzel_verifier::batch`). The batch's wire format carries the member count and the root only: the verifier's caller rebuilds each member's output preimage from the public values the member's operation carries, and the verifier checks the root against those statements, so an aggregator cannot pair a root with other public values. In the zone every operation is a batch: it carries its members' public values and one root, and the kernel verifies the root only, never the members' zk proofs, which do not reach the chain. The kernel links the verifier without its single-proof feature. A lone operation is a batch of one.
 
 ## Zone Consensus Rules
 
-The circuit proves constraints over private inputs. The zone's runtime (`tezosx-tzel-runtime`, in the Tezos X kernel) enforces all remaining consensus rules. These are **not optional** — omitting any of them breaks the security model. They apply to every operation, alone or a member of a batch; a batch member that fails one is skipped without affecting the other members.
+The circuit proves constraints over private inputs. The zone's runtime (`tezosx-tzel-runtime`, in the Tezos X kernel) enforces all remaining consensus rules. These are **not optional** — omitting any of them breaks the security model. They apply to every batch member; a member that fails one is skipped without affecting the other members.
 
 ### Root validation (all spending transactions)
 
@@ -407,7 +409,7 @@ Deposits and operation submissions are irreversible. The reference wallet reads 
 
 ### Program binding (all proof-verified transactions)
 
-The verifier environment MUST authenticate what was proved before interpreting the public outputs: the proof MUST verify against the pinned TzEL program of the operation and input count, and the `program_hash` word of the verified output preimage MUST equal the expected `shield`, `transfer`, or `unshield` program hash for the operation type being applied. Verifying "some valid leanVM proof" is not sufficient: a proof of another program, or a proof of the TzEL guest carrying another operation's program hash, MUST be rejected. In the reference implementation the first check is step 4 of [Verification](#verification) (the programs are compiled into the verifier) and the second is `validate_single_task_program_hash` against `CircuitKind::expected_program_hash` of `ProgramHashes::leanvm()`. In the zone the output preimage is not supplied by the operation: the runtime builds it from the operation's public values, with the program hash of the operation's kind.
+The verifier environment MUST authenticate what was proved before interpreting the public outputs: the proof MUST verify against the pinned TzEL program of the operation and input count, and the `program_hash` word of the verified output preimage MUST equal the expected `shield`, `transfer`, or `unshield` program hash for the operation type being applied. Verifying "some valid leanVM proof" is not sufficient: a proof of another program, or a proof of the TzEL guest carrying another operation's program hash, MUST be rejected. In the reference implementation the first check is step 4 of [Verification](#verification) (the programs are compiled into the verifier) and the second is `validate_single_task_program_hash` against `CircuitKind::expected_program_hash` of `ProgramHashes::leanvm()`. In the zone the output preimage is not supplied by the operation: the runtime builds each member's from its public values, with the program hash of its kind, and checks the batch's root against those.
 
 ### Public nullifier uniqueness (all spending transactions)
 
@@ -479,7 +481,7 @@ The zone appends commitments to the tree in sequential order (each new commitmen
 2. User gives the prover per-input: `(nk_spend_j, auth_root_j, pub_seed_j, auth_sig_i, auth_tree_path_i, d_j, v, rseed, commitment_tree_path, pos)`, plus output data including `auth_root`, `pub_seed`, and `nk_tag` for output notes.
 3. Prover generates the STARK proof. The LMS signature is verified inside the circuit.
 4. Prover returns proof to user. Public outputs contain only `[auth_domain, root, nullifiers, fee, cm_1..cm_4, memo_ct_hash_1..memo_ct_hash_4]` for transfer (Phase C 4-output layout), or `[auth_domain, root, nullifiers, v_pub, asset_pub, fee, recipient_id, cm_change, memo_ct_hash_change, cm_change_2, memo_ct_hash_change_2, cm_fee, memo_ct_hash_fee]` for unshield — no auth leaves, public keys, or signatures.
-5. The user, or an aggregator it hands the proof and notes to, publishes the payload on the DAL and submits the operation. No separate signatures or public keys needed. A remote prover learns the witness (privacy), so the reference wallet verifies the returned proof locally, against its own pinned program hashes and the statement it built, before publishing it.
+5. The user, or an aggregator it hands the proof and notes to, aggregates the proof (alone, as a batch of one, or with others), publishes the batch's payload on the DAL and submits the batch. No separate signatures or public keys needed. A remote prover learns the witness (privacy), so the reference wallet verifies the returned proof locally, against its own pinned program hashes and the statement it built, before publishing it.
 
 ## Detection (Fuzzy Message Detection)
 
@@ -559,7 +561,7 @@ outgoing_ct     —   185 bytes   ChaCha20-Poly1305(role:1 || v:8 || rseed:32 ||
 
 ## Transaction Format
 
-A TzEL operation is two parts (`specs/tezosx-detailed.md` §1): the Tezos X transaction, which carries the public outputs (as below) and a reference to a DAL payload (its pages, length and hash), a few hundred bytes; and the payload, published on the DAL, which carries the proof and the output notes. In a batch, the members' proofs are replaced by one aggregate root of about 233 to 255 KB for the whole batch. Proof sizes are those of zk proofs at rate 1/16 (`circuit/BENCH.md`), compressed.
+A TzEL operation is a batch of 1 to 16 members, in two parts (`specs/tezosx-detailed.md` §1): the Tezos X transaction, which carries each member's public outputs (as below) and a reference to a DAL payload (its pages, length and hash), a few hundred bytes per member; and the payload, published on the DAL, which carries one aggregate root for the whole batch (about 216 KB for one member, 252 KB for sixteen) and the members' output notes. The members' zk proofs (sizes below, at rate 1/16, `circuit/BENCH.md`, compressed) go to the aggregator, not on chain: a batch of one shield's payload is about 282 KB, a transfer's about 348 KB.
 
 ### Shield
 

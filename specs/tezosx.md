@@ -34,18 +34,22 @@ proof alone.
 
 ## 1. Operations (new blueprint transaction, tag 2)
 
-- **`TezosXTransaction::Tzel(op)`.** `op` is Shield, Transfer or Unshield.
-  Each carries the proof, the public outputs and the note data. Encrypted
-  notes and detection data are unchanged.
-- **No signature.** The proof is the authorization, and fees come out of
+- **`TezosXTransaction::Tzel(op)`.** `op` is a batch of 1 to 16 members,
+  each a Shield, Transfer or Unshield, covered by one aggregate root over
+  the members' zk proofs (`aggregation.md`). The kernel verifies the root
+  only, never a user's proof; a lone operation is a batch of one, whose
+  root its user makes over its single proof. Encrypted notes and detection
+  data are unchanged.
+- **No signature.** The proofs are the authorization, and fees come out of
   shielded value.
-- **Carriage.** Proofs and encrypted notes travel on the DAL (a note is
-  ~33 KB with FrodoKEM). The blueprint transaction carries only the public
+- **Carriage.** The root and the encrypted notes travel on the DAL (a note
+  is ~33 KB with FrodoKEM, a root about 216 KB for one member and 252 KB
+  for sixteen). The blueprint transaction carries only the members' public
   outputs and a reference (slot, page range, payload hash) to a DAL payload
-  that the kernel has imported, about 600 bytes. Many private operations
-  then fit in one blueprint.
-- **Prevalidation.** The sequencer verifies proofs before putting them in a
-  blueprint. An operation that fails at apply time (for example two operations
+  that the kernel has imported, a few hundred bytes per member. Many private
+  operations then fit in one blueprint.
+- **Prevalidation.** The sequencer verifies the batch's root before putting
+  it in a blueprint. An operation that fails at apply time (for example two operations
   spending the same nullifier) is dropped as invalid with no state change, as
   Tezos X already does for invalid delayed EVM transactions.
 - **Fees: the sequencer never profits from private operations.**
@@ -55,18 +59,23 @@ proof alone.
     crowding them out or to fill the anonymity set with its own notes and
     trace other users (an "n−1" attack). Burning makes flooding cost the
     same for everyone.
-  - The required burn is **gas-priced**: the gas the operation consumes (a
-    fixed part for verification and application, a part per input and one
-    per payload byte), times the Tezos X base fee. This replaces the per-level
-    doubling schedule.
+  - The required burn is **gas-priced**: each member pays its own gas
+    (application, a part per input and per note byte), and the members
+    together pay the root's verification, times the Tezos X base fee
+    (alone about 21,000 mutez at 1 gwei, in a batch of 16 about 2,200
+    each). This replaces the per-level doubling schedule.
   - `producer_fee` stays a shielded tez note, paid to **whoever publishes the
-    proof on the DAL** (the user or a relayer). Nothing can enforce that this
+    batch on the DAL** (the user or its aggregator). Nothing can enforce that this
     is never the sequencer; it is a convention. Circuit unchanged.
-- **Censorship resistance (v1).** Proofs are far larger than the delayed
-  inbox's ~4 KB message limit. Forced inclusion therefore works as follows:
-  1. The user publishes the proof on the DAL.
-  2. The user posts a small delayed-inbox message pointing to that slot, with
-     the payload hash.
+- **Censorship resistance (v1).** Roots are far larger than a delayed-inbox
+  message. Forced inclusion therefore works as follows, for a batch of at
+  most 4 members (in practice the user's own batch of one):
+  1. The user aggregates its proof alone and publishes the payload on the
+     DAL.
+  2. The user sends the batch's transaction (which points to those slots,
+     with the payload hash) through the rollup's delayed bridge, burning
+     1 tez; at most 6 forced batches are admitted per L1 level, and the lane
+     is a last resort that the quota throttles.
   3. The kernel can read a DAL page only for a limited time after it is
      attested. So it copies the payload into durable storage when it
      processes that message. The kernel already imports attested slots for
@@ -151,7 +160,7 @@ proof alone.
   - `/tree_size`
 - **Deferred:**
   - **Contracts submitting proofs** (a relayer or paymaster pattern). In v1,
-    proofs enter only through the sequencer or the DAL forced-inclusion
+    batches enter only through the sequencer or the DAL forced-inclusion
     path.
   - **Unshield-and-call:** `recipient_id` would also commit to an entrypoint
     and payload hash, which makes an atomic private exit into a swap possible.
@@ -220,9 +229,11 @@ proof alone.
      bisection narrows it to one ordinary tick, so L1 never sees the proof.
    - Tick accounting is honest and does not depend on any node: the kernel
      charges each verification its worst-case PVM tick cost, with a margin,
-     against the per-run budget (30e9 ticks). Two or three proofs fit in a
-     kernel run; the per-run accounting decides when the kernel
-     reboots. This bounds dispute replay.
+     against the per-run budget (30e9 ticks). The kernel now verifies one
+     aggregate root per batch, at most 1.4e10 ticks (worst adversarial root
+     found 1.321e10), priced at 20,289,320 gas: one root per kernel run; the
+     per-run accounting decides when the kernel reboots. This bounds dispute
+     replay.
    - The burned fee prices verification the same way, from the worst-case
      WASM cost with a margin (§9 of the detailed design), whatever verifier
      a node runs.
@@ -249,9 +260,10 @@ proof alone.
      (~5.5 h or more). That is well inside the dispute window.
 2. **DAL budget.** A ~140-162 KiB zk proof (about 450 KiB before the zkDSL
    guest) spans several DAL slots. Throughput is then bounded by DAL slots
-   per level and by import ticks. A batch's one root (about 233 to 255 KB)
-   replaces its members' proofs on the DAL.
-3. **Unsigned operations and spam.** Prevalidating means a full verification
+   per level and by import ticks. Proofs no longer go on the DAL: a batch's
+   one root (about 216 KB for one member, 252 KB for sixteen) replaces its
+   members' proofs.
+3. **Unsigned operations and spam.** Prevalidating means a root verification
    per submission, which makes the sequencer's mempool a DoS target. Possible
    defenses: per-connection rate limits, and requiring a fee that covers the
    verification gas.
@@ -280,11 +292,11 @@ proof alone.
 |---|---|
 | Shape | Third runtime with its own unsigned, proof-authorized transaction |
 | Burned fee | Stays burned, gas-priced; the sequencer never profits |
-| `producer_fee` | Paid to the DAL publisher of the proof |
+| `producer_fee` | Paid to the DAL publisher of the batch (by convention, its aggregator) |
 | Tokens | Permissionless, behind vaults and claims |
 | Tez payout | Credit only, no recipient code |
 | Proof carriage | DAL |
-| Forced inclusion | v1, delayed inbox with a DAL reference |
+| Forced inclusion | v1, delayed inbox with a DAL reference; batches of at most 4, 6 per L1 level |
 | Contract-submitted proofs | Not in v1 |
 | Code home | All upstream in the Tezos X tree |
 | Wallet access | `tzel_*` RPC namespace on the node |
@@ -297,7 +309,7 @@ proof alone.
 | Tez accounting | TzEL is a ledger of its own, like each runtime: value is burned on entry and minted on exit (revised: no cross-runtime ledger exists to hold it) |
 | Payloads for observers | Shipped in the sequencer's blueprint feed, DAL as fallback; archiving optional |
 | Relayer fees | One `producer_fee` per proof, no kernel rule |
-| Proof verification | WASM verifier as reference, priced at its worst-case PVM tick cost (measured at a pinned revision, see the Tezos X repository; priced within the 10M gas each proof attempt costs); two or three proofs per kernel run; native substitution in node fast paths as an optional node optimisation; a PVM primitive later, as a protocol change |
+| Proof verification | The kernel verifies aggregate roots only (revised: it verified each operation's proof); every operation is a batch of 1 to 16. WASM verifier as reference, priced at its worst-case PVM tick cost (1.4e10, measured at a pinned revision, see the Tezos X repository; 20,289,320 gas per root); one root per kernel run; native substitution in node fast paths as an optional node optimisation; a PVM primitive later, as a protocol change |
 
 ## Implementation status (December 2026)
 
@@ -311,9 +323,9 @@ The runtime is implemented on top of Tezos X master:
   (`KT1TFoKCSiXprwLDx6cSsvtZmzuADgbkpkUP`), installed by the kernel; the
   `/vault/*` routes; a permissionless asset registry; per-asset supply;
   token unshields to claims, paid out by the vaults.
-- **Batches:** a batch operation (tag 3) whose members are covered by one
-  aggregate root, verified once (`aggregation.md`); the zone takes batches
-  of 16 for now.
+- **Batches:** every operation is a batch (tag 3) of 1 to 16 members
+  covered by one aggregate root, verified once (`aggregation.md`); the
+  kernel verifies no user proof, and a lone operation is a batch of one.
 - **EVM node:** `tzel_sendRawOperation` and `tzel_getPayload`, the TzEL
   pool, inclusion in blueprints and preconfirmed blocks, payload staging.
   The sequencer accepts an operation only once its DAL node

@@ -17,22 +17,22 @@ This document is informative, not normative. The canonical protocol rules and en
 
 ### What the kernel checks
 
-The zone's runtime trusts nothing that an operation, the sequencer or an aggregator asserts about validity. For every operation, alone or a member of a batch, it:
+The zone's runtime trusts nothing that an operation, the sequencer or an aggregator asserts about validity. Every operation is a batch of 1 to 16 members (a lone operation is a batch of one). For every batch, it:
 
-- rebuilds the operation's output preimage and sighash from the public values the operation carries (`statement` in `tezosx-tzel-runtime`), and checks that the preimage names the program hash of the operation's kind (`ProgramHashes::leanvm()`, a kernel constant);
-- for a lone operation, verifies its zk proof against the program of its kind and input count, at rate 1/16 (`DirectProofVerifier::validate`); for a batch, verifies the one aggregate root against every member's rebuilt statement (`DirectProofVerifier::validate_aggregate_batch`, `specs/aggregation.md`), including the root's deferred claims on the programs' and the tree guests' bytecodes. It never verifies the members' own zk proofs, which do not reach the chain. The batch wire format carries the member count and the root, not the members' preimages, so a root cannot be paired with statements the aggregator chose;
+- rebuilds each member's output preimage and sighash from the public values the member carries (`statement` in `tezosx-tzel-runtime`), and checks that the preimage names the program hash of the member's kind (`ProgramHashes::leanvm()`, a kernel constant);
+- verifies the batch's one aggregate root against every member's rebuilt statement (`DirectProofVerifier::validate_aggregate_batch`, `specs/aggregation.md`), including the root's deferred claims on the programs' and the tree guests' bytecodes. It never verifies a user's own zk proof, which does not reach the chain; the kernel links the verifier without its single-proof feature. The batch wire format carries the member count and the root, not the members' preimages, so a root cannot be paired with statements the aggregator chose;
 - checks `auth_domain` against the zone's, fixed at activation from the network's chain ids and a deployment salt;
-- checks the root against the window of recent roots (any past root, for an operation forced through the delayed inbox), the nullifiers' pairwise distinctness and freshness, that a shield has not been applied before, the deposit pools' funding, the per-asset supply, the tree's capacity, the recipient grammar and the payout, and that the burned fee covers the operation's gas at the current base fee;
+- checks the root against the window of recent roots (any past root, for a batch forced through the delayed inbox), the nullifiers' pairwise distinctness and freshness, that a shield has not been applied before, the deposit pools' funding, the per-asset supply, the tree's capacity, the recipient grammar and the payout, and that each member's burned fee covers its own gas and the members' surpluses cover the root's verification at the current base fee (in full at admission, three quarters at application);
 - binds the posted notes to the proved commitments and note-data hashes.
 
-The checks other than the proof run before it, so a replayed or stale operation costs no verification. A batch's members are applied in order, and a member that fails a state check is skipped alone: the root says nothing about state. One invalid user proof makes an aggregator unable to prove its batch, so the aggregator leaves that transaction out (`Transaction::from_bundle` refuses it first).
+The checks other than the root run before it, so a replayed or stale batch costs no verification. A batch's members are applied in order, and a member that fails a state check is skipped alone: the root says nothing about state. One invalid user proof makes an aggregator unable to prove its batch, so the aggregator leaves that transaction out (`Transaction::from_bundle` refuses it first).
 
 The kernel relies on the DAL for availability only: it checks every payload's length and hash against the reference the operation carries.
 
 ### What the sequencer and aggregators can do
 
-- **The sequencer** orders operations and can delay or censor them. It cannot forge, alter or replay them. Forced inclusion (a delayed-inbox message pointing to a payload the user published on the DAL) bounds censorship of lone operations; batches do not use that lane.
-- **An aggregator** can leave a transaction out of its batch, and nothing else: the user can then submit it alone or through another aggregator. The producer fee is fixed by the user at proving time (in the signed sighash), so an aggregator or publisher is paid only by users who chose it.
+- **The sequencer** orders operations and can delay or censor them. It cannot forge, alter or replay them. Forced inclusion (a batch of at most 4 members sent through the rollup's delayed bridge, pointing to a payload the user published on the DAL) bounds censorship: a user aggregates its own proof as a batch of one and forces it. The lane is a last resort, throttled to 6 forced batches per L1 level, each costing an L1 operation and 1 tez burned.
+- **An aggregator** can leave a transaction out of its batch, and nothing else: the user can then aggregate it alone, as a batch of one, or go through another aggregator. The producer fee is fixed by the user at proving time (in the signed sighash), so an aggregator or publisher is paid only by users who chose it.
 - **The burned fee** goes to nobody, so the sequencer floods blocks at the same price as anyone.
 
 ### What the wallet trusts

@@ -2,20 +2,26 @@
 
 Status: December 2026. The batch format, its verifier and the aggregator are
 implemented and tested in this repository, and the Tezos X zone takes
-batches: a batch operation (tag 3) carries its members' public values, and
-its DAL payload carries one root over them, which the zone's runtime
-verifies once (`verify_batch_root`, through `validate_aggregate_batch`)
-before applying the members ("Batches in the zone" below).
+batches only: a batch operation (tag 3) of 1 to 16 members carries their
+public values, and its DAL payload carries one root over them, which the
+zone's runtime verifies once (`verify_batch_root`, through
+`validate_aggregate_batch`) before applying the members ("Batches in the
+zone" below). The zone verifies no user proof: a lone operation is a batch
+of one.
 
 ## Idea
 
-Users prove their transactions in leanVM's zk mode, as for the single-proof
-path. An aggregator collects such transactions and proves one leanVM mixed
-aggregation tree over their proofs, whatever their programs. It publishes a
-batch: the transactions' operations and the tree's root. A verifier rebuilds
-each transaction's statement from its operation, checks the root once against
-all of them, instead of one zk proof per transaction, then applies each member
-as it applies a proved transaction alone.
+Users prove their transactions in leanVM's zk mode. An aggregator collects
+such transactions and proves one leanVM mixed aggregation tree over their
+proofs, whatever their programs. It publishes a batch: the transactions'
+operations and the tree's root. A verifier rebuilds each transaction's
+statement from its operation and checks the root once against all of them,
+instead of one zk proof per transaction, then applies each member.
+
+The zone verifies roots only. A user who wants no aggregator aggregates its
+own proof alone: a 1-member tree is a leaf root like any other, about
+216 KB, proved in about 9 s and 0.9 GB on a desktop CPU (the zone's
+fees and limits for batches are in `specs/tezosx-detailed.md` §1.9 and §9).
 
 The root is a plain leanVM proof, not zk: their witness is the users' proofs,
 which are public already, and every hint a tree takes is a function of them.
@@ -37,8 +43,9 @@ Every TzEL user proof is made at rate 1/16 (`tzel_circuit::LOG_INV_RATE` =
 `batch_wire::BATCH_USER_LOG_INV_RATE` = 4): leanVM's aggregation leaf admits
 zk TzEL children at that rate only (`ZkShapes::TZEL`). The prover app
 (`reprove`), and so the wallet, proves at it, and the single-proof verifier
-(`ProofBundle::verify`) refuses a proof at any other rate. A proof the zone
-accepts alone can therefore always be aggregated.
+(`ProofBundle::verify`, which wallets and aggregators run on a user's proof;
+the zone does not) refuses a proof at any other rate. A proof it accepts can
+therefore always be aggregated.
 
 The tree's own proofs are at rate 1/2 (`BATCH_NODE_LOG_INV_RATE`), except the
 root, which is at 1/4 (`BATCH_ROOT_LOG_INV_RATE`) to keep it smaller.
@@ -149,7 +156,7 @@ The message carries the root and the number of members, nothing else. The
 members' statements (each a transaction's bootloader-framed output preimage,
 `[1, 3 + k, program_hash, k, outputs…]`) are not on the wire: the verifier's
 caller rebuilds each one from the public values of the operation it is about to
-apply, as the single-proof path does, and the root is checked against those.
+apply, and the root is checked against those.
 A zone payload carries the `root` section alone (`encode_batch_root`,
 `decode_batch_root`) beside its members' operations, which give `n_members`.
 `n_claims` is not on the wire: the tree's shape fixes it, 1 (a leaf root) if
@@ -180,7 +187,7 @@ asked for. A member list is never consensus data.
 output preimages as the caller built them from the operations, in batch order:
 
 1. The batch has 1 to 256 members, and each expected preimage parses to a
-   statement (program and sighash), as in the single-proof path. Each member's
+   statement (program and sighash), as for a single proof. Each member's
    slot is its program's place in the table.
 2. The root must have 1 claim if the batch has at most 16 members and 3
    otherwise.
@@ -199,8 +206,8 @@ output preimages as the caller built them from the operations, in batch order:
 and requires its member count to be `expected.len()`.
 
 `DirectProofVerifier::validate_aggregate_batch(expected, circuits, root)` is
-the zone's entry point. It adds the per-member check the single-proof path
-makes: each expected preimage names the program hash of the circuit its
+the zone's entry point. It adds the per-member check a single proof's
+verification makes: each expected preimage names the program hash of the circuit its
 operation is for. Batches have no unverified form.
 
 The guests are compiled at build time (`verifier/build.rs`, through leanVM's
@@ -216,7 +223,7 @@ and `sha3` only, so a wasm32 build pulls in no prover crate.
 `tzel-aggregator` (`aggregator/`):
 
 - `Transaction::from_bundle` takes a proof bundle (the prover app's output)
-  and checks it as the zone checks a single proof, rate included.
+  and checks it with the single-proof verifier, rate included.
 - `aggregate` proves one mixed tree over the transactions in batch order
   (`program_table`, then `prove_leaf_mixed` with each child's slot,
   `prove_node_mixed`) in the canonical shape, and returns a `Batch`: the root
@@ -234,7 +241,7 @@ and `sha3` only, so a wasm32 build pulls in no prover crate.
 
 ## Applying a batch
 
-These design points carry over from the single-proof path:
+Design points:
 
 - **What a batch attests.** The roots attest only that each member has a
   valid zk proof of its program on its sighash. The zone still runs the state
@@ -242,8 +249,10 @@ These design points carry over from the single-proof path:
   and a member that fails one fails alone: the roots say nothing about state.
   One invalid user proof makes the aggregator unable to prove, so it leaves
   that transaction out (`Transaction::from_bundle` refuses it first).
-- **No censorship lever.** The single-proof path stays valid, so an
-  aggregator can only add throughput, never gate access.
+- **No censorship lever.** Anyone can aggregate: a user aggregates its own
+  proof alone as a batch of one, and can force it through the delayed
+  inbox (`specs/tezosx-detailed.md` §2.3), so an aggregator can only lower
+  fees and add throughput, never gate access.
 - **The producer fee is bound at proving time.** The producer-fee note is in
   the sighash and covered by the user's LMS signature, so the user picks
   who is paid when proving. Re-proving for another publisher costs one more
@@ -275,16 +284,19 @@ cut.
 
 - **Batches in the zone (built).** The Tezos X runtime
   (`tezosx-tzel-runtime`) takes a batch operation, `[3, members]`, each
-  member a shield, transfer or unshield laid out as a single operation; its
+  member a shield, transfer or unshield; it takes no other operation. Its
   DAL payload (`"TZELBAT1"`) carries the root section and each member's
   notes. The runtime rebuilds each member's statement from the member's
   operation and verifies the root against those with
-  `validate_aggregate_batch` (`verify_batch_root`), in the batch's own run;
-  the members are then applied, as covered by the root, in the runs that
-  follow. The zone currently takes batches of 16, each member paying a
-  sixteenth of the root's verification; the batch size and its gas and
-  fee constants are the zone's and may change. Who aggregates (a publisher
-  role, or the sequencer) is still open.
+  `validate_aggregate_batch` (`verify_batch_root`), once per batch, then
+  applies the members (in the root's run when the batch is small enough,
+  else in the runs that follow). A batch has 1 to 16 members (4 if forced
+  through the delayed inbox). Each member pays its own gas, and the members
+  together pay the root's verification (20,289,320 gas, from a worst case
+  of 1.4e10 PVM ticks): for a two-input transfer at 1 gwei, 21,246 mutez
+  alone, 11,067 / 5,976 / 2,158 mutez each in a batch of 2 / 4 / 16
+  (`specs/tezosx-detailed.md` §9). Who aggregates (a publisher role, or the
+  sequencer) is still open.
 - **The table is fixed.** Adding a program, or changing one, changes the
   table's digest, the pinned program hashes and the batch format's meaning: a
   version bump. The table has 5 free slots.
@@ -296,4 +308,7 @@ cut.
   re-measured on 8b31aa7fd4): a mixed batch of 4 or 16 (a leaf root) takes 1.77e9 /
   1.79e9 instructions cold and 9.0e8 / 9.2e8 warm; of 64 (a node root) 2.15e9
   cold and 1.29e9 warm, whatever its mix of programs. A single proof takes
-  about 5.4e8 to 5.6e8. The root is about 233 to 255 KB.
+  about 5.4e8 to 5.6e8. The root is about 216 KB for one member and 252 KB
+  for sixteen. In the zone's kernel, cold, an honest root takes about
+  1.25e10 to 1.30e10 PVM ticks and the worst adversarial root found
+  1.321e10 (`specs/tezosx-detailed.md` §9.1).
