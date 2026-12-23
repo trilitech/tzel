@@ -17,7 +17,7 @@ name: lean model
 
 on:
   push:
-    branches: [main, multiasset, multiasset-leanvm]
+    branches: [main, multiasset-leanvm]
     paths:
       - "lean/**"
       - "Cargo.toml"

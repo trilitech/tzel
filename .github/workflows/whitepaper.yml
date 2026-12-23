@@ -9,10 +9,16 @@ name: site (landing page + whitepaper)
 
 on:
   push:
-    # No `paths:` filter: a `site-v*` tag always ships the site.
+    # Branch pushes build only when the site's sources change. GitHub does
+    # not evaluate `paths:` for tag pushes, so a `site-v*` tag always ships
+    # the site.
     branches: [main]
     tags:
       - "site-v*"
+    paths:
+      - "docs/index.html"
+      - "docs/whitepaper.tex"
+      - ".github/workflows/whitepaper.yml"
   pull_request:
     paths:
       - "docs/index.html"
