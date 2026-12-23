@@ -3,9 +3,10 @@
 Status: detailed design (2026-12-03), updated in December 2026 for the zone
 as built. It makes the decisions of `specs/tezosx.md` concrete and does not
 reopen them. The TzEL zone is implemented in the Tezos X repository
-(`tezosx-tzel-runtime` and the kernel's `tzel.rs`): single operations,
-batches under one aggregate root (§1.9), the token vaults (§6) and claims
-(§7.4). Where the zone differs from this design, the sections say so; for
+(`tezosx-tzel-runtime` and the kernel's `tzel.rs`): every operation is a
+batch of 1 to 16 members under one aggregate root (§1.9), and the kernel
+verifies aggregate roots only, never a user's own zk proof; also the token
+vaults (§6) and claims (§7.4). Where the zone differs from this design, the sections say so; for
 constants and limits, the zone's code is authoritative.
 
 References:
@@ -35,12 +36,14 @@ What changes for this design:
   140 to 162 KiB (`circuit/BENCH.md`);
 - transaction proofs are zero-knowledge (leanVM's zk mode), at rate 1/16;
 - aggregation is built: a batch of transactions is proved by one plain
-  aggregate root (`specs/aggregation.md`), and the zone takes batches
-  (§1.9).
+  aggregate root (`specs/aggregation.md`), and the zone takes **only**
+  batches (§1.9). A lone operation is a batch of one, whose root its user
+  (or any aggregator) makes over its single proof. The kernel links
+  `tzel-verifier` without its single-proof verifier.
 
 The public outputs, their order and the `output_preimage` framing are
-unchanged, so §1 still holds. §9.1's verification cost was re-measured
-(see there). The citations of `guest lib.rs` / `main.rs` are kept as
+unchanged, so §1.3 still holds for each batch member. §9.1 gives the cost
+of verifying a root. The citations of `guest lib.rs` / `main.rs` are kept as
 references to the old guest.
 
 ---
@@ -63,7 +66,7 @@ the git tag `standalone-rollup-final`.
 | F8 | The FA2 shield split in `core` (asset pool pays `v`, tez pool pays `fee + producer_fee`) disagrees with `spec.md` (asset pool pays `v + fee`). | `core/src/lib.rs:2338-2351`, `core/src/kernel_wire.rs:84-95` vs `spec.md` Shield | This document follows `core`, because the burned fee is tez. |
 | F9 | The standalone kernel keeps every historical root (no window). The in-memory ledger bounds them at 4096. | `tezos/rollup-kernel/src/lib.rs:382-394`; `core/src/lib.rs:323` | A real root window is new (§3.4). |
 | F10 | `X-Tezos-Gas-*` headers always carry **milligas**, whichever runtime is involved. | `tezosx-types/src/gas.rs:260-282` | TzEL reports gas through `Gas::to_string()`. The unit table needs a `Tzel` arm (§8). |
-| F11 | Delayed-inbox messages can be chunked, but all chunks must arrive in one L1 operation. | `parsing.rs:485-560` | The ~4 KB limit in tezosx.md is really a per-operation limit (**(inferred)** about 32 KB on L1). A ~450 KiB proof cannot use it either way, so the DAL design stands. |
+| F11 | Delayed-inbox messages can be chunked, but all chunks must arrive in one L1 operation. | `parsing.rs:485-560` | The ~4 KB limit in tezosx.md is really a per-operation limit (**(inferred)** about 32 KB on L1). A root of about 216 KB cannot use it either way, so the DAL design stands; a forced batch's operation (at most 14,336 bytes) goes through the delayed bridge (§2.3). |
 
 ---
 
@@ -86,11 +89,18 @@ the git tag `standalone-rollup-final`.
 
 ```text
 TzelTx := RLP list [
-  version     : u8            = 1
-  op          : TzelOperation              (§1.3)
+  version     : u8            = 2
+  op          : Batch                      (§1.9): [0x03, [member; 1..=16]]
   proof_ref   : PayloadRef                 (§1.5)
 ]
 ```
+
+Every operation is a batch (§1.9), whose members are the shields,
+transfers and unshields of §1.3. Version 1, whose `op` was a lone shield,
+transfer or unshield proved by its own zk proof in a `TZELPAY1` payload, is
+retired: the zone refuses it, and refuses a shield, transfer or unshield at
+the top level ("a lone operation is not accepted: send it as a batch of
+one").
 
 Encoding rules:
 
@@ -104,9 +114,10 @@ Encoding rules:
 - A decoder MUST reject trailing data, a list of the wrong length, a
   non-minimal integer and a 32-byte value of another length.
 
-### 1.3 `TzelOperation`
+### 1.3 `TzelOperation` (batch members)
 
-Not carried, because the kernel supplies them:
+A shield, transfer or unshield is only ever a batch member (§1.9). Not
+carried, because the kernel supplies them:
 
 - `auth_domain`, a kernel constant (§10.3);
 - `program_hash`, a kernel constant (guest `lib.rs:21-41`);
@@ -118,8 +129,9 @@ Not carried, because the kernel supplies them:
 | Transfer | `[0x01, root:felt, nfs:[felt; 1..=5], fee:u64, cms:[felt; 4], mhs:[felt; 4]]` |
 | Unshield | `[0x02, root:felt, nfs:[felt; 1..=5], v_pub:u64, asset_pub:felt, fee:u64, recipient:bytes(UTF-8, ≤ 64 B), cm_c1:felt, mh_c1:felt, cm_c2:felt, mh_c2:felt, cm_fee:felt, mh_fee:felt]` |
 
-The kernel rebuilds the public-output vector `outs` that `main.rs`
-commits, and MUST feed exactly this vector to the verifier:
+The kernel rebuilds, for each member, the public-output vector `outs` that
+`main.rs` commits, and MUST check the batch's root against exactly these
+vectors, in member order (§1.9):
 
 - **Shield** (`main.rs:24-30`, guest `lib.rs:685-697`):
   `outs = [1, 13, PH_SHIELD, 10, auth_domain, pubkey_hash, v, fee,
@@ -132,7 +144,7 @@ commits, and MUST feed exactly this vector to the verifier:
   asset_pub, fee, recipient_id, cm_c1, mh_c1, cm_c2, mh_c2, cm_fee,
   mh_fee]`. Here `recipient_id = H(UTF8(recipient))` (§7). The kernel
   computes it, so a recipient string that does not hash to the proved
-  felt fails verification.
+  felt fails the root's verification.
 - **Integers.** Integers are `u64_to_felt`: the value as little-endian
   in the low 8 bytes, zero elsewhere (guest `lib.rs:112`).
 
@@ -144,8 +156,8 @@ PublishedNoteBytes := RLP string = TDE PublishedNote (spec.md "Canonical Binary 
                       = 32,895 bytes
 ```
 
-Notes come in a fixed order, one per **non-zero** output commitment. A slot
-whose `cm = 0` has no note and is not appended.
+Each member's notes come in a fixed order, one per **non-zero** output
+commitment. A slot whose `cm = 0` has no note and is not appended.
 
 | Op | Order (n) | Notes |
 |---|---|---|
@@ -172,8 +184,8 @@ scheme can be added without ambiguity.
 PayloadRef := DalRef                                // the only scheme
 DalRef := RLP list [
   scheme       : u8 = 0x00                          // PAYLOAD_SCHEME_DAL
-  segments     : [Segment; 1..=TZEL_MAX_SEGMENTS]   // TZEL_MAX_SEGMENTS = 16
-  payload_len  : u32                                // 1 ..= TZEL_MAX_PAYLOAD_BYTES
+  segments     : [Segment; 1..=MAX_BATCH_SEGMENTS]  // MAX_BATCH_SEGMENTS = 50
+  payload_len  : u32                                // 1 ..= MAX_BATCH_PAYLOAD_BYTES (§1.8)
   payload_hash : bytes32                            // BLAKE2b-256(payload), unkeyed
 ]
 Segment := RLP list [ published_level:u32, slot_index:u8, first_page:u16, page_count:u16 ]
@@ -199,20 +211,30 @@ Segment := RLP list [ published_level:u32, slot_index:u8, first_page:u16, page_c
 
 ### 1.6 DAL payload
 
+A batch's `PayloadRef` (§1.5) names one DAL payload, which carries the
+batch's aggregate root and every member's notes:
+
 ```text
-TzelPayload := RLP list [
-  magic        : bytes = "TZELPAY1"
-  proof        : bytes                      // proof_bytes as consumed by tzel-verifier:
-                                            // zstd(LVZ1 || leanVM zk proof), within MAX_PAYLOAD_BYTES
-  notes        : [PublishedNoteBytes]       // §1.4 order
+TzelBatchPayload := RLP list [
+  magic : bytes = "TZELBAT1"
+  root  : bytes                    // the root section of tzel_core::batch_wire v3, without
+                                   // its 7-byte header ("TZAB", version 3, n as u16 LE):
+                                   // 1 ..= MAX_BATCH_ROOT_BYTES (1,050,959)
+  notes : [[PublishedNoteBytes]]   // one list per member, in member order, each as §1.4
+                                   // orders that member's notes
 ]
 ```
 
-- **Proof binding.** `TzelPayload` holds no public outputs. The kernel
-  verifies `proof` against `outs` rebuilt from the inline
-  `TzelTx.op` (§1.3), so a proof grafted from another operation fails.
-- **Size bound.** zstd decompression is bounded by
-  `MAX_DECOMPRESSED_PROOF_BYTES = 2 MiB` (`verifier/src/bundle.rs`).
+- **Proof binding.** The payload holds no public outputs, and no member's
+  own proof. The kernel rebuilds each member's `outs` from the member's
+  public values in `TzelTx` (§1.3) and verifies the root against those
+  (§1.9), so a root grafted from another batch, or onto other public
+  values, fails.
+- **Notes.** Member `i`'s list holds exactly the notes its kind publishes
+  (a shield two, a transfer four, an unshield its non-zero change notes then
+  its fee note), each with the member's commitment and memo hash (§1.4).
+- **Retired.** `TzelPayload` (`"TZELPAY1"`, one zk proof and one
+  operation's notes) went with version 1 of `TzelTx`.
 
 ### 1.7 Transaction hash
 
@@ -221,6 +243,11 @@ TzelPayload := RLP list [
 - **Why keccak of the untagged bytes.** This is what the EVM node already
   computes for every blueprint transaction (`Ethereum_types.hash_raw_tx raw_tx`,
   `etherlink/bin_node/lib_dev/blueprint_decoder.ml:84`).
+- **Forced batches.** A batch forced through the delayed inbox (§2.3) is
+  named by its delayed-inbox key, `keccak256(0x02 ‖ RLP(TzelTx))`, and
+  keeps that hash wherever it is stored.
+- **Members.** Member `i`'s receipt is named
+  `keccak256(tx_hash ‖ u16_be(i))` (the kernel's `member_hash`).
 - **Replays.** A TzEL operation is unsigned. Resubmitting the same bytes
   gives the same hash, and the replay is then rejected by nullifiers
   (transfer, unshield) or by the applied-shield marker (§3.2).
@@ -229,56 +256,107 @@ TzelPayload := RLP list [
 
 | Item | Size | Limit / constant |
 |---|---|---|
-| `TzelTx`, N=5 | about 170 B (op) + 16×11 B (ref) | `MAX_TX_BYTES` = 2048 B in the zone (a batch has its own bound, §1.9) |
-| Proof | about 140-162 KiB, zk at rate 1/16 (`circuit/BENCH.md`) | no separate cap: bounded by `MAX_PAYLOAD_BYTES`, and by 2 MiB decompressed |
-| `TzelPayload` | proof + 1..4 notes (32.9 KiB each, up to 131.6 KiB) | `MAX_PAYLOAD_BYTES` = 1 MiB in the zone |
+| Batch `TzelTx` | a member's public values (an unshield of 5 inputs takes 530 B) and a reference of 16 B per segment | `MAX_BATCH_TX_BYTES` = 4,096 + 640 × 16 = 14,336 B |
+| Members | 1 to 16; a forced batch 1 to 4 | `MAX_BATCH_MEMBERS`, `MAX_FORCED_BATCH_MEMBERS` |
+| Root | about 216 KB for one member, 252 KB for sixteen | `MAX_BATCH_ROOT_BYTES` = 1,050,959 B |
+| `TzelBatchPayload` | root + each member's notes (32.9 KB each, up to 131.6 KB per member): about 282 KB for a shield alone, 348 KB for a transfer alone | `MAX_BATCH_PAYLOAD_BYTES` = 16 × 4 × 32,903 + 1,050,959 + 4,096 = 3,160,847 B; a forced batch's at most 1 MiB (`MAX_PAYLOAD_BYTES`) |
+| Segments | one or more per 126,944-byte slot: three for a batch of one | `MAX_BATCH_SEGMENTS` = 50 |
+| A member as the kernel queues it | its public values | `MAX_TX_BYTES` = 2048 B |
 | Recipient string | ≤ 50 B (`ethereum:` + 42) / ≤ 42 B (`tezos:` + 36) | 64 B hard cap |
 
 ### 1.9 Batches (tag 3)
 
-Implemented in the zone. A batch carries several operations and one
-aggregate root (`specs/aggregation.md`) that proves every member's zk proof
-valid at once; the members' own proofs never reach the chain.
+Implemented in the zone; the zone's `tezosx-tzel-runtime/BATCHES.md` (in
+the Tezos X repository) explains the design. Every operation is a batch: a
+list of members and one aggregate root (`specs/aggregation.md`) that proves
+every member's zk proof valid at once. The members' own proofs never reach
+the chain, and the kernel never verifies one.
 
 ```text
-TzelOperation (batch) := RLP list [ 0x03, members:[member; n] ]
+TzelOperation (batch) := RLP list [ 0x03, members:[member; n] ]     1 <= n <= 16
 member := a Shield, Transfer or Unshield list of §1.3, same fields, same strict decoding
 ```
 
 - **Members.** Each member keeps its public values in the transaction, so
   the sequencer and nodes see every member's nullifiers, shield commitment
   and pool without fetching the payload. A batch is not a member: batches
-  do not nest. The zone bounds `n` and the batch transaction's size; it
-  currently takes batches of exactly 16, and its bounds may change.
-- **Payload.** The batch's `PayloadRef` (§1.5) names one DAL payload:
-
-  ```text
-  TzelBatchPayload := RLP list [
-    magic : bytes = "TZELBAT1"
-    root  : bytes                    // the root section of tzel_core::batch_wire v3, without
-                                     // its "TZAB", version and member-count header
-    notes : [[PublishedNoteBytes]]   // one list per member, in member order, as §1.4 orders a
-                                     // single operation's notes
-  ]
-  ```
-
+  do not nest. The member count is checked before any member is decoded.
+  No two members may share a nullifier or a shield commitment.
+- **A lone operation is a batch of one.** Anyone can aggregate a single
+  proof, so a user who wants no aggregator makes its own root over its one
+  proof (below) and sends `[0x03, [member]]`. The kernel has one
+  verification path.
 - **Statements.** The zone never takes members' statements from the
-  aggregator. It rebuilds each member's `outs` from its public values, as
-  for a single operation (§1.3), and checks the root against those with
-  `DirectProofVerifier::validate_aggregate_batch`. A root therefore cannot
-  be grafted onto other public values.
-- **Application.** The zone checks every member statelessly, then each
-  member's state checks in order, verifies the root once, and applies the
-  members that pass as covered by the root: each member is applied as a
-  single operation would be, with no proof of its own to verify, and gets
-  its own receipt. A member that fails a state check is skipped and changes
-  nothing; the batch as a whole is refused when the root does not verify,
-  when a member fails a stateless check, or when too few members would
-  apply. No two members may share a nullifier or a shield commitment.
-- **Limits and pricing.** The batch size, the root and payload size bounds,
-  each member's share of the root's verification gas and the number of
-  members that must apply are set by the zone (`wire.rs` and the kernel's
-  `tzel.rs`), and are expected to change.
+  aggregator. It rebuilds each member's `outs` from its public values under
+  the state's `auth_domain` (§1.3), and checks the root against those, with
+  each member's circuit, with `DirectProofVerifier::validate_aggregate_batch`
+  over `decode_batch_root(root, n)`. A root therefore cannot be grafted onto
+  other public values.
+- **Who submits it.** An aggregator: anyone who collects users' zk proofs
+  and notes, proves the tree over 1 to 16 of them, publishes the payload on
+  the DAL and sends the batch with `tzel_sendRawOperation` (§8.2). The
+  batch is unsigned: its root and the members' signatures inside their
+  statements authorize it. The EVM node's pool admits it with each member's
+  checks, and its conflict keys are the union of its members' (each
+  nullifier, each shield commitment). The aggregator is paid by each
+  member's producer-fee note, which the user chose and signed at proving
+  time; the kernel neither knows nor pays the aggregator.
+- **Application** (`apply_tzel_batch`):
+  1. stateless checks of every member (the member count, each member's
+     preconditions, notes against the operation, recipient grammar and
+     payable kind, no shared nullifier or shield): any failure makes the
+     whole batch invalid;
+  2. each member's state checks, in order, on a scratch overlay that is
+     then dropped (fee, funding, root window, or any past root for a forced
+     batch, nullifiers, shield marker, supply, payout), then the fee
+     coverage rule (§9.2);
+  3. the root, verified once over every member, skipped ones included: a
+     root that fails makes the batch invalid, and nothing applies;
+  4. the members step 2 found applicable are applied in order, each as a
+     single operation would be, each with its receipt (§3.5). An **inline**
+     batch (`payload_gas + ROOT_VERIFY_GAS + 2 × Σ member_apply_gas <=
+     MAX_TZEL_RUN_GAS`: every batch of light members, every forced batch)
+     applies them in the root's run and can be preconfirmed; a larger batch
+     hands them to the block to apply in the runs after, in a blueprint of
+     its own.
+- **Member failure skips the member.** A member refused by a state check
+  is skipped: it burns nothing and changes nothing, and the others apply.
+  All-or-nothing would let one user sink a batch by spending the same note
+  first. The whole batch is invalid, nothing applying, when the root does
+  not verify, the payload is unavailable or malformed, a member fails a
+  stateless check, or the members that would apply do not cover three
+  quarters of the root's fee (§9.2).
+
+**A batch of one with `tzel-aggregator`.** What a wallet does (the
+reference wallet, `apps/wallet`, does it for every operation):
+
+1. Prove the operation as before: a zk proof at rate 1/16
+   (`batch_wire::BATCH_USER_LOG_INV_RATE`), as the prover's `ProofBundle`,
+   with a fee in its statement that pays for a batch of one (§9.2).
+2. Aggregate it alone:
+
+   ```rust
+   use tzel_aggregator::{aggregate_to_wire, Transaction};
+   let tx = Transaction::from_bundle(&bundle)?;          // checks the proof
+   let (wire, _members, _report) = aggregate_to_wire(&[tx])?;
+   let root = wire[7..].to_vec();                        // drop "TZAB", 3, n (u16 LE)
+   ```
+
+   or `tzel-aggregate aggregate <dir with the bundle> <out>`, whose `<out>`
+   is `wire`. Proving a 1-member root takes about 9 s and 0.9 GB on a
+   desktop CPU. Optionally check it with
+   `tzel_verifier::batch::verify_aggregate_batch_bytes(&[the bundle's
+   output preimage], &wire)`.
+3. Build the payload `RLP ["TZELBAT1", root, [[the operation's notes]]]`,
+   publish it on the DAL, and build `tx = [2, [3, [operation]],
+   payload_ref]` over the published segments.
+4. Send it with `tzel_sendRawOperation`, params `["0x<tx hex>",
+   "0x<payload hex>"]` (it returns `keccak256(tx)`), or force it through
+   the delayed bridge (§2.3): an honest batch of one always fits the forced
+   lane.
+
+Several users' proofs go the same way, `aggregate_to_wire(&[tx_1, ...,
+tx_n])` in member order, the notes in the same order.
 
 ---
 
@@ -327,9 +405,10 @@ member := a Shield, Transfer or Unshield list of §1.3, same fields, same strict
 4. **Budget.** Page reveals at BIP construction cost ticks outside gas
    metering. A blueprint MUST NOT reference more than
    `TZEL_MAX_PAYLOAD_BYTES_PER_BLUEPRINT` of payload. Blueprint
-   validation enforces this. (In the zone: at most `MAX_PER_BLUEPRINT` = 4
-   payloads of at most 1 MiB each per block, and at most one batch
-   payload.)
+   validation enforces this. (In the zone: the payloads of at most
+   `MAX_PER_BLUEPRINT` = 4 sequenced batches per block, at most
+   `MAX_BLOCK_PAYLOAD_BYTES` = 4 MiB of them together by their declared
+   lengths; a batch past either bound is invalid, its payload not read.)
 
 **EVM node.**
 
@@ -361,50 +440,78 @@ at the sequencer's admission, §8.2).
 
 ### 2.3 Forced inclusion (delayed inbox)
 
-**Message.** The user publishes `TzelPayload` (with notes) on the DAL. After
-attestation, the user sends through the delayed-bridge contract (source
-check at `parsing.rs:660-662`) the usual delayed chunk framing
-(`parsing.rs:492-560`), carrying:
+A user the sequencer censors forces a batch (usually a batch of one, §1.9)
+through the rollup's L1 delayed transaction bridge. A forced batch has at
+most **4 members** (`MAX_FORCED_BATCH_MEMBERS`) and a payload of at most
+**1 MiB** (`MAX_PAYLOAD_BYTES`), published on the DAL first.
+
+**L1 call.** The bridge is the rollup's `chunked_delayed_transaction_bridge`
+(source check at `parsing.rs:660-662`): its default entrypoint takes
+`pair (address %evm_rollup) (bytes %transaction)` and at least 1 tez,
+which it burns:
 
 ```text
-CHUNK payload = 0x02 || RLP(TzelTx)
+octez-client transfer 1 from <source> to <delayed bridge KT1> \
+  --arg 'Pair "<sr1 rollup address>" 0x02<tx hex>' --burn-cap 1
 ```
 
-Under 4 KB, so one `NEW_CHUNK(1)` + one `CHUNK` message is enough.
-The same bytes work whether or not the Michelson runtime flag is on.
-With it off, the legacy parser tries the bytes as an Ethereum transaction
-first. Only if that fails, and only once TzEL has been activated, does it
-read them as a TzEL operation, so that clearing the flag cannot close the
-forced exit. A `TzelTx` is a 3-item RLP list, while EIP-1559 needs 9 or 12
-items, so the two cannot be confused. If stage one reboots between the
-chunks, the open chunk buffer is stored and carried into the next run of
-the same level.
+`transaction` is `0x02` (the TzEL runtime tag) followed by the `TzelTx`
+bytes. In the same L1 operation, the bridge sends the rollup an
+announcement `0x00 ‖ bytes(n_chunks)` (the nat as Michelson `BYTES`,
+big-endian, minimal), then `n_chunks` messages `0x01 ‖ chunk` of 4,000
+bytes (the last shorter), all as `Left (Right bytes)` of the rollup's type
+(the usual delayed chunk framing, `parsing.rs:492-560`). The kernel joins
+the chunks; the forced batch's hash is `keccak256(0x02 ‖ tx)` (§1.7). If
+stage one reboots between the chunks, the open chunk buffer is stored and
+carried into the next run of the same level.
 
-**Stage-one handling.** This happens in `parse_multi_runtime_chunk` and then
+The same bytes work whether or not the Michelson runtime flag is on. With
+it off, the legacy parser tries the bytes as an Ethereum transaction first;
+only if that fails, and only once TzEL has been activated, does it read
+them as a TzEL operation, so that clearing the flag cannot close the forced
+exit. A `TzelTx` is a 3-item RLP list, while EIP-1559 needs 9 or 12 items,
+so the two cannot be confused.
+
+**Admission (stage one).** In `parse_multi_runtime_chunk` and then
 `Mode::handle_input`'s `DelayedInput` arm (`inbox.rs:228-238`), where
-`HostReveal` is available:
+`HostReveal` is available, the message is kept only if, in this order:
 
-1. Decode `TzelTx`. Refuse anything malformed: drop the message
-   and log it, as for any unparsable delayed message. Stage one charges
-   `TICKS_PER_TZEL_PAYLOAD_BYTE × payload_len` ticks for the reveal, hash
-   and store below, and keeps that much in reserve before each input
-   (`tick_model.rs`).
-2. Check `payload_len <= TZEL_MAX_PAYLOAD_BYTES`, and that the staging
-   area has room (`TZEL_STAGING_MAX_BYTES` TBD). Otherwise drop.
-3. Reveal the pages and check the hash. On failure, drop: nothing is
-   stored, and the user can retry with a new message.
-4. Write `/tzel/staging/<hash>`. Save the delayed item
-   `TransactionContent::TzelDelayed(TzelTx)` (new RLP tag 6,
-   `transaction.rs:35-39`) with `tx_hash` as in §1.7, through
-   `DelayedInbox::save_transaction` (`delayed_inbox.rs:229-290`, new
-   `DelayedTransaction::Tzel` variant at `:111-116`).
-5. Emit `Event::NewDelayedTransaction` as today. The EVM node reads the
-   staged payload from the rollup node's durable storage at
-   `/tzel/staging/<hash>`, then calls `populate_tzel_payload`
-   **(inferred: the node can read rollup durable storage through rollup-node
-   RPC)**.
+1. TzEL has been activated, and the bytes decode as a version-2 batch
+   (§1.2);
+2. the batch has at most 4 members and declares `payload_len <= 1 MiB`;
+3. no pending forced batch has its hash, and fewer than
+   `MAX_FORCED_PER_LEVEL` = 6 forced batches were admitted at this L1
+   level;
+4. every DAL slot it names was published after the rollup's origination
+   and at most `MAX_FORCED_DAL_AGE_LEVELS` = 2,000 L1 levels before the
+   current one;
+5. every member pays its own fee and the members' surpluses cover a root
+   at the minimum base fee (§9.2), the root's bytes not yet counted;
+6. every unshield's recipient can be paid (not a vault, a precompile or a
+   system address; tez to a payable account kind);
+7. its payload reveals, matches its length and hash, decodes, fits the
+   members (their notes, the root's shape for `n` members), and the
+   members' fees cover the root at its actual length.
 
-**Timeout.** The existing rules apply unchanged:
+The payload is then written to `/tzel/staging/<hash>` and the batch saved
+as a delayed item (`TransactionContent::TzelDelayed`, RLP tag 6) through
+`DelayedInbox::save_transaction`; `Event::NewDelayedTransaction` is emitted
+as today. Anything refused is dropped and logged, as for any unparsable
+delayed message; nothing is stored, and the user can retry with a new
+message (at a new L1 level if the quota was full). Stage one charges ticks
+for the reveal, hash and store, and keeps that much in reserve before each
+input (`tick_model.rs`).
+
+Stage one does not verify the root. A batch kept and later refused at its
+root (or whose members are skipped) still used its slot of the level's
+quota. Filling a level's quota keeps nobody out of the next level, so
+keeping an honest exit out takes outbidding it at every level, at an L1
+operation (and 1 tez) per slot.
+
+**Inclusion.** The sequencer must include it; after the delayed-inbox
+timeout the kernel flushes it into a forced blueprint, at most
+`FORCED_TZEL_PER_FLUSH_RUN` (16) per kernel run. The existing timeout rules
+apply unchanged:
 
 - `first_has_timed_out` (`delayed_inbox.rs:392-416`): configured timeout
   and `min_levels`;
@@ -414,16 +521,20 @@ the same level.
   applies (12 h default per the test comment at `:563`; verify
   `/base/delayed_inbox_timeout` on the target network).
 
-**Consumption.** When the sequencer includes the operation, or the timeout
-forces it, it is applied as in §3:
+**Consumption.** Each forced batch is applied in a kernel run of its own,
+members included (a forced batch is always inline, §1.9), as in §3:
 
-- the fee floor uses `MINIMUM_BASE_FEE_PER_GAS` (§9.2);
-- an operation invalid at apply (for example a nullifier spent meanwhile)
-  is dropped and counted as consumed (`block.rs:83-91`).
+- the fee coverage rule uses the block's base fee at application (§9.2);
+- any past note-tree root is accepted for its members, not only the
+  sequencer's window (§3.4);
+- a member invalid at apply (for example a nullifier spent meanwhile) is
+  skipped; a batch whose root fails is consumed, nothing applied
+  (`block.rs:83-91`).
 
 **Availability window.** Copying at stage one makes forced inclusion
 independent of DAL retention after the message is processed. The user
-MUST send the message within the attested-slots validity lag.
+MUST send the message once the payload's slots are attested, and within
+2,000 L1 levels of their publication.
 
 ### 2.4 Staging area and garbage collection
 
@@ -453,8 +564,8 @@ MUST send the message within the attested-slots validity lag.
 | Vector | Bound |
 |---|---|
 | Sequencer blueprint references | Bounded by sequencer trust and `TZEL_MAX_PAYLOAD_BYTES_PER_BLUEPRINT`. A bad reference invalidates the blueprint. |
-| Delayed messages | L1 fees, plus a DAL publication (at least 3 slots for one proof), plus `TZEL_MAX_PAYLOAD_BYTES` and `TZEL_STAGING_MAX_BYTES`. Ticks per message: `TICKS_FOR_DELAYED_MESSAGES` (`tick_model.rs:42`) MUST be raised for tag 2 by `ceil(pages × TICKS_PER_DAL_PAGE_REVEAL)`, TBD. |
-| Invalid proofs in a forced item | Each is one verification at apply, metered as gas against the block. It is paid by nobody but bounded by the L1 and DAL cost above. (The fee check fails first unless `fee` is non-zero; a fee is only "paid" by a valid proof.) |
+| Delayed messages | 1 tez burned and L1 fees per message, plus a DAL publication (three slots for a batch of one), plus the forced bounds (4 members, 1 MiB) and `TZEL_STAGING_MAX_BYTES`; at most `MAX_FORCED_PER_LEVEL` = 6 admitted per L1 level. Ticks per message: `TICKS_FOR_DELAYED_MESSAGES` (`tick_model.rs:42`) MUST be raised for tag 2 by `ceil(pages × TICKS_PER_DAL_PAGE_REVEAL)`, TBD. |
+| Invalid roots in a forced batch | Stage one does not verify the root, so a forced batch with a bad root costs one root verification (`ROOT_VERIFY_GAS`, §9.1) in a run of its own. Its members must still pay their own fees and cover a root at the minimum base fee to be admitted, but a bad root burns nothing: the cost is bounded by the L1 cost above and the per-level quota. |
 
 ---
 
@@ -463,24 +574,28 @@ MUST send the message within the attested-slots validity lag.
 ### 3.1 Pipeline
 
 `TezosXChainConfig::apply_transaction` (`chains.rs:559`) gets a new arm,
-`TezosXTransaction::Tzel(tx)`, which calls `apply_tzel_operation`. The arm
-runs **in order** and stops at the first failure. Any failure in steps 1-7
-returns `ExecutionResult::Invalid`, with no state change and no receipt.
+`TezosXTransaction::Tzel(tx)`, which calls `apply_tzel_batch`. Every
+operation is a batch (§1.9); the steps below run per batch, with the member
+checks per member, and stop at the first failure that is the batch's. A
+failure in steps 1-5 or 7 returns `ExecutionResult::Invalid` for the whole
+batch, with no state change and no receipt; a member that fails step 6 is
+skipped.
 
 | Step | Check | Notes |
 |---|---|---|
-| 1 | Static | `version == 1`; `1 <= N <= 5`; nullifiers pairwise distinct; note count, order and `cm != 0` rules (§1.4); recipient grammar (§7.1); `v_pub > 0` for unshield (guest `lib.rs:931`); `producer_fee > 0` for shield. |
-| 2 | Fee | `fee >= required_fee(G_total, base_fee)` (§9.2). |
-| 3 | Gas fit | No per-transaction gas limit applies: `G_total` stands for ticks, not an EVM gas limit. The wire format bounds it instead. A payload is at most `MAX_PAYLOAD_BYTES` (1 MiB) and an operation spends at most `MAX_INPUTS` (5) notes, so `G_total` (`priced_gas`) is at most `MAX_OP_GAS` = 10,549,526 gas. A compile-time assert checks that `MAX_OP_GAS <= MAX_TZEL_RUN_GAS` (30,518,819, the run's tick budget in gas), so the costliest operation fits in a fresh run. Fitting in the current kernel run is checked earlier by `can_fit_in_reboot` (`chains.rs:534`, through `tzel::fits_in_run` with `G_total`). |
+| 1 | Static | `version == 2`; the operation is a batch of 1 to 16 members (at most 4 if forced); per member: `1 <= N <= 5`, nullifiers pairwise distinct, note count, order and `cm != 0` rules (§1.4), recipient grammar and payable kind (§7.1), `v_pub > 0` for unshield (guest `lib.rs:931`), `producer_fee > 0` for shield; no two members share a nullifier or a shield commitment. |
+| 2 | Gas fit | No per-transaction gas limit applies: the batch's gas stands for ticks, not an EVM gas limit. The wire format bounds it: the batch's own run (`MAX_BATCH_GAS`: the largest payload, the root, 16 members' checks of the most notes and inputs, 29.98e6 gas) fits `MAX_TZEL_RUN_GAS` (30,518,819, the run's tick budget in gas), a compile-time assertion. Fitting in the current kernel run is checked earlier by `can_fit_in_reboot` (`chains.rs:534`, through `tzel::fits_in_run`); a forced batch takes a fresh run only. |
+| 3 | Payload | `/tzel/staging/<payload_hash>` exists (a sequenced batch's payload is staged in the block's first run; a missing one makes the batch invalid). Decode `TzelBatchPayload`; check each member's notes (`cm` and `H_memo`, §1.4) and the root's size. |
 | 4 | Asset / recipient | **Shield:** `asset_id == ASSET_TEZ`, or `asset_id` registered (§4.2 `assets/`). **Unshield:** if `asset_pub != ASSET_TEZ`, the asset is registered and `home_runtime(asset_pub) == runtime(recipient)` (§7.4). For a tez payout, the target is creditable (§7.3). |
-| 5 | Payload | `/tzel/staging/<payload_hash>` exists. A miss is a kernel or node bug: return `Err`, which aborts the block, not `Invalid`, to avoid silent divergence (§2.2). Decode `TzelPayload`; the notes come from it. Check note `cm` and `H_memo` (§1.4). |
-| 6 | State | **Transfer / unshield:** `root` valid in the window (§3.4); no `nf` in `/tzel/state/nf/`. **Shield:** `applied_shield[cm_new]` absent; pools cover the debits (§3.2). **Unshield:** `supply[asset_pub] >= v_pub`, and `supply[TEZ] >= fee (+ v_pub if tez)`. |
-| 7 | Proof | `tzel_verifier::DirectProofVerifier::verified_leanvm(false)` checks `outs` (§1.3) against `TzelPayload.proof` (`verifier/src/lib.rs:36`, `:52-61`). It runs last because it is the most expensive. |
-| 8 | Writes | Inside `journal.global_checkpoint()` (§4.4). A failure here (for example a credit overflow) reverts the checkpoint and returns `Invalid`. This is unreachable when step 6 is correct. |
+| 5 | Fee | Every member pays its own fee, and the surpluses of the members that would apply cover three quarters of the root's fee at the block's base fee (§9.2). |
+| 6 | Member state | On a scratch overlay, in member order, each member's effects applied as it goes: **transfer / unshield:** `root` valid in the window (§3.4), or any past root for a forced batch; no `nf` in `/tzel/state/nf/`. **Shield:** `applied_shield[cm_new]` absent; pools cover the debits (§3.2). **Unshield:** `supply[asset_pub] >= v_pub`, and `supply[TEZ] >= fee (+ v_pub if tez)`. A member that fails is skipped. |
+| 7 | Root | `DirectProofVerifier::validate_aggregate_batch` checks the root (`decode_batch_root(root, n)`) against every member's `outs` (§1.3), skipped members included. Once per batch, after the cheaper checks. |
+| 8 | Writes | For each applicable member, in order, inside `journal.global_checkpoint()` (§4.4); in the root's run for an inline batch, in the runs after for a larger one (§1.9). A failure here (for example a credit overflow) reverts that member's checkpoint and skips it. This is unreachable when step 6 is correct. |
 
-The block-in-progress is charged `G_total` (§9) through
-`register_valid_transaction` (`block_in_progress.rs:397`), so TzEL load
-feeds the base-fee backlog (`gas_price.rs:21-41`).
+The block-in-progress is charged each applied member's gas (its own and its
+share of the root's, §9) through `register_valid_transaction`
+(`block_in_progress.rs:397`), so TzEL load feeds the base-fee backlog
+(`gas_price.rs:21-41`).
 
 ### 3.2 Writes per operation
 
@@ -560,21 +675,21 @@ feeds the base-fee backlog (`gas_price.rs:21-41`).
 
 ### 3.5 Receipts and events
 
-**Per operation.** Each applied operation, and each applied batch member,
-gets a `TzelReceipt`. A block's receipts are stored, as one RLP list, at
+**Per member.** Each applied batch member gets a `TzelReceipt`; a skipped
+member gets none. A block's receipts are stored, as one RLP list, at
 `/tzel/current_receipts` in the common world state, overwritten every
 block (the node copies them into its own store), beside the TzEL state root
 at `/tzel/state_root` (the kernel's `tzel.rs`, `store_block_outputs`).
 
 ```text
 TzelReceipt := RLP [
-  tx_hash:bytes32,          // a batch member's: keccak256(batch tx_hash ‖ u16 index)
+  tx_hash:bytes32,          // the member's: keccak256(batch tx_hash ‖ u16_be(index))
   kind:u8,
   nullifiers:[bytes32],
   first_leaf:u64,           // tree index of the first appended note
   notes:[PublishedNoteBytes],   // the appended notes, in tree order
   fee:u64,
-  gas_used:u64,
+  gas_used:u64,             // the member's own gas and its share of the root's (§9.2)
   payout                    // [] (no exit), [recipient, amount] (tez paid out),
                             // or [recipient, amount, asset_id] (a token claim)
 ]
@@ -595,9 +710,9 @@ emit their own events in their runtimes (§6.4).
 | Failure | Result |
 |---|---|
 | Undecodable tag-2 bytes in a sequencer blueprint | The transaction is dropped at blueprint parse (`transaction_from_bytes` error). **(inferred)**: verify whether today this invalidates the blueprint or only the transaction. |
-| Steps 1-4, 6, 7 | `Invalid`: dropped, no state change. A delayed item is consumed (`block.rs:83-91`). |
-| Step 5 (payload missing in staging) | `Err`: the block aborts. A bug, never user-triggerable. |
-| Step 8 | Checkpoint reverted, then `Invalid`. |
+| Steps 1-5, 7 | `Invalid`: the whole batch dropped, no state change, no fee burned. A delayed item is consumed (`block.rs:83-91`). |
+| Step 6 | The member is skipped: no receipt, nothing burned; the others apply. |
+| Step 8 | That member's checkpoint reverted, the member skipped. |
 
 ---
 
@@ -652,7 +767,7 @@ common world state, §3.5.)
 
 `/tzel/staging`:
 
-- `/<payload_hash hex>`: raw `TzelPayload`. Values above the 2 KB host
+- `/<payload_hash hex>`: the raw batch payload (`TzelBatchPayload`). Values above the 2 KB host
   limit are chunked as in `write_note_payload`
   (`tezos/rollup-kernel/src/lib.rs:549-562`).
 - `/refs/<hash>`: u32;
@@ -976,7 +1091,9 @@ recipient without entrypoint and a 32-byte `pkh`; anything else is 400.
 - **`claim`.** TzEL looks up `claim[(asset_id, H(recipient))]`, deletes it,
   subtracts it from `claims_total[asset_id]`, and answers it in base units.
   The vault transfers exactly that to the recipient. Anyone may push a claim
-  to its recipient.
+  to its recipient. The vaults' `claimTo` / `%claim_to` (§6.4, §6.5) use
+  the same route with the **caller** as the recipient, and pay another
+  address.
 - **Reads.** `GET /asset/<id>` (the `asset_ref`, 404 if unknown),
   `GET /claim/<id>/<recipient_id>`, `GET /supply/<id>` and
   `GET /claims_total/<id>` serve the auditor and the wallets.
@@ -987,6 +1104,7 @@ recipient without entrypoint and a 32-byte `pkh`; anything else is 400.
 function register(address token, uint8 k) external returns (bytes32 assetId);
 function deposit(address token, uint8 k, uint256 amount, bytes32 pubkeyHash) external; // nonReentrant
 function claim(address token, uint8 k, address recipient) external returns (uint256);  // nonReentrant
+function claimTo(address token, uint8 k, address to) external returns (uint256);        // nonReentrant
 ```
 
 **`deposit`:** lock; `b0 = balanceOf(this)`; `transferFrom(msg.sender, this,
@@ -1001,6 +1119,13 @@ a balance check that the vault kept at least `got - r`; unlock; emit
 recipient))`; `transfer(recipient, amt)` with the same return rule; unlock;
 emit `Claimed`. A failing transfer reverts the frame, and with it the
 release in TzEL.
+
+**`claimTo`** (selector `0x8549b7f0`): for a recipient the token refuses to
+pay (a blocklist, a contract it cannot send to), whose claim `claim` could
+never release. Only the recipient can redirect its claim: the vault asks
+TzEL for the claim of `msg.sender`, `amt = gateway.call(/vault/claim,
+(token, k, msg.sender))`, then `transfer(to, amt)` (`to` must not be the
+vault itself); emit `ClaimedTo(token, k, msg.sender, to, amt)`.
 
 **Atomicity.** TzEL's journal is checkpointed per EVM frame: a revert after
 the gateway call rolls TzEL's credit or release back with the frame.
@@ -1017,12 +1142,23 @@ transfer hits the lock.
 | `%register` | `pair address (pair nat nat)` | `k <= 57`; gateway `%call` to `/vault/register` with `PACK(param)`, no callback. |
 | `%deposit` | `pair address (pair nat (pair nat (pair nat bytes)))` (token, token_id, k, amount, pkh) | Nothing pending, `amount > 0`, `k <= 57`, `SIZE pkh = 32`. Stores the pending deposit and runs the state machine below. |
 | `%claim` | `pair address (pair nat (pair nat address))` (token, token_id, k, recipient) | Nothing pending, `k <= 57`. Stores the pending claim; gateway `%call` to `/vault/claim`, callback `%_claim_cb`. |
+| `%claim_to` | `pair address (pair nat (pair nat address))` (token, token_id, k, to) | As `%claim`, for the claim of `SENDER`, paid to `to`: for a recipient the token refuses to pay. Only the recipient can redirect its claim. |
 | `%_on_balance` | FA2 `balance_of` answer | `SENDER` = the pending token, exactly one entry for `(SELF_ADDRESS, token_id)`. |
 | `%_deposit_cb` | `bytes` | `SENDER` = gateway, 32-byte body, `r < got`. |
 | `%_claim_cb` | `bytes` | `SENDER` = gateway, claim pending, 32-byte body, `amt > 0`. Clears the pending state, then `token%transfer` from the vault to the recipient. |
 | `%_finish` | `unit` | `SENDER = SELF_ADDRESS`; fails if anything is still pending. |
 
 Every entrypoint refuses a non-zero amount.
+
+**Storage limit for callers.** TzEL charges the keys a vault call creates
+in its state (an asset's record, a pool, a claim) to the gateway's caller as
+delegated storage, which `octez-client`'s simulation does not see: its
+storage estimate is too low and the operation fails. A caller of
+`%register`, `%deposit`, `%claim` or `%claim_to` sets the storage limit by
+hand, `--storage-limit 2000` (2,000 bytes cover any one vault call; only
+what is used is burned), or `"storage-limit": "2000"` on the vault's
+transfer in `multiple transfers`. The reference wallet prints its commands
+so.
 
 **Deposit state machine.** The FA2 vault credits the **balance delta**, like
 the ERC-20 vault, through `balance_of` callbacks:
@@ -1153,7 +1289,7 @@ recipient_id = H(UTF8(recipient))                ; core::hash (BLAKE2s-256, 251-
     precompile or system address, the cross-runtime source or an enshrined
     contract.
 
-  These refusals come before the proof is checked, so no value is lost,
+  These refusals come before the batch's root is checked, so no value is lost,
   but the client has proved for nothing and spent a one-time key: a wallet
   should pre-check them.
 
@@ -1261,7 +1397,7 @@ listed below.
 | `kernel/src/chains.rs:365-384` | `is_delayed`, `tx_hash`, `data_size` |
 | `kernel/src/chains.rs:388-391`, `:422-456` | `TezosXBlockConstants.tzel_runtime_block_constants: TzelBlockConstants { base_fee_per_gas, da_fee_per_byte_mutez, block_number, timestamp }` |
 | `kernel/src/chains.rs:475-517` | Tag `2` parses `TzelTx`, gated by `is_tzel_runtime_enabled(level)` |
-| `kernel/src/chains.rs:534-557` | `can_fit_in_reboot`: `Tzel => G_total` |
+| `kernel/src/chains.rs:534-557` | `can_fit_in_reboot`: `Tzel =>` the batch's priced gas (§9.1) |
 | `kernel/src/chains.rs:559-645` | `apply_transaction` arms: `Tzel(tx)` and `Ethereum(TransactionContent::TzelDelayed)`; `CracId::new(2, index)` (`tezosx-journal/src/tezosx_journal.rs:33-46`; update the doc comment "0 = Tezos, 1 = Ethereum") |
 | `kernel/src/block.rs:226-268` | Stage payloads; new `BlueprintValidity` variant (`blueprint_storage.rs`) |
 | `kernel/src/block_in_progress.rs:48-200`, `:397`, `:502-600` | `tzel_receipts`, `tzel_staged` (RLP, which changes the BIP encoding); register the gas; store `/tzel/world_state/current_receipts`; `tzel_state_root` |
@@ -1276,27 +1412,25 @@ listed below.
 
 **Routing.** `RoutingDecision::Transitive` stays unreachable (§5.1).
 
-**Kernel tick model.** The kernel charges each TzEL proof attempt its
-worst-case cost against the run budget (§9.1). The block loop reboots
-before any TzEL operation that would not fit the remaining run budget, so a
-run holds several verifications, as many as fit.
+**Kernel tick model.** The kernel charges each batch's root verification
+its worst-case cost against the run budget (§9.1). The block loop reboots
+before any TzEL operation that would not fit the remaining run budget. A
+root takes over two thirds of a run, so two roots never share one.
 
 ### 8.0 Native verifier substitution (node optimisation, no protocol change)
 
 The verifier stays ordinary WASM in the kernel and is the reference for
 disputes (tezosx.md §6.1). Tick accounting and the fee do not depend on
 this section: the kernel charges the WASM cost whatever a node runs. The
-WASM verifier took ~92 ms under wasmtime (1.49e9 instructions for an
-honest proof of the old RISC-V guest; historical), close to native speed,
-so this substitution is optional. As
-an optimisation, the fast execution paths may replace the verifier with
-native code:
+kernel verifies aggregate roots only (§1.9), about 1.25e10 PVM ticks for an
+honest root (§9.1). As an optimisation, the fast execution paths may replace
+the verifier with native code:
 
 | Where | Change |
 |---|---|
-| Kernel (`tezosx-tzel-runtime`) | Put verification behind one exported, non-inlined WASM function, `tzel_verify(bundle_ptr, bundle_len, out_ptr) -> i32`, with a fixed memory contract: it reads only its input range and writes only its output range, and does no host calls. |
+| Kernel (`tezosx-tzel-runtime`) | Put root verification behind one exported, non-inlined WASM function, `tzel_verify_root(input_ptr, input_len, out_ptr) -> i32` (the root and the members' rebuilt statements in, the verdict out), with a fixed memory contract: it reads only its input range and writes only its output range, and does no host calls. |
 | `src/lib_scoru_wasm/fast` (rollup node) and `etherlink/lib_wasm_runtime` (EVM node) | When the kernel module is compiled, look up `tzel_verify` and check a hash of its code against a list of known verifier builds. On a match, call the native leanVM verifier (Rust, linked into the node) instead, reproducing the same memory writes and return value. On no match, run the WASM as usual (slower but correct). |
-| Tests | Native and WASM agree on return value and output bytes, for valid proofs, each kind of malformed proof, and fuzzed bundles. Disagreement is a node bug that costs the operator its dispute bond, so it must be caught here. |
+| Tests | Native and WASM agree on return value and output bytes, for valid roots, each kind of malformed root, and fuzzed inputs. Disagreement is a node bug that costs the operator its dispute bond, so it must be caught here. |
 | Debugger / replay | `octez-smart-rollup-wasm-debugger` keeps running the WASM: the reference behaviour. |
 
 Open: whether the code hash is taken over the WASM function body or the
@@ -1321,23 +1455,23 @@ upgrade, and the gas price of verification (§9.1) would drop to match.
 | `durable_storage_path.ml` | `/tzel/state/*`, `/tzel/world_state/*`, `/tzel/staging/*` |
 | `rpc_encodings.ml`, `services.ml`, `tezosx_rpc.ml` | `tzel_*` methods (below) |
 | `evm_context.ml` / block application | Call `populate_tzel_payload` before applying blueprints that reference payloads; fetch payloads (§2.2) |
-| New prevalidator | Native verifier via the Rust FFI of `wasm_runtime` **(inferred feasible)**, or a kernel entrypoint `tzel_prevalidate` (Q9) |
+| New prevalidator | Native verifier via the Rust FFI of `wasm_runtime` **(inferred feasible)**, or a kernel entrypoint `tzel_prevalidate` (Q9); it verifies batch roots |
 
 ### 8.2 `tzel_*` JSON-RPC
 
 **Status.** Only `tzel_sendRawOperation` and `tzel_getPayload` (a payload by
 its 64-hex hash) are implemented. The other methods below are the planned
 surface; until they exist a client must derive `auth_domain` itself
-(§10.3), price the fee from the kernel constants (and bound the payload
-length before proving, since the fee is a public output of the proof), and
-follow blueprints and `tzel_getPayload` to sync.
+(§10.3), price the fee from the kernel constants (for the batch it expects
+to join, before proving, since the fee is a public output of the proof;
+§9.2), and follow blueprints and `tzel_getPayload` to sync.
 
 Encodings: felts are 64-hex strings (spec.md "Reference JSON Mapping");
 amounts are decimal strings; `block` is the usual block parameter.
 
 | Method | Params | Result |
 |---|---|---|
-| `tzel_getConfig` | — | `{auth_domain, program_hashes{shield,transfer,unshield}, tree_depth:48, max_inputs:5, root_window_blocks, vaults{erc20, fa2}, gas{…constants}, wire_version:1}` |
+| `tzel_getConfig` | — | `{auth_domain, program_hashes{shield,transfer,unshield}, tree_depth:48, max_inputs:5, max_batch_members:16, root_window_blocks, vaults{erc20, fa2}, gas{…constants}, wire_version:2}` |
 | `tzel_getTreeState` | `block` | `{size, root, frontier:[felt;48]}` |
 | `tzel_getCommitments` | `from:u64, limit:u32` | `[{index, cm}]` |
 | `tzel_getNotes` | `from:u64, limit:u32` | `[{index, cm, enc:hex, block_number, tx_hash}]` (NoteMemo feed, from the node index) |
@@ -1348,9 +1482,9 @@ amounts are decimal strings; `block` is the usual block parameter.
 | `tzel_getPool` | `asset_id, pubkey_hash, block` | amount |
 | `tzel_getClaim` | `asset_id, recipient` (string) | amount |
 | `tzel_getAsset` | `asset_id` | `{token_ref, home_runtime, supply, claims_total}` |
-| `tzel_requiredFee` | `kind, n_inputs, carriage` | `{fee_mutez, gas, base_fee_per_gas}` at the current head, with the mempool margin |
-| `tzel_sendRawOperation` | `hex(RLP TzelTx)`, `payload_hex` | `tx_hash`. Implemented. Both parameters are required: the node checks the payload against `payload_hash`, checks that its pages are attested on the DAL (published after the TzEL origination level and at most 2,000 levels old), prevalidates the operation with the kernel, and keeps the payload. The sequencer needs a configured DAL node. |
-| `tzel_getOperationReceipt` | `tx_hash` | `TzelReceipt` as JSON or null |
+| `tzel_requiredFee` | `kind, n_inputs, n_members` | `{fee_mutez, gas, base_fee_per_gas}` at the current head for a member of a batch of `n_members` (its own gas and its share of a root), with the mempool margin |
+| `tzel_sendRawOperation` | `hex(RLP TzelTx)`, `payload_hex` | `tx_hash`. Implemented. Both parameters are required: the node checks the payload against `payload_hash`, checks that its pages are attested on the DAL (published after the TzEL origination level and at most 2,000 levels old), prevalidates the batch with the kernel (every member's checks, the coverage rule in full, §9.2), and keeps the payload. The sequencer needs a configured DAL node. |
+| `tzel_getOperationReceipt` | `tx_hash` (a member's, §1.7) | `TzelReceipt` as JSON or null |
 | `tzel_getStateRoot` | `block` | 32-byte hex |
 | `tzel_subscribe` (ws) | `"notes"` / `"nullifiers"` | stream |
 
@@ -1364,181 +1498,163 @@ would reveal which note the wallet owns. Wallets build paths from
 
 ### 9.1 Gas
 
+The kernel verifies one aggregate root per batch and no user proof, so a
+batch's gas is its root's and its members':
+
 ```text
-G_total(kind, N, P, n_cm, payout) =
-    TZEL_GAS_VERIFY_BASE[kind] + TZEL_GAS_VERIFY_PER_INPUT[kind] × N     // proof verification
-  + TZEL_GAS_APPLY_BASE + TZEL_GAS_PER_NF × N + TZEL_GAS_PER_CM × n_cm   // tree, nullifier, pool writes
-  + TZEL_GAS_PER_PAYLOAD_BYTE × P                                        // staging read + zstd + note hashing
-  + TZEL_GAS_PAYOUT[payout]                                              // 0 | Michelson credit | EVM credit | claim (+ alias lookup)
+payload_gas(len)  = floor(len / 3) + 1                           // hashing and decoding payload bytes
+member_apply_gas  = APPLY_GAS + NOTE_GAS × notes + GAS_PER_INPUT × N    // 100k, 60k, 40k
+own(member)       = payload_gas(notes × (32,895 + 8)) + 2 × member_apply_gas
+ROOT_COST(root)   = ROOT_VERIFY_GAS + payload_gas(len(root))     // ROOT_VERIFY_GAS = 20,289,320
 ```
 
 - **Unit.** TzEL gas is EVM gas: 1 TzEL gas = 1 EVM gas = 22 milligas
   (`tezosx-constants/src/lib.rs:41`).
-- **Verification is priced at its worst-case WASM cost**, whatever
+- **A member is applied twice**: its state checks on a scratch overlay
+  before the root, then for real (§1.9), hence `2 × member_apply_gas`. A
+  shield's own gas is 461,936, a two-input transfer's 883,871. `NOTE_GAS`
+  covers a note's memo hash, checked twice, its leaf append and its bytes in
+  the receipt (3.9e7 ticks measured for the three, 1.5x margin).
+- **Root verification is priced at its worst-case WASM cost**, whatever
   verifier a node runs: the WASM verifier is the reference, and a node's
-  native substitution (§8.0) only saves that node time.
-  - **Current constants.** The zone prices a verification from
-    `TICKS_VERIFY_WORST` = 4.9e9 PVM ticks and `GAS_VERIFY_BASE` = 7.5M
-    gas (about 1.5 times `4.9e9 / 983`), measured at a pinned revision of
-    TzEL and leanVM for zk proofs at rate 1/16; see the kernel's `tzel.rs`
-    in the Tezos X repository for the values and the revision. The
-    measurements below are historical: they are of earlier verifiers
-    (the RISC-V guest, then plain proofs of the zkDSL guest) and are kept
-    for how the bound was derived.
-  - **Measured (historical, RISC-V guest).** An honest proof takes 1.49e9 WASM instructions (wasmtime
-    fuel), ~92 ms under wasmtime. A rate-1 proof with five inputs takes
-    1.51e9. The worst case found is 1.60e9: a valid proof whose prover
-    padded every table up to the commitment's size cap (2^28 committed
-    words). Each doubling of the tables adds about 1%. Invalid proofs fail
-    sooner: a corrupted byte at the end fails at 0.91e9, and a valid proof
-    padded with trailing data up to the 2 MiB decompressed limit fails at
-    1.21e9 at most. Altered public outputs fail at once.
-  - **Kernel build.** These figures are for the verifier built with full
-    LTO and one codegen unit. The kernel builds without LTO, and its
-    default of 16 codegen units makes verification 1.6 times dearer (2.38e9
-    honest, 2.62e9 worst case). The kernel therefore builds the verifier's
-    crates with one codegen unit each, which brings it to 1.52e9 honest and
-    1.63e9 worst case.
-  - **PVM ticks.** The figures above are WASM instructions. The PVM's
-    reference interpreter charges about 6.6 ticks per instruction on this
-    code, and up to 8.4 on the transcript-heavy start of verification that
-    invalid proofs stop in. Measured in PVM ticks with the kernel's build:
-    1.007e10 for an honest proof, 1.087e10 for the worst case found.
-  - **SIMD verifier.** The leanVM fork at 5be051f runs carry-less
-    multiplication and BLAKE2s on wasm integer SIMD (simd128) lanes, which
-    the PVM accepts, and avoids most bulk memory copies (about 45 ticks per
-    byte). Measured in PVM ticks with the kernel's build: 3.98e9 for an
-    honest proof, 4.33e9 for the worst case found (the padded valid proof),
-    4.29e9 for the costliest invalid input (2 MiB of high-entropy trailing
-    padding). The production kernel's call-depth guard
-    (`smart-rollup-instrument`) adds about 3%. The kernel was then priced
-    from `TZEL_TICKS_VERIFY` = 4.6e9.
-  - **zkDSL guest on upstream leanVM, plain proofs (historical).**
-    Re-measured after the
-    migration (tzel-verifier on leanEthereum/leanVM 317edd7e45 plus the
-    local `Bytecode::from_prepared` patch; full LTO, one codegen unit; no
-    SIMD). The verifier ships its 11 programs in leanVM's prepared form,
-    so it does not rehash a program's bytecode at each run. Without that
-    form, preparing the program dominated: 4.9e8 instructions for a
-    transfer, 9.6e8 for the shield.
+  native substitution (§8.0) only saves that node time. Measured in PVM
+  ticks, release kernel, cold (a fresh instance per run), at TzEL and
+  leanVM's pinned revisions (the Tezos X repository's `BATCHES.md`):
 
-    | proof | WASM instructions | PVM ticks (`kernel_run`) |
-    |---|---|---|
-    | transfer, N=1 | 2.88e8 | 2.68e9 |
-    | transfer, N=5 | 3.19e8 | 3.08e9 |
-    | shield | 3.11e8 | 2.83e9 |
-    | transfer N=1, programs not prepared | 7.59e8 | 9.04e9 |
+  | Root | PVM ticks |
+  |---|---|
+  | honest, 1 member | 1.2525e10 |
+  | honest, 16 members | 1.2876e10 to 1.296e10 |
+  | adversarial, worst found (an announced shape larger than any honest root's, every check passing to the end) | 1.321e10 |
+  | junk-padded, truncated or flipped | at most 0.71x an honest root |
 
-    Invalid inputs cost less: 1.97e8 instructions for 2 MiB of trailing
-    padding, 2.0e7 for a proof that fails at once. The PVM charges about
-    9.3 ticks per instruction on this code. Heap peak is 9.5 MB, linear
-    memory 15 MB. The verifier wasm grows by about 1.6 MB for the
-    programs. The padded-tables case is not re-measured: upstream's
-    prover has no option to pad tables. The 4.6e9 bound of the time
-    bounded every measured case.
-  - **Gas.** `GAS_VERIFY_BASE` (7.5M gas now, 7.1M when the bound was
-    4.6e9) is the worst-case verification. Each extra input added ~4e6
-    instructions of verification on the RISC-V guest (1.490e9 with one
-    input, 1.506e9 with five), about 2.6e7 ticks (~27k gas).
-  - **What the kernel charges.** The kernel prices an operation at the gas
-    it consumes, and the same gas counts against the run's tick budget,
-    in the block's gas (base-fee backlog) and in the receipt's `gas_used`:
+  The search covered over 700 announced shapes, padding, claims,
+  truncations and byte flips, on a fail-open copy of leanVM's verifier
+  whose checks count failures and go on (which bounds any input of a
+  shape), measured as wasmtime fuel at 7.2 ticks per instruction,
+  calibrated on the honest roots. Cost hardly depends on shape: fixed guest
+  loading and bytecode evaluation dominate. `TICKS_ROOT_VERIFY_WORST` =
+  1.4e10 is 6% over the worst found. `ROOT_VERIFY_GAS` prices it at 983
+  ticks per gas with a 1.4x margin (1.48x over the worst found), plus the
+  decoding of the largest root: 19,939,000 + 350,320 = 20,289,320 gas,
+  1.99e10 ticks. A 1.5x margin would leave no room in a run for the largest
+  batch's member checks.
+- **What the kernel charges.** A batch's run records its payload's gas
+  (by the declared length), `ROOT_VERIFY_GAS` once the root is attempted
+  (valid or not), and each member's `member_apply_gas` per application. The
+  block counts, and each applied member's receipt reports, its `own` gas
+  and its share of `ROOT_COST` (over the members applied). Fees are per
+  member (§9.2).
+- **Tick budget.** The per-run budget is `MAX_TICKS` = 30e9
+  (`tick_model.rs:28`), `MAX_TZEL_RUN_GAS` = 30,518,819 gas at 983 ticks
+  per gas:
 
-    ```text
-    G_total = payload_len / 3 + 1           // hashing and decoding the payload
-            + RUN_GAS                       // 10M: verification and the rest of apply
-            + TZEL_GAS_PER_INPUT × N        // 40k: verification and nullifier write
-    ```
+  | Run | Gas | Ticks charged |
+  |---|---|---|
+  | A batch of one transfer (inline) | 21.25e6 | 2.09e10 |
+  | The largest batch's own run, members queued (`MAX_BATCH_GAS`: the largest payload, the root, 16 members' checks of the most notes and inputs) | 29.98e6 | 2.95e10 |
+  | The largest forced batch (1 MiB payload, root, 4 members checked and applied, `MAX_FORCED_BATCH_GAS`) | 24.96e6 | 2.45e10 |
+  | 16 queued members of the most notes and inputs | 8.64e6 | 8.5e9 |
 
-    `payload_len` is the length the operation's reference declares, so the
-    fee is known before the payload is fetched. `RUN_GAS` = 10M gas
-    (~9.8e9 ticks) covers the worst-case verification (7.5M gas) and the
-    rest of the operation (pool writes, payout) with a margin. It is
-    recorded once the proof is attempted, valid or not; an operation
-    refused by the cheaper checks before its proof records only its
-    payload's gas. A TzEL operation then pays for the ticks it uses, like
-    an EVM transaction of the same weight. A two-input transfer with a
-    1 MiB payload is 10,429,526 gas, 10,430 mutez at 1 gwei.
-  - **Tick budget.** The per-run budget is `MAX_TICKS` = 30e9
-    (`tick_model.rs:28`). A kernel run holds two or three verifications, and the
-    per-run accounting decides when to reboot. A run that staged payloads
-    (up to 4 x 1 MiB) verifies no proof.
-- **Calibration.** The other `TZEL_GAS_*` values (apply, payload, payout)
-  come from WASM ticks, divided by ticks per EVM gas. **(inferred)** That
-  ratio is about `MAX_TICKS / max_gas_per_reboot = 30e9 / 30.5e6 ≈ 983`
-  (`tick_model.rs:28`; `block.rs:93-97`). Phase 0 MUST confirm it against
-  the EVM tick model.
-- **Worst case, not honest proofs.** Verification gas and
-  `TZEL_TICKS_VERIFY` MUST be the **worst case over adversarial inputs**:
-  malformed proofs that fail late, and decompression bombs up to 2 MiB. They
-  must not be the cost of an honest proof.
-- **Hard constraints.** `G_total <= MAX_OP_GAS` = 10,549,526, which is at
-  most `MAX_TZEL_RUN_GAS` = 30,518,819 (§3.1 step 3), and
-  `TZEL_TICKS_VERIFY + ticks for the rest of the operation <= MAX_TICKS`.
-  The second holds: 4.9e9 against 30e9.
-- **Throughput.** A kernel run holds three small TzEL operations, or two
-  with the largest payload and most inputs (10.0-10.5M gas each, of 30.5M
-  per run). A blueprint carries
-  at most 4 TzEL operations (`MAX_PER_BLUEPRINT`, plus 4 forced ones), and
-  staging their payloads takes a run of its own. In wall time, a
-  verification took ~92 ms on nodes running the WASM JIT (1.49e9
-  instructions, the RISC-V guest; historical). A block may span reboots.
-  Proof aggregation is built: a batch (§1.9) carries one aggregate root
-  for all its members, verified once, and each member pays a share of it
-  rather than a whole verification. A PVM primitive is the next route to
-  more.
+  Two roots never share a run. A block of `MAX_PER_BLUEPRINT` (4) batches
+  takes a staging run (reveals of up to 4 MiB), then a run per batch, plus
+  member runs for a batch too large to be inline: at most 9 runs. Forced
+  batches take a run each, at most 6 admitted per L1 level.
+  `MAX_BATCH_MEMBERS` = 16 is the most for which the largest batch's own
+  run fits `MAX_TZEL_RUN_GAS` (a compile-time assertion).
+- **Worst case, not honest roots.** `TICKS_ROOT_VERIFY_WORST` MUST be the
+  **worst case over adversarial inputs**, since anyone can make the kernel
+  verify a root through the forced lane (§2.3), not the cost of an honest
+  root.
+- **Throughput.** One batch per run, so up to 16 members per run where a
+  single-proof kernel verified two or three operations. Proving a 1-member
+  root takes about 9 s and 0.9 GB on a desktop CPU.
+- **Historical: single-proof verification.** Before the zone took batches
+  only, it verified each operation's own zk proof and priced it from
+  `TICKS_VERIFY_WORST` = 4.9e9 ticks (`GAS_VERIFY_BASE` = 7.5M gas,
+  `RUN_GAS` = 10M per operation): a two-input transfer with a 1 MiB payload
+  was 10,429,526 gas, about 10,100 to 10,430 mutez at 1 gwei. Earlier
+  measurements (the RISC-V guest: 1.49e9 WASM instructions for an honest
+  proof, 1.087e10 PVM ticks for the worst case found before the SIMD
+  verifier, 4.33e9 with it; then plain proofs of the zkDSL guest, 2.7e9 to
+  3.1e9 ticks) are how those bounds were derived; the kernel's build
+  profile alone moved them 1.6x (§10.9).
 
 ### 9.2 Required burned fee
 
 ```text
-base         = sequencer path: block base_fee_per_gas (wei/gas)  (gas_price.rs:44-59; chains.rs:466-475)
-               delayed path:   MINIMUM_BASE_FEE_PER_GAS = 1 gwei  (fees.rs:49)   — L1 already paid inclusion
-required_fee = ceil(G_total × base / 10^12)                    // mutez; 1 mutez = 10^12 wei
+base           = sequencer path: block base_fee_per_gas (wei/gas)  (gas_price.rs:44-59; chains.rs:466-475)
+                 forced admission: MINIMUM_BASE_FEE_PER_GAS = 1 gwei  (fees.rs:49)
+fee(g)         = ceil(g × base / 10^12)                  // mutez; 1 mutez = 10^12 wei
+surplus(member) = member.fee - fee(own(member))         // must be >= 0
 ```
 
+All fees are burned from shielded value, per member; nobody pays for the
+batch itself. A user fixes its fee in its signed statement before
+aggregation, without knowing the batch it will join, so the rule is one of
+**coverage**:
+
+- **Admission** (the sequencer's prevalidation, `tzel_sendRawOperation`,
+  and stage one for a forced batch at the minimum base fee): every member
+  pays its own fee, and `Σ surplus >= fee(ROOT_COST(root))`: the batch pays
+  its root in full.
+- **Application:** the root is verified only if the members that still
+  apply then have `4 × Σ surplus >= 3 × fee(ROOT_COST(root))`; else the
+  batch is invalid and nothing applies. A member that no longer applies
+  (its note spent meanwhile, say) is skipped and burns nothing. Requiring
+  the whole root would let one user sink the others; requiring nothing
+  would leave the root unpaid. Admission requires it whole, so sinking an
+  admitted batch takes its users paying for a quarter of a root between
+  them.
+- **What a wallet pays.** Alone, `fee >= fee(own) + fee(ROOT_COST)`; in a
+  batch of `n`, about `fee(own) + fee(ROOT_COST) / n`. Per member, at
+  1 gwei, for a two-input transfer (`own` 883,871 gas): 21,246 mutez alone,
+  11,067 in a batch of 2, 5,976 of 4, 2,158 of 16; a shield (`own` 461,936)
+  20,824 alone. The reference wallet sends a batch of one and quotes the
+  worst member (4 notes, 5 inputs) and the largest root (1,050,959 B):
+  21,764 mutez at 1 gwei, before its margin.
+- **Burning.** The **whole** `fee` of each applied member is burned: no
+  refund, no tip, nothing to the sequencer or the aggregator (who is paid by
+  the producer-fee note).
 - **No DA fee yet.** The kernel charges no fee per blueprint byte for
   sequenced TzEL operations. EVM transactions pay one
-  (`DA_FEE_PER_BYTE_MUTEZ`, 4 mutez/B, `fees.rs:74`). A TzEL operation
-  puts about 600 bytes in the blueprint. The notes are not among them:
-  they travel in the DAL payload, and the DAL publisher pays for it. A fee
-  of `tx_bytes × DA_FEE_PER_BYTE_MUTEZ` on the sequencer path, with
-  `tx_bytes = |RLP(TzelTx)|`, is future work.
-
-- **Burning.** `fee >= required_fee` is checked in step 2. The **whole**
-  `fee` is burned: no refund, no tip, nothing to the sequencer.
-- **Examples** (with `base = 1 gwei`):
-  - a two-input transfer with a 1 MiB payload, `G_total` = 10,429,526:
-    10,430 mutez;
-  - blueprint bytes: about 600 B. A future DA fee at 4 mutez/B would add
-    2,400 mutez.
-- **DAL cost.** The DAL publisher pays for the payload (L1 publish
-  operation plus DAL fees) and is paid by `producer_fee`.
+  (`DA_FEE_PER_BYTE_MUTEZ`, 4 mutez/B, `fees.rs:74`). A batch member puts
+  at most 640 bytes in the blueprint (530 for an unshield of five inputs). The notes and the root are not
+  among them: they travel in the DAL payload, whose publisher pays for it.
+  A DA fee on the sequencer path is future work.
+- **DAL cost.** The DAL publisher (the aggregator) pays for the payload (L1
+  publish operations plus DAL fees) and is paid by the members'
+  `producer_fee`.
 - **Mempool margin.** The base fee can rise between submission and
   inclusion. Wallets SHOULD pay `required_fee × TZEL_FEE_MARGIN` (TBD,
-  suggest 1.5). `tzel_requiredFee` returns the margined value.
+  suggest 1.5; the reference wallet's default). `tzel_requiredFee` returns
+  the margined value.
 
 ### 9.3 Mempool anti-spam (sequencer)
 
 Checks run in order, cheapest first. Each rejection is final for that
 submission.
 
-1. **Static checks** (step 1); size ≤ `TZEL_MAX_TX_BYTES`.
-2. **Fee check** at the current base fee × margin.
-3. **Root and nullifiers.** The root is valid. No nullifier is spent or
-   **already pending in `Tzel_pool`**. For shield: the marker is absent
-   and the pools are funded net of pending shields on the same pool.
-   Replacement is allowed only with `fee >= 1.25 × pending.fee` (TBD).
+1. **Static checks** (step 1); size ≤ `MAX_BATCH_TX_BYTES`.
+2. **Fee check** at the current base fee: every member's own fee, and the
+   root covered in full (§9.2).
+3. **Note-tree roots and nullifiers**, per member. The note-tree root is
+   valid. No nullifier is spent or **already pending in `Tzel_pool`** (a
+   batch's conflict keys are the union of its members'). For shield: the
+   marker is absent and the pools are funded net of pending shields on the
+   same pool. Replacement is allowed only with `fee >= 1.25 × pending.fee`
+   (TBD).
 4. **Payload.** Every segment is attested, and the hash matches. This
-   forces a spammer to pay for at least 3 DAL slot publications (L1
-   operations) per attempt.
-5. **Proof verification**, last.
+   forces a spammer to pay for DAL slot publications (L1 operations) per
+   attempt: three for a batch of one.
+5. **Root verification**, last, by the kernel's prevalidation.
    - On failure, penalise the submitting connection and the **DAL
      publisher** of the referenced slots, which the node learns from
      `DalAttestedSlots.slots_by_publisher` (`parsing.rs:945-1005`).
    - Ban a publisher after `TZEL_MAX_BAD_PROOFS_PER_PUBLISHER` (TBD)
      failures in a window.
 6. **Limits.** Per-connection rate limit `TZEL_RPC_RATE` (TBD) and a
-   global cap on concurrent verifications.
+   global cap on concurrent root verifications.
 
 ---
 
@@ -1638,15 +1754,16 @@ token assets. They should be formally reviewed and immutable.
 
 ### 10.8 Resource exhaustion
 
-- Proof decompression is bounded at 2 MiB (`MAX_DECOMPRESSED_PROOF_BYTES`,
-  `verifier/src/bundle.rs`).
+- A batch's root is at most `MAX_BATCH_ROOT_BYTES` (1,050,959 B), its
+  payload at most `MAX_BATCH_PAYLOAD_BYTES` (1 MiB if forced), and a block
+  stages at most 4 MiB of payloads (§1.8, §2.2).
 - Payload, staging and per-blueprint byte caps are listed in §2.4 and §2.5.
 - Payout credits cannot overflow: u128 internally, and the target ledgers
   check overflow (`account_storage.rs:133-136`).
 
 ### 10.9 Verification ticks and the refutation game
 
-Proof verification is the most expensive thing the kernel does, so its
+Root verification is the most expensive thing the kernel does, so its
 tick cost needs a bound. That bound protects two different things, and
 they need different levels of care.
 
@@ -1677,9 +1794,10 @@ estimate).** The game cannot be broken by a tick limit:
 - A commitment's `number_of_ticks` is an int64. Since each run counts as a
   full 5e13 ticks, that allows about 184,000 runs per commitment. This
   depends on how many runs the kernel uses, not on how accurate its
-  estimates are. TzEL adds tens of runs per level at most (one per proof
-  and one per staged blueprint, at most `MAX_PER_BLUEPRINT` = 4 operations
-  per blueprint, plus the forced-operation limits).
+  estimates are. TzEL adds tens of runs per level at most (one per batch
+  root, member runs for a batch too large to be inline, and one per staged
+  blueprint: at most 9 runs for a blueprint of `MAX_PER_BLUEPRINT` = 4
+  batches, plus one per forced batch, at most 6 per L1 level).
 
 For TzEL to reach the 5e13 cap, one run would need about 1,700 times its
 30e9 budget. No measurement error gets there; only an **unbounded cost**
@@ -1688,54 +1806,59 @@ by fixed caps, whatever the input.
 
 **Why the cost is bounded.** Every input-dependent quantity is capped
 before work starts:
-- the proof is at most 2 MiB decompressed, and the zstd window is capped at
-  2^21, so an oversized stream is refused before it is expanded
-  (`bundle.rs`);
-- the proof's shape is capped by the verifier: rate 1 to 4, committed size
-  at most 2^28 words (leanVM's `MAX_LOG_N`);
-- an operation spends at most `MAX_INPUTS` = 5 notes, and its payload is at
-  most `MAX_PAYLOAD_BYTES` = 1 MiB (§1.8).
+- the root section is at most `MAX_BATCH_ROOT_BYTES` (1,050,959 B), with
+  one claim, its proof at most `MAX_ROOT_PROOF_BYTES` (1 MiB);
+- a batch has at most `MAX_BATCH_MEMBERS` = 16 members, whose statements
+  the kernel rebuilds itself, and each member spends at most
+  `MAX_INPUTS` = 5 notes;
+- the root's rate is read from its header and must be the root's
+  (`BATCH_ROOT_LOG_INV_RATE`); the proof's shape is capped by the verifier
+  (leanVM's `MAX_LOG_N`).
 
 Verification work grows polynomially with the shape, so these caps bound
-it. The measurements agree:
-- the costliest input found is a valid proof padded to the size cap,
-  4.33e9 PVM ticks, about 9% above an honest proof (3.98e9);
-- the costliest invalid input, a valid proof padded with high-entropy
-  trailing data to 2 MiB, takes 4.29e9: invalid inputs now cost about as
-  much as valid ones, so both must be measured.
+it, and the measurements agree (§9.1): an honest root takes 1.2525e10 PVM
+ticks for one member and up to 1.296e10 for sixteen; the costliest input
+found in an adversarial search of over 700 announced shapes, padding,
+claims, truncations and byte flips (an announced shape larger than any
+honest root's, every check passing to the end) takes 1.321e10; junk-padded,
+truncated or flipped roots take at most 0.71x an honest root. Cost hardly
+depends on shape, and every forged worst shape needs at most about 313 KB.
+The zone prices a root from `TICKS_ROOT_VERIFY_WORST` = 1.4e10, 6% over the
+worst found, with a 1.4x margin (`ROOT_VERIFY_GAS`, §9.1).
 
-These figures were measured under the reference interpreter with the
-kernel's build profile and the SIMD verifier (fork 5be051f); before it, the
-worst case was 1.087e10. They are historical. The zone now prices
-verification from `TICKS_VERIFY_WORST` = 4.9e9, measured at a pinned
-revision for zk proofs (see the Tezos X repository), with a 1.5x margin,
-and reserves about 2x for the whole operation (§9.1).
+These figures are measured as WASM instructions under wasmtime fuel, on a
+fail-open copy of leanVM's verifier (its checks count failures and go on,
+which bounds any input of a shape), at 7.2 ticks per instruction calibrated
+on honest roots under the reference interpreter with the kernel's build
+profile. The single-proof verifier the zone used before had other bounds
+(§9.1, "Historical").
 
 **What must hold when the verifier changes.** Any change to the leanVM
 fork, `tzel-verifier`, the guest program or the kernel's build profile
 can move the cost: the build profile alone moved it 1.6x. Before such a
 change ships:
-1. **Bounds.** Every length or count the verifier reads from the proof is
+1. **Bounds.** Every length or count the verifier reads from the root is
    checked against a fixed cap before it drives a loop or an allocation. A
    new decoding path needs this review.
 2. **Worst cases in PVM ticks.** Re-measure the adversarial cases under the
    reference interpreter with the kernel's profile:
-   - an honest proof;
-   - a valid proof padded to the size cap;
-   - the payload padded to 2 MiB;
-   - late corruption;
-   - altered public outputs.
-   Update `TICKS_VERIFY_WORST` and the gas constants if the worst case
+   - honest roots of 1 and 16 members;
+   - the largest announced shapes, every check passing to the end;
+   - roots padded with junk up to the size cap;
+   - truncations and late corruption;
+   - altered member statements.
+   Update `TICKS_ROOT_VERIFY_WORST` and `ROOT_VERIFY_GAS` if the worst case
    moves. Measure with `octez-smart-rollup-wasm-debugger`, on a kernel
-   whose `kernel_run` verifies one embedded proof: `load inputs`, then
+   whose `kernel_run` verifies one embedded root: `load inputs`, then
    `profile --no-reboot`, which reports the `kernel_run` ticks.
 3. **Runs per level.** Keep the number of runs per level bounded, as
-   `MAX_PER_BLUEPRINT` and the forced-operation limits do now.
+   `MAX_PER_BLUEPRINT`, `MAX_BLOCK_PAYLOAD_BYTES` and the forced-batch
+   limits do now.
 
 A CI check can catch drift between measurements. The PVM charges a flat 6
 ticks per plain WASM instruction, plus a little for blocks and calls and
 about 45 ticks per byte of bulk-memory copy. So the wasmtime instruction
-count of the worst-case proofs, times about 7, is a usable proxy, as long
+count of the worst-case roots, times about 7.2, is a usable proxy, as long
 as bulk copies stay rare.
 
 ---
@@ -1745,7 +1868,7 @@ as bulk copies stay rare.
 | # | Question |
 |---|---|
 | Q1 | **Note carriage.** Decided: notes travel only in the DAL payload (§1.4). |
-| Q2 | **Phase-0 constants.** Set in the zone: `TICKS_VERIFY_WORST`, `GAS_VERIFY_BASE`, `RUN_GAS`, `GAS_PER_INPUT`, ticks per EVM gas (983) and the batch constants, measured at a pinned revision (see the Tezos X repository; §9.1). Historical measurements of the RISC-V guest: honest transfer 1.49e9 WASM instructions, worst case found 1.60e9, 1.63e9 in the kernel build, 1.087e10 PVM ticks at about 6.6 ticks per instruction; 21.2e9 before the carry-less multiply rewrite; OCaml replay time of one verification over 14,000 s (timed out). Still open: ticks per page reveal. |
+| Q2 | **Phase-0 constants.** Set in the zone: `TICKS_ROOT_VERIFY_WORST` (1.4e10), `ROOT_VERIFY_GAS` (20,289,320), `APPLY_GAS`, `NOTE_GAS`, `GAS_PER_INPUT` and ticks per EVM gas (983), measured at a pinned revision (see the Tezos X repository; §9.1). Historical measurements of the RISC-V guest: honest transfer 1.49e9 WASM instructions, worst case found 1.60e9, 1.63e9 in the kernel build, 1.087e10 PVM ticks at about 6.6 ticks per instruction; 21.2e9 before the carry-less multiply rewrite; OCaml replay time of one verification over 14,000 s (timed out). Still open: ticks per page reveal. |
 | Q3 | **Root window.** Revised: forced operations are valid against any past root (`/roots/ever`), sequencer operations against the window (§3.4, §10.2). The zone uses `ROOT_WINDOW_BLOCKS` = 172,800 and `ROOT_RING` = 4,096 for now. |
 | Q4 | **Asset-to-runtime rule.** Decided: a token unshield must name a recipient in the token's own runtime (§7.4). |
 | Q5 | **Alias recipients.** Decided: tez unshields to an alias are `Invalid` (§7.3). |
@@ -1758,7 +1881,7 @@ as bulk copies stay rare.
 | Q12 | **tz4 recipients.** Does `Contract::from_b58check` in Tezos X accept them, and can such accounts receive tez? |
 | Q13 | **DAL protocol parameters.** Concrete values of `attestation_lag`, `attested_slots_validity_lag`, `slot_size`, `page_size` and `number_of_slots` on the target network. Is a short reveal on an unattested slot guaranteed to be empty (§1.5)? |
 | Q14 | **Copy cost.** Durable cost of copying `/tzel/state` into the safe copy each block as the nullifier set grows (§4.1). |
-| Q15 | **Producer fee per proof.** Decided: each proof pays its own `producer_fee` to its publisher; no kernel rule. |
+| Q15 | **Producer fee per proof.** Decided: each batch member pays its own `producer_fee` to the address its user chose, by convention its aggregator; no kernel rule. |
 
 ---
 
@@ -1774,16 +1897,20 @@ Tezos X repository); the zone's code is authoritative and may change them.
 | `TransactionContent::TzelDelayed` RLP tag | 6 | `transaction.rs:35-39` |
 | `MAX_INPUTS` | 5 | the guest's input count |
 | Tree depth | 48 | spec.md |
-| `MAX_SEGMENTS` | 16 (a batch's reference may name more) | §1.5 |
-| `MAX_TX_BYTES` | 2048 (a batch has its own bound) | §1.8, §1.9 |
-| `MAX_PAYLOAD_BYTES` | 1 MiB (no separate proof cap; 2 MiB decompressed) | §1.8 |
-| Payloads per block | `MAX_PER_BLUEPRINT` = 4, at most one of them a batch's | §2.2 |
-| Forced operations | `MAX_FORCED_PER_LEVEL` = 16 per L1 level; slots at most `MAX_FORCED_DAL_AGE_LEVELS` = 2,000 levels old | §2.2, §2.3 |
+| `TX_VERSION` | 2: every operation a batch; version 1 (lone operations) retired | §1.2 |
+| `MIN_BATCH_MEMBERS`, `MAX_BATCH_MEMBERS` | 1, 16 | §1.9 |
+| `MAX_FORCED_BATCH_MEMBERS` | 4 | §2.3 |
+| `MAX_BATCH_SEGMENTS` | 50 | §1.5 |
+| `MAX_BATCH_TX_BYTES` | 14,336 (`MAX_TX_BYTES` = 2048 for a member the kernel queues) | §1.8 |
+| `MAX_BATCH_ROOT_BYTES` | 1,050,959 | §1.6 |
+| `MAX_BATCH_PAYLOAD_BYTES` | 3,160,847; a forced batch's `MAX_PAYLOAD_BYTES` = 1 MiB | §1.8 |
+| Payloads per block | `MAX_PER_BLUEPRINT` = 4 batches, `MAX_BLOCK_PAYLOAD_BYTES` = 4 MiB | §2.2 |
+| Forced batches | `MAX_FORCED_PER_LEVEL` = 6 per L1 level; slots at most `MAX_FORCED_DAL_AGE_LEVELS` = 2,000 levels old; `FORCED_TZEL_PER_FLUSH_RUN` = 16 | §2.3 |
 | `ROOT_WINDOW_BLOCKS`, `ROOT_RING` | 172,800 blocks, 4,096 roots | §3.4 |
-| `TICKS_VERIFY_WORST`, `GAS_VERIFY_BASE`, `RUN_GAS`, `GAS_PER_INPUT` | 4.9e9 ticks, 7.5M, 10M, 40k gas | §9.1 |
+| `TICKS_ROOT_VERIFY_WORST`, `ROOT_VERIFY_GAS` | 1.4e10 ticks, 20,289,320 gas | §9.1 |
+| `APPLY_GAS`, `NOTE_GAS`, `GAS_PER_INPUT` | 100k, 60k, 40k gas per application | §9.1 |
 | `NAC_DEPOSIT_GAS`, `NAC_READ_GAS` | 30k, 3k gas | §5.2 |
 | `NAC_VAULT_REGISTER_GAS`, `NAC_VAULT_DEPOSIT_GAS`, `NAC_VAULT_CLAIM_GAS` | 20k, 40k, 30k gas | §5.2 |
-| Batch size and batch gas constants | set by the zone; batches of 16 for now | §1.9 |
 | `TZEL_STAGING_MAX_BYTES`, `TZEL_FEE_MARGIN`, `TZEL_RPC_RATE`, `TZEL_MAX_BAD_PROOFS_PER_PUBLISHER` | TBD (node policy) | §2.4, §9.3 |
 | `TZEL_ERC20_VAULT`, `TZEL_FA2_VAULT` | `0xff00000000000000000000000000000000000020`, `KT1TFoKCSiXprwLDx6cSsvtZmzuADgbkpkUP` | §6.1 |
 | `K_MAX` | 57 | §6.2 |
