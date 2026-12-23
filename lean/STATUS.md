@@ -85,15 +85,17 @@ following results no longer describe the code. `MANIFEST.toml` is in
 * **Tooling:**
   * `Conformance/Main.lean` and its smoke vector run the old guest's
     commands.
-  * `difftest` compares Lean with the old fork's `tzel-guest`, not with
-    `tzel-circuit`.
+  * the differential test against the guest (`lean/difftest`, which ran
+    Lean against the old fork's `tzel-guest`) is retired; there is none
+    against `tzel-circuit` yet.
 
 A migration needs:
 
 * a new `NoteHashes` and a matching `spec.md`;
 * Keccak CR hypotheses and proofs that the role encodings are injective;
 * Impl mirrors of `tzel.py` and `hashes/src/lib.rs`, with refinement proofs;
-* Conformance and difftest retargeted at `tzel-hashes` and `tzel-circuit`.
+* Conformance retargeted, and a differential test rebuilt, at `tzel-hashes`
+  and `tzel-circuit`.
 
 ## Done
 
@@ -303,7 +305,7 @@ A migration needs:
   (`hash1WithIv_spec`, `hash2WithIv_spec`, `hash3WithIv_spec`,
   `commitF_spec`), and the guest's `IV_*` are the RFC initial states for
   TzEL's personalizations (`guest_ivs`). That the mirror equals the Rust
-  guest is still checked by the difftest only.
+  guest was checked only by the (now retired) differential test.
 * **Ledger theorems for the guest** (`Impl/Ledger.lean`). Transitions carry
   guest inputs accepted by the guest's `verify`; every guest run is a run of
   the spec ledger (via the soundness theorems), so `guest_no_inflation` and
@@ -392,20 +394,20 @@ A migration needs:
   table of `H_mnon` before running the standard reduction (equal in law to
   lazy sampling, but not efficient as written); E1's reduction simulates
   `H_mnon` by forwarding to its own oracle.
-* **Conformance:** `lake exe tzel-conformance` together with `difftest/`
-  (Rust, links the guest library) runs random and mutated inputs and
-  compares every result. The inputs cover:
+* **Conformance:** `lake exe tzel-conformance`, driven by the retired
+  `difftest/` (Rust, linked the old guest library), ran random and mutated
+  inputs and compared every result. The inputs covered:
   * primitives;
   * `lms_verify` with real signatures and mutations;
   * `merkle_verify`;
   * full valid shield / transfer / unshield witnesses, plus duplicate-input,
     unbalanced and single-word-mutated variants.
 
-  Every `TzelError` variant reachable from these paths is exercised. A run
-  of 80 cases (~1.7k checks) takes a few seconds. All runs so far agree.
+  Every `TzelError` variant reachable from these paths was exercised, and
+  every run agreed until the test was retired with the RISC-V guest.
 * **Drift / CI:** `MANIFEST.toml` and `scripts/drift_check.sh`, and
   `.github/workflows/lean.yml` (drift, build plus axiom audit plus smoke
-  vector, difftest).
+  vector).
 * **Rocq removed:** the earlier Rocq model is deleted.
 
 ## Findings
@@ -439,13 +441,13 @@ A migration needs:
 ## Not done / deferred
 
 * **Some hash byte layouts are tested, not proved:** `phase6` /
-  `header_word` versus the RFC 8554 byte strings. Differential testing
-  against the guest covers them. BLAKE2s itself and the felt-hash packing
+  `header_word` versus the RFC 8554 byte strings. The retired differential
+  test against the old guest covered them. BLAKE2s itself and the felt-hash packing
   are proved (ROADMAP B6).
 * **Circuit completeness is proved for the Lean mirror of each `verify`
   only** (see Done). The `main.rs` word-level witness reader is not
-  modelled, so that a well-typed honest witness decodes is covered only by
-  the difftest's valid witnesses.
+  modelled, so that a well-typed honest witness decodes was covered only by
+  the retired differential test's valid witnesses.
 * **Trace shape is modelled only as hash-call counts.**
   The count is a model written beside the code, not extracted from it, and
   the control flow itself depends on private digits (only the counts do not).
@@ -460,10 +462,9 @@ A migration needs:
 
 1. `cd lean && lake exe cache get && lake build`
 2. `./scripts/check_axioms.sh && ./scripts/drift_check.sh`
-3. `cargo run --release --manifest-path difftest/Cargo.toml -- "$PWD/.lake/build/bin/tzel-conformance" 300`
-4. On drift:
+3. On drift:
    1. Read the guest diff.
    2. Update the matching `Tzel/Impl/*` mirror (and `Conformance/Main.lean`
       if a struct layout changed).
-   3. Re-run the proofs and the difftest.
+   3. Re-run the proofs.
    4. Bump the SHA in `MANIFEST.toml` in the same commit.

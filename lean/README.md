@@ -45,19 +45,15 @@ specs/spec.md + docs/whitepaper.tex
                     on the guest's own [u64; 4] felts, with a concrete
                     BLAKE2s; constant-flow masks (ct_order, ct_route,
                     asset_class) modelled bit-exactly
-            ▲
-            │  differential testing (lean/difftest, CI)
-            │
-   leanVM guest (Rust), compiled for the host
 ```
 
 * **Spec ⇐ Impl refinement** catches *missing assertions*. If the guest is
   missing a check that the spec needs, the proof cannot close.
-* **Impl ↔ guest differential testing** catches *translation divergence*
-  between the hand-written Lean mirror and the Rust guest. It compares
-  hashes, accept/reject decisions, error variants and public outputs on
-  random and mutated inputs. These include full valid witnesses with real
-  LMS signatures and consistent Merkle paths.
+* **Impl ↔ guest differential testing** is retired: the differential test
+  (`lean/difftest`) ran the mirror against the old RISC-V guest library
+  (trilitech/leanVM 5be051f), which TzEL no longer ships. The mirror now
+  equals that guest only by the earlier runs of that test; it is to be
+  retargeted at the zkDSL guest (`circuit/`) with the model.
 * **Drift check** (`MANIFEST.toml`, `scripts/drift_check.sh`) pins the
   leanVM commit and the SHA-256 of the mirrored sources at that commit. Any edit to the circuit then forces a
   re-review of the Lean mirror.
@@ -87,7 +83,6 @@ lean/
   Tzel/Impl/Soundness.lean          hypothesis-free headline theorems for the guest
   Tzel/Axioms.lean                  #print axioms for every headline theorem
   Conformance/Main.lean             `lake exe tzel-conformance` driver
-  difftest/                         Rust differential test vs the guest library
   scripts/check_axioms.sh           axiom audit (CI)
   scripts/drift_check.sh            source-SHA drift check (CI)
   MANIFEST.toml                     drift pins
@@ -106,14 +101,11 @@ lake build                  # theory + tzel-conformance executable
 z=0000000000000000000000000000000000000000000000000000000000000000
 ./.lake/build/bin/tzel-conformance chain_step $z $z 0 0 0
 # -> ef90fc0f87eefcb19db2c62cafc318efa19a08288fa32c34b2d81585b4daf30d
-
-# differential test against the guest (cases, optional seed)
-cargo run --release --manifest-path difftest/Cargo.toml -- "$PWD/.lake/build/bin/tzel-conformance" 300
 ```
 
-CI: `.github/workflows/lean.yml` runs three jobs. `drift` runs the drift
+CI: `.github/workflows/lean.yml` runs two jobs. `drift` runs the drift
 check. `build` runs `lake build` with the Mathlib cache, then the axiom
-audit and the smoke vector. `difftest` runs the differential test.
+audit and the smoke vector.
 
 ## Axioms and cryptographic assumptions
 
@@ -217,7 +209,7 @@ The circuit soundness theorems `transfer_sound`, `unshield_sound` and
   spec's pool-debit rule.
 * **The proof system.** This includes the STARK and its zero-knowledge
   property, the leanVM ISA, the Rust → RISC-V compiler, the `blake2s`
-  precompile (the difftest uses the SDK's portable host `compress`), and
+  precompile, and
   `advice`/`commit` I/O. The Impl mirrors the Rust source semantics, with
   `opaque` as the identity and `u128` as wrapping arithmetic (proved never
   to wrap).
