@@ -1317,14 +1317,6 @@ impl CircuitKind {
         }
     }
 
-    pub fn executable_filename(self) -> &'static str {
-        match self {
-            CircuitKind::Shield => "run_shield.executable.json",
-            CircuitKind::Transfer => "run_transfer.executable.json",
-            CircuitKind::Unshield => "run_unshield.executable.json",
-        }
-    }
-
     pub fn expected_program_hash(self, hashes: &ProgramHashes) -> &F {
         match self {
             CircuitKind::Shield => &hashes.shield,
@@ -1332,25 +1324,20 @@ impl CircuitKind {
             CircuitKind::Unshield => &hashes.unshield,
         }
     }
+}
 
-    pub fn from_executable_path(executable_path: &std::path::Path) -> Result<Self, String> {
-        let candidate = executable_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .or_else(|| executable_path.to_str());
-        match candidate {
-            Some("shield" | "tzel_run_shield.executable.json" | "run_shield.executable.json") => {
-                Ok(CircuitKind::Shield)
-            }
-            Some(
-                "transfer" | "tzel_run_transfer.executable.json" | "run_transfer.executable.json",
-            ) => Ok(CircuitKind::Transfer),
-            Some(
-                "unshield" | "tzel_run_unshield.executable.json" | "run_unshield.executable.json",
-            ) => Ok(CircuitKind::Unshield),
+impl std::str::FromStr for CircuitKind {
+    type Err = String;
+
+    /// Parse a circuit name: `shield`, `transfer` or `unshield`.
+    fn from_str(name: &str) -> Result<Self, String> {
+        match name {
+            "shield" => Ok(CircuitKind::Shield),
+            "transfer" => Ok(CircuitKind::Transfer),
+            "unshield" => Ok(CircuitKind::Unshield),
             _ => Err(format!(
-                "unknown TzEL circuit executable name: {}",
-                executable_path.display()
+                "unknown TzEL circuit {:?} (expected shield, transfer or unshield)",
+                name
             )),
         }
     }

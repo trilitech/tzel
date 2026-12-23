@@ -13,12 +13,12 @@ REPROVE_BIN="target/release/reprove"
 GEN_ARGS_BIN="target/release/gen-proof-bench-args"
 
 CASES=(
-  "Shield|shield|shield|"
-  "Unshield (N=1)|unshield|unshield|1"
-  "Unshield (N=5)|unshield|unshield|5"
-  "Join (N=2)|transfer|transfer|2"
-  "Split (N=1)|transfer|transfer|1"
-  "Consolidate (N=5)|transfer|transfer|5"
+  "Shield|shield|"
+  "Unshield (N=1)|unshield|1"
+  "Unshield (N=5)|unshield|5"
+  "Join (N=2)|transfer|2"
+  "Split (N=1)|transfer|1"
+  "Consolidate (N=5)|transfer|5"
 )
 
 fmt_kb() { echo "$(( $1 / 1024 ))"; }
@@ -26,12 +26,12 @@ fmt_gb() { echo "$(( $1 / 1048576 )).$(( ($1 % 1048576) * 10 / 1048576 ))"; }
 
 declare -a PROVES VERIFY_TIMES PROOF_SIZES PEAK_MEMS
 for i in "${!CASES[@]}"; do
-    IFS="|" read -r label executable kind n_inputs <<<"${CASES[$i]}"
+    IFS="|" read -r label circuit n_inputs <<<"${CASES[$i]}"
     echo "[$label]"
     args_file=$(mktemp)
     # shellcheck disable=SC2086 # n_inputs is empty for the shield
-    "$GEN_ARGS_BIN" "$kind" $n_inputs > "$args_file"
-    OUTPUT=$("$REPROVE_BIN" "$executable" --arguments-file "$args_file" 2>&1)
+    "$GEN_ARGS_BIN" "$circuit" $n_inputs > "$args_file"
+    OUTPUT=$("$REPROVE_BIN" "$circuit" --arguments-file "$args_file" 2>&1)
     rm -f "$args_file"
     field() { echo "$OUTPUT" | grep "^$1=" | cut -d= -f2; }
     PROVES[$i]=$(field prove_ms)

@@ -2,8 +2,11 @@
 //! leanVM in zk mode.
 //!
 //! Modes:
-//!   reprove <executable.json>          — prove, write the bundle to --output
-//!   reprove <executable.json> --verify — verify a bundle
+//!   reprove <circuit> --arguments-file <args.json> --output <bundle.json>
+//!   reprove <circuit> --verify <bundle.json>   — verify a bundle
+//!   reprove <circuit> --program-hash           — print the program hash
+//!
+//! `<circuit>` is `shield`, `transfer` or `unshield`.
 //!
 //! Proofs are zero-knowledge (`prove_zk`, OS-seeded randomness), as
 //! `tzel_verifier::ZERO_KNOWLEDGE` requires.
@@ -19,7 +22,7 @@ use tzel_circuit::args::Witness;
 use tzel_circuit::hashes::kind;
 use tzel_circuit::notes::{Field, Statement};
 use tzel_core::{u64_to_felt, CircuitKind, F};
-use tzel_verifier::{compute_executable_program_hash, ProofBundle};
+use tzel_verifier::{leanvm_program_hash, ProofBundle};
 
 #[derive(Parser)]
 #[command(
@@ -27,8 +30,8 @@ use tzel_verifier::{compute_executable_program_hash, ProofBundle};
     about = "Generate privacy proofs for TzEL circuits with leanVM"
 )]
 struct Cli {
-    /// Path to a circuit executable (.executable.json or circuit name)
-    executable: PathBuf,
+    /// The circuit: shield, transfer or unshield
+    circuit: CircuitKind,
 
     /// Write proof bundle (JSON) to this file
     #[arg(long, short)]
@@ -47,7 +50,7 @@ struct Cli {
     #[arg(long)]
     verify: Option<PathBuf>,
 
-    /// Print the bootloader-authenticated program hash for the executable and exit.
+    /// Print the circuit's program hash and exit.
     #[arg(long)]
     program_hash: bool,
 }
@@ -63,10 +66,6 @@ fn get_peak_memory_kb() -> Option<u64> {
         })
 }
 
-fn infer_circuit_kind(executable: &Path) -> Result<CircuitKind> {
-    CircuitKind::from_executable_path(executable).map_err(|e| anyhow!("{e}"))
-}
-
 /// The statement kind of a circuit.
 fn statement_kind(circuit: CircuitKind) -> u8 {
     match circuit {
@@ -78,11 +77,10 @@ fn statement_kind(circuit: CircuitKind) -> u8 {
 
 /// The witness to prove: parsed from the argument file, or a sample.
 fn build_witness(
-    executable: &Path,
+    circuit: CircuitKind,
     args_file: Option<&Path>,
     allow_sample: bool,
 ) -> Result<Witness> {
-    let circuit = infer_circuit_kind(executable)?;
     if let Some(path) = args_file {
         let content = fs::read_to_string(path)?;
         let args: Vec<String> = serde_json::from_str(&content)?;
@@ -120,7 +118,7 @@ fn public_felts(fields: &[Field]) -> Vec<F> {
 
 fn verify_bundle_for_program_hash(bundle: &ProofBundle, expected_program_hash: &F) -> Result<()> {
     tzel_core::validate_single_task_program_hash(&bundle.output_preimage, expected_program_hash)
-        .map_err(|e| anyhow!("proof bundle executable mismatch: {e}"))?;
+        .map_err(|e| anyhow!("proof bundle circuit mismatch: {e}"))?;
     bundle.verify()
 }
 
@@ -133,9 +131,7 @@ fn main() -> Result<()> {
         eprintln!("Verifying proof bundle: {:?}", bundle_path);
         let bundle_json = std::fs::read_to_string(bundle_path)?;
         let bundle: ProofBundle = serde_json::from_str(&bundle_json)?;
-        let expected_program_hash =
-            compute_executable_program_hash(&cli.executable).map_err(|e| anyhow!("{e}"))?;
-        match verify_bundle_for_program_hash(&bundle, &expected_program_hash) {
+        match verify_bundle_for_program_hash(&bundle, &leanvm_program_hash(cli.circuit)) {
             Ok(()) => {
                 eprintln!("Proof VALID ✓");
                 println!("verify=ok");
@@ -149,16 +145,14 @@ fn main() -> Result<()> {
     }
 
     if cli.program_hash {
-        let program_hash =
-            compute_executable_program_hash(&cli.executable).map_err(|e| anyhow!("{e}"))?;
-        println!("{}", hex::encode(program_hash));
+        println!("{}", hex::encode(leanvm_program_hash(cli.circuit)));
         return Ok(());
     }
 
-    eprintln!("Loading circuit from {:?}", cli.executable);
+    eprintln!("Proving the {} circuit", cli.circuit.name());
     let t_total = Instant::now();
 
-    let witness = build_witness(&cli.executable, cli.arguments_file.as_deref(), cli.sample)?;
+    let witness = build_witness(cli.circuit, cli.arguments_file.as_deref(), cli.sample)?;
     // The statement holds: the guest would fail to prove it otherwise.
     let public = witness
         .check()
@@ -242,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_bundle_rejects_wrong_executable_before_proof_verification() {
+    fn verify_bundle_rejects_wrong_circuit_before_proof_verification() {
         let actual_program_hash = f(22);
         let expected_program_hash = f(99);
         let bundle = ProofBundle::from_proof_parts(
@@ -256,14 +250,13 @@ mod tests {
 
         assert!(
             err.contains("unexpected circuit program hash"),
-            "wrong executable should fail before proof verification, got: {err}"
+            "wrong circuit should fail before proof verification, got: {err}"
         );
     }
 
     #[test]
     fn missing_arguments_file_without_sample_flag_is_rejected() {
-        let executable = Path::new("tzel_run_shield.executable.json");
-        let err = build_witness(executable, None, false)
+        let err = build_witness(CircuitKind::Shield, None, false)
             .err()
             .expect("missing --arguments-file without --sample should fail")
             .to_string();
@@ -274,19 +267,17 @@ mod tests {
     }
 
     #[test]
-    fn sample_bundles_verify_under_their_executable() {
-        for name in [
-            "tzel_run_shield.executable.json",
-            "run_transfer.executable.json",
-            "unshield",
+    fn sample_bundles_verify_under_their_circuit() {
+        for circuit in [
+            CircuitKind::Shield,
+            CircuitKind::Transfer,
+            CircuitKind::Unshield,
         ] {
-            let executable = Path::new(name);
-            let witness = build_witness(executable, None, true).unwrap();
+            let witness = build_witness(circuit, None, true).unwrap();
             let public = witness.check().unwrap();
             let pre = tzel_verifier::output_preimage(public.kind, &public_felts(&public.fields));
             let (bundle, _, _, _) = prove_and_package(&witness, pre).unwrap();
-            let expected_hash = compute_executable_program_hash(executable).unwrap();
-            verify_bundle_for_program_hash(&bundle, &expected_hash).unwrap();
+            verify_bundle_for_program_hash(&bundle, &leanvm_program_hash(circuit)).unwrap();
         }
     }
 }

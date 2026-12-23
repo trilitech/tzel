@@ -2748,26 +2748,13 @@ struct ExpectedStatement {
 }
 
 impl ProveConfig {
-    /// Prove `args` for `circuit`, then check the proof locally against
-    /// `expected` before the wallet uses it, wherever it came from.
-    fn make_proof(
-        &self,
-        circuit: &str,
-        args: &[String],
-        expected: &ExpectedStatement,
-    ) -> Result<Proof, String> {
-        let kind = circuit_kind(circuit)?;
-        if kind != expected.circuit {
-            return Err(format!(
-                "internal error: proving {} for a {} statement",
-                circuit,
-                expected.circuit.name()
-            ));
-        }
+    /// Prove `args` for `expected.circuit`, then check the proof locally
+    /// against `expected` before the wallet uses it, wherever it came from.
+    fn make_proof(&self, args: &[String], expected: &ExpectedStatement) -> Result<Proof, String> {
         let bundle = if let Some(url) = &self.proving_service_url {
-            generate_proof_via_service(url, circuit, args)?
+            generate_proof_via_service(url, expected.circuit, args)?
         } else {
-            generate_proof(&self.reprove_bin, circuit, args)?
+            generate_proof(&self.reprove_bin, expected.circuit, args)?
         };
         verify_proof_bundle(&bundle, expected)?;
         Ok(Proof::Stark {
@@ -2775,11 +2762,6 @@ impl ProveConfig {
             output_preimage: bundle.output_preimage,
         })
     }
-}
-
-/// The circuit of a `run_*` program name.
-fn circuit_kind(circuit: &str) -> Result<CircuitKind, String> {
-    CircuitKind::from_executable_path(Path::new(&format!("{}.executable.json", circuit)))
 }
 
 /// Check a proof bundle before the wallet publishes it: its output preimage
@@ -4604,17 +4586,13 @@ fn remove_stale_witness_files(dir: &Path) {
 #[cfg(not(unix))]
 fn remove_stale_witness_files(_dir: &Path) {}
 
-/// Call the reprover to generate a ZK proof.
-/// `circuit` is "run_shield", "run_transfer", or "run_unshield".
-/// `args` is the list of felt252 values (already length-prefixed for Array<felt252>).
+/// Call the reprover to generate a ZK proof of `circuit`.
+/// `args` is the witness, as `tzel_circuit::args` reads it.
 fn generate_proof(
     reprove_bin: &str,
-    circuit: &str,
+    circuit: CircuitKind,
     args: &[String],
 ) -> Result<VerifyProofBundle, String> {
-    // leanVM embeds the guest programs: `reprove` only reads the circuit
-    // from the executable's file name.
-    let executable = format!("{}.executable.json", circuit);
     let args_file = witness_temp_file()?;
     let args_json = serde_json::to_string(&args).map_err(|e| format!("json: {}", e))?;
     std::fs::write(args_file.path(), &args_json).map_err(|e| format!("write: {}", e))?;
@@ -4631,9 +4609,13 @@ fn generate_proof(
         "prover_job_id": "",
         "program_hash": "",
     });
-    eprintln!("Generating proof for {} ({} args)...", circuit, args.len());
+    eprintln!(
+        "Generating proof for {} ({} args)...",
+        circuit.name(),
+        args.len()
+    );
     let output = std::process::Command::new(reprove_bin)
-        .arg(&executable)
+        .arg(circuit.name())
         .arg("--arguments-file")
         .arg(args_file.path())
         .arg("--output")
@@ -4736,7 +4718,7 @@ const PROVING_SERVICE_GLOBAL_TIMEOUT: std::time::Duration = std::time::Duration:
 /// The service URL must be https or loopback, unless `--insecure-http`.
 fn generate_proof_via_service(
     service_url: &str,
-    circuit: &str,
+    circuit: CircuitKind,
     args: &[String],
 ) -> Result<VerifyProofBundle, String> {
     zone::require_secure_url(
@@ -4744,9 +4726,7 @@ fn generate_proof_via_service(
         "--proving-service-url",
         insecure_http_override(),
     )?;
-    let kind = circuit_kind(circuit)?;
-    let program_hash =
-        hex::encode(kind.expected_program_hash(&tzel_verifier::leanvm_program_hashes()));
+    let program_hash = hex::encode(tzel_verifier::leanvm_program_hash(circuit));
 
     let url = format!("{}/v1/jobs", service_url.trim_end_matches('/'));
     let body = serde_json::json!({
@@ -4755,7 +4735,7 @@ fn generate_proof_via_service(
     });
     eprintln!(
         "Generating proof for {} ({} args) via proving-service {}...",
-        circuit,
+        circuit.name(),
         args.len(),
         service_url
     );
@@ -4911,7 +4891,6 @@ fn persist_wallet_and_make_proof(
     path: &str,
     w: &mut WalletFile,
     pc: &ProveConfig,
-    circuit: &str,
     args: &[String],
     expected: &ExpectedStatement,
 ) -> Result<Proof, String> {
@@ -4920,7 +4899,7 @@ fn persist_wallet_and_make_proof(
     // host has used meanwhile.
     save_wallet_checked(path, w, &w.reserved_keys)?;
     w.reserved_keys.clear();
-    pc.make_proof(circuit, args, expected)
+    pc.make_proof(args, expected)
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -9290,7 +9269,6 @@ mod tests {
             wallet_path_str,
             &mut loaded,
             &pc,
-            "run_transfer",
             &args,
             &ExpectedStatement {
                 circuit: CircuitKind::Transfer,
@@ -9340,7 +9318,6 @@ mod tests {
             wallet_path_str,
             &mut loaded,
             &pc,
-            "run_unshield",
             &args,
             &ExpectedStatement {
                 circuit: CircuitKind::Unshield,
@@ -10936,7 +10913,7 @@ fn cmd_shield(
             n_inputs: 0,
             sighash,
         };
-        persist_wallet_and_make_proof(path, &mut w, pc, "run_shield", &args, &expected)?
+        persist_wallet_and_make_proof(path, &mut w, pc, &args, &expected)?
     };
 
     save_wallet(path, &w)?;
@@ -11252,7 +11229,7 @@ fn cmd_send(
             n_inputs: n,
             sighash,
         };
-        persist_wallet_and_make_proof(path, &mut w, pc, "run_transfer", &args, &expected)?
+        persist_wallet_and_make_proof(path, &mut w, pc, &args, &expected)?
     };
 
     save_wallet(path, &w)?;
@@ -11608,7 +11585,7 @@ fn cmd_unshield_zone(
             n_inputs: n,
             sighash,
         };
-        persist_wallet_and_make_proof(path, &mut w, pc, "run_unshield", &args, &expected)?
+        persist_wallet_and_make_proof(path, &mut w, pc, &args, &expected)?
     };
 
     save_wallet(path, &w)?;
@@ -13590,9 +13567,7 @@ mod proving_tests {
             sighash: [0xaa; 32],
             ..expected
         };
-        let err = pc
-            .make_proof("run_shield", &["0x1".to_string()], &other)
-            .unwrap_err();
+        let err = pc.make_proof(&["0x1".to_string()], &other).unwrap_err();
         assert!(err.contains("another statement"), "{err}");
         let job = jobs.recv().expect("the service got a job");
         let pinned = tzel_verifier::leanvm_program_hashes().shield;
@@ -13602,8 +13577,8 @@ mod proving_tests {
 
     #[test]
     fn a_remote_proving_service_needs_https() {
-        let err =
-            generate_proof_via_service("http://prover.example.com", "run_shield", &[]).unwrap_err();
+        let err = generate_proof_via_service("http://prover.example.com", CircuitKind::Shield, &[])
+            .unwrap_err();
         assert!(err.contains("--insecure-http"), "{err}");
     }
 }
@@ -13995,22 +13970,16 @@ mod audit_fix_tests {
         let (key_a, ..) = a.reserve_next_auth(0).unwrap();
         let (key_b, ..) = b.reserve_next_auth(0).unwrap();
         assert_eq!(key_a, key_b, "both copies loaded the same state");
-        let e =
-            persist_wallet_and_make_proof(path_a, &mut a, &pc, "run_transfer", &args, &expected)
-                .unwrap_err();
+        let e = persist_wallet_and_make_proof(path_a, &mut a, &pc, &args, &expected).unwrap_err();
         assert!(e.contains("reprove failed to start"), "{e}");
-        let e =
-            persist_wallet_and_make_proof(path_b, &mut b, &pc, "run_transfer", &args, &expected)
-                .unwrap_err();
+        let e = persist_wallet_and_make_proof(path_b, &mut b, &pc, &args, &expected).unwrap_err();
         assert!(e.contains("already used by another copy"), "{e}");
 
         // Reloaded, the second copy signs past the used key.
         let mut b = load_wallet(path_b).unwrap();
         let (key, ..) = b.reserve_next_auth(0).unwrap();
         assert!(key > key_a, "{key} > {key_a}");
-        let e =
-            persist_wallet_and_make_proof(path_b, &mut b, &pc, "run_transfer", &args, &expected)
-                .unwrap_err();
+        let e = persist_wallet_and_make_proof(path_b, &mut b, &pc, &args, &expected).unwrap_err();
         assert!(e.contains("reprove failed to start"), "{e}");
         TEST_HOST_FLOOR_DIR.with(|d| *d.borrow_mut() = None);
         TEST_LMS_RESTORE_SKIP.with(|c| c.set(None));

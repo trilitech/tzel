@@ -117,10 +117,9 @@ pub fn leanvm_program_hashes() -> ProgramHashes {
     ProgramHashes::leanvm()
 }
 
-pub fn compute_executable_program_hash(executable_path: &std::path::Path) -> Result<F, String> {
-    let kind = CircuitKind::from_executable_path(executable_path)?;
-    let hashes = leanvm_program_hashes();
-    Ok(*kind.expected_program_hash(&hashes))
+/// The canonical program hash of one circuit.
+pub fn leanvm_program_hash(kind: CircuitKind) -> F {
+    *kind.expected_program_hash(&leanvm_program_hashes())
 }
 
 #[cfg(test)]
@@ -257,28 +256,19 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_executable_program_hash_requires_canonical_name() {
+    fn test_leanvm_program_hash_by_circuit_name() {
         let hashes = leanvm_program_hashes();
-        assert_eq!(
-            compute_executable_program_hash(std::path::Path::new(
-                "tzel_run_shield.executable.json"
-            ))
-            .unwrap(),
-            hashes.shield
-        );
-        assert_eq!(
-            compute_executable_program_hash(std::path::Path::new("run_transfer.executable.json"))
-                .unwrap(),
-            hashes.transfer
-        );
-        assert_eq!(
-            compute_executable_program_hash(std::path::Path::new("unshield")).unwrap(),
-            hashes.unshield
-        );
-        assert!(compute_executable_program_hash(std::path::Path::new(
-            "/nonexistent/foo_shield_v0.json"
-        ))
-        .is_err());
+        let hash = |name: &str| leanvm_program_hash(name.parse().unwrap());
+        assert_eq!(hash("shield"), hashes.shield);
+        assert_eq!(hash("transfer"), hashes.transfer);
+        assert_eq!(hash("unshield"), hashes.unshield);
+        for stale in [
+            "run_shield.executable.json",
+            "tzel_run_transfer.executable.json",
+            "",
+        ] {
+            assert!(stale.parse::<CircuitKind>().is_err(), "{stale}");
+        }
     }
 
     #[cfg(feature = "single-proof")]

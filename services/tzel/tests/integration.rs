@@ -64,13 +64,13 @@ fn has_reprover() -> bool {
     std::path::Path::new(&reprove_bin_path()).exists()
 }
 
-fn generate_stark_bundle(executable_filename: &str, args: &[String]) -> VerifyProofBundle {
+fn generate_stark_bundle(circuit: &str, args: &[String]) -> VerifyProofBundle {
     let args_file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(args_file.path(), serde_json::to_string(args).unwrap()).unwrap();
     let proof_file = tempfile::NamedTempFile::new().unwrap();
 
     let out = Command::new(build_reprove_bin())
-        .arg(executable_filename)
+        .arg(circuit)
         .arg("--arguments-file")
         .arg(args_file.path())
         .arg("--output")
@@ -134,7 +134,7 @@ fn test_transfer_5_inputs_proof_roundtrip() {
     }
 
     let witness = proof_bench::build_transfer_bench_witness(5);
-    let bundle = generate_stark_bundle("run_transfer.executable.json", &witness.args);
+    let bundle = generate_stark_bundle("transfer", &witness.args);
     let public_outputs = bootloader_cairo_array_public_outputs(&bundle.output_preimage);
 
     assert_eq!(
@@ -172,7 +172,7 @@ fn test_transfer_5_inputs_proof_roundtrip() {
 fn test_transfer_mixed_assets_proof_roundtrip() {
     let _guard = integration_test_guard();
     if !has_reprover() {
-        eprintln!("SKIP: reprover binary or Cairo executables not found.");
+        eprintln!("SKIP: reprover binary not found.");
         return;
     }
 
@@ -181,7 +181,7 @@ fn test_transfer_mixed_assets_proof_roundtrip() {
     // registry isn't consulted at this layer.
     let primary_asset = tzel_services::derive_asset_id("KT1Jg4fj5wwnKHuW8aa9uDX6dRYBdjXhm2sJ");
     let witness = proof_bench::build_transfer_mixed_assets_bench_witness(primary_asset);
-    let bundle = generate_stark_bundle("run_transfer.executable.json", &witness.args);
+    let bundle = generate_stark_bundle("transfer", &witness.args);
     let public_outputs = bootloader_cairo_array_public_outputs(&bundle.output_preimage);
 
     assert_eq!(

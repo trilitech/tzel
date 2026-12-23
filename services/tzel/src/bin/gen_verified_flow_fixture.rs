@@ -436,7 +436,7 @@ fn generate_shield_proof(
         felt_to_hex(&ASSET_TEZ), // asset_producer (permanent: tez)
     ]);
 
-    let proof = proof_from_bundle(generate_stark_bundle("run_shield.executable.json", &args)?);
+    let proof = proof_from_bundle(generate_stark_bundle(CircuitKind::Shield, &args)?);
     DirectProofVerifier::verified(program_hashes.clone()).validate(&proof, CircuitKind::Shield)?;
     Ok(proof)
 }
@@ -611,10 +611,7 @@ fn generate_transfer_proof(
         total_fields,
     );
 
-    let proof = proof_from_bundle(generate_stark_bundle(
-        "run_transfer.executable.json",
-        &args,
-    )?);
+    let proof = proof_from_bundle(generate_stark_bundle(CircuitKind::Transfer, &args)?);
     DirectProofVerifier::verified(program_hashes.clone())
         .validate(&proof, CircuitKind::Transfer)?;
     Ok((proof, cm_3, enc_3))
@@ -735,10 +732,7 @@ fn generate_unshield_proof(
         return Err("unshield input commitment mismatch".into());
     }
 
-    let proof = proof_from_bundle(generate_stark_bundle(
-        "run_unshield.executable.json",
-        &args,
-    )?);
+    let proof = proof_from_bundle(generate_stark_bundle(CircuitKind::Unshield, &args)?);
     DirectProofVerifier::verified(program_hashes.clone())
         .validate(&proof, CircuitKind::Unshield)?;
     Ok(proof)
@@ -752,11 +746,9 @@ fn proof_from_bundle(bundle: VerifyProofBundle) -> Proof {
 }
 
 fn generate_stark_bundle(
-    executable_filename: &str,
+    circuit: CircuitKind,
     args: &[String],
 ) -> Result<VerifyProofBundle, String> {
-    let executable = PathBuf::from(executable_filename);
-
     let args_file = tempfile::NamedTempFile::new().map_err(|e| format!("tempfile: {}", e))?;
     std::fs::write(
         args_file.path(),
@@ -766,7 +758,7 @@ fn generate_stark_bundle(
     let proof_file = tempfile::NamedTempFile::new().map_err(|e| format!("tempfile: {}", e))?;
 
     let output = Command::new(build_reprove_bin())
-        .arg(&executable)
+        .arg(circuit.name())
         .arg("--arguments-file")
         .arg(args_file.path())
         .arg("--output")
@@ -776,7 +768,7 @@ fn generate_stark_bundle(
     if !output.status.success() {
         return Err(format!(
             "reprove failed for {}:\nstdout:\n{}\nstderr:\n{}",
-            executable_filename,
+            circuit.name(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ));
